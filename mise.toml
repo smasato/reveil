@@ -1,0 +1,32 @@
+[tools]
+rust = "1.99.0"
+hk = "2.5.0"
+pkl = "0.32.1"
+
+[tasks.fmt]
+description = "Format all Rust code"
+run = "cargo fmt --all"
+
+[tasks.check]
+description = "Type-check the workspace"
+run = "cargo check --all-targets"
+
+[tasks.clippy]
+description = "Lint with Clippy, warnings denied"
+run = "cargo clippy --all-targets -- -D warnings"
+
+[tasks.test]
+description = "Run the test suite"
+run = "cargo test"
+
+[tasks.build]
+description = "Build a debug binary"
+run = "cargo build"
+
+[tasks.release]
+description = "Build the release binary"
+run = "cargo build --release"
+
+[tasks.ci]
+description = "Format check, Clippy and tests — what to run before pushing"
+run = ["cargo fmt --all -- --check", "cargo clippy --all-targets -- -D warnings", "cargo test"]

@@ -1,0 +1,468 @@
+use super::*;
+use std::collections::BTreeMap;
+
+fn fixed_time() -> DateTime<Utc> {
+    "2026-10-01T23:00:04Z".parse().unwrap()
+}
+
+fn fixture() -> (tempfile::TempDir, Engine, Task) {
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths::new(
+        Some(root.path().join("config.toml")),
+        Some(root.path().join("state")),
+    )
+    .unwrap();
+    paths.ensure_state().unwrap();
+    let repo = root.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let task = Task {
+        id: "review".into(),
+        description: "Review temporary repository".into(),
+        enabled: true,
+        prompt: "Inspect only the temporary repository.".into(),
+        repo,
+        base_remote: "origin".into(),
+        base_branch: "main".into(),
+        timezone: "Asia/Tokyo".into(),
+        timeout_secs: 7200,
+        model: None,
+        thinking: None,
+        rrule: "FREQ=DAILY".into(),
+        dtstart: "2026-10-01T08:00:04".into(),
+    };
+    // A unique nonexistent Herdr namespace keeps failure notifications away from live sessions.
+    let session = format!("rv-{}", ulid::Ulid::new().to_string().to_lowercase());
+    let config = Config {
+        settings: Settings {
+            max_concurrent: 2,
+            herdr_session: session,
+        },
+        tasks: BTreeMap::from([(task.id.clone(), task.clone())]),
+    };
+    std::fs::write(&paths.config, "[settings]\n").unwrap();
+    let (worker_tx, _) = mpsc::channel(8);
+    let (events_tx, _) = mpsc::channel(8);
+    let engine = Engine {
+        store: Store::open(&paths.database).unwrap(),
+        paths,
+        config: Arc::new(config),
+        config_error: None,
+        config_stamp: None,
+        next_due: HashMap::new(),
+        backends: HashMap::new(),
+        workers: HashMap::new(),
+        subscriptions: HashMap::new(),
+        worker_tx,
+        events_tx,
+        backend_uncertain: false,
+        last_tick: fixed_time(),
+    };
+    (root, engine, task)
+}
+
+fn active_run(engine: &mut Engine, task: &Task) -> RunRecord {
+    let mut run = engine.enqueue(task, fixed_time(), true).unwrap();
+    begin_segment(&mut run, Utc::now()).unwrap();
+    run.status = RunStatus::Working;
+    run.prompt_submitted = true;
+    run.saw_activity = true;
+    run.native_session = Some(NativeSession {
+        source: "test".into(),
+        agent: "omp".into(),
+        kind: "path".into(),
+        value: engine
+            .paths
+            .run_dir(&run.id)
+            .join("native.jsonl")
+            .display()
+            .to_string(),
+    });
+    std::fs::create_dir_all(engine.paths.run_dir(&run.id)).unwrap();
+    engine
+        .persist(&mut run, "test native execution observed")
+        .unwrap();
+    engine.record(&run.id).unwrap()
+}
+
+#[tokio::test]
+async fn an_unobservable_submission_keeps_its_original_deadline_and_slot() {
+    let (_root, mut engine, task) = fixture();
+    let mut run = active_run(&mut engine, &task);
+    run.target = Some(Target {
+        server_identity: "unavailable-server".into(),
+        workspace_id: "w1".into(),
+        tab_id: "w1:t2".into(),
+        pane_id: "w1:p2".into(),
+        terminal_id: "term_owned".into(),
+        agent_name: "rv-owned".into(),
+    });
+    engine
+        .persist(&mut run, "owned target before transport loss")
+        .unwrap();
+    engine
+        .worker_event(WorkerEvent::Failed {
+            run_id: run.id.clone(),
+            error: "connection disappeared after prompt write".into(),
+        })
+        .await
+        .unwrap();
+    let retained = engine.record(&run.id).unwrap();
+    assert_eq!(retained.status, RunStatus::Working);
+    assert_eq!(retained.deadline, run.deadline);
+    assert_eq!(retained.segment, run.segment);
+    assert_eq!(retained.native_session, run.native_session);
+    assert_eq!(engine.slots().unwrap(), 1);
+}
+
+fn native(status: &str) -> Observation {
+    Observation::Live(AgentObservation {
+        status: status.into(),
+        native_session: None,
+    })
+}
+
+#[test]
+fn locked_task_skips_its_tick_without_blocking_other_tasks() {
+    let (_root, mut engine, task) = fixture();
+    let run = engine
+        .enqueue(&task, fixed_time() - TimeDelta::seconds(1), true)
+        .unwrap();
+    engine
+        .store
+        .set_cursor(&task.id, fixed_time() - TimeDelta::seconds(1))
+        .unwrap();
+    engine.next_due.insert(task.id.clone(), Some(fixed_time()));
+    engine.tick_at(fixed_time()).unwrap();
+    let history = engine.store.history(Some(&task.id), 10).unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .filter(|run| run.status == RunStatus::Skipped)
+            .count(),
+        1
+    );
+    assert_eq!(
+        engine.store.blocking(&task.id, None).unwrap().unwrap().id,
+        run.id
+    );
+    let mut other = task.clone();
+    other.id = "other".into();
+    assert_eq!(
+        engine.enqueue(&other, fixed_time(), false).unwrap().status,
+        RunStatus::Queued
+    );
+    assert!(engine.enqueue(&task, fixed_time(), true).is_err());
+}
+
+#[test]
+fn suspended_clock_records_missed_work_instead_of_catching_up() {
+    let (_root, mut engine, task) = fixture();
+    let cursor = fixed_time() - TimeDelta::days(1);
+    engine.store.set_cursor(&task.id, cursor).unwrap();
+    engine.next_due.insert(task.id.clone(), Some(fixed_time()));
+    engine.last_tick = cursor;
+    engine.tick_at(fixed_time() + TimeDelta::days(3)).unwrap();
+    let history = engine.store.history(None, 10).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].status, RunStatus::Missed);
+    assert_eq!(history[0].scheduled_at, fixed_time());
+    assert!(engine.store.blocking(&task.id, None).unwrap().is_none());
+}
+
+#[test]
+fn restart_discards_queued_work_but_preserves_running_deadline() {
+    let (_root, mut engine, task) = fixture();
+    let run = active_run(&mut engine, &task);
+    let mut other = task.clone();
+    other.id = "queued".into();
+    other.enabled = false;
+    let queued = engine.enqueue(&other, fixed_time(), true).unwrap();
+    engine.store = Store::open(&engine.paths.database).unwrap();
+    engine.cancel_queue("scheduler restarted").unwrap();
+    let recovered = engine.record(&run.id).unwrap();
+    assert_eq!(recovered.status, RunStatus::Working);
+    assert_eq!(recovered.deadline, run.deadline);
+    assert_eq!(
+        engine.record(&queued.id).unwrap().status,
+        RunStatus::Cancelled
+    );
+    assert!(engine.store.blocking(&other.id, None).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn idle_is_not_success_without_a_fresh_report() {
+    let (_root, mut engine, task) = fixture();
+    let run = active_run(&mut engine, &task);
+    engine
+        .apply_observation(&run.id, native("idle"))
+        .await
+        .unwrap();
+    let outcome = engine.record(&run.id).unwrap();
+    assert_eq!(outcome.status, RunStatus::Unknown);
+    assert!(outcome.deadline.is_none());
+    assert_eq!(
+        engine.store.blocking(&task.id, None).unwrap().unwrap().id,
+        run.id
+    );
+    assert!(!outcome.tab_closed);
+}
+
+#[tokio::test]
+async fn a_stale_success_report_cannot_complete_a_resumed_segment() {
+    let (_root, mut engine, task) = fixture();
+    let mut run = active_run(&mut engine, &task);
+    std::fs::write(
+        &run.result_path,
+        r#"{"outcome":"success","summary":"old result","artifacts":[]}"#,
+    )
+    .unwrap();
+    run.report_stamp = file_stamp(&run.result_path).unwrap();
+    run.segment += 1;
+    engine
+        .persist(&mut run, "previous report fenced before native resume")
+        .unwrap();
+    engine
+        .apply_observation(&run.id, native("done"))
+        .await
+        .unwrap();
+    assert_eq!(engine.record(&run.id).unwrap().status, RunStatus::Unknown);
+}
+
+#[tokio::test]
+async fn business_report_releases_only_success_and_requires_native_identity() {
+    let (_root, mut engine, task) = fixture();
+    let run = active_run(&mut engine, &task);
+    std::fs::write(
+        &run.result_path,
+        r#"{"outcome":"no_changes","summary":"nothing to change","artifacts":[]}"#,
+    )
+    .unwrap();
+    engine
+        .apply_observation(&run.id, native("done"))
+        .await
+        .unwrap();
+    assert_eq!(engine.record(&run.id).unwrap().status, RunStatus::NoChanges);
+    assert!(engine.store.blocking(&task.id, None).unwrap().is_none());
+
+    let mut next = active_run(&mut engine, &task);
+    next.native_session = None;
+    engine
+        .persist(&mut next, "native identity not yet reported")
+        .unwrap();
+    std::fs::write(
+        &next.result_path,
+        r#"{"outcome":"success","summary":"not sufficient without a session","artifacts":[]}"#,
+    )
+    .unwrap();
+    engine
+        .apply_observation(&next.id, native("idle"))
+        .await
+        .unwrap();
+    assert_eq!(engine.record(&next.id).unwrap().status, RunStatus::Unknown);
+    assert_eq!(
+        engine.store.blocking(&task.id, None).unwrap().unwrap().id,
+        next.id
+    );
+}
+
+#[tokio::test]
+async fn human_attention_frees_capacity_but_manual_resume_is_counted() {
+    let (_root, mut engine, task) = fixture();
+    let run = active_run(&mut engine, &task);
+    assert_eq!(engine.slots().unwrap(), 1);
+    engine
+        .apply_observation(&run.id, native("blocked"))
+        .await
+        .unwrap();
+    assert_eq!(engine.slots().unwrap(), 0);
+    assert!(engine.enqueue(&task, fixed_time(), false).is_err());
+    let attention = engine.record(&run.id).unwrap();
+    assert!(attention.deadline.is_none());
+    Arc::make_mut(&mut engine.config)
+        .tasks
+        .get_mut(&task.id)
+        .unwrap()
+        .timeout_secs = 180;
+    engine
+        .apply_observation(&run.id, native("working"))
+        .await
+        .unwrap();
+    let resumed = engine.record(&run.id).unwrap();
+    assert_eq!(resumed.segment, run.segment + 1);
+    assert_eq!(
+        resumed.deadline.unwrap() - resumed.started_at.unwrap(),
+        TimeDelta::seconds(180)
+    );
+    assert_eq!(engine.slots().unwrap(), 1);
+    assert_eq!(resumed.native_session, run.native_session);
+}
+
+#[tokio::test]
+async fn timeout_holds_capacity_until_the_agent_really_stops() {
+    let (_root, mut engine, task) = fixture();
+    let mut run = active_run(&mut engine, &task);
+    run.status = RunStatus::TimedOut;
+    run.awaiting_stop = true;
+    engine
+        .persist(&mut run, "timeout interrupt pending")
+        .unwrap();
+    engine
+        .apply_observation(&run.id, native("working"))
+        .await
+        .unwrap();
+    assert_eq!(engine.slots().unwrap(), 1);
+    assert_eq!(engine.record(&run.id).unwrap().status, RunStatus::TimedOut);
+    engine
+        .apply_observation(&run.id, native("idle"))
+        .await
+        .unwrap();
+    assert_eq!(engine.slots().unwrap(), 0);
+    assert_eq!(engine.record(&run.id).unwrap().status, RunStatus::TimedOut);
+    assert!(engine.enqueue(&task, fixed_time(), false).is_err());
+}
+
+#[tokio::test]
+async fn in_flight_submission_cannot_release_an_interruption_slot_early() {
+    let (_root, mut engine, task) = fixture();
+    let mut run = active_run(&mut engine, &task);
+    run.status = RunStatus::Interrupted;
+    run.awaiting_stop = true;
+    engine
+        .persist(&mut run, "interrupt racing prompt submission")
+        .unwrap();
+    let worker = tokio::spawn(std::future::pending());
+    engine.workers.insert(run.id.clone(), worker);
+    engine
+        .apply_observation(&run.id, native("idle"))
+        .await
+        .unwrap();
+    assert_eq!(engine.slots().unwrap(), 1);
+    engine.workers.remove(&run.id).unwrap().abort();
+    engine
+        .apply_observation(&run.id, native("idle"))
+        .await
+        .unwrap();
+    assert_eq!(engine.slots().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn expired_startup_fence_never_authorizes_prompt_submission() {
+    let (_root, mut engine, task) = fixture();
+    let mut run = engine.enqueue(&task, fixed_time(), true).unwrap();
+    begin_segment(&mut run, fixed_time()).unwrap();
+    run.deadline = Some(Utc::now() - TimeDelta::seconds(1));
+    engine
+        .persist(&mut run, "expired startup awaiting fence")
+        .unwrap();
+    let (ack, response) = oneshot::channel();
+    engine
+        .worker_event(WorkerEvent::Fence {
+            run_id: run.id.clone(),
+            ack,
+        })
+        .await
+        .unwrap();
+    assert!(response.await.unwrap().is_err());
+    assert!(!engine.record(&run.id).unwrap().prompt_submitted);
+}
+
+#[tokio::test]
+async fn exited_process_retains_terminal_while_lost_target_is_not_reused() {
+    let (_root, mut engine, task) = fixture();
+    let run = active_run(&mut engine, &task);
+    engine
+        .apply_observation(&run.id, Observation::Exited)
+        .await
+        .unwrap();
+    let exited = engine.record(&run.id).unwrap();
+    assert_eq!(exited.status, RunStatus::Interrupted);
+    assert!(!exited.tab_closed);
+    assert_eq!(exited.native_session, run.native_session);
+    engine
+        .apply_observation(&run.id, Observation::IdentityChanged)
+        .await
+        .unwrap();
+    assert!(engine.record(&run.id).unwrap().tab_closed);
+    assert!(engine.store.blocking(&task.id, None).unwrap().is_some());
+}
+
+#[test]
+fn result_boundary_rejects_partial_or_misleading_outcomes() {
+    let root = tempfile::tempdir().unwrap();
+    let result = root.path().join("result.json");
+    std::fs::write(&result, r#"{"outcome":"success","summary":" "}"#).unwrap();
+    assert!(read_result(&result).is_err());
+    std::fs::write(
+        &result,
+        r#"{"outcome":"done","summary":"not a business outcome"}"#,
+    )
+    .unwrap();
+    assert!(read_result(&result).is_err());
+    std::fs::write(
+        &result,
+        r#"{"outcome":"failed","summary":"inspect logs","artifacts":["relative/log.txt"]}"#,
+    )
+    .unwrap();
+    assert!(read_result(&result).is_err());
+    std::fs::write(&result, r#"{"outcome":"needs_attention","summary":"PR requires review","artifacts":["https://example.test/pull/1"]}"#).unwrap();
+    assert!(matches!(
+        read_result(&result).unwrap().outcome,
+        Outcome::NeedsAttention
+    ));
+}
+
+#[tokio::test]
+async fn queued_occurrence_is_skipped_if_an_older_run_resumes_natively() {
+    let (_root, mut engine, task) = fixture();
+    let mut older = active_run(&mut engine, &task);
+    older.status = RunStatus::Failed;
+    older.released = true;
+    engine
+        .persist(&mut older, "previous failure explicitly cleared")
+        .unwrap();
+    let queued = engine.enqueue(&task, fixed_time(), false).unwrap();
+    engine
+        .apply_observation(&older.id, native("working"))
+        .await
+        .unwrap();
+    engine.dispatch().await.unwrap();
+    assert_eq!(
+        engine.record(&queued.id).unwrap().status,
+        RunStatus::Skipped
+    );
+    assert_eq!(engine.record(&older.id).unwrap().status, RunStatus::Working);
+    assert_eq!(engine.slots().unwrap(), 1);
+    assert!(engine.workers.is_empty());
+}
+
+#[tokio::test]
+async fn native_work_above_the_cap_prevents_another_automatic_start() {
+    let (_root, mut engine, task) = fixture();
+    Arc::get_mut(&mut engine.config)
+        .unwrap()
+        .settings
+        .max_concurrent = 1;
+    let first = active_run(&mut engine, &task);
+    engine
+        .apply_observation(&first.id, native("blocked"))
+        .await
+        .unwrap();
+    let mut other = task.clone();
+    other.id = "second".into();
+    active_run(&mut engine, &other);
+    engine
+        .apply_observation(&first.id, native("working"))
+        .await
+        .unwrap();
+    let mut waiting = task.clone();
+    waiting.id = "third".into();
+    Arc::get_mut(&mut engine.config)
+        .unwrap()
+        .tasks
+        .insert(waiting.id.clone(), waiting.clone());
+    let queued = engine.enqueue(&waiting, fixed_time(), false).unwrap();
+    engine.dispatch().await.unwrap();
+    assert_eq!(engine.slots().unwrap(), 2);
+    assert_eq!(engine.record(&queued.id).unwrap().status, RunStatus::Queued);
+    assert!(engine.workers.is_empty());
+}

@@ -1,0 +1,189 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Settings {
+    pub max_concurrent: usize,
+    pub herdr_session: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Task {
+    pub id: String,
+    pub description: String,
+    pub enabled: bool,
+    pub prompt: String,
+    pub repo: PathBuf,
+    pub base_remote: String,
+    pub base_branch: String,
+    pub timezone: String,
+    pub timeout_secs: u64,
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub rrule: String,
+    pub dtstart: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Queued,
+    Starting,
+    Working,
+    Attention,
+    Success,
+    NoChanges,
+    Failed,
+    TimedOut,
+    Interrupted,
+    Unknown,
+    Missed,
+    Skipped,
+    Cancelled,
+}
+
+impl RunStatus {
+    pub fn holds_slot(self) -> bool {
+        matches!(self, Self::Starting | Self::Working)
+    }
+
+    pub fn blocks_task(self) -> bool {
+        matches!(
+            self,
+            Self::Queued
+                | Self::Starting
+                | Self::Working
+                | Self::Attention
+                | Self::Failed
+                | Self::TimedOut
+                | Self::Interrupted
+                | Self::Unknown
+        )
+    }
+
+    pub fn is_success(self) -> bool {
+        matches!(self, Self::Success | Self::NoChanges)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NativeSession {
+    pub source: String,
+    pub agent: String,
+    pub kind: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Target {
+    pub server_identity: String,
+    pub workspace_id: String,
+    pub tab_id: String,
+    pub pane_id: String,
+    pub terminal_id: String,
+    pub agent_name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RunRecord {
+    pub id: String,
+    pub task_id: String,
+    pub scheduled_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub status: RunStatus,
+    pub repo: PathBuf,
+    pub timeout_secs: u64,
+    pub herdr_session: String,
+    pub branch: String,
+    pub result_path: PathBuf,
+    pub target: Option<Target>,
+    pub native_session: Option<NativeSession>,
+    pub deadline: Option<DateTime<Utc>>,
+    pub summary: Option<String>,
+    pub artifacts: Vec<String>,
+    pub released: bool,
+    pub prompt_submitted: bool,
+    pub saw_activity: bool,
+    pub tab_closed: bool,
+    pub segment: u32,
+    pub report_stamp: Option<String>,
+    pub awaiting_stop: bool,
+    pub interrupt_sent: bool,
+    pub manual: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunResult {
+    pub outcome: Outcome,
+    pub summary: String,
+    #[serde(default)]
+    pub artifacts: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Success,
+    NoChanges,
+    NeedsAttention,
+    Failed,
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentObservation {
+    pub status: String,
+    pub native_session: Option<NativeSession>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Observation {
+    Live(AgentObservation),
+    Exited,
+    Gone,
+    IdentityChanged,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Command {
+    Status,
+    Run {
+        task_id: String,
+    },
+    Resume {
+        run_id: String,
+    },
+    Interrupt {
+        run_id: String,
+    },
+    Clear {
+        run_id: String,
+    },
+    History {
+        task_id: Option<String>,
+        limit: usize,
+    },
+    Show {
+        run_id: String,
+    },
+    Reload,
+    Stop,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RpcRequest {
+    pub id: String,
+    pub command: Command,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RpcResponse {
+    pub id: String,
+    pub result: Option<serde_json::Value>,
+    pub error: Option<String>,
+}

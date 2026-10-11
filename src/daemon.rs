@@ -1,0 +1,1400 @@
+use crate::{
+    config::{self, Config},
+    herdr::Herdr,
+    model::*,
+    paths::{Paths, private_dir},
+    prompt, schedule,
+    store::Store,
+};
+use chrono::{DateTime, Duration as TimeDelta, Utc};
+use eyre::{Context, Result, bail, eyre};
+use fs2::FileExt;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{File, OpenOptions},
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    sync::{mpsc, oneshot},
+    task::{JoinHandle, JoinSet},
+};
+
+const MAX_FRAME: u64 = 1024 * 1024;
+const CLOCK_GAP_SECONDS: i64 = 5;
+type Reply = oneshot::Sender<Result<Value, String>>;
+
+struct Incoming {
+    command: Command,
+    reply: Reply,
+}
+
+enum WorkerEvent {
+    Target {
+        run_id: String,
+        target: Target,
+        ack: oneshot::Sender<Result<(), String>>,
+    },
+    Ready {
+        run_id: String,
+        observation: AgentObservation,
+        ack: oneshot::Sender<Result<(), String>>,
+    },
+    Fence {
+        run_id: String,
+        ack: oneshot::Sender<Result<(), String>>,
+    },
+    Finished {
+        run_id: String,
+    },
+    Failed {
+        run_id: String,
+        error: String,
+    },
+}
+
+struct SocketGuard {
+    path: PathBuf,
+    inode: u64,
+    device: u64,
+}
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        if let Ok(metadata) = std::fs::symlink_metadata(&self.path)
+            && metadata.ino() == self.inode
+            && metadata.dev() == self.device
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn lock(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    file.try_lock_exclusive()
+        .wrap_err_with(|| format!("another reveil daemon owns {}", path.display()))?;
+    Ok(file)
+}
+
+pub async fn run(paths: Paths) -> Result<()> {
+    let config = config::load(&paths.config)?;
+    let canonical = std::fs::canonicalize(&paths.config)?;
+    let mut lock_name = canonical.as_os_str().to_os_string();
+    lock_name.push(".reveil-daemon.lock");
+    let _config_lock = lock(Path::new(&lock_name))?;
+    paths.ensure_state()?;
+    let _state_lock = lock(&paths.state_dir.join("daemon.lock"))?;
+    if paths.socket.as_os_str().as_encoded_bytes().len() >= 104 {
+        bail!("Unix socket path is too long; use a shorter --state-dir");
+    }
+    if let Ok(metadata) = std::fs::symlink_metadata(&paths.socket) {
+        if !metadata.file_type().is_socket() {
+            bail!("refusing to replace non-socket {}", paths.socket.display());
+        }
+        match tokio::time::timeout(Duration::from_secs(1), UnixStream::connect(&paths.socket)).await
+        {
+            Ok(Err(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                ) =>
+            {
+                std::fs::remove_file(&paths.socket)?
+            }
+            _ => bail!("socket is already in use: {}", paths.socket.display()),
+        }
+    }
+    let listener = UnixListener::bind(&paths.socket)?;
+    std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600))?;
+    let metadata = std::fs::symlink_metadata(&paths.socket)?;
+    let _socket_guard = SocketGuard {
+        path: paths.socket.clone(),
+        inode: metadata.ino(),
+        device: metadata.dev(),
+    };
+    let (requests_tx, mut requests_rx) = mpsc::channel::<Incoming>(64);
+    let server = tokio::spawn(serve(listener, requests_tx));
+    let (worker_tx, mut worker_rx) = mpsc::channel(64);
+    let (events_tx, mut events_rx) = mpsc::channel(1);
+    let mut engine = Engine {
+        store: Store::open(&paths.database)?,
+        config: Arc::new(config),
+        paths,
+        config_error: None,
+        config_stamp: None,
+        next_due: HashMap::new(),
+        backends: HashMap::new(),
+        workers: HashMap::new(),
+        subscriptions: HashMap::new(),
+        worker_tx,
+        events_tx,
+        backend_uncertain: false,
+        last_tick: Utc::now(),
+    };
+    let result = async {
+        engine.recover().await?;
+        engine.start_subscriptions()?;
+        // Subscriptions invalidate state; reconcile again after establishing them.
+        engine.observe_all().await?;
+        let mut ticks = tokio::time::interval(Duration::from_secs(1));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tracing::info!("reveil daemon ready");
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => break,
+                _ = terminate.recv() => break,
+                Some(incoming) = requests_rx.recv() => {
+                    let stop = matches!(incoming.command, Command::Stop);
+                    let response = engine.command(incoming.command).await.map_err(|error| format!("{error:#}"));
+                    let _ = incoming.reply.send(response);
+                    if stop { break; }
+                }
+                Some(event) = worker_rx.recv() => engine.worker_event(event).await?,
+                Some(()) = events_rx.recv() => {
+                    engine.observe_all().await?;
+                    engine.dispatch().await?;
+                }
+                _ = ticks.tick() => {
+                    engine.reload(false)?;
+                    engine.start_subscriptions()?;
+                    engine.observe_all().await?;
+                    engine.tick()?;
+                    engine.dispatch().await?;
+                }
+            }
+        }
+        engine.cancel_queue("daemon stopped before dispatch")?;
+        Ok::<(), eyre::Report>(())
+    }.await;
+    for worker in engine.workers.values() {
+        worker.abort();
+    }
+    for subscription in engine.subscriptions.values() {
+        subscription.abort();
+    }
+    server.abort();
+    let _ = server.await;
+    // Do not interrupt Herdr agents when stopping their scheduler.
+    result
+}
+
+async fn serve(listener: UnixListener, requests: mpsc::Sender<Incoming>) -> Result<()> {
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let sender = requests.clone();
+        tokio::spawn(async move {
+            if let Err(error) = serve_connection(stream, sender).await {
+                tracing::debug!(%error, "RPC connection closed");
+            }
+        });
+    }
+}
+
+async fn serve_connection(stream: UnixStream, sender: mpsc::Sender<Incoming>) -> Result<()> {
+    let (read, mut write) = stream.into_split();
+    let mut reader = BufReader::new(read).take(MAX_FRAME + 1);
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line)).await??;
+    if line.len() as u64 > MAX_FRAME || !line.ends_with('\n') {
+        bail!("invalid or oversized RPC frame");
+    }
+    let request: RpcRequest = serde_json::from_str(&line)?;
+    if request.id.len() > 128 {
+        bail!("RPC id is too long");
+    }
+    let (reply, response) = oneshot::channel();
+    sender
+        .send(Incoming {
+            command: request.command,
+            reply,
+        })
+        .await?;
+    let response = match response.await? {
+        Ok(value) => RpcResponse {
+            id: request.id,
+            result: Some(value),
+            error: None,
+        },
+        Err(error) => RpcResponse {
+            id: request.id,
+            result: None,
+            error: Some(error),
+        },
+    };
+    let mut bytes = serde_json::to_vec(&response)?;
+    bytes.push(b'\n');
+    write.write_all(&bytes).await?;
+    write.shutdown().await?;
+    Ok(())
+}
+
+struct Engine {
+    paths: Paths,
+    config: Arc<Config>,
+    config_error: Option<String>,
+    config_stamp: Option<String>,
+    next_due: HashMap<String, Option<DateTime<Utc>>>,
+    store: Store,
+    backends: HashMap<String, Herdr>,
+    workers: HashMap<String, JoinHandle<()>>,
+    subscriptions: HashMap<String, JoinHandle<()>>,
+    worker_tx: mpsc::Sender<WorkerEvent>,
+    events_tx: mpsc::Sender<()>,
+    backend_uncertain: bool,
+    last_tick: DateTime<Utc>,
+}
+
+impl Engine {
+    fn backend(&mut self, session: &str) -> Result<Herdr> {
+        if let Some(backend) = self.backends.get(session) {
+            return Ok(backend.clone());
+        }
+        let backend = Herdr::new(session)?;
+        self.backends.insert(session.to_owned(), backend.clone());
+        Ok(backend)
+    }
+
+    fn persist(&mut self, run: &mut RunRecord, reason: &str) -> Result<()> {
+        run.updated_at = Utc::now();
+        self.store.save(run, reason)
+    }
+
+    fn record(&self, run_id: &str) -> Result<RunRecord> {
+        self.store
+            .get(run_id)?
+            .ok_or_else(|| eyre!("unknown run {run_id}"))
+    }
+
+    fn reload(&mut self, force: bool) -> Result<()> {
+        let stamp = file_stamp(&self.paths.config)?;
+        if !force && stamp == self.config_stamp {
+            return Ok(());
+        }
+        self.config_stamp = stamp;
+        match config::load(&self.paths.config) {
+            Ok(next) => {
+                let now = Utc::now();
+                let previous_config = Arc::clone(&self.config);
+                for (id, task) in &next.tasks {
+                    let previous = previous_config.tasks.get(id);
+                    let changed_schedule = previous.is_none_or(|old| {
+                        !old.enabled && task.enabled
+                            || old.rrule != task.rrule
+                            || old.dtstart != task.dtstart
+                            || old.timezone != task.timezone
+                    });
+                    if self.config_error.is_some() || changed_schedule {
+                        if self.config_error.is_some()
+                            && previous.is_some_and(|old| old.enabled)
+                            && let Some(cursor) = self.store.cursor(id)?
+                        {
+                            self.record_missed(
+                                task,
+                                cursor,
+                                now,
+                                "invalid configuration suspended dispatch",
+                            )?;
+                        }
+                        self.store.set_cursor(id, now)?;
+                        self.next_due
+                            .insert(id.clone(), schedule::next_after(task, now)?);
+                    }
+                }
+                self.next_due.retain(|id, _| next.tasks.contains_key(id));
+                self.config = Arc::new(next);
+                self.config_error = None;
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                tracing::error!(%message, "invalid configuration; new dispatch is suspended");
+                self.config_error = Some(message);
+            }
+        }
+        Ok(())
+    }
+
+    async fn recover(&mut self) -> Result<()> {
+        self.config_stamp = file_stamp(&self.paths.config)?;
+        self.cancel_queue("pending queue discarded after scheduler restart")?;
+        for mut run in self.store.tracked()? {
+            if run.target.is_none()
+                && matches!(run.status, RunStatus::Starting | RunStatus::Working)
+            {
+                let backend = self.backend(&run.herdr_session)?;
+                match backend.recover_target(&run).await {
+                    Ok(Some(target)) => run.target = Some(target),
+                    Ok(None) => {
+                        run.status = RunStatus::Interrupted;
+                        run.summary = Some(
+                            "scheduler restarted during startup; no owned tab was found".into(),
+                        );
+                    }
+                    Err(error) => {
+                        run.status = RunStatus::Unknown;
+                        run.summary = Some(format!("startup recovery unavailable: {error:#}"));
+                    }
+                }
+                self.persist(&mut run, "recover startup without repeating any mutation")?;
+            }
+        }
+        self.observe_all().await?;
+        let now = Utc::now();
+        let config = Arc::clone(&self.config);
+        for task in config.tasks.values() {
+            if task.enabled
+                && let Some(cursor) = self.store.cursor(&task.id)?
+            {
+                self.record_missed(task, cursor, now, "scheduler was not running")?;
+            }
+            self.store.set_cursor(&task.id, now)?;
+            self.next_due
+                .insert(task.id.clone(), schedule::next_after(task, now)?);
+        }
+        self.last_tick = now;
+        Ok(())
+    }
+
+    fn start_subscriptions(&mut self) -> Result<()> {
+        let mut sessions = HashSet::from([self.config.settings.herdr_session.clone()]);
+        sessions.extend(
+            self.store
+                .tracked()?
+                .into_iter()
+                .map(|run| run.herdr_session),
+        );
+        for session in sessions {
+            if self
+                .subscriptions
+                .get(&session)
+                .is_some_and(|handle| !handle.is_finished())
+            {
+                continue;
+            }
+            let backend = self.backend(&session)?;
+            let sender = self.events_tx.clone();
+            self.subscriptions.insert(session, tokio::spawn(async move {
+                if let Err(error) = backend.subscribe(sender).await {
+                    tracing::debug!(%error, "Herdr subscription disconnected; authoritative reads will reconcile");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }));
+        }
+        Ok(())
+    }
+
+    fn cancel_queue(&mut self, reason: &str) -> Result<()> {
+        for mut run in self.store.tracked()? {
+            if run.status == RunStatus::Queued {
+                run.status = RunStatus::Cancelled;
+                run.released = true;
+                run.finished_at = Some(Utc::now());
+                run.summary = Some(reason.into());
+                self.persist(&mut run, reason)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn record_missed(
+        &mut self,
+        task: &Task,
+        after: DateTime<Utc>,
+        through: DateTime<Utc>,
+        reason: &str,
+    ) -> Result<()> {
+        if let Some(first) = schedule::next_after(task, after)?
+            && first <= through
+        {
+            let mut record = new_record(
+                task,
+                &self.config.settings.herdr_session,
+                &self.paths,
+                first,
+                false,
+            );
+            record.status = RunStatus::Missed;
+            record.released = true;
+            record.finished_at = Some(through);
+            record.summary = Some(format!(
+                "{reason}; all occurrences from {first} through {through} were skipped, without catch-up"
+            ));
+            self.persist(&mut record, "missed recurrence interval")?;
+        }
+        Ok(())
+    }
+
+    fn tick(&mut self) -> Result<()> {
+        self.tick_at(Utc::now())
+    }
+
+    fn tick_at(&mut self, now: DateTime<Utc>) -> Result<()> {
+        let gap = now - self.last_tick;
+        self.last_tick = now;
+        if self.config_error.is_some() {
+            return Ok(());
+        }
+        let config = Arc::clone(&self.config);
+        for task in config.tasks.values().filter(|task| task.enabled) {
+            let Some(due) = self.next_due.get(&task.id).copied().flatten() else {
+                continue;
+            };
+            if due > now {
+                continue;
+            }
+            let cursor = self
+                .store
+                .cursor(&task.id)?
+                .ok_or_else(|| eyre!("missing durable schedule cursor for {}", task.id))?;
+            // A suspended process did not observe these scheduling ticks; do not replay them.
+            if gap > TimeDelta::seconds(CLOCK_GAP_SECONDS) {
+                self.record_missed(task, cursor, now, "scheduler clock gap")?;
+            } else if schedule::next_after(task, due)?.is_some_and(|next| next <= now) {
+                self.record_missed(task, cursor, now, "multiple unobserved recurrence ticks")?;
+            } else if self.store.blocking(&task.id, None)?.is_some() {
+                let mut skipped = new_record(
+                    task,
+                    &config.settings.herdr_session,
+                    &self.paths,
+                    due,
+                    false,
+                );
+                skipped.status = RunStatus::Skipped;
+                skipped.released = true;
+                skipped.finished_at = Some(now);
+                skipped.summary = Some(
+                    "task already queued, running, awaiting attention or manually blocked".into(),
+                );
+                self.persist(&mut skipped, "same-task overlap skipped")?;
+            } else {
+                self.enqueue(task, due, false)?;
+            }
+            self.store.set_cursor(&task.id, now)?;
+            self.next_due
+                .insert(task.id.clone(), schedule::next_after(task, now)?);
+        }
+        Ok(())
+    }
+
+    fn enqueue(
+        &mut self,
+        task: &Task,
+        scheduled_at: DateTime<Utc>,
+        manual: bool,
+    ) -> Result<RunRecord> {
+        if let Some(blocker) = self.store.blocking(&task.id, None)? {
+            bail!(
+                "task {} is locked by run {} ({:?}); inspect or explicitly clear it",
+                task.id,
+                blocker.id,
+                blocker.status
+            );
+        }
+        let mut record = new_record(
+            task,
+            &self.config.settings.herdr_session,
+            &self.paths,
+            scheduled_at,
+            manual,
+        );
+        self.persist(
+            &mut record,
+            if manual {
+                "manual run queued"
+            } else {
+                "scheduled run queued"
+            },
+        )?;
+        Ok(record)
+    }
+
+    fn slots(&self) -> Result<usize> {
+        Ok(self
+            .store
+            .tracked()?
+            .iter()
+            .filter(|run| run.status.holds_slot() || run.awaiting_stop)
+            .count())
+    }
+
+    async fn dispatch(&mut self) -> Result<()> {
+        if self.config_error.is_some() || self.backend_uncertain {
+            return Ok(());
+        }
+        let mut available = self
+            .config
+            .settings
+            .max_concurrent
+            .saturating_sub(self.slots()?);
+        if available == 0 {
+            return Ok(());
+        }
+        let queue: Vec<_> = self
+            .store
+            .tracked()?
+            .into_iter()
+            .filter(|run| run.status == RunStatus::Queued && !run.released)
+            .collect();
+        let config = Arc::clone(&self.config);
+        for mut run in queue {
+            if available == 0 {
+                break;
+            }
+            let task = config
+                .tasks
+                .get(&run.task_id)
+                .filter(|task| task.enabled || run.manual);
+            let Some(task) = task else {
+                run.status = RunStatus::Cancelled;
+                run.released = true;
+                run.summary =
+                    Some("task removed or automatic scheduling disabled before dispatch".into());
+                run.finished_at = Some(Utc::now());
+                self.persist(&mut run, "queued task no longer eligible")?;
+                continue;
+            };
+            if let Some(blocker) = self.store.blocking(&run.task_id, Some(&run.id))? {
+                run.status = RunStatus::Skipped;
+                run.released = true;
+                run.finished_at = Some(Utc::now());
+                run.summary = Some(format!(
+                    "another run acquired the task lock while queued: {}",
+                    blocker.id
+                ));
+                self.persist(
+                    &mut run,
+                    "queued occurrence skipped after native resume acquired task lock",
+                )?;
+                continue;
+            }
+            run.repo = task.repo.clone();
+            run.timeout_secs = task.timeout_secs;
+            run.herdr_session = self.config.settings.herdr_session.clone();
+            begin_segment(&mut run, Utc::now())?;
+            self.persist(&mut run, "execution slot reserved before Herdr mutation")?;
+            available -= 1;
+            if let Err(error) = self.launch(run.clone(), Arc::clone(&config)).await {
+                run.status = RunStatus::Failed;
+                run.summary = Some(format!("unable to prepare run: {error:#}"));
+                run.finished_at = Some(Utc::now());
+                self.persist(&mut run, "run preparation failed")?;
+                self.notify(&run).await;
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_files(&self, run: &RunRecord) -> Result<PathBuf> {
+        let directory = self.paths.run_dir(&run.id);
+        private_dir(&directory)?;
+        if let Some(parent) = run.result_path.parent() {
+            private_dir(parent)?;
+        }
+        let overlay = directory.join("omp.yml");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&overlay)?;
+        std::io::Write::write_all(&mut file, b"autoResume: false\nask:\n  timeout: 0\n")?;
+        file.sync_all()?;
+        Ok(overlay)
+    }
+
+    async fn launch(&mut self, run: RunRecord, config: Arc<Config>) -> Result<()> {
+        let overlay = self.prepare_files(&run)?;
+        let text = prompt::initial(&config.tasks[&run.task_id], &run);
+        let mut payload = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(self.paths.run_dir(&run.id).join("initial-prompt.txt"))?;
+        std::io::Write::write_all(&mut payload, text.as_bytes())?;
+        payload.sync_all()?;
+        let backend = self.backend(&run.herdr_session)?;
+        let sender = self.worker_tx.clone();
+        let id = run.id.clone();
+        self.workers.insert(
+            id.clone(),
+            tokio::spawn(async move {
+                let outcome = async {
+                    let target = backend.create_tab(&run).await?;
+                    persist_target(&sender, &id, target.clone()).await?;
+                    let observation = backend
+                        .start_agent(&target, &config.tasks[&run.task_id], &overlay)
+                        .await?;
+                    persist_ready(&sender, &id, observation).await?;
+                    persist_fence(&sender, &id).await?;
+                    backend.prompt(&target, &text).await
+                }
+                .await;
+                report_worker(&sender, id, outcome).await;
+            }),
+        );
+        Ok(())
+    }
+
+    async fn launch_resume(&mut self, mut run: RunRecord) -> Result<RunRecord> {
+        if run.native_session.is_none() {
+            bail!("run has no saved native omp conversation; cannot resume it as a new session");
+        }
+        if run.status.holds_slot() || run.awaiting_stop {
+            bail!("run is active or still stopping; inspect Herdr first");
+        }
+        if let Some(blocker) = self.store.blocking(&run.task_id, Some(&run.id))? {
+            bail!("another run of this task holds its lock: {}", blocker.id);
+        }
+        if self.slots()? >= self.config.settings.max_concurrent {
+            bail!("global execution limit reached; resume later");
+        }
+        let backend = self.backend(&run.herdr_session)?;
+        if let Some(target) = &run.target {
+            match backend.observe(target, run.native_session.as_ref()).await? {
+                Observation::Live(observation) if observation.status == "blocked" => bail!(
+                    "agent is waiting for human input; answer it in Herdr, not through resume"
+                ),
+                Observation::Live(observation) if observation.status == "working" => {
+                    bail!("agent is already working")
+                }
+                _ => {}
+            }
+        }
+        let initial_not_submitted = run.segment == 0 && !run.prompt_submitted;
+        if let Some(task) = self.config.tasks.get(&run.task_id) {
+            run.timeout_secs = task.timeout_secs;
+        }
+        run.segment += 1;
+        run.result_path = self
+            .paths
+            .run_dir(&run.id)
+            .join(format!("segment-{}", run.segment))
+            .join("result.json");
+        run.report_stamp = None;
+        run.summary = None;
+        run.artifacts.clear();
+        run.released = false;
+        run.tab_closed = false;
+        run.saw_activity = false;
+        begin_segment(&mut run, Utc::now())?;
+        self.persist(&mut run, "manual resume reserves a new execution budget")?;
+        let overlay = self.prepare_files(&run)?;
+        let text = prompt::resume(
+            &run,
+            &self.paths.run_dir(&run.id).join("initial-prompt.txt"),
+            initial_not_submitted,
+        );
+        let sender = self.worker_tx.clone();
+        let worker_run = run.clone();
+        let id = run.id.clone();
+        self.workers.insert(
+            id.clone(),
+            tokio::spawn(async move {
+                let outcome = async {
+                    let target = match &worker_run.target {
+                        Some(target) => match backend
+                            .observe(target, worker_run.native_session.as_ref())
+                            .await?
+                        {
+                            Observation::Gone | Observation::IdentityChanged => {
+                                backend.create_tab(&worker_run).await?
+                            }
+                            Observation::Live(_) | Observation::Exited => target.clone(),
+                        },
+                        None => backend.create_tab(&worker_run).await?,
+                    };
+                    persist_target(&sender, &id, target.clone()).await?;
+                    let observation = backend.resume_agent(&target, &worker_run, &overlay).await?;
+                    persist_ready(&sender, &id, observation).await?;
+                    persist_fence(&sender, &id).await?;
+                    backend.prompt(&target, &text).await
+                }
+                .await;
+                report_worker(&sender, id, outcome).await;
+            }),
+        );
+        Ok(run)
+    }
+
+    async fn worker_event(&mut self, event: WorkerEvent) -> Result<()> {
+        match event {
+            WorkerEvent::Target {
+                run_id,
+                target,
+                ack,
+            } => {
+                let result = (|| {
+                    let mut run = self.record(&run_id)?;
+                    run.target = Some(target);
+                    self.persist(&mut run, "Herdr target identity saved")?;
+                    if run.status != RunStatus::Starting {
+                        bail!("run no longer permits startup");
+                    }
+                    Ok(())
+                })();
+                let _ = ack.send(result.map_err(|error: eyre::Report| format!("{error:#}")));
+            }
+            WorkerEvent::Ready {
+                run_id,
+                observation,
+                ack,
+            } => {
+                let result = (|| {
+                    let mut run = self.record(&run_id)?;
+                    if let Some(native) = observation.native_session {
+                        run.native_session = Some(native);
+                    }
+                    self.persist(
+                        &mut run,
+                        "native session identity saved before prompt submission",
+                    )?;
+                    if run.status != RunStatus::Starting {
+                        bail!("run no longer permits prompt submission");
+                    }
+                    Ok(())
+                })();
+                let _ = ack.send(result.map_err(|error: eyre::Report| format!("{error:#}")));
+            }
+            WorkerEvent::Fence { run_id, ack } => {
+                let result = (|| {
+                    let mut run = self.record(&run_id)?;
+                    if run.status != RunStatus::Starting
+                        || run.deadline.is_none_or(|deadline| deadline <= Utc::now())
+                    {
+                        bail!("run no longer permits prompt submission");
+                    }
+                    // Persist intent before sending. A crash here must never cause automatic re-submission.
+                    run.prompt_submitted = true;
+                    self.persist(&mut run, "prompt submission intent committed")
+                })();
+                let _ = ack.send(result.map_err(|error: eyre::Report| format!("{error:#}")));
+            }
+            WorkerEvent::Finished { run_id } => {
+                self.workers.remove(&run_id);
+                let mut run = self.record(&run_id)?;
+                if run.status == RunStatus::Starting {
+                    run.status = RunStatus::Working;
+                    run.saw_activity = true;
+                    self.persist(
+                        &mut run,
+                        "prompt submission acknowledged; awaiting native activity or report",
+                    )?;
+                } else if run.awaiting_stop {
+                    self.signal_interrupt(&mut run).await?;
+                }
+            }
+            WorkerEvent::Failed { run_id, error } => {
+                self.workers.remove(&run_id);
+                let mut run = self.record(&run_id)?;
+                if run.awaiting_stop {
+                    self.signal_interrupt(&mut run).await?;
+                    return Ok(());
+                }
+                if !matches!(
+                    run.status,
+                    RunStatus::Starting | RunStatus::Working | RunStatus::Attention
+                ) {
+                    return Ok(());
+                }
+                let observation = if let Some(target) = &run.target {
+                    self.backend(&run.herdr_session)?
+                        .observe(target, run.native_session.as_ref())
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+                if run.prompt_submitted
+                    && observation.as_ref().is_none_or(|observation| {
+                        matches!(observation, Observation::Live(agent) if agent.status == "unknown")
+                    })
+                {
+                    run.status = RunStatus::Working;
+                    run.summary = Some(format!(
+                        "submission reply failed and native execution is uncertain; preserving the deadline without resending: {error}"
+                    ));
+                    self.persist(&mut run, "retained uncertain submission for reconciliation")?;
+                    return Ok(());
+                }
+                if let Some(Observation::Live(observation)) = observation {
+                    if observation.native_session.is_some() {
+                        run.native_session = observation.native_session;
+                    }
+                    if observation.status == "blocked" {
+                        run.status = RunStatus::Attention;
+                        run.deadline = None;
+                    } else if run.prompt_submitted
+                        && (observation.status == "working"
+                            || file_stamp(&run.result_path)?.is_some())
+                    {
+                        run.status = RunStatus::Working;
+                        run.saw_activity |= observation.status == "working";
+                        run.summary = Some(format!(
+                            "submission reply failed, but native execution is observable; monitoring without resending: {error}"
+                        ));
+                        self.persist(
+                            &mut run,
+                            "reattached observed execution after uncertain submission reply",
+                        )?;
+                        return Ok(());
+                    } else {
+                        run.status = if run.prompt_submitted {
+                            RunStatus::Unknown
+                        } else {
+                            RunStatus::Failed
+                        };
+                        run.awaiting_stop = observation.status == "working";
+                    }
+                } else {
+                    run.status = if run.prompt_submitted {
+                        RunStatus::Unknown
+                    } else {
+                        RunStatus::Failed
+                    };
+                }
+                run.summary = Some(format!(
+                    "startup/submission failed; no automatic retry: {error}"
+                ));
+                self.persist(
+                    &mut run,
+                    "uncertain or failed startup retained for manual recovery",
+                )?;
+                self.notify(&run).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn observe_all(&mut self) -> Result<()> {
+        let mut observations = JoinSet::new();
+        for run in self.store.tracked()? {
+            if run.tab_closed {
+                continue;
+            }
+            if run.status == RunStatus::Starting && self.workers.contains_key(&run.id) {
+                continue;
+            }
+            if let Some(target) = run.target.clone() {
+                let backend = self.backend(&run.herdr_session)?;
+                observations.spawn(async move {
+                    let observation = backend.observe(&target, run.native_session.as_ref()).await;
+                    (run.id, observation)
+                });
+            }
+        }
+        self.backend_uncertain = false;
+        while let Some(observation) = observations.join_next().await {
+            let (id, observation) = observation?;
+            match observation {
+                Ok(observation) => self.apply_observation(&id, observation).await?,
+                Err(error) => {
+                    self.backend_uncertain = true;
+                    tracing::debug!(run = %id, %error, "Herdr state unavailable; preserve identity and deadline, suspend dispatch");
+                }
+            }
+        }
+        let now = Utc::now();
+        for run in self.store.tracked()? {
+            if run.status.holds_slot() && run.deadline.is_some_and(|deadline| deadline <= now) {
+                self.interrupt_run(run, true).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn apply_observation(&mut self, id: &str, observation: Observation) -> Result<()> {
+        let mut run = self.record(id)?;
+        match observation {
+            Observation::Exited => {
+                let active = matches!(
+                    run.status,
+                    RunStatus::Starting | RunStatus::Working | RunStatus::Attention
+                );
+                if active || run.awaiting_stop {
+                    run.awaiting_stop = false;
+                    if active {
+                        run.status = RunStatus::Interrupted;
+                        run.finished_at = Some(Utc::now());
+                        run.summary = Some("omp exited; original terminal and conversation retained for manual resume".into());
+                    }
+                    self.persist(&mut run, "agent exited without closing the owned terminal")?;
+                }
+            }
+            Observation::Gone | Observation::IdentityChanged => {
+                run.awaiting_stop = false;
+                run.tab_closed = true;
+                if matches!(
+                    run.status,
+                    RunStatus::Starting | RunStatus::Working | RunStatus::Attention
+                ) {
+                    run.status = RunStatus::Interrupted;
+                    run.summary =
+                        Some("owned agent or target disappeared; no automatic restart".into());
+                    run.finished_at = Some(Utc::now());
+                }
+                self.persist(&mut run, "owned target no longer available")?;
+            }
+            Observation::Live(observation) => {
+                let mut changed = false;
+                if run.native_session.is_none() && observation.native_session.is_some() {
+                    run.native_session = observation.native_session;
+                    changed = true;
+                }
+                if run.awaiting_stop {
+                    if !run.interrupt_sent
+                        && matches!(observation.status.as_str(), "working" | "unknown")
+                    {
+                        self.signal_interrupt(&mut run).await?;
+                    }
+                    if observation.status == "working"
+                        || observation.status == "unknown"
+                        || self.workers.contains_key(id)
+                    {
+                        return Ok(());
+                    }
+                    run.awaiting_stop = false;
+                    changed = true;
+                } else if observation.status == "working" {
+                    if !run.status.holds_slot() {
+                        run.segment += 1;
+                        run.report_stamp = file_stamp(&run.result_path)?;
+                        run.released = false;
+                        if let Some(task) = self.config.tasks.get(&run.task_id) {
+                            run.timeout_secs = task.timeout_secs;
+                        }
+                        begin_segment(&mut run, Utc::now())?;
+                        run.status = RunStatus::Working;
+                        run.summary = None;
+                        changed = true;
+                    } else if run.status == RunStatus::Starting && run.prompt_submitted {
+                        run.status = RunStatus::Working;
+                        changed = true;
+                    }
+                    if !run.saw_activity {
+                        run.saw_activity = true;
+                        changed = true;
+                    }
+                } else if observation.status == "blocked" && run.status.holds_slot() {
+                    run.status = RunStatus::Attention;
+                    run.deadline = None;
+                    run.summary = Some("human input required in Herdr".into());
+                    changed = true;
+                } else if matches!(observation.status.as_str(), "idle" | "done")
+                    && run.status.holds_slot()
+                    && !self.workers.contains_key(id)
+                {
+                    let fresh = file_stamp(&run.result_path)?;
+                    if fresh.is_some() && fresh != run.report_stamp {
+                        if run.native_session.is_none() {
+                            self.unknown_report(
+                                &mut run,
+                                "report exists but native session identity is unavailable",
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                        match read_result(&run.result_path) {
+                            Ok(result) => {
+                                run.status = match result.outcome {
+                                    Outcome::Success => RunStatus::Success,
+                                    Outcome::NoChanges => RunStatus::NoChanges,
+                                    Outcome::NeedsAttention => RunStatus::Attention,
+                                    Outcome::Failed => RunStatus::Failed,
+                                };
+                                run.summary = Some(result.summary);
+                                run.artifacts = result.artifacts;
+                                run.report_stamp = fresh;
+                                run.finished_at = Some(Utc::now());
+                                run.deadline = None;
+                                self.persist(&mut run, "business result and native session committed before tab cleanup")?;
+                                if run.status.is_success() {
+                                    self.close_success(&mut run).await?;
+                                }
+                                return Ok(());
+                            }
+                            Err(error) => {
+                                self.unknown_report(
+                                    &mut run,
+                                    &format!("invalid result.json: {error:#}"),
+                                )
+                                .await?;
+                                return Ok(());
+                            }
+                        }
+                    } else if run.saw_activity
+                        || run
+                            .started_at
+                            .is_some_and(|start| Utc::now() - start > TimeDelta::seconds(10))
+                    {
+                        self.unknown_report(&mut run, "agent settled without a new valid result.json; idle/done does not establish success").await?;
+                        return Ok(());
+                    }
+                }
+                if changed {
+                    self.persist(&mut run, "native lifecycle reconciled")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn unknown_report(&mut self, run: &mut RunRecord, message: &str) -> Result<()> {
+        run.status = RunStatus::Unknown;
+        run.summary = Some(message.into());
+        run.finished_at = Some(Utc::now());
+        run.deadline = None;
+        self.persist(run, "business outcome unknown; manual recovery required")?;
+        self.notify(run).await;
+        Ok(())
+    }
+
+    async fn close_success(&mut self, run: &mut RunRecord) -> Result<()> {
+        if let Some(target) = &run.target {
+            let backend = self.backend(&run.herdr_session)?;
+            match backend.close_tab(target, run.native_session.as_ref()).await {
+                Ok(()) => {
+                    run.tab_closed = true;
+                    self.persist(run, "only the owned successful run tab was closed")?;
+                }
+                Err(error) => {
+                    self.store.save(
+                        run,
+                        &format!(
+                            "result saved; run tab retained because safe close failed: {error:#}"
+                        ),
+                    )?;
+                    tracing::warn!(run = %run.id, %error, "successful run tab retained");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn interrupt_run(&mut self, mut run: RunRecord, timed_out: bool) -> Result<RunRecord> {
+        if run.status == RunStatus::Queued {
+            run.status = RunStatus::Cancelled;
+            run.released = true;
+            run.finished_at = Some(Utc::now());
+            run.summary = Some("queued run cancelled explicitly".into());
+            self.persist(&mut run, "manual queue cancellation")?;
+            return Ok(run);
+        }
+        run.status = if timed_out {
+            RunStatus::TimedOut
+        } else {
+            RunStatus::Interrupted
+        };
+        run.finished_at = Some(Utc::now());
+        run.summary = Some(
+            if timed_out {
+                "automatic execution budget expired"
+            } else {
+                "interrupted explicitly"
+            }
+            .into(),
+        );
+        run.awaiting_stop = run.target.is_some();
+        run.interrupt_sent = false;
+        self.persist(
+            &mut run,
+            "interruption intent recorded before sending input",
+        )?;
+        self.signal_interrupt(&mut run).await?;
+        self.notify(&run).await;
+        Ok(run)
+    }
+
+    async fn signal_interrupt(&mut self, run: &mut RunRecord) -> Result<()> {
+        if let Some(target) = &run.target {
+            let backend = self.backend(&run.herdr_session)?;
+            match backend.interrupt(target, run.native_session.as_ref()).await {
+                Ok(()) => {
+                    run.interrupt_sent = true;
+                    self.persist(run, "owned agent acknowledged interruption input")?;
+                }
+                Err(error) => {
+                    run.interrupt_sent = false;
+                    run.summary = Some(format!(
+                        "{:?}; interrupt delivery failed or is uncertain: {error:#}. Inspect Herdr; execution slot remains reserved",
+                        run.status
+                    ));
+                    self.persist(
+                        run,
+                        "interrupt delivery uncertain; durable stop intent remains pending",
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn notify(&mut self, run: &RunRecord) {
+        match self.backend(&run.herdr_session) {
+            Ok(backend) => {
+                let message = format!(
+                    "reveil {}: {:?}: {}",
+                    run.task_id,
+                    run.status,
+                    run.summary.as_deref().unwrap_or("inspect run history")
+                );
+                if let Err(error) = backend.notify(&message, run.target.as_ref()).await {
+                    tracing::warn!(%error, "Herdr notification unavailable");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "Herdr notification unavailable"),
+        }
+    }
+
+    async fn command(&mut self, command: Command) -> Result<Value> {
+        match command {
+            Command::Status => Ok(
+                json!({"pid":std::process::id(),"config":self.paths.config,"state_dir":self.paths.state_dir,"config_error":self.config_error,"max_concurrent":self.config.settings.max_concurrent,"occupied_slots":self.slots()?,"backend_uncertain":self.backend_uncertain,"runs":self.store.tracked()?}),
+            ),
+            Command::History { task_id, limit } => Ok(serde_json::to_value(
+                self.store.history(task_id.as_deref(), limit)?,
+            )?),
+            Command::Show { run_id } => {
+                Ok(json!({"run":self.record(&run_id)?,"events":self.store.events(&run_id)?}))
+            }
+            Command::Reload => {
+                self.reload(true)?;
+                if let Some(error) = &self.config_error {
+                    bail!("configuration rejected: {error}");
+                }
+                Ok(json!({"reloaded":true}))
+            }
+            Command::Stop => Ok(json!({"stopping":true,"agents_interrupted":false})),
+            Command::Run { task_id } => {
+                self.reload(true)?;
+                if let Some(error) = &self.config_error {
+                    bail!("configuration rejected: {error}");
+                }
+                let config = Arc::clone(&self.config);
+                let task = config
+                    .tasks
+                    .get(&task_id)
+                    .ok_or_else(|| eyre!("unknown task {task_id}"))?;
+                let run = self.enqueue(task, Utc::now(), true)?;
+                Ok(serde_json::to_value(run)?)
+            }
+            Command::Resume { run_id } => {
+                self.observe_all().await?;
+                if self.backend_uncertain {
+                    bail!("Herdr state cannot be verified; resume is suspended");
+                }
+                let run = self.record(&run_id)?;
+                Ok(serde_json::to_value(self.launch_resume(run).await?)?)
+            }
+            Command::Interrupt { run_id } => {
+                let run = self.record(&run_id)?;
+                if run.tab_closed && run.status != RunStatus::Queued {
+                    bail!("run has no live target");
+                }
+                Ok(serde_json::to_value(self.interrupt_run(run, false).await?)?)
+            }
+            Command::Clear { run_id } => {
+                self.observe_all().await?;
+                if self.backend_uncertain {
+                    bail!("cannot clear while Herdr state is unverifiable");
+                }
+                let mut run = self.record(&run_id)?;
+                if run.status.holds_slot() || run.awaiting_stop || run.status == RunStatus::Queued {
+                    bail!("run is active; interrupt or cancel it before releasing its lock");
+                }
+                run.released = true;
+                self.persist(
+                    &mut run,
+                    "task lock explicitly released; tab and native conversation retained",
+                )?;
+                Ok(serde_json::to_value(run)?)
+            }
+        }
+    }
+}
+
+fn new_record(
+    task: &Task,
+    session: &str,
+    paths: &Paths,
+    scheduled_at: DateTime<Utc>,
+    manual: bool,
+) -> RunRecord {
+    let id = ulid::Ulid::new().to_string().to_lowercase();
+    let slug: String = task
+        .id
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character
+            } else {
+                '-'
+            }
+        })
+        .take(40)
+        .collect();
+    let now = Utc::now();
+    RunRecord {
+        branch: format!("reveil/{slug}/{id}"),
+        result_path: paths.run_dir(&id).join("result.json"),
+        id,
+        task_id: task.id.clone(),
+        scheduled_at,
+        created_at: now,
+        updated_at: now,
+        started_at: None,
+        finished_at: None,
+        status: RunStatus::Queued,
+        repo: task.repo.clone(),
+        timeout_secs: task.timeout_secs,
+        herdr_session: session.into(),
+        target: None,
+        native_session: None,
+        deadline: None,
+        summary: None,
+        artifacts: Vec::new(),
+        released: false,
+        prompt_submitted: false,
+        saw_activity: false,
+        tab_closed: false,
+        segment: 0,
+        report_stamp: None,
+        awaiting_stop: false,
+        interrupt_sent: false,
+        manual,
+    }
+}
+
+fn begin_segment(run: &mut RunRecord, now: DateTime<Utc>) -> Result<()> {
+    let seconds = i64::try_from(run.timeout_secs).wrap_err("timeout exceeds supported duration")?;
+    let duration = TimeDelta::try_seconds(seconds)
+        .ok_or_else(|| eyre!("timeout exceeds supported duration"))?;
+    let deadline = now
+        .checked_add_signed(duration)
+        .ok_or_else(|| eyre!("timeout deadline is outside supported dates"))?;
+    run.status = RunStatus::Starting;
+    run.started_at = Some(now);
+    run.finished_at = None;
+    run.deadline = Some(deadline);
+    run.awaiting_stop = false;
+    run.interrupt_sent = false;
+    run.prompt_submitted = false;
+    run.saw_activity = false;
+    Ok(())
+}
+
+async fn persist_target(
+    sender: &mpsc::Sender<WorkerEvent>,
+    id: &str,
+    target: Target,
+) -> Result<()> {
+    let (ack, response) = oneshot::channel();
+    sender
+        .send(WorkerEvent::Target {
+            run_id: id.into(),
+            target,
+            ack,
+        })
+        .await?;
+    response.await?.map_err(|error| eyre!(error))
+}
+
+async fn persist_ready(
+    sender: &mpsc::Sender<WorkerEvent>,
+    id: &str,
+    observation: AgentObservation,
+) -> Result<()> {
+    let (ack, response) = oneshot::channel();
+    sender
+        .send(WorkerEvent::Ready {
+            run_id: id.into(),
+            observation,
+            ack,
+        })
+        .await?;
+    response.await?.map_err(|error| eyre!(error))
+}
+
+async fn persist_fence(sender: &mpsc::Sender<WorkerEvent>, id: &str) -> Result<()> {
+    let (ack, response) = oneshot::channel();
+    sender
+        .send(WorkerEvent::Fence {
+            run_id: id.into(),
+            ack,
+        })
+        .await?;
+    response.await?.map_err(|error| eyre!(error))
+}
+
+async fn report_worker(sender: &mpsc::Sender<WorkerEvent>, id: String, outcome: Result<()>) {
+    let event = match outcome {
+        Ok(()) => WorkerEvent::Finished { run_id: id },
+        Err(error) => WorkerEvent::Failed {
+            run_id: id,
+            error: format!("{error:#}"),
+        },
+    };
+    let _ = sender.send(event).await;
+}
+
+fn file_stamp(path: &Path) -> Result<Option<String>> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(Some(format!(
+            "{}:{}:{}:{}:{}",
+            metadata.dev(),
+            metadata.ino(),
+            metadata.mtime(),
+            metadata.mtime_nsec(),
+            metadata.len()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).wrap_err_with(|| format!("inspect {}", path.display())),
+    }
+}
+
+fn read_result(path: &Path) -> Result<RunResult> {
+    let file = File::open(path)?;
+    if file.metadata()?.len() > MAX_FRAME {
+        bail!("result.json exceeds 1 MiB");
+    }
+    let mut reader = std::io::Read::take(file, MAX_FRAME + 1);
+    let mut content = String::new();
+    std::io::Read::read_to_string(&mut reader, &mut content)?;
+    if content.len() as u64 > MAX_FRAME {
+        bail!("result.json exceeds 1 MiB");
+    }
+    let result: RunResult = serde_json::from_str(&content)?;
+    if result.summary.trim().is_empty() {
+        bail!("summary must not be empty");
+    }
+    for artifact in &result.artifacts {
+        let Some((scheme, remainder)) = artifact.split_once(':') else {
+            bail!("artifact must be an absolute URL: {artifact}");
+        };
+        if scheme.is_empty()
+            || !scheme.starts_with(|character: char| character.is_ascii_alphabetic())
+            || !scheme.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.')
+            })
+            || remainder.is_empty()
+            || artifact.chars().any(char::is_whitespace)
+        {
+            bail!("invalid artifact URL: {artifact}");
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests;

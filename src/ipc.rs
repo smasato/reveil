@@ -1,0 +1,295 @@
+//! Client side of the daemon's private Unix-socket RPC.
+//!
+//! One NDJSON exchange per call: the client sends `{"id","command"}` and the
+//! daemon answers `{"id","result","error"}`. Replies are bounded and only a
+//! response whose `id` echoes the request's is accepted, so stray bytes on a
+//! shared socket can never be mistaken for an answer.
+
+use crate::model::{Command, RpcRequest, RpcResponse};
+use crate::paths::Paths;
+use eyre::{Context, Result, bail, eyre};
+use serde_json::Value;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+/// Largest reply the daemon may send before it is cut off.
+const MAX_REPLY_BYTES: u64 = 4 * 1024 * 1024;
+/// How long to wait for each socket step before giving up.
+const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// Most unrelated lines tolerated before the matching reply.
+const MAX_FOREIGN_LINES: u64 = 16;
+
+/// Send `command` to the daemon and return its result payload.
+///
+/// Fails with an actionable error when the daemon is not running and never
+/// starts it: the scheduler's lifecycle is the user's business, not the
+/// CLI's.
+pub async fn call(paths: &Paths, command: Command) -> Result<Value> {
+    match call_opt(paths, command).await? {
+        Some(value) => Ok(value),
+        None => Err(eyre!(
+            "reveil daemon is not running (no listener on {}); start it with `reveil daemon run` or install the LaunchAgent from `reveil service print`",
+            paths.socket.display()
+        )),
+    }
+}
+
+/// Like [`call`], but returns `Ok(None)` only when the daemon is provably
+/// absent — no socket file, or a refusal while connecting — while every
+/// mid-call failure stays an error. Lets read-only commands fall back to the
+/// on-disk store without masking a live-but-broken daemon.
+pub async fn call_opt(paths: &Paths, command: Command) -> Result<Option<Value>> {
+    if !paths.socket.try_exists().unwrap_or(true) {
+        return Ok(None);
+    }
+    let stream = match connect(paths).await? {
+        Some(stream) => stream,
+        None => return Ok(None),
+    };
+    exchange(stream, command).await.map(Some)
+}
+
+/// Connect with a timeout, treating "nothing is listening" as daemon-absent.
+async fn connect(paths: &Paths) -> Result<Option<UnixStream>> {
+    match tokio::time::timeout(CALL_TIMEOUT, UnixStream::connect(&paths.socket)).await {
+        Ok(Ok(stream)) => Ok(Some(stream)),
+        Ok(Err(error)) if absent(&error) => Ok(None),
+        Ok(Err(error)) => Err(error).wrap_err_with(|| {
+            format!("connect to daemon socket {} failed", paths.socket.display())
+        }),
+        Err(_) => Err(eyre!(
+            "timed out connecting to daemon socket {}",
+            paths.socket.display()
+        )),
+    }
+}
+
+/// One bounded request/response round trip on an open socket.
+async fn exchange(stream: UnixStream, command: Command) -> Result<Value> {
+    let request = RpcRequest {
+        id: ulid::Ulid::new().to_string(),
+        command,
+    };
+    let mut payload = serde_json::to_vec(&request).wrap_err("serialize RPC request")?;
+    payload.push(b'\n');
+
+    let (reader, mut writer) = stream.into_split();
+    tokio::time::timeout(CALL_TIMEOUT, async {
+        writer
+            .write_all(&payload)
+            .await
+            .wrap_err("failed writing request to daemon socket")?;
+        writer.shutdown().await.wrap_err("failed closing request")
+    })
+    .await
+    .map_err(|_| eyre!("timed out sending request to daemon"))??;
+
+    let mut limited = reader.take(MAX_REPLY_BYTES);
+    let mut lines = BufReader::new(&mut limited).lines();
+    let mut foreign = 0u64;
+    loop {
+        let next = tokio::time::timeout(CALL_TIMEOUT, lines.next_line()).await;
+        match next {
+            Ok(Ok(Some(line))) => {
+                // Only a reply echoing this request's id counts; anything else
+                // is foreign traffic or noise and is skipped, never answered.
+                match serde_json::from_str::<RpcResponse>(&line) {
+                    Ok(response) if response.id == request.id => {
+                        if let Some(error) = response.error {
+                            bail!("daemon rejected {}: {error}", method(&request.command));
+                        }
+                        return Ok(response.result.unwrap_or(Value::Null));
+                    }
+                    _ => {
+                        foreign += 1;
+                        if foreign > MAX_FOREIGN_LINES {
+                            bail!("daemon sent too many unrelated replies; giving up");
+                        }
+                    }
+                }
+            }
+            Ok(Ok(None)) => {
+                if lines.get_ref().get_ref().limit() == 0 {
+                    bail!("daemon reply exceeded the {MAX_REPLY_BYTES}-byte limit");
+                }
+                bail!("daemon closed the socket without replying");
+            }
+            Ok(Err(error)) => return Err(error).wrap_err("failed reading daemon reply"),
+            Err(_) => bail!("timed out waiting for the daemon's reply"),
+        }
+    }
+}
+
+fn absent(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+    )
+}
+
+/// Human-readable command name for error messages.
+fn method(command: &Command) -> &'static str {
+    match command {
+        Command::Status => "status",
+        Command::Run { .. } => "run",
+        Command::Resume { .. } => "resume",
+        Command::Interrupt { .. } => "interrupt",
+        Command::Clear { .. } => "clear",
+        Command::History { .. } => "history",
+        Command::Show { .. } => "show",
+        Command::Reload => "reload",
+        Command::Stop => "stop",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use tokio::net::UnixListener;
+
+    fn paths(dir: &Path) -> Paths {
+        Paths {
+            config: dir.join("config.toml"),
+            state_dir: dir.to_path_buf(),
+            socket: dir.join("daemon.sock"),
+            database: dir.join("state.sqlite3"),
+            runs_dir: dir.join("runs"),
+        }
+    }
+
+    /// Run `serve` on a bound socket while `client` performs the call.
+    async fn with_server<S, C>(dir: &Path, serve: S, client: C) -> Result<Option<Value>>
+    where
+        S: AsyncFnOnce(UnixStream),
+        C: AsyncFnOnce(Paths) -> Result<Option<Value>>,
+    {
+        let listener = UnixListener::bind(dir.join("daemon.sock")).unwrap();
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            serve(stream).await;
+        };
+        let ((), result) = tokio::join!(server, client(paths(dir)));
+        result
+    }
+
+    async fn read_request(stream: &mut UnixStream) -> serde_json::Value {
+        let mut line = String::new();
+        BufReader::new(&mut *stream)
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[tokio::test]
+    async fn round_trip_returns_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = with_server(
+            dir.path(),
+            async |mut stream| {
+                let request = read_request(&mut stream).await;
+                assert_eq!(request["command"]["method"], "status");
+                let reply = format!(
+                    r#"{{"id":{},"result":{{"ok":true}},"error":null}}"#,
+                    request["id"]
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+                stream.write_all(b"\n").await.unwrap();
+            },
+            async |p| call_opt(&p, Command::Status).await,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, Some(serde_json::json!({"ok": true})));
+    }
+
+    #[tokio::test]
+    async fn daemon_error_is_surfaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = with_server(
+            dir.path(),
+            async |mut stream| {
+                let request = read_request(&mut stream).await;
+                let reply = format!(
+                    r#"{{"id":{},"result":null,"error":"task is blocked"}}"#,
+                    request["id"]
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+                stream.write_all(b"\n").await.unwrap();
+            },
+            async |p| call_opt(&p, Command::Resume { run_id: "r".into() }).await,
+        )
+        .await;
+        let message = format!("{}", error.unwrap_err());
+        assert!(message.contains("task is blocked"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn foreign_reply_is_skipped_until_matching_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = with_server(
+            dir.path(),
+            async |mut stream| {
+                let request = read_request(&mut stream).await;
+                stream
+                    .write_all(br#"{"id":"someone-else","result":1,"error":null}"#)
+                    .await
+                    .unwrap();
+                stream.write_all(b"\nnot json\n").await.unwrap();
+                let reply = format!(r#"{{"id":{},"result":"mine","error":null}}"#, request["id"]);
+                stream.write_all(reply.as_bytes()).await.unwrap();
+                stream.write_all(b"\n").await.unwrap();
+            },
+            async |p| call_opt(&p, Command::Status).await,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, Some(Value::String("mine".into())));
+    }
+
+    #[tokio::test]
+    async fn missing_socket_means_daemon_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            call_opt(&paths(dir.path()), Command::Status).await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_socket_means_daemon_absent() {
+        // A bound-then-dropped listener leaves a socket file nobody serves.
+        let dir = tempfile::tempdir().unwrap();
+        drop(UnixListener::bind(dir.path().join("daemon.sock")).unwrap());
+        assert_eq!(
+            call_opt(&paths(dir.path()), Command::Status).await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_daemon_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = with_server(
+            dir.path(),
+            async |mut stream| {
+                let _ = read_request(&mut stream).await;
+                drop(stream);
+            },
+            async |p| call_opt(&p, Command::Status).await,
+        )
+        .await;
+        assert!(format!("{}", error.unwrap_err()).contains("without replying"));
+    }
+
+    #[tokio::test]
+    async fn call_reports_actionable_error_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = call(&paths(dir.path()), Command::Status).await.unwrap_err();
+        let message = format!("{error}");
+        assert!(message.contains("not running"), "{message}");
+        assert!(message.contains("daemon.sock"), "{message}");
+    }
+}

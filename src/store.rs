@@ -1,0 +1,961 @@
+//! Durable SQLite runtime and history store.
+//!
+//! Run state, its audit event and scheduler cursors are stored durably.
+//! Unsupported schemas and corruption are errors, never empty history.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use chrono::{DateTime, TimeZone, Utc};
+use eyre::{Context, Result, eyre};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::model::{NativeSession, RunRecord, RunStatus, Target};
+
+/// On-disk schema generation. Bump only with a deliberate migration; opening
+/// a database written by a newer build is a hard error, never a reset.
+const SCHEMA_VERSION: u32 = 1;
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+const SCHEMA: &str = "\
+CREATE TABLE IF NOT EXISTS runs (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    scheduled_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    started_at INTEGER,
+    finished_at INTEGER,
+    status TEXT NOT NULL,
+    blocked INTEGER NOT NULL GENERATED ALWAYS AS (
+        status IN ('queued','starting','working','attention','failed','timed_out','interrupted','unknown')
+    ) VIRTUAL,
+    repo TEXT NOT NULL,
+    timeout_secs INTEGER NOT NULL,
+    herdr_session TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    result_path TEXT NOT NULL,
+    target TEXT,
+    native_session TEXT,
+    deadline INTEGER,
+    summary TEXT,
+    artifacts TEXT NOT NULL,
+    released INTEGER NOT NULL DEFAULT 0,
+    prompt_submitted INTEGER NOT NULL DEFAULT 0,
+    saw_activity INTEGER NOT NULL DEFAULT 0,
+    tab_closed INTEGER NOT NULL DEFAULT 0,
+    segment INTEGER NOT NULL DEFAULT 1,
+    report_stamp TEXT,
+    awaiting_stop INTEGER NOT NULL DEFAULT 0,
+    manual INTEGER NOT NULL DEFAULT 0,
+    interrupt_sent INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_runs_task_created ON runs (task_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_task_blocked ON runs (task_id, blocked, released);
+CREATE INDEX IF NOT EXISTS idx_runs_tracked ON runs (released, tab_closed, awaiting_stop);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES runs (id),
+    at INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_run ON events (run_id, id);
+CREATE TABLE IF NOT EXISTS cursors (
+    task_id TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+);";
+
+/// Every RunRecord field persisted, in schema order.
+const RUN_COLUMNS: &[&str] = &[
+    "id",
+    "task_id",
+    "scheduled_at",
+    "created_at",
+    "updated_at",
+    "started_at",
+    "finished_at",
+    "status",
+    "repo",
+    "timeout_secs",
+    "herdr_session",
+    "branch",
+    "result_path",
+    "target",
+    "native_session",
+    "deadline",
+    "summary",
+    "artifacts",
+    "released",
+    "prompt_submitted",
+    "saw_activity",
+    "tab_closed",
+    "segment",
+    "report_stamp",
+    "awaiting_stop",
+    "manual",
+    "interrupt_sent",
+];
+
+fn run_projection() -> &'static str {
+    static PROJECTION: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| RUN_COLUMNS.join(", "));
+    &PROJECTION
+}
+
+/// Timestamps use integer microseconds since the Unix epoch.
+fn encode_time(value: DateTime<Utc>) -> i64 {
+    value.timestamp_micros()
+}
+
+fn decode_time(raw: i64) -> Result<DateTime<Utc>> {
+    Utc.timestamp_micros(raw)
+        .single()
+        .ok_or_else(|| eyre!("stored timestamp {raw}µs is out of range"))
+}
+
+fn decode_opt_time(raw: Option<i64>) -> Result<Option<DateTime<Utc>>> {
+    raw.map(decode_time).transpose()
+}
+
+fn encode_opt_time(value: Option<DateTime<Utc>>) -> Option<i64> {
+    value.map(encode_time)
+}
+
+fn encode_path(value: &Path) -> String {
+    value.to_string_lossy().into_owned()
+}
+
+fn encode_status(status: RunStatus) -> Result<String> {
+    match serde_json::to_value(status)? {
+        serde_json::Value::String(name) => Ok(name),
+        other => Err(eyre!("run status serialized to non-string {other}")),
+    }
+}
+
+fn decode_status(raw: &str) -> Result<RunStatus> {
+    serde_json::from_value(serde_json::Value::String(raw.to_string()))
+        .wrap_err_with(|| format!("stored run status {raw:?} is not a known RunStatus"))
+}
+
+fn json_string<T: Serialize>(value: &T, field: &str) -> Result<String> {
+    serde_json::to_string(value).wrap_err_with(|| format!("serialize {field}"))
+}
+
+fn decode_json<T: DeserializeOwned>(raw: &str, field: &str) -> Result<T> {
+    serde_json::from_str(raw).wrap_err_with(|| format!("stored {field} is not valid JSON"))
+}
+
+fn user_version(conn: &Connection) -> Result<u32> {
+    conn.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
+        .wrap_err("read schema version")
+}
+
+fn apply_schema(conn: &Connection) -> Result<()> {
+    let transaction = conn
+        .unchecked_transaction()
+        .wrap_err("begin schema initialization")?;
+    transaction.execute_batch(SCHEMA).wrap_err("apply schema")?;
+    transaction
+        .pragma_update(None, "user_version", SCHEMA_VERSION)
+        .wrap_err("record schema version")?;
+    transaction
+        .commit()
+        .wrap_err("commit schema initialization")
+}
+
+/// The tables a version-1 database must contain.
+fn check_required_schema(conn: &Connection) -> Result<()> {
+    for table in ["runs", "events", "cursors"] {
+        let count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |row| row.get(0),
+            )
+            .wrap_err("inspect sqlite_master")?;
+        if count == 0 {
+            return Err(eyre!(
+                "database declares schema v{SCHEMA_VERSION} but table {table:?} is missing"
+            ));
+        }
+    }
+    check_runs_columns(conn)
+}
+
+/// A runs table stamped with our version but missing columns we persist is
+/// corruption, not an empty history.
+fn check_runs_columns(conn: &Connection) -> Result<()> {
+    let declared: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('runs')")
+        .wrap_err("inspect runs columns")?
+        .query_map([], |row| row.get(0))
+        .wrap_err("read runs columns")?
+        .collect::<rusqlite::Result<Vec<String>>>()
+        .wrap_err("collect runs columns")?;
+    let missing: Vec<&str> = RUN_COLUMNS
+        .iter()
+        .copied()
+        .filter(|name| !declared.iter().any(|d| d == name))
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(eyre!("runs table is missing required columns {missing:?}"))
+    }
+}
+
+fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
+    let field = |r: eyre::Report| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Null, r.into())
+    };
+    Ok(RunRecord {
+        id: row.get("id")?,
+        task_id: row.get("task_id")?,
+        scheduled_at: decode_time(row.get("scheduled_at")?).map_err(field)?,
+        created_at: decode_time(row.get("created_at")?).map_err(field)?,
+        updated_at: decode_time(row.get("updated_at")?).map_err(field)?,
+        started_at: decode_opt_time(row.get("started_at")?).map_err(field)?,
+        finished_at: decode_opt_time(row.get("finished_at")?).map_err(field)?,
+        status: decode_status(&row.get::<_, String>("status")?).map_err(field)?,
+        repo: PathBuf::from(row.get::<_, String>("repo")?),
+        timeout_secs: row.get::<_, i64>("timeout_secs")? as u64,
+        herdr_session: row.get("herdr_session")?,
+        branch: row.get("branch")?,
+        result_path: PathBuf::from(row.get::<_, String>("result_path")?),
+        target: row
+            .get::<_, Option<String>>("target")?
+            .map(|raw| decode_json::<Target>(&raw, "target"))
+            .transpose()
+            .map_err(field)?,
+        native_session: row
+            .get::<_, Option<String>>("native_session")?
+            .map(|raw| decode_json::<NativeSession>(&raw, "native_session"))
+            .transpose()
+            .map_err(field)?,
+        deadline: decode_opt_time(row.get("deadline")?).map_err(field)?,
+        summary: row.get("summary")?,
+        artifacts: decode_json(&row.get::<_, String>("artifacts")?, "artifacts").map_err(field)?,
+        released: row.get("released")?,
+        prompt_submitted: row.get("prompt_submitted")?,
+        saw_activity: row.get("saw_activity")?,
+        tab_closed: row.get("tab_closed")?,
+        segment: row.get::<_, i64>("segment")? as u32,
+        report_stamp: row.get("report_stamp")?,
+        awaiting_stop: row.get("awaiting_stop")?,
+        manual: row.get("manual")?,
+        interrupt_sent: row.get("interrupt_sent")?,
+    })
+}
+
+/// SQLite-backed durable store. Single writer (the daemon) by contract; WAL
+/// allows read-only CLI readers alongside it.
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Open (creating and migrating as needed) a writable store at `path`.
+    /// Refuses databases from a newer or inconsistent schema instead of
+    /// silently resetting them.
+    pub fn open(path: &Path) -> Result<Store> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .wrap_err_with(|| format!("create {}", parent.display()))?;
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_FULL_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI;
+        let conn = Connection::open_with_flags(path, flags)
+            .wrap_err_with(|| format!("open {}", path.display()))?;
+        conn.busy_timeout(BUSY_TIMEOUT)
+            .wrap_err("set busy timeout")?;
+
+        match user_version(&conn)? {
+            0 => {
+                let objects: i64 = conn.query_row(
+                    "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if objects != 0 {
+                    return Err(eyre!(
+                        "{} contains an unversioned nonempty database; refusing to initialize over it",
+                        path.display()
+                    ));
+                }
+                apply_schema(&conn)?;
+                check_required_schema(&conn)?;
+            }
+            SCHEMA_VERSION => check_required_schema(&conn)?,
+            other => {
+                return Err(eyre!(
+                    "{} uses unsupported schema version {other} (this build understands {SCHEMA_VERSION}); refusing to touch it",
+                    path.display()
+                ));
+            }
+        }
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .wrap_err("enable WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .wrap_err("enable foreign keys")?;
+        conn.pragma_update(None, "synchronous", "FULL")
+            .wrap_err("set synchronous")?;
+        Ok(Store { conn })
+    }
+
+    /// Read committed history without creating or repairing a missing database.
+    pub fn open_readonly(path: &Path) -> Result<Store> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_FULL_MUTEX;
+        let conn = Connection::open_with_flags(path, flags).wrap_err_with(|| {
+            format!(
+                "open {} read-only; no state is synthesized if the database is missing or damaged",
+                path.display()
+            )
+        })?;
+        conn.busy_timeout(BUSY_TIMEOUT)
+            .wrap_err("set busy timeout")?;
+        let version = user_version(&conn)?;
+        if version != SCHEMA_VERSION {
+            return Err(eyre!(
+                "{} uses unsupported schema version {version} (this build understands {SCHEMA_VERSION})",
+                path.display()
+            ));
+        }
+        check_required_schema(&conn)?;
+        Ok(Store { conn })
+    }
+
+    /// Persist the full run record and append an audit event for this state
+    /// transition in one transaction: either both land or neither does.
+    pub fn save(&mut self, run: &RunRecord, reason: &str) -> Result<()> {
+        let target = run
+            .target
+            .as_ref()
+            .map(|target| json_string(target, "run.target"))
+            .transpose()?;
+        let native_session = run
+            .native_session
+            .as_ref()
+            .map(|native| json_string(native, "run.native_session"))
+            .transpose()?;
+        let artifacts = json_string(&run.artifacts, "run.artifacts")?;
+        let event = json_string(
+            &serde_json::json!({
+                "at": run.updated_at,
+                "reason": reason,
+                "status": run.status,
+                "run": run,
+            }),
+            "event",
+        )?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .wrap_err("begin save transaction")?;
+        tx.execute(
+            "INSERT INTO runs (id, task_id, scheduled_at, created_at, updated_at, \
+             started_at, finished_at, status, repo, timeout_secs, herdr_session, branch, \
+             result_path, target, native_session, deadline, summary, artifacts, released, \
+             prompt_submitted, saw_activity, tab_closed, segment, report_stamp, awaiting_stop, manual, interrupt_sent) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27) \
+             ON CONFLICT (id) DO UPDATE SET \
+             task_id=excluded.task_id, scheduled_at=excluded.scheduled_at, \
+             created_at=excluded.created_at, updated_at=excluded.updated_at, \
+             started_at=excluded.started_at, finished_at=excluded.finished_at, \
+             status=excluded.status, repo=excluded.repo, timeout_secs=excluded.timeout_secs, \
+             herdr_session=excluded.herdr_session, branch=excluded.branch, \
+             result_path=excluded.result_path, target=excluded.target, \
+             native_session=excluded.native_session, deadline=excluded.deadline, \
+             summary=excluded.summary, artifacts=excluded.artifacts, \
+             released=excluded.released, prompt_submitted=excluded.prompt_submitted, \
+             saw_activity=excluded.saw_activity, tab_closed=excluded.tab_closed, \
+             segment=excluded.segment, report_stamp=excluded.report_stamp, \
+             awaiting_stop=excluded.awaiting_stop, manual=excluded.manual, interrupt_sent=excluded.interrupt_sent",
+            params![
+                run.id,
+                run.task_id,
+                encode_time(run.scheduled_at),
+                encode_time(run.created_at),
+                encode_time(run.updated_at),
+                encode_opt_time(run.started_at),
+                encode_opt_time(run.finished_at),
+                encode_status(run.status)?,
+                encode_path(&run.repo),
+                i64::try_from(run.timeout_secs).wrap_err("timeout exceeds SQLite integer range")?,
+                run.herdr_session,
+                run.branch,
+                encode_path(&run.result_path),
+                target,
+                native_session,
+                encode_opt_time(run.deadline),
+                run.summary,
+                artifacts,
+                run.released,
+                run.prompt_submitted,
+                run.saw_activity,
+                run.tab_closed,
+                run.segment as i64,
+                run.report_stamp,
+                run.awaiting_stop,
+                run.manual,
+                run.interrupt_sent,
+            ],
+        )
+        .wrap_err("insert run row")?;
+        tx.execute(
+            "INSERT INTO events (run_id, at, reason, data) VALUES (?1, ?2, ?3, ?4)",
+            params![run.id, encode_time(run.updated_at), reason, event],
+        )
+        .wrap_err("insert run event")?;
+        tx.commit().wrap_err("commit save transaction")
+    }
+
+    pub fn get(&self, run_id: &str) -> Result<Option<RunRecord>> {
+        self.conn
+            .query_row(
+                &format!("SELECT {} FROM runs WHERE id = ?1", run_projection()),
+                [run_id],
+                run_from_row,
+            )
+            .optional()
+            .wrap_err("read run")
+    }
+
+    /// Most recent runs first; `task_id` filters to one task.
+    pub fn history(&self, task_id: Option<&str>, limit: usize) -> Result<Vec<RunRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {} FROM runs {} ORDER BY created_at DESC, rowid DESC LIMIT ?1",
+                run_projection(),
+                if task_id.is_some() {
+                    "WHERE task_id = ?2"
+                } else {
+                    ""
+                }
+            ))
+            .wrap_err("prepare history query")?;
+        let mapped = match task_id {
+            Some(task) => stmt.query_map(params![limit as i64, task], run_from_row),
+            None => stmt.query_map(params![limit as i64], run_from_row),
+        }
+        .wrap_err("run history query")?;
+        mapped
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .wrap_err("read run history")
+    }
+
+    /// Active or blocked runs and retained terminals that can be resumed manually.
+    pub fn tracked(&self) -> Result<Vec<RunRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "SELECT {} FROM runs \
+                 WHERE (blocked = 1 AND released = 0) OR awaiting_stop = 1 \
+                 OR (target IS NOT NULL AND tab_closed = 0) \
+                 ORDER BY scheduled_at ASC, rowid ASC",
+                run_projection()
+            ))
+            .wrap_err("prepare tracked query")?;
+        let mapped = stmt
+            .query_map([], run_from_row)
+            .wrap_err("run tracked query")?;
+        mapped
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .wrap_err("read tracked runs")
+    }
+
+    /// An unreleased task lock or unsettled interruption, optionally excluding
+    /// the queued/resumed run whose eligibility the caller is checking.
+    pub fn blocking(&self, task_id: &str, except: Option<&str>) -> Result<Option<RunRecord>> {
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT {} FROM runs \
+                     WHERE task_id = ?1 AND ((blocked = 1 AND released = 0) OR awaiting_stop = 1) \
+                     AND (?2 IS NULL OR id != ?2) \
+                     ORDER BY scheduled_at ASC, rowid ASC LIMIT 1",
+                    run_projection()
+                ),
+                params![task_id, except],
+                run_from_row,
+            )
+            .optional()
+            .wrap_err("read blocking run")
+    }
+
+    pub fn cursor(&self, task_id: &str) -> Result<Option<DateTime<Utc>>> {
+        let raw: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT value FROM cursors WHERE task_id = ?1",
+                [task_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .wrap_err("read cursor")?;
+        decode_opt_time(raw).wrap_err("decode cursor")
+    }
+
+    /// Persist the furthest scheduled instant the scheduler has evaluated for
+    /// `task_id`, so restarts continue from it without resetting anchors.
+    pub fn set_cursor(&mut self, task_id: &str, value: DateTime<Utc>) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO cursors (task_id, value) VALUES (?1, ?2) \
+                 ON CONFLICT (task_id) DO UPDATE SET value = excluded.value",
+                params![task_id, encode_time(value)],
+            )
+            .wrap_err("write cursor")?;
+        Ok(())
+    }
+
+    /// Audit events for a run in insertion order, one per `save`.
+    pub fn events(&self, run_id: &str) -> Result<Vec<serde_json::Value>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT data FROM events WHERE run_id = ?1 ORDER BY id ASC")
+            .wrap_err("prepare events query")?;
+        let raws = stmt
+            .query_map([run_id], |row| row.get::<_, String>(0))
+            .wrap_err("run events query")?
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .wrap_err("read events")?;
+        raws.iter()
+            .map(|raw| decode_json::<serde_json::Value>(raw, "event"))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration as ChronoDuration;
+
+    const T0: &str = "2026-10-11T00:00:00Z";
+
+    fn base() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(T0)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn fixture(id: &str) -> RunRecord {
+        RunRecord {
+            id: id.into(),
+            task_id: "nightly".into(),
+            scheduled_at: base() + ChronoDuration::seconds(4),
+            created_at: base() + ChronoDuration::seconds(4) + ChronoDuration::milliseconds(250),
+            updated_at: base() + ChronoDuration::seconds(5) + ChronoDuration::microseconds(123_456),
+            started_at: Some(base() + ChronoDuration::seconds(6)),
+            finished_at: None,
+            status: RunStatus::Working,
+            repo: PathBuf::from("/Users/smasato/dev/repo"),
+            timeout_secs: 7200,
+            herdr_session: "default".into(),
+            branch: "reveil/nightly-01ABC".into(),
+            result_path: PathBuf::from("/Users/smasato/.local/state/reveil/runs/run-1/result.json"),
+            target: Some(Target {
+                server_identity: "dev:1 ino:2 ctime:3".into(),
+                workspace_id: "ws-9".into(),
+                tab_id: "tab-3".into(),
+                pane_id: "pane-4".into(),
+                terminal_id: "42".into(),
+                agent_name: "rv-01arxexampleulid0000000".into(),
+            }),
+            native_session: Some(NativeSession {
+                source: "omp".into(),
+                agent: "rv-01arxexampleulid0000000".into(),
+                kind: "session".into(),
+                value: "ses_123".into(),
+            }),
+            deadline: Some(base() + ChronoDuration::hours(2) + ChronoDuration::microseconds(7)),
+            summary: None,
+            artifacts: vec!["https://example.test/pr/1".into()],
+            released: false,
+            prompt_submitted: true,
+            saw_activity: true,
+            tab_closed: false,
+            segment: 1,
+            report_stamp: Some("2026-10-11T02:00:00Z".into()),
+            awaiting_stop: false,
+            interrupt_sent: false,
+            manual: false,
+        }
+    }
+
+    fn run_with(id: &str, task: &str, status: RunStatus, scheduled: DateTime<Utc>) -> RunRecord {
+        RunRecord {
+            target: None,
+            native_session: None,
+            deadline: None,
+            summary: None,
+            artifacts: Vec::new(),
+            report_stamp: None,
+            ..RunRecord {
+                id: id.into(),
+                task_id: task.into(),
+                scheduled_at: scheduled,
+                created_at: scheduled,
+                updated_at: scheduled,
+                started_at: None,
+                finished_at: None,
+                status,
+                repo: PathBuf::from("/repo"),
+                timeout_secs: 120,
+                herdr_session: "default".into(),
+                branch: String::new(),
+                result_path: PathBuf::from("/tmp/r.json"),
+                released: false,
+                prompt_submitted: false,
+                saw_activity: false,
+                tab_closed: false,
+                segment: 1,
+                ..fixture("unused")
+            }
+        }
+    }
+
+    fn store(dir: &tempfile::TempDir) -> (Store, PathBuf) {
+        let path = dir.path().join("state.sqlite3");
+        let store = Store::open(&path).unwrap();
+        (store, path)
+    }
+
+    #[test]
+    fn save_is_atomic_and_events_are_ordered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, path) = store(&dir);
+        let mut run = run_with("run-a", "nightly", RunStatus::Queued, base());
+        store.save(&run, "queued").unwrap();
+
+        // Fail inside the transaction after the run insert succeeds: a NULL
+        // reason violates events.reason NOT NULL, so the whole tx rolls back.
+        {
+            let tx = store.conn.transaction().unwrap();
+            tx.execute("UPDATE runs SET status = 'working' WHERE id = 'run-a'", [])
+                .unwrap();
+            let bad = tx.execute(
+                "INSERT INTO events (run_id, at, reason, data) VALUES ('run-a', 0, NULL, '{}')",
+                [],
+            );
+            assert!(bad.is_err());
+        } // tx drops -> rollback
+
+        let after = store.get("run-a").unwrap().unwrap();
+        assert_eq!(
+            after.status,
+            RunStatus::Queued,
+            "run write must roll back with the failed event"
+        );
+        assert_eq!(
+            store.events("run-a").unwrap().len(),
+            1,
+            "failed event must not persist"
+        );
+
+        run.status = RunStatus::Working;
+        store.save(&run, "started").unwrap();
+        let events = store.events("run-a").unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["reason"], "queued");
+        assert_eq!(events[0]["status"], "queued");
+        assert_eq!(events[1]["reason"], "started");
+        assert_eq!(events[1]["status"], "working");
+        assert_eq!(events[1]["run"]["id"], "run-a");
+
+        // A second writable connection proves the committed rows are durable
+        // mid-process (not only after process exit).
+        let other = Store::open(&path).unwrap();
+        assert_eq!(other.events("run-a").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn reopen_preserves_state_and_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, path) = store(&dir);
+        let mut run = fixture("run-1");
+        run.status = RunStatus::TimedOut;
+        run.finished_at = Some(base() + ChronoDuration::hours(2));
+        run.awaiting_stop = true;
+        store.save(&run, "timed out").unwrap();
+        store
+            .set_cursor(
+                "nightly",
+                base() + ChronoDuration::days(1) + ChronoDuration::seconds(4),
+            )
+            .unwrap();
+        drop(store);
+
+        let reopened = Store::open(&path).unwrap();
+        let got = reopened.get("run-1").unwrap().unwrap();
+        assert_eq!(got.status, RunStatus::TimedOut);
+        assert!(got.awaiting_stop, "awaiting_stop must survive restart");
+        assert_eq!(
+            got.deadline, run.deadline,
+            "deadline must survive restart unchanged"
+        );
+        assert_eq!(got.target, run.target);
+        assert_eq!(got.native_session, run.native_session);
+        assert_eq!(
+            reopened.cursor("nightly").unwrap(),
+            Some(base() + ChronoDuration::days(1) + ChronoDuration::seconds(4))
+        );
+        assert!(reopened.cursor("other").unwrap().is_none());
+    }
+
+    #[test]
+    fn tracked_and_blocking_follow_release_and_tab_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _) = store(&dir);
+
+        let mut retained = run_with("run-term", "nightly", RunStatus::Failed, base());
+        retained.released = true;
+        retained.finished_at = Some(base());
+        retained.target = fixture("x").target.clone();
+        store.save(&retained, "cleared but tab kept").unwrap();
+
+        let queued = run_with(
+            "run-queued",
+            "nightly",
+            RunStatus::Queued,
+            base() + ChronoDuration::minutes(1),
+        );
+        store.save(&queued, "queued").unwrap();
+
+        let mut gone = run_with(
+            "run-closed",
+            "nightly",
+            RunStatus::Success,
+            base() + ChronoDuration::minutes(2),
+        );
+        gone.released = false;
+        gone.tab_closed = true;
+        gone.target = Some(fixture("y").target.unwrap());
+        store.save(&gone, "done").unwrap();
+
+        // Released, tab already closed, but the stop signal has not settled:
+        // the run still holds its execution slot and must stay tracked.
+        let mut settling = run_with(
+            "run-stopping",
+            "nightly",
+            RunStatus::TimedOut,
+            base() + ChronoDuration::minutes(3),
+        );
+        settling.released = true;
+        settling.tab_closed = true;
+        settling.awaiting_stop = true;
+        store.save(&settling, "interrupt sent").unwrap();
+
+        let mut foreign = run_with("run-other", "other", RunStatus::Failed, base());
+        foreign.released = false;
+        store.save(&foreign, "failed").unwrap();
+
+        let tracked: Vec<String> = store
+            .tracked()
+            .unwrap()
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        assert_eq!(
+            tracked,
+            ["run-term", "run-other", "run-queued", "run-stopping"],
+            "released+retained tab, queued and awaiting-stop runs must stay tracked"
+        );
+
+        let blocking = store.blocking("nightly", None).unwrap().unwrap();
+        assert_eq!(
+            blocking.id, "run-queued",
+            "released failed run must not block"
+        );
+        assert_eq!(
+            store.blocking("other", None).unwrap().unwrap().id,
+            "run-other"
+        );
+        assert!(store.blocking("empty-task", None).unwrap().is_none());
+    }
+
+    #[test]
+    fn history_orders_newest_first_and_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _) = store(&dir);
+        for (i, id) in ["h1", "h2", "h3"].iter().enumerate() {
+            let mut run = run_with(
+                id,
+                "nightly",
+                RunStatus::Success,
+                base() + ChronoDuration::seconds(i as i64),
+            );
+            run.released = true;
+            store.save(&run, "done").unwrap();
+        }
+        store
+            .save(
+                &run_with(
+                    "x1",
+                    "other",
+                    RunStatus::Missed,
+                    base() - ChronoDuration::seconds(1),
+                ),
+                "missed",
+            )
+            .unwrap();
+
+        let all: Vec<String> = store
+            .history(None, 10)
+            .unwrap()
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        assert_eq!(all, ["h3", "h2", "h1", "x1"]);
+        let one: Vec<String> = store
+            .history(Some("nightly"), 2)
+            .unwrap()
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        assert_eq!(one, ["h3", "h2"]);
+        assert!(store.history(Some("nightly"), 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn schema_version_is_enforced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE stray (x); PRAGMA user_version = 99")
+                .unwrap();
+        }
+        assert!(Store::open(&path).is_err());
+        assert!(Store::open_readonly(&path).is_err());
+
+        // Version matches but required tables are gone -> still an error.
+        let path2 = dir.path().join("half.sqlite3");
+        {
+            let conn = Connection::open(&path2).unwrap();
+            conn.execute_batch("CREATE TABLE runs (id TEXT PRIMARY KEY); PRAGMA user_version = 1")
+                .unwrap();
+        }
+        assert!(Store::open(&path2).is_err());
+        assert!(Store::open_readonly(&path2).is_err());
+    }
+
+    #[test]
+    fn corruption_surfaces_as_error_not_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        {
+            let mut store = Store::open(&path).unwrap();
+            store.save(&fixture("run-1"), "created").unwrap();
+        }
+        // Break the schema behind the store's back: reopening must fail.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA writable_schema = ON; DROP TABLE events;")
+                .unwrap();
+        }
+        let store = Store::open(&path);
+        assert!(
+            store.is_err(),
+            "declared v1 schema missing tables must fail open"
+        );
+
+        // Dropping a table out from under a live handle must error on read,
+        // never silently read as empty.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        store.save(&fixture("run-1"), "created").unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("DROP TABLE events;").unwrap();
+        }
+        assert!(
+            store.events("run-1").is_err(),
+            "missing table must error, not read as empty"
+        );
+        assert!(
+            store.get("run-1").unwrap().is_some(),
+            "runs table still intact"
+        );
+    }
+
+    #[test]
+    fn readonly_opens_beside_writer_and_releases_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        let mut writer = Store::open(&path).unwrap();
+        writer.save(&fixture("run-1"), "created").unwrap();
+        writer.set_cursor("nightly", base()).unwrap();
+
+        let reader = Store::open_readonly(&path).unwrap();
+        assert_eq!(
+            reader.get("run-1").unwrap().unwrap().status,
+            RunStatus::Working
+        );
+        assert_eq!(reader.cursor("nightly").unwrap(), Some(base()));
+
+        // Writer keeps working while a reader holds the database open (WAL).
+        let mut run = fixture("run-1");
+        run.status = RunStatus::Success;
+        run.released = true;
+        writer.save(&run, "finished").unwrap();
+        assert_eq!(
+            reader.get("run-1").unwrap().unwrap().status,
+            RunStatus::Success
+        );
+
+        // Dropping handles releases locks: a fresh exclusive writer proceeds.
+        drop(reader);
+        drop(writer);
+        let mut again = Store::open(&path).unwrap();
+        again
+            .set_cursor("nightly", base() + ChronoDuration::seconds(1))
+            .unwrap();
+        assert_eq!(
+            again.cursor("nightly").unwrap().unwrap(),
+            base() + ChronoDuration::seconds(1)
+        );
+    }
+
+    #[test]
+    fn readonly_refuses_missing_or_uninitialized_state_without_creating_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("never-created.sqlite3");
+        assert!(Store::open_readonly(&path).is_err());
+        assert!(!path.exists());
+        std::fs::write(&path, "").unwrap();
+        assert!(Store::open_readonly(&path).is_err());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn initialization_refuses_an_unversioned_nonempty_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("foreign.sqlite3");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE unrelated (value TEXT); INSERT INTO unrelated VALUES ('preserve');",
+        )
+        .unwrap();
+        drop(conn);
+        assert!(Store::open(&path).is_err());
+        let conn = Connection::open(&path).unwrap();
+        let value: String = conn
+            .query_row("SELECT value FROM unrelated", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, "preserve");
+        assert_eq!(user_version(&conn).unwrap(), 0);
+    }
+}
