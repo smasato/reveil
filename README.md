@@ -1,0 +1,289 @@
+# reveil
+
+macOS 上で、設定したプロンプトを定期的に omp に実行させる CLI スケジューラです。Superset Automations に依存せず、手元の Mac と既存の Herdr 環境で動作します。
+
+設定の正本はプロンプトを含む TOML ファイルです。実行状態は SQLite に保存し、Herdr のタブ・omp の会話・wt の worktree を関連付けて管理します。Web UI や独自の PR・CI ワークフローは持たず、具体的な作業はプロンプトに記述します。
+
+## 前提
+
+- macOS の同じユーザー環境で Herdr・omp・wt が利用できること。
+- 対象の Herdr セッションが起動済みで、対象 repo の既存の親 workspace が一意に見つかること。linked worktree の workspace は親として扱いません。
+- omp が通常の認証・設定で動作し、対象 remote の fetch が可能なこと。
+- wt のパス設定とフックが構成済みであること。linked workspace の作成やレイアウトは既存のフックに任せます。
+- ビルドには Rust と macOS の開発ツールが必要です。開発用の Rust・hk・pkl は `mise.toml` で固定しています。
+
+実機では Herdr 0.9.1 / 0.9.3、private protocol 22、omp 18.8.9、wt 0.80.0 で連携を確認しています。
+
+reveil は Herdr サーバーを起動・停止・再起動しません。親 workspace を自動作成せず、承認ダイアログへの自動回答や権限の緩和も行いません。
+
+## ビルドとインストール
+
+リポジトリ内で実行します。
+
+```sh
+mise trust
+mise install
+mise exec -- cargo build --locked --release
+install -d "$HOME/.local/bin"
+install -m 755 target/release/reveil "$HOME/.local/bin/reveil"
+reveil --version
+```
+
+`~/.local/bin` を `PATH` に含めてください。ビルドやインストールだけではデーモンは起動しません。
+
+macOS SDK 27 でリンクエラーが起きる環境では、インストール済みの SDK 26.5 を指定してビルドできることを確認しています。このパスが存在する環境でのみ使用してください。
+
+```sh
+SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk \
+  mise exec -- cargo build --locked --release
+```
+
+## 設定
+
+初回は空のタスク一覧と既定値を作成し、エディタで編集します。既存ファイルは上書きしません。
+
+```sh
+reveil config init
+reveil config edit
+```
+
+既定の設定ファイルは `~/.config/reveil/config.toml` です。リポジトリ内の設定ファイルは自動探索しません。
+
+以下は chezmoi リポジトリでの読み取り確認用の例です。`repo` と `base_branch` は対象に合わせて変更してください。
+
+```toml
+[settings]
+herdr_session = "default"
+max_concurrent = 2
+
+[defaults]
+repo = "~/.local/share/chezmoi"
+base_remote = "origin"
+base_branch = "main"
+timezone = "Asia/Tokyo"
+timeout = "2h"
+
+[tasks.dotfiles-smoke]
+description = "worktree 内の設定ファイルを読み取り確認する"
+enabled = false
+rrule = "FREQ=DAILY"
+dtstart = "2026-01-01T09:00:17"
+timeout = "10m"
+prompt = """
+reveil の指示で準備した worktree 内の mise.toml と hk.pkl を読み、
+ツール管理の仕組みとチェック項目を短く要約してください。
+リポジトリ内のファイルは変更しないでください。
+worktree の準備に必要な処理を除き、チェックやスクリプトを実行しないでください。
+インストール、chezmoi apply、コミット、push、PR 作成は禁止です。
+秘密情報や認証情報を含むファイルにはアクセスしないでください。
+確認できた場合は、reveil の指示に従って no_changes の結果レポートを保存してください。
+確認できなかった場合は、成功扱いにせず理由を報告してください。
+"""
+```
+
+### 設定項目
+
+`[settings]` はユーザー全体の設定です。
+
+| キー             | 既定値      | 内容                                        |
+| ---------------- | ----------- | ------------------------------------------- |
+| `herdr_session`  | `"default"` | 接続先のローカル Herdr セッション           |
+| `max_concurrent` | `2`         | reveil が起動する処理の同時実行上限。1 以上 |
+
+以下は `[defaults]` で共有でき、各タスクで上書きできます。
+
+| キー          | 既定値         | 内容                                                                     |
+| ------------- | -------------- | ------------------------------------------------------------------------ |
+| `repo`        | 必須           | 絶対パスまたは `~/` で始まる repo パス                                   |
+| `base_branch` | 必須           | fetch して起点にするブランチ。`main` などの推測はしない                  |
+| `base_remote` | `"origin"`     | fetch 対象の remote                                                      |
+| `timezone`    | `"Asia/Tokyo"` | RRULE と DTSTART に使用する IANA timezone                                |
+| `timeout`     | `"2h"`         | 1 回の実行区間の制限時間。`"10m"` などの文字列または正の整数秒           |
+| `model`       | 指定なし       | omp のモデル指定。省略時は通常の omp 設定を継承                          |
+| `thinking`    | 指定なし       | `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` / `auto` |
+
+以下は `[tasks.<task-key>]` にのみ指定します。
+
+| キー          | 既定値   | 内容                                              |
+| ------------- | -------- | ------------------------------------------------- |
+| `description` | 空文字列 | 一覧に表示する説明                                |
+| `prompt`      | 必須     | 空でないインラインの指示文                        |
+| `enabled`     | `false`  | 定期実行の有効・無効                              |
+| `rrule`       | 必須     | `RRULE:` を付けない単一の RRULE 本体              |
+| `dtstart`     | 必須     | timezone 内の固定日時。`YYYY-MM-DDTHH:MM:SS` 形式 |
+
+タスクキーが識別子です。キーの変更は別タスクとして扱い、以前の履歴は残ります。`description` の変更では識別子は変わりません。
+
+`prompt_file`、cron、任意の omp 引数、認証プロファイル切り替え、承認回避の設定には対応しません。プロンプトに認証情報を埋め込まないでください。
+
+### RRULE と時刻
+
+- 例の `FREQ=DAILY` は毎日 09:00:17 JST に対応します。秒を 00 に丸めません。
+- `dtstart` は固定の基準日時です。デーモン起動時刻で置き換えません。`Z` や UTC オフセットを付けず、`timezone` 内の日時を指定します。
+- 一度だけ起動する場合は `FREQ=DAILY;COUNT=1` と未来の `dtstart` を組み合わせます。過去の日時では追いかけ実行しません。
+- `reveil task list` の `NEXT RUN` は UTC 表示です。
+- RRULE の探索量には上限があります。上限に達した場合はエラーを返し、途中までの結果を完全なスケジュールとして扱いません。
+
+### 検証と編集
+
+```sh
+reveil config check
+reveil config show
+reveil --json config show
+reveil task list
+reveil config set settings max_concurrent 2
+reveil task set dotfiles-smoke timeout 10m
+```
+
+`config show` は TOML、`--json config show` は既定値を反映した設定を表示します。CLI による編集はコメントを保持し、同じ設定ファイルを更新します。デーモンは変更を再読み込みし、不正な設定では新しい実行を停止します。
+
+chezmoi などで管理する場合は、管理元を編集して適用してください。配布先だけを CLI で編集すると、次の適用で変更が失われることがあります。
+
+## 最初の実行
+
+初回確認では、別のターミナルでデーモンをフォアグラウンド起動します。LaunchAgent で既に起動している場合は不要です。同じ state directory で多重起動はできません。
+
+```sh
+reveil daemon run
+```
+
+デーモンが起動したら、無効状態のタスクを手動実行できます。
+
+```sh
+reveil daemon status
+reveil run dotfiles-smoke
+reveil history dotfiles-smoke
+```
+
+`run` はタスクを投入し、実行 ID を返します。完了まで待機するコマンドではありません。結果は `reveil show RUN_ID` で確認します。
+
+`run` は `enabled=false` でも実行でき、定期実行の設定を変更しません。実行結果を確認してから、必要なタスクだけを有効にします。
+
+```sh
+reveil task enable dotfiles-smoke
+reveil task disable dotfiles-smoke
+```
+
+`disable` は定期実行を無効にする操作で、既に動いている omp を停止しません。実行中の処理を止める場合は `reveil interrupt RUN_ID` を使用します。
+
+## launchd による常駐
+
+`reveil service print` はユーザー LaunchAgent の plist を出力するだけです。ファイル配置や launchd への登録は行いません。
+
+インストール先のバイナリで生成してください。実行ファイル・設定・state directory の絶対パスと、生成時の `PATH` が埋め込まれます。
+
+以下は plist を直接管理する場合の例です。chezmoi で管理する場合は生成内容を管理元に取り込み、そこから適用してください。同じ plist を二重管理しないでください。
+
+```sh
+mkdir -p "$HOME/Library/LaunchAgents"
+"$HOME/.local/bin/reveil" service print \
+  > "$HOME/Library/LaunchAgents/com.github.smasato.reveil.plist"
+plutil -lint "$HOME/Library/LaunchAgents/com.github.smasato.reveil.plist"
+launchctl bootstrap "gui/$(id -u)" \
+  "$HOME/Library/LaunchAgents/com.github.smasato.reveil.plist"
+reveil daemon status
+```
+
+ログイン時に起動し、異常終了時は再起動します。`reveil daemon stop` で正常終了した場合は、その場では再起動しません。登録済みサービスを再度起動するには次を使用します。
+
+```sh
+launchctl kickstart "gui/$(id -u)/com.github.smasato.reveil"
+```
+
+自動起動の登録を外す場合は次を使用し、次回ログインでも読み込まれないよう plist の配置も管理元で取り消してください。
+
+```sh
+launchctl bootout "gui/$(id -u)/com.github.smasato.reveil"
+```
+
+生成される plist にはログファイルの指定はありません。ファイルに保存する場合は、管理する plist に `StandardOutPath` と `StandardErrorPath` を追加し、指定先の親ディレクトリを事前に作成してください。
+
+デーモンを停止しても Herdr のエージェントは中断しません。停止中はタイムアウトによる割り込みも行えないため、作業そのものを止める場合は先に `interrupt` を実行してください。
+
+## 実行と復旧のルール
+
+### 作業場所
+
+repo の正規化したパスから、指定セッション内の既存の親 Herdr workspace を選びます。親がない場合や複数ある場合は失敗し、別の workspace で代用しません。
+
+新しい実行では omp の自動再開を無効にし、新規会話用のタブを作成します。omp に渡す実行指示には、指定 remote・branch の厳密な fetch と、実行ごとに一意なブランチを使う `wt` の worktree 作成が含まれます。fetch が失敗した場合は、古いローカル参照で作業を続けません。
+
+起点は fetch した remote のブランチです。親 repo の未コミット変更や未 push コミットを起点にはしません。omp は親の実行タブに残り、実際のファイル操作は専用 worktree を対象にします。
+
+### スケジュールと同時実行
+
+- 同時実行上限を超えた別タスクは、予定時刻順にキューで待機します。CLI の `run` と `resume` も上限を守ります。
+- 同じタスクが実行中または人の対応待ちの場合、次の予定は `skipped` になり、後でまとめて実行しません。
+- 人の対応待ちは全体の実行枠を解放しますが、同じタスクのロックは保持します。
+- Herdr から直接再開した処理も実行数に含めます。手動操作で上限を超えた場合、新しい自動実行を抑止します。
+- デーモン停止中に過ぎた予定は `missed` として記録し、追いかけ実行しません。再起動時は、未開始のキューを取り消します。
+- 起動時は既存の実行を照合してから新しい作業を開始します。状態が不明な処理へのプロンプト再送や、自動の再実行は行いません。
+
+### タイムアウト
+
+制限時間には CI やツールの待ち時間を含み、人の対応待ちは含めません。タイムアウトでは Herdr 経由で割り込み、会話と worktree を保持します。
+
+デーモンを再起動しても既存の期限は延長されません。同じ会話を手動再開すると、新しい実行区間として制限時間を設定し直します。タスク設定が残っている場合は、その時点の `timeout` を使います。
+
+### 結果
+
+Herdr の `idle` / `done` だけでは成功としません。omp が worktree の外に保存する `result.json` と、ネイティブのエージェント状態を照合します。レポートの書式と保存先は reveil がプロンプトへ追加するため、タスクごとにパスを埋め込む必要はありません。
+
+| 実行状態                                           | 扱い                                                   |
+| -------------------------------------------------- | ------------------------------------------------------ |
+| `success` / `no_changes`                           | 結果と会話参照を保存後、実行タブだけを閉じる           |
+| `attention`                                        | 承認や確認など、人の対応を待つ。タブを保持する         |
+| `failed` / `timed_out` / `interrupted` / `unknown` | 今後の同じタスクをブロックし、明示的な復旧を待つ       |
+| `missed`                                           | 起動すべき時刻に実行できず、追いかけ実行しなかった予定 |
+| `skipped`                                          | 同じタスクの実行・ロックと重複した予定                 |
+| `cancelled`                                        | 開始前に取り消されたキュー項目                         |
+
+レポートの outcome は `success`、`no_changes`、`needs_attention`、`failed` です。欠落・不正なレポートは `unknown` とし、成功扱いにはしません。
+
+成功後も worktree は削除しません。履歴・結果・omp のネイティブ会話も自動削除しません。
+
+### 操作コマンド
+
+`TASK` は設定内のタスクキー、`RUN_ID` は個々の実行 ID に置き換えてください。CLI が暗黙にデーモンを起動することはありません。
+
+| コマンド                  | 用途                                               |
+| ------------------------- | -------------------------------------------------- |
+| `reveil status`           | 設定エラー、実行枠、追跡中の処理を確認             |
+| `reveil history TASK`     | タスクの実行履歴を確認                             |
+| `reveil show RUN_ID`      | 実行詳細・結果・状態遷移を確認                     |
+| `reveil interrupt RUN_ID` | 処理を中断する。未開始ならキューを取り消す         |
+| `reveil resume RUN_ID`    | 保存された同じ omp 会話を、新しい制限時間で再開    |
+| `reveil clear RUN_ID`     | 同じタスクの今後の実行を許可するため、ロックを解除 |
+| `reveil task remove TASK` | 設定からタスクを削除。過去の履歴は保持             |
+| `reveil daemon stop`      | スケジューラを正常終了。Herdr の処理は中断しない   |
+
+承認や質問の画面で停止している場合は、Herdr で内容を確認して対応してください。`resume` は承認画面への回答を代行しません。会話参照がない場合や、ネイティブ会話ファイルが削除されている場合は再開できません。
+
+`clear` は再実行でも削除でもありません。実行中・停止処理中のロックは解除できません。中断後は停止を確認してから解除し、必要な場合だけ新しい `run` を投入してください。
+
+## 保存先と通知
+
+| 保存先                                | 内容                                             |
+| ------------------------------------- | ------------------------------------------------ |
+| `~/.config/reveil/config.toml`        | 設定とインラインプロンプト                       |
+| `~/.local/state/reveil/state.sqlite3` | 実行状態、履歴、会話参照                         |
+| `~/.local/state/reveil/daemon.sock`   | CLI とデーモン間の Unix socket                   |
+| `~/.local/state/reveil/runs/RUN_ID/`  | 実行指示のスナップショット、結果、再開区間の結果 |
+
+設定は `XDG_CONFIG_HOME`、状態は `XDG_STATE_HOME` に従います。`--config` / `REVEIL_CONFIG` と `--state-dir` / `REVEIL_STATE_DIR` で個別に変更できます。CLI とデーモンで同じ設定と state directory を使用してください。
+
+omp の会話は元の保存先を参照し、トランスクリプトや認証ファイルを複製しません。
+
+通常の完了・承認通知は Herdr の仕組みを使います。スケジューラ側の失敗やタイムアウトも Herdr の通知 API に送ります。Herdr で通知が無効なら表示されず、reveil 独自の OS 通知には切り替えません。
+
+## 開発
+
+Rust 2024、Tokio、usage-rs、toml_edit、RRULE、rusqlite を使用しています。
+
+```sh
+mise run fmt
+mise run check
+mise run ci
+```
+
+`ci` はフォーマット確認、警告をエラー扱いにした Clippy、テストを実行します。`hk check` / `hk fix` も利用できますが、このリポジトリは Git フックを自動インストールしません。
