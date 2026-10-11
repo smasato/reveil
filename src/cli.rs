@@ -69,7 +69,7 @@ enum Commands {
     Show(RunRef),
     /// Operate the scheduler daemon itself.
     Daemon(DaemonCmd),
-    /// Print the user LaunchAgent definition.
+    /// Manage the macOS user LaunchAgent.
     Service(ServiceCmd),
 }
 
@@ -261,12 +261,21 @@ struct ServiceCmd {
 
 #[derive(Debug, Subcommands)]
 enum ServiceSub {
-    /// Print the launchd plist for the user agent to stdout.
+    /// Install or update the user LaunchAgent and verify daemon readiness.
     ///
-    /// The output defines a `reveil daemon run` service that starts at login
-    /// and restarts on failure. Pipe it wherever your dotfiles keep user
-    /// LaunchAgents; reveil never registers or writes it itself.
-    Print,
+    /// An unchanged, healthy service is not restarted. A stopped service
+    /// is started again. Run this from the installed reveil binary.
+    Install,
+    /// Show registration, launchd and managed daemon status without changes.
+    Status,
+    /// Refresh the user LaunchAgent and deliberately restart the scheduler.
+    ///
+    /// Running Herdr agents and their work are preserved.
+    Restart,
+    /// Stop and unregister the user LaunchAgent, keeping config and run data.
+    ///
+    /// Running Herdr agents and their work are preserved.
+    Uninstall,
 }
 
 /// Parse argv and dispatch the selected command.
@@ -323,7 +332,7 @@ pub async fn run() -> Result<()> {
         Some(Commands::History(command)) => history(command, &paths, json).await,
         Some(Commands::Show(command)) => show(&command.run, &paths, json).await,
         Some(Commands::Daemon(command)) => daemon_command(command, paths, json).await,
-        Some(Commands::Service(command)) => service_command(command, &paths),
+        Some(Commands::Service(command)) => service_command(command, &paths, json).await,
     }
 }
 
@@ -660,19 +669,15 @@ async fn daemon_command(command: DaemonCmd, paths: Paths, json: bool) -> Result<
     }
 }
 
-fn service_command(command: ServiceCmd, paths: &Paths) -> Result<()> {
-    match command.command {
-        None => Ok(()),
-        Some(ServiceSub::Print) => {
-            let binary = std::env::current_exe()
-                .wrap_err("cannot locate the running reveil binary")?
-                .canonicalize()
-                .wrap_err("cannot resolve the running reveil binary")?;
-            let plist = service::render(&binary, paths)?;
-            print!("{plist}");
-            Ok(())
-        }
-    }
+async fn service_command(command: ServiceCmd, paths: &Paths, json: bool) -> Result<()> {
+    let result = match command.command {
+        None => return Ok(()),
+        Some(ServiceSub::Install) => service::install(paths).await?,
+        Some(ServiceSub::Status) => service::status(paths).await?,
+        Some(ServiceSub::Restart) => service::restart(paths).await?,
+        Some(ServiceSub::Uninstall) => service::uninstall(paths).await?,
+    };
+    emit(json, &result, || print_value(&result))
 }
 
 /// Split $VISUAL/$EDITOR into program + arguments.

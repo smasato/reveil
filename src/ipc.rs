@@ -29,7 +29,7 @@ pub async fn call(paths: &Paths, command: Command) -> Result<Value> {
     match call_opt(paths, command).await? {
         Some(value) => Ok(value),
         None => Err(eyre!(
-            "reveil daemon is not running (no listener on {}); start it with `reveil daemon run` or install the LaunchAgent from `reveil service print`",
+            "reveil daemon is not running (no listener on {}); start it with `reveil daemon run` or `reveil service install`",
             paths.socket.display()
         )),
     }

@@ -168,37 +168,53 @@ reveil task disable dotfiles-smoke
 
 ## launchd による常駐
 
-`reveil service print` はユーザー LaunchAgent の plist を出力するだけです。ファイル配置や launchd への登録は行いません。
+`reveil service install` が plist の作成・更新、launchd への登録、デーモンの起動、IPC の応答確認まで行います。plist を手で配置したり、`launchctl` で登録したりする必要はありません。
 
-インストール先のバイナリで生成してください。実行ファイル・設定・state directory の絶対パスと、生成時の `PATH` が埋め込まれます。
-
-以下は plist を直接管理する場合の例です。chezmoi で管理する場合は生成内容を管理元に取り込み、そこから適用してください。同じ plist を二重管理しないでください。
+常駐させるバイナリを先にインストールし、そのバイナリから実行してください。ビルドディレクトリのバイナリを使うと、そのパスが登録されます。
 
 ```sh
-mkdir -p "$HOME/Library/LaunchAgents"
-"$HOME/.local/bin/reveil" service print \
-  > "$HOME/Library/LaunchAgents/com.github.smasato.reveil.plist"
-plutil -lint "$HOME/Library/LaunchAgents/com.github.smasato.reveil.plist"
-launchctl bootstrap "gui/$(id -u)" \
-  "$HOME/Library/LaunchAgents/com.github.smasato.reveil.plist"
+"$HOME/.local/bin/reveil" service install
+reveil service status
 reveil daemon status
 ```
 
-ログイン時に起動し、異常終了時は再起動します。`reveil daemon stop` で正常終了した場合は、その場では再起動しません。登録済みサービスを再度起動するには次を使用します。
+| コマンド | 用途 |
+| --- | --- |
+| `reveil service install` | 登録を作成・更新して起動する。登録内容が変わらず正常稼働中なら再起動しない |
+| `reveil service status` | plist の有無、launchd への登録、管理対象デーモンの稼働状態、PID、ログパスを読み取り専用で確認 |
+| `reveil service restart` | 登録内容を更新し、管理対象のスケジューラを明示的に再起動して応答を確認 |
+| `reveil service uninstall` | 管理対象のスケジューラを停止し、launchd の登録と所有する plist だけを削除 |
+
+各コマンドは `--json` にも対応します。`service status` では未登録を通常の状態として表示しますが、権限や launchd、IPC のエラーを未登録扱いにはしません。`reveil status` は引き続きスケジューラの実行枠や追跡中の処理を確認するコマンドです。
+
+管理するのはログイン中のユーザーの LaunchAgent だけです。`sudo` は使わず、通常のユーザーで実行してください。システムサービスや他の OS への登録は行いません。ラベルは `com.github.smasato.reveil`、plist は `~/Library/LaunchAgents/com.github.smasato.reveil.plist` です。
+
+実行ファイル・設定ファイル・state directory の絶対パスと、登録時の `PATH` を保存します。`--config` / `--state-dir` や環境変数で選んだ設定・状態の保存先を、以後の service 操作でも同じように指定してください。認証情報やシェルの環境全体はコピーしません。同じパスのバイナリを更新した後は `service restart` を使います。`service install` は登録内容が変わらず正常稼働中なら再起動しません。
+
+既定ではログイン時に起動し、異常終了時だけ再起動します。`KeepAlive.SuccessfulExit=false` と `ThrottleInterval=10` を使い、`reveil daemon stop` による正常終了の直後は再起動しません。停止した登録済みサービスは `service install` または `service restart` で再び起動できます。登録と更新をアプリ側が管理する設計と、このクラッシュ再起動の方針は [pitchfork の BootManager](https://github.com/jdx/pitchfork/blob/main/src/boot_manager.rs) を参考にしています。root 向け登録や他の OS の仕組みは取り込んでいません。
+
+標準出力と標準エラーは state directory 内の `daemon.log` に保存します。既定のパスは `~/.local/state/reveil/daemon.log` です。登録時にログの保存先も準備するので、plist へログ設定を追加する必要はありません。
 
 ```sh
-launchctl kickstart "gui/$(id -u)/com.github.smasato.reveil"
+tail -f "$HOME/.local/state/reveil/daemon.log"
 ```
 
-自動起動の登録を外す場合は次を使用し、次回ログインでも読み込まれないよう plist の配置も管理元で取り消してください。
+デーモンの停止・再起動・登録解除は Herdr のエージェントを中断しません。`service uninstall` も設定、SQLite の履歴、結果、omp のネイティブ会話、worktree を削除しません。停止中はタイムアウトによる割り込みも行えないため、作業そのものを止める場合は先に `reveil interrupt RUN_ID` を実行してください。
 
-```sh
-launchctl bootout "gui/$(id -u)/com.github.smasato.reveil"
-```
+### 競合と既存の plist からの移行
 
-生成される plist にはログファイルの指定はありません。ファイルに保存する場合は、管理する plist に `StandardOutPath` と `StandardErrorPath` を追加し、指定先の親ディレクトリを事前に作成してください。
+ユーザーごとに登録するサービスは一つです。同じラベルや plist が reveil 以外のプログラム・異なる設定・state directory を指す場合、上書きや停止はしません。切り替える場合は、元の設定・state directory を指定して `service uninstall` した後、新しい保存先で `service install` してください。plist が symlink や通常ファイル以外の場合も拒否します。
 
-デーモンを停止しても Herdr のエージェントは中断しません。停止中はタイムアウトによる割り込みも行えないため、作業そのものを止める場合は先に `interrupt` を実行してください。
+同じ socket でフォアグラウンドのデーモンが動いている場合、service 操作が勝手に停止して置き換えることはありません。起動元を確認し、常駐へ切り替える意思がある場合だけ、元のターミナルで終了するか `reveil daemon stop` で正常終了してから登録してください。
+
+以前の手動 plist や chezmoi テンプレートから移行する場合は、次の順で管理を引き渡します。
+
+1. 設定ファイルと state directory はそのまま使い、常駐させるバイナリをインストールします。
+2. plist の管理を dotfiles 側から外します。chezmoi では該当する LaunchAgent のテンプレートを管理対象から外し、今後の適用で plist を上書き・削除しないようにします。設定 TOML の管理は続けて構いません。
+3. 元と同じ設定・state directory を指定し、インストール先のバイナリで `service install` を実行します。
+4. `service status` と `daemon status` で登録と応答を確認します。
+
+既存の reveil 用 plist が `daemon run` と同じ設定・state directory を指していれば引き継ぎます。異常終了時だけ再起動する `KeepAlive` と、既存の正の `ThrottleInterval` は保持します。異なる再起動方針を黙って上書きせず、登録・更新時にエラーを返します。ファイル名だけで reveil の所有物とは判断しないため、競合時はエラーに示された元の登録を確認してください。以前の実行ファイルがなくても、所有権を確認できる登録の `service status` と `service uninstall` は利用できます。
 
 ## 実行と復旧のルール
 
@@ -268,6 +284,7 @@ Herdr の `idle` / `done` だけでは成功としません。omp が worktree �
 | `~/.config/reveil/config.toml`        | 設定とインラインプロンプト                       |
 | `~/.local/state/reveil/state.sqlite3` | 実行状態、履歴、会話参照                         |
 | `~/.local/state/reveil/daemon.sock`   | CLI とデーモン間の Unix socket                   |
+| `~/.local/state/reveil/daemon.log`    | LaunchAgent の標準出力・標準エラー               |
 | `~/.local/state/reveil/runs/RUN_ID/`  | 実行指示のスナップショット、結果、再開区間の結果 |
 
 設定は `XDG_CONFIG_HOME`、状態は `XDG_STATE_HOME` に従います。`--config` / `REVEIL_CONFIG` と `--state-dir` / `REVEIL_STATE_DIR` で個別に変更できます。CLI とデーモンで同じ設定と state directory を使用してください。
