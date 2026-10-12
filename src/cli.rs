@@ -841,6 +841,7 @@ fn print_run_detail(run: &Value) {
     ] {
         if let Some(value) = run.get(key)
             && !value.is_null()
+            && value.as_str() != Some("")
         {
             println!("{key}: {}", scalar_text(value));
         }
