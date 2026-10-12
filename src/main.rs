@@ -11,4 +11,7 @@ async fn main() {
         eprintln!("reveil: {error:#}");
         std::process::exit(1);
     }
+    if reveil::cli::output_failed() {
+        std::process::exit(1);
+    }
 }

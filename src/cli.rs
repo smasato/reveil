@@ -15,14 +15,16 @@ use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::Command as Process;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // usage-derive binds `usage_argv` inside its generated scope, so the facade
 // crate name is the only path this module must spell.
 use usage_rs::{Args, Subcommands};
 
-/// `print!` for command output. When the reader of stdout has gone away
-/// (`reveil task list | head -1`), the command ends quietly with status 0
-/// instead of panicking: its work is already done and only output is lost.
+/// `print!` for command output. Output is secondary to the command's effect:
+/// once stdout can no longer be written (`reveil task enable x | head -0`),
+/// later output is dropped and the command still finishes its work, such as
+/// asking the daemon to reload, instead of panicking or exiting early.
 macro_rules! out {
     ($($arg:tt)*) => {
         write_stdout(format_args!($($arg)*))
@@ -39,15 +41,28 @@ macro_rules! outln {
     };
 }
 
+static STDOUT_CLOSED: AtomicBool = AtomicBool::new(false);
+static STDOUT_FAILED: AtomicBool = AtomicBool::new(false);
+
 fn write_stdout(text: std::fmt::Arguments<'_>) {
     use std::io::Write;
-    if let Err(error) = std::io::stdout().lock().write_fmt(text) {
-        if error.kind() == std::io::ErrorKind::BrokenPipe {
-            std::process::exit(0);
-        }
-        eprintln!("reveil: cannot write to stdout: {error}");
-        std::process::exit(1);
+    if STDOUT_CLOSED.load(Ordering::Relaxed) {
+        return;
     }
+    if let Err(error) = std::io::stdout().lock().write_fmt(text) {
+        STDOUT_CLOSED.store(true, Ordering::Relaxed);
+        // A reader that stopped early (`| head`) is not a failure.
+        if error.kind() != std::io::ErrorKind::BrokenPipe {
+            eprintln!("reveil: cannot write to stdout: {error}");
+            STDOUT_FAILED.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Whether output was lost to an error other than a closed reader; the
+/// command's work still completed, but its exit status must not claim success.
+pub fn output_failed() -> bool {
+    STDOUT_FAILED.load(Ordering::Relaxed)
 }
 
 /// Schedule recurring omp agent runs in Herdr workspaces.
