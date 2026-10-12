@@ -828,6 +828,8 @@ fn print_run_detail(run: &Value) {
         "timeout_secs",
         "repo",
         "branch",
+        "worktree",
+        "cleanup",
         "herdr_session",
         "released",
         "awaiting_stop",

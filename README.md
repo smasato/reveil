@@ -10,6 +10,7 @@ macOS 上で、設定したプロンプトを定期的に omp に実行させる
 - 対象の Herdr セッションが起動済みで、対象 repo の既存の親 workspace が一意に見つかること。linked worktree の workspace は親として扱いません。
 - omp が通常の認証・設定で動作し、対象 remote の fetch が可能なこと。
 - wt のパス設定とフックが構成済みであること。linked workspace の作成やレイアウトは既存のフックに任せます。
+- 対象 repo の wt プロジェクトフックが承認済みであること。デーモンはターミナルなしで wt を実行し、`--yes` を渡さないため、未承認のフックがあると準備に失敗します。
 - ビルドには Rust と macOS の開発ツールが必要です。開発用の Rust・hk・pkl は `mise.toml` で固定しています。
 
 実機では Herdr 0.9.1 / 0.9.3、private protocol 22、omp 18.8.9、wt 0.80.0 で連携を確認しています。
@@ -70,10 +71,10 @@ rrule = "FREQ=DAILY"
 dtstart = "2026-01-01T09:00:17"
 timeout = "10m"
 prompt = """
-reveil の指示で準備した worktree 内の mise.toml と hk.pkl を読み、
+reveil が準備した worktree 内の mise.toml と hk.pkl を読み、
 ツール管理の仕組みとチェック項目を短く要約してください。
 リポジトリ内のファイルは変更しないでください。
-worktree の準備に必要な処理を除き、チェックやスクリプトを実行しないでください。
+チェックやスクリプトを実行しないでください。
 インストール、chezmoi apply、コミット、push、PR 作成は禁止です。
 秘密情報や認証情報を含むファイルにはアクセスしないでください。
 確認できた場合は、reveil の指示に従って no_changes の結果レポートを保存してください。
@@ -222,9 +223,17 @@ tail -f "$HOME/.local/state/reveil/daemon.log"
 
 repo の正規化したパスから、指定セッション内の既存の親 Herdr workspace を選びます。親がない場合や複数ある場合は失敗し、別の workspace で代用しません。
 
-新しい実行では omp の自動再開を無効にし、新規会話用のタブを作成します。omp に渡す実行指示には、指定 remote・branch の厳密な fetch と、実行ごとに一意なブランチを使う `wt` の worktree 作成が含まれます。fetch が失敗した場合は、古いローカル参照で作業を続けません。
+実行を始めると、デーモンが指定 remote・branch を厳密に fetch し、実行ごとに一意なブランチで `wt switch --create` を実行して worktree を作ります。fetch が失敗した場合は、古いローカル参照で作業を続けず `failed` にします。wt の承認が必要なフックがある場合も `failed` になります。`wt config approvals add` で承認してから `reveil clear` してください。準備のコマンドと出力は `runs/RUN_ID/setup.log` に残ります。
 
-起点は fetch した remote のブランチです。親 repo の未コミット変更や未 push コミットを起点にはしません。omp は親の実行タブに残り、実際のファイル操作は専用 worktree を対象にします。
+新しい実行では omp の自動再開を無効にし、親 workspace に新規会話用のタブを作ります。タブと omp の作業ディレクトリは作成した worktree です。AGENTS.md やスキルなどのプロジェクトのコンテキストも、fetch した最新のコードから読み込みます。
+
+起点は fetch した remote のブランチです。親 repo の未コミット変更や未 push コミットを起点にはしません。
+
+### 作業ブランチ
+
+作業ブランチ名は `omp/<Unix 秒>-<slug>` です。Unix 秒は worktree を作る時刻です。slug はタスクキーの英数字・`-`・`_` 以外を `-` に置き換え、先頭 40 文字にしたものです。
+
+`a.b` と `a-b` のように、別のタスクから同じ名前ができることがあります。名前が reveil の履歴・ローカル・remote のいずれかに既にある場合は、末尾に `-2`、`-3` と番号を付けます。omp には、このブランチだけにコミットし、PR の head にするよう指示します。
 
 ### スケジュールと同時実行
 
@@ -237,7 +246,7 @@ repo の正規化したパスから、指定セッション内の既存の親 He
 
 ### タイムアウト
 
-制限時間には CI やツールの待ち時間を含み、人の対応待ちは含めません。タイムアウトでは Herdr 経由で割り込み、会話と worktree を保持します。
+制限時間には worktree の準備（fetch と wt のフック）、CI やツールの待ち時間を含み、人の対応待ちは含めません。準備中のタイムアウトや中断では wt を停止します。omp の起動後のタイムアウトでは Herdr 経由で割り込み、会話と worktree を保持します。
 
 デーモンを再起動しても既存の期限は延長されません。同じ会話を手動再開すると、新しい実行区間として制限時間を設定し直します。タスク設定が残っている場合は、その時点の `timeout` を使います。
 
@@ -247,7 +256,7 @@ Herdr の `idle` / `done` だけでは成功としません。omp が worktree �
 
 | 実行状態                                           | 扱い                                                   |
 | -------------------------------------------------- | ------------------------------------------------------ |
-| `success` / `no_changes`                           | 結果と会話参照を保存後、実行タブだけを閉じる           |
+| `success` / `no_changes`                           | 結果と会話参照を保存後、実行タブを閉じて worktree を削除する |
 | `attention`                                        | 承認や確認など、人の対応を待つ。タブを保持する         |
 | `failed` / `timed_out` / `interrupted` / `unknown` | 今後の同じタスクをブロックし、明示的な復旧を待つ       |
 | `missed`                                           | 起動すべき時刻に実行できず、追いかけ実行しなかった予定 |
@@ -256,7 +265,9 @@ Herdr の `idle` / `done` だけでは成功としません。omp が worktree �
 
 レポートの outcome は `success`、`no_changes`、`needs_attention`、`failed` です。欠落・不正なレポートは `unknown` とし、成功扱いにはしません。
 
-成功後も worktree は削除しません。履歴・結果・omp のネイティブ会話も自動削除しません。
+`success` / `no_changes` では、タブを閉じた後に `wt remove` で worktree を削除します。`-f` や `-D` は付けません。未コミットの変更がある場合は削除に失敗して worktree が残り、マージ済みと判定できないブランチも wt の判断で残ります。結果は `reveil show` の `cleanup` に記録します。削除の失敗は Herdr に通知しますが、同じタスクはブロックしません。
+
+それ以外の状態では、調査のため worktree とブランチを残します。履歴・結果・omp のネイティブ会話は自動削除しません。
 
 ### 操作コマンド
 
@@ -268,12 +279,12 @@ Herdr の `idle` / `done` だけでは成功としません。omp が worktree �
 | `reveil history TASK`     | タスクの実行履歴を確認                             |
 | `reveil show RUN_ID`      | 実行詳細・結果・状態遷移を確認                     |
 | `reveil interrupt RUN_ID` | 処理を中断する。未開始ならキューを取り消す         |
-| `reveil resume RUN_ID`    | 保存された同じ omp 会話を、新しい制限時間で再開    |
+| `reveil resume RUN_ID`    | 保存された同じ omp 会話を、同じ worktree で新しい制限時間で再開 |
 | `reveil clear RUN_ID`     | 同じタスクの今後の実行を許可するため、ロックを解除 |
 | `reveil task remove TASK` | 設定からタスクを削除。過去の履歴は保持             |
 | `reveil daemon stop`      | スケジューラを正常終了。Herdr の処理は中断しない   |
 
-承認や質問の画面で停止している場合は、Herdr で内容を確認して対応してください。`resume` は承認画面への回答を代行しません。会話参照がない場合や、ネイティブ会話ファイルが削除されている場合は再開できません。
+承認や質問の画面で停止している場合は、Herdr で内容を確認して対応してください。`resume` は承認画面への回答を代行しません。会話参照がない場合や、ネイティブ会話ファイルが削除されている場合は再開できません。worktree が削除されている場合は作り直さず、実行を `failed` にします。
 
 `clear` は再実行でも削除でもありません。実行中・停止処理中のロックは解除できません。中断後は停止を確認してから解除し、必要な場合だけ新しい `run` を投入してください。
 
@@ -285,7 +296,7 @@ Herdr の `idle` / `done` だけでは成功としません。omp が worktree �
 | `~/.local/state/reveil/state.sqlite3` | 実行状態、履歴、会話参照                         |
 | `~/.local/state/reveil/daemon.sock`   | CLI とデーモン間の Unix socket                   |
 | `~/.local/state/reveil/daemon.log`    | LaunchAgent の標準出力・標準エラー               |
-| `~/.local/state/reveil/runs/RUN_ID/`  | 実行指示のスナップショット、結果、再開区間の結果 |
+| `~/.local/state/reveil/runs/RUN_ID/`  | 実行指示のスナップショット、準備と片付けのログ、結果、再開区間の結果 |
 
 設定は `XDG_CONFIG_HOME`、状態は `XDG_STATE_HOME` に従います。`--config` / `REVEIL_CONFIG` と `--state-dir` / `REVEIL_STATE_DIR` で個別に変更できます。CLI とデーモンで同じ設定と state directory を使用してください。
 

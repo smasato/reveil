@@ -98,7 +98,13 @@ pub struct RunRecord {
     pub repo: PathBuf,
     pub timeout_secs: u64,
     pub herdr_session: String,
+    /// Run-unique work branch, allocated when the daemon prepares the
+    /// worktree. Empty until then and for runs that never started.
     pub branch: String,
+    /// Worktree the daemon created for this run; the agent's working directory.
+    pub worktree: Option<PathBuf>,
+    /// Outcome of the post-success worktree cleanup, for inspection.
+    pub cleanup: Option<String>,
     pub result_path: PathBuf,
     pub target: Option<Target>,
     pub native_session: Option<NativeSession>,

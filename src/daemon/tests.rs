@@ -46,6 +46,7 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         store: Store::open(&paths.database).unwrap(),
         paths,
         config: Arc::new(config),
+        tools: Tools::default(),
         config_error: None,
         config_stamp: None,
         next_due: HashMap::new(),
@@ -465,4 +466,127 @@ async fn native_work_above_the_cap_prevents_another_automatic_start() {
     assert_eq!(engine.slots().unwrap(), 2);
     assert_eq!(engine.record(&queued.id).unwrap().status, RunStatus::Queued);
     assert!(engine.workers.is_empty());
+}
+
+fn starting_run(engine: &mut Engine, task: &Task) -> RunRecord {
+    let mut run = engine.enqueue(task, fixed_time(), true).unwrap();
+    begin_segment(&mut run, Utc::now()).unwrap();
+    engine.persist(&mut run, "test setup started").unwrap();
+    run
+}
+
+async fn reserve(engine: &mut Engine, run: &RunRecord, branch: &str) -> Result<bool, String> {
+    let (ack, response) = oneshot::channel();
+    engine
+        .worker_event(WorkerEvent::Branch {
+            run_id: run.id.clone(),
+            branch: branch.into(),
+            ack,
+        })
+        .await
+        .unwrap();
+    response.await.unwrap()
+}
+
+#[tokio::test]
+async fn colliding_task_slugs_get_distinct_durable_branches_in_the_same_second() {
+    let (_root, mut engine, task) = fixture();
+    let long = "x".repeat(40);
+    for (first, second) in [
+        ("a.b".to_string(), "a-b".to_string()),
+        (format!("{long}-first"), format!("{long}-second")),
+    ] {
+        let mut runs = Vec::new();
+        for id in [&first, &second] {
+            let mut keyed = task.clone();
+            keyed.id = id.clone();
+            runs.push(starting_run(&mut engine, &keyed));
+        }
+        let mut branches = Vec::new();
+        for run in &runs {
+            let mut candidates = worktree::branch_candidates(1_791_000_000, &run.task_id);
+            let branch = loop {
+                let candidate = candidates.next().unwrap();
+                if reserve(&mut engine, run, &candidate).await.unwrap() {
+                    break candidate;
+                }
+            };
+            assert_eq!(engine.record(&run.id).unwrap().branch, branch);
+            branches.push(branch);
+        }
+        let slug = worktree::branch_slug(&first);
+        assert_eq!(
+            branches,
+            [
+                format!("omp/1791000000-{slug}"),
+                format!("omp/1791000000-{slug}-2")
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn setup_failure_fails_the_run_and_locks_the_task() {
+    let (_root, mut engine, task) = fixture();
+    let run = starting_run(&mut engine, &task);
+    engine
+        .worker_event(WorkerEvent::Failed {
+            run_id: run.id.clone(),
+            error: "worktree setup failed: wt switch --create refused".into(),
+        })
+        .await
+        .unwrap();
+    let failed = engine.record(&run.id).unwrap();
+    assert_eq!(failed.status, RunStatus::Failed);
+    assert!(failed.summary.unwrap().contains("worktree setup failed"));
+    assert_eq!(
+        engine.store.blocking(&task.id, None).unwrap().unwrap().id,
+        run.id
+    );
+}
+
+#[tokio::test]
+async fn failed_cleanup_is_recorded_without_blocking_the_task() {
+    let (_root, mut engine, task) = fixture();
+    let mut run = active_run(&mut engine, &task);
+    run.status = RunStatus::Success;
+    run.tab_closed = true;
+    run.branch = "omp/1791000000-review".into();
+    run.worktree = Some(engine.paths.state_dir.join("worktree"));
+    run.cleanup = Some("pending".into());
+    engine.persist(&mut run, "test success").unwrap();
+    engine
+        .worker_event(WorkerEvent::Cleaned {
+            run_id: run.id.clone(),
+            result: Err("wt remove failed (exit status: 1); worktree retained".into()),
+        })
+        .await
+        .unwrap();
+    let cleaned = engine.record(&run.id).unwrap();
+    assert_eq!(cleaned.status, RunStatus::Success);
+    assert!(
+        cleaned
+            .cleanup
+            .unwrap()
+            .starts_with("failed: wt remove failed")
+    );
+    assert!(engine.store.blocking(&task.id, None).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn resume_refuses_to_recreate_a_missing_worktree() {
+    let (_root, mut engine, task) = fixture();
+    let mut run = active_run(&mut engine, &task);
+    run.status = RunStatus::Interrupted;
+    run.deadline = None;
+    run.branch = "omp/1791000000-review".into();
+    run.worktree = Some(engine.paths.state_dir.join("removed-worktree"));
+    engine.persist(&mut run, "test interrupted").unwrap();
+    let error = engine.launch_resume(run.clone()).await.unwrap_err();
+    assert!(format!("{error:#}").contains("is missing"), "{error:#}");
+    let refused = engine.record(&run.id).unwrap();
+    assert_eq!(refused.status, RunStatus::Failed);
+    assert_eq!(refused.segment, run.segment, "no new segment was started");
+    assert!(engine.workers.is_empty());
+    assert!(!engine.paths.state_dir.join("removed-worktree").exists());
 }

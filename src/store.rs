@@ -16,7 +16,7 @@ use crate::model::{NativeSession, RunRecord, RunStatus, Target};
 
 /// On-disk schema generation. Bump only with a deliberate migration; opening
 /// a database written by a newer build is a hard error, never a reset.
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS runs (
     timeout_secs INTEGER NOT NULL,
     herdr_session TEXT NOT NULL,
     branch TEXT NOT NULL,
+    worktree TEXT,
+    cleanup TEXT,
     result_path TEXT NOT NULL,
     target TEXT,
     native_session TEXT,
@@ -56,6 +58,7 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE INDEX IF NOT EXISTS idx_runs_task_created ON runs (task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_task_blocked ON runs (task_id, blocked, released);
 CREATE INDEX IF NOT EXISTS idx_runs_tracked ON runs (released, tab_closed, awaiting_stop);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_branch ON runs (branch) WHERE branch != '';
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL REFERENCES runs (id),
@@ -68,6 +71,17 @@ CREATE TABLE IF NOT EXISTS cursors (
     task_id TEXT PRIMARY KEY,
     value INTEGER NOT NULL
 );";
+
+/// Version 1 stored a per-run ULID branch at queue time and let the agent
+/// create the worktree; version 2 records the daemon-created worktree and
+/// guarantees work branch uniqueness across all runs.
+const MIGRATE_V1_TO_V2: &str = "\
+ALTER TABLE runs ADD COLUMN worktree TEXT;
+ALTER TABLE runs ADD COLUMN cleanup TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_branch ON runs (branch) WHERE branch != '';";
+
+/// Columns added by version 2; a version-1 database lacks exactly these.
+const V2_COLUMNS: &[&str] = &["worktree", "cleanup"];
 
 /// Every RunRecord field persisted, in schema order.
 const RUN_COLUMNS: &[&str] = &[
@@ -83,6 +97,8 @@ const RUN_COLUMNS: &[&str] = &[
     "timeout_secs",
     "herdr_session",
     "branch",
+    "worktree",
+    "cleanup",
     "result_path",
     "target",
     "native_session",
@@ -167,8 +183,48 @@ fn apply_schema(conn: &Connection) -> Result<()> {
         .wrap_err("commit schema initialization")
 }
 
-/// The tables a version-1 database must contain.
+/// Upgrade a verified version-1 database in place. Existing branch values
+/// are unique ULID names, so the unique index cannot reject them.
+fn migrate_v1(conn: &Connection) -> Result<()> {
+    check_tables(conn, 1)?;
+    let v1_columns: Vec<&str> = RUN_COLUMNS
+        .iter()
+        .copied()
+        .filter(|name| !V2_COLUMNS.contains(name))
+        .collect();
+    check_runs_columns(conn, &v1_columns)?;
+    let transaction = conn
+        .unchecked_transaction()
+        .wrap_err("begin schema migration")?;
+    transaction
+        .execute_batch(MIGRATE_V1_TO_V2)
+        .wrap_err("migrate schema v1 to v2")?;
+    transaction
+        .pragma_update(None, "user_version", SCHEMA_VERSION)
+        .wrap_err("record schema version")?;
+    transaction.commit().wrap_err("commit schema migration")
+}
+
+/// The tables, columns and branch uniqueness index the current schema requires.
 fn check_required_schema(conn: &Connection) -> Result<()> {
+    check_tables(conn, SCHEMA_VERSION)?;
+    check_runs_columns(conn, RUN_COLUMNS)?;
+    let index: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_runs_branch'",
+            [],
+            |row| row.get(0),
+        )
+        .wrap_err("inspect sqlite_master")?;
+    if index == 0 {
+        return Err(eyre!(
+            "database declares schema v{SCHEMA_VERSION} but the branch uniqueness index is missing"
+        ));
+    }
+    Ok(())
+}
+
+fn check_tables(conn: &Connection, version: u32) -> Result<()> {
     for table in ["runs", "events", "cursors"] {
         let count: i64 = conn
             .query_row(
@@ -179,16 +235,16 @@ fn check_required_schema(conn: &Connection) -> Result<()> {
             .wrap_err("inspect sqlite_master")?;
         if count == 0 {
             return Err(eyre!(
-                "database declares schema v{SCHEMA_VERSION} but table {table:?} is missing"
+                "database declares schema v{version} but table {table:?} is missing"
             ));
         }
     }
-    check_runs_columns(conn)
+    Ok(())
 }
 
-/// A runs table stamped with our version but missing columns we persist is
-/// corruption, not an empty history.
-fn check_runs_columns(conn: &Connection) -> Result<()> {
+/// A runs table stamped with a known version but missing columns that
+/// version persists is corruption, not an empty history.
+fn check_runs_columns(conn: &Connection, required: &[&str]) -> Result<()> {
     let declared: Vec<String> = conn
         .prepare("SELECT name FROM pragma_table_info('runs')")
         .wrap_err("inspect runs columns")?
@@ -196,7 +252,7 @@ fn check_runs_columns(conn: &Connection) -> Result<()> {
         .wrap_err("read runs columns")?
         .collect::<rusqlite::Result<Vec<String>>>()
         .wrap_err("collect runs columns")?;
-    let missing: Vec<&str> = RUN_COLUMNS
+    let missing: Vec<&str> = required
         .iter()
         .copied()
         .filter(|name| !declared.iter().any(|d| d == name))
@@ -225,6 +281,8 @@ fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         timeout_secs: row.get::<_, i64>("timeout_secs")? as u64,
         herdr_session: row.get("herdr_session")?,
         branch: row.get("branch")?,
+        worktree: row.get::<_, Option<String>>("worktree")?.map(PathBuf::from),
+        cleanup: row.get("cleanup")?,
         result_path: PathBuf::from(row.get::<_, String>("result_path")?),
         target: row
             .get::<_, Option<String>>("target")?
@@ -291,6 +349,10 @@ impl Store {
                 apply_schema(&conn)?;
                 check_required_schema(&conn)?;
             }
+            1 => {
+                migrate_v1(&conn)?;
+                check_required_schema(&conn)?;
+            }
             SCHEMA_VERSION => check_required_schema(&conn)?,
             other => {
                 return Err(eyre!(
@@ -322,7 +384,7 @@ impl Store {
         let version = user_version(&conn)?;
         if version != SCHEMA_VERSION {
             return Err(eyre!(
-                "{} uses unsupported schema version {version} (this build understands {SCHEMA_VERSION})",
+                "{} uses unsupported schema version {version} (this build understands {SCHEMA_VERSION}); restart the daemon with this build to migrate it",
                 path.display()
             ));
         }
@@ -360,15 +422,17 @@ impl Store {
         tx.execute(
             "INSERT INTO runs (id, task_id, scheduled_at, created_at, updated_at, \
              started_at, finished_at, status, repo, timeout_secs, herdr_session, branch, \
+             worktree, cleanup, \
              result_path, target, native_session, deadline, summary, artifacts, released, \
              prompt_submitted, saw_activity, tab_closed, segment, report_stamp, awaiting_stop, manual, interrupt_sent) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29) \
              ON CONFLICT (id) DO UPDATE SET \
              task_id=excluded.task_id, scheduled_at=excluded.scheduled_at, \
              created_at=excluded.created_at, updated_at=excluded.updated_at, \
              started_at=excluded.started_at, finished_at=excluded.finished_at, \
              status=excluded.status, repo=excluded.repo, timeout_secs=excluded.timeout_secs, \
              herdr_session=excluded.herdr_session, branch=excluded.branch, \
+             worktree=excluded.worktree, cleanup=excluded.cleanup, \
              result_path=excluded.result_path, target=excluded.target, \
              native_session=excluded.native_session, deadline=excluded.deadline, \
              summary=excluded.summary, artifacts=excluded.artifacts, \
@@ -389,6 +453,8 @@ impl Store {
                 i64::try_from(run.timeout_secs).wrap_err("timeout exceeds SQLite integer range")?,
                 run.herdr_session,
                 run.branch,
+                run.worktree.as_deref().map(encode_path),
+                run.cleanup,
                 encode_path(&run.result_path),
                 target,
                 native_session,
@@ -413,6 +479,17 @@ impl Store {
         )
         .wrap_err("insert run event")?;
         tx.commit().wrap_err("commit save transaction")
+    }
+
+    /// Whether any run, in any state, already owns `branch`.
+    pub fn branch_taken(&self, branch: &str) -> Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM runs WHERE branch = ?1)",
+                [branch],
+                |row| row.get(0),
+            )
+            .wrap_err("read branch ownership")
     }
 
     pub fn get(&self, run_id: &str) -> Result<Option<RunRecord>> {
@@ -561,7 +638,11 @@ mod tests {
             repo: PathBuf::from("/Users/smasato/dev/repo"),
             timeout_secs: 7200,
             herdr_session: "default".into(),
-            branch: "reveil/nightly-01ABC".into(),
+            branch: "omp/1791000004-nightly".into(),
+            worktree: Some(PathBuf::from(
+                "/Users/smasato/dev/repo.omp-1791000004-nightly",
+            )),
+            cleanup: None,
             result_path: PathBuf::from("/Users/smasato/.local/state/reveil/runs/run-1/result.json"),
             target: Some(Target {
                 server_identity: "dev:1 ino:2 ctime:3".into(),
@@ -824,6 +905,74 @@ mod tests {
             .collect();
         assert_eq!(one, ["h3", "h2"]);
         assert!(store.history(Some("nightly"), 0).unwrap().is_empty());
+    }
+
+    /// The version-1 `runs` layout, as written by earlier builds.
+    const V1_SCHEMA: &str = "\
+CREATE TABLE runs (
+    id TEXT PRIMARY KEY, task_id TEXT NOT NULL, scheduled_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, started_at INTEGER,
+    finished_at INTEGER, status TEXT NOT NULL,
+    blocked INTEGER NOT NULL GENERATED ALWAYS AS (
+        status IN ('queued','starting','working','attention','failed','timed_out','interrupted','unknown')
+    ) VIRTUAL,
+    repo TEXT NOT NULL, timeout_secs INTEGER NOT NULL, herdr_session TEXT NOT NULL,
+    branch TEXT NOT NULL, result_path TEXT NOT NULL, target TEXT, native_session TEXT,
+    deadline INTEGER, summary TEXT, artifacts TEXT NOT NULL,
+    released INTEGER NOT NULL DEFAULT 0, prompt_submitted INTEGER NOT NULL DEFAULT 0,
+    saw_activity INTEGER NOT NULL DEFAULT 0, tab_closed INTEGER NOT NULL DEFAULT 0,
+    segment INTEGER NOT NULL DEFAULT 1, report_stamp TEXT,
+    awaiting_stop INTEGER NOT NULL DEFAULT 0, manual INTEGER NOT NULL DEFAULT 0,
+    interrupt_sent INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs (id),
+    at INTEGER NOT NULL, reason TEXT NOT NULL, data TEXT NOT NULL);
+CREATE TABLE cursors (task_id TEXT PRIMARY KEY, value INTEGER NOT NULL);
+INSERT INTO runs (id, task_id, scheduled_at, created_at, updated_at, status, repo,
+    timeout_secs, herdr_session, branch, result_path, artifacts)
+    VALUES ('old', 'nightly', 0, 0, 0, 'success', '/repo', 60, 'default',
+    'reveil/nightly/01old', '/tmp/r.json', '[]');
+PRAGMA user_version = 1;";
+
+    #[test]
+    fn version_one_history_migrates_and_work_branches_stay_unique() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(V1_SCHEMA)
+            .unwrap();
+        assert!(
+            Store::open_readonly(&path).is_err(),
+            "readers never migrate"
+        );
+        let store = Store::open(&path).unwrap();
+        let old = store.get("old").unwrap().unwrap();
+        assert_eq!(old.branch, "reveil/nightly/01old");
+        assert!(old.worktree.is_none() && old.cleanup.is_none());
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(user_version(&store.conn).unwrap(), SCHEMA_VERSION);
+
+        for id in ["queued-1", "queued-2"] {
+            store
+                .save(
+                    &run_with(id, "nightly", RunStatus::Queued, base()),
+                    "queued",
+                )
+                .unwrap();
+        }
+        let mut first = run_with("first", "nightly", RunStatus::Starting, base());
+        first.branch = "omp/1791000000-nightly".into();
+        store.save(&first, "reserved").unwrap();
+        assert!(store.branch_taken("omp/1791000000-nightly").unwrap());
+        assert!(!store.branch_taken("omp/1791000000-nightly-2").unwrap());
+        let mut second = run_with("second", "other", RunStatus::Starting, base());
+        second.branch = first.branch.clone();
+        assert!(
+            store.save(&second, "duplicate").is_err(),
+            "the index rejects a second owner even if a caller skips branch_taken"
+        );
     }
 
     #[test]

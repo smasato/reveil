@@ -220,12 +220,11 @@ impl Herdr {
         }
     }
 
-    /// Create the run tab in the primary workspace for `run.repo`, without
-    /// moving focus. Tab label is `reveil:<run.id>:<run.segment>`; the agent name is derived
+    /// Create the run tab in the primary workspace for `run.repo`, opened in
+    /// the run's worktree `cwd`, without moving focus. Tab label is
+    /// `reveil:<run.id>:<run.segment>`; the agent name is derived
     /// deterministically so it can be found again after an ambiguous start.
-    pub async fn create_tab(&self, run: &RunRecord) -> Result<Target> {
-        let canonical = std::fs::canonicalize(&run.repo)
-            .wrap_err_with(|| format!("canonicalize repo {}", run.repo.display()))?;
+    pub async fn create_tab(&self, run: &RunRecord, cwd: &Path) -> Result<Target> {
         let identity = self.identity()?;
         let workspace_id = self.find_workspace(&run.repo, &identity).await?;
         let label = run_tab_label(&run.id, run.segment);
@@ -236,7 +235,7 @@ impl Herdr {
                 json!({
                     "workspace_id": workspace_id,
                     "label": label,
-                    "cwd": path_str(&canonical)?,
+                    "cwd": canonical_str(cwd)?,
                     "focus": false,
                 }),
             )
@@ -291,13 +290,14 @@ impl Herdr {
         Ok(pane.clone())
     }
 
-    /// Start a fresh interactive omp conversation in the run pane. Always a
-    /// new conversation: `--goal`, `--print`, yolo/continue flags are never
-    /// passed; the parent's overlay file pins `autoResume: false`.
+    /// Start a fresh interactive omp conversation in the run pane, working in
+    /// `cwd`. Always a new conversation: `--goal`, `--print`, yolo/continue
+    /// flags are never passed; the parent's overlay file pins `autoResume: false`.
     pub async fn start_agent(
         &self,
         target: &Target,
         task: &Task,
+        cwd: &Path,
         overlay_path: &Path,
     ) -> Result<AgentObservation> {
         self.verify_server(&target.server_identity)?;
@@ -309,7 +309,7 @@ impl Herdr {
         }
         let mut args = vec![
             "--cwd".to_string(),
-            canonical_str(&task.repo)?,
+            canonical_str(cwd)?,
             "--config".to_string(),
             path_str(overlay_path)?.to_string(),
         ];
@@ -643,6 +643,7 @@ impl Herdr {
         &self,
         target: &Target,
         run: &RunRecord,
+        cwd: &Path,
         overlay_path: &Path,
     ) -> Result<AgentObservation> {
         self.verify_server(&target.server_identity)?;
@@ -675,7 +676,7 @@ impl Herdr {
         }
         let args = vec![
             "--cwd".to_string(),
-            canonical_str(&run.repo)?,
+            canonical_str(cwd)?,
             "--config".to_string(),
             path_str(overlay_path)?.to_string(),
             "--resume".to_string(),
@@ -1377,6 +1378,8 @@ mod tests {
             timeout_secs: 60,
             herdr_session: "test".into(),
             branch: String::new(),
+            worktree: None,
+            cleanup: None,
             result_path: repo.join("result.json"),
             target: None,
             native_session: None,
@@ -1711,9 +1714,9 @@ mod tests {
             let (mut stream, req) = request(&listener, "tab.list").await;
             respond(&mut stream, &req, json!({"result":{"tabs":tabs}})).await;
         });
-        let retired = herdr.create_tab(&run).await.unwrap();
+        let retired = herdr.create_tab(&run, &run.repo).await.unwrap();
         run.segment += 1;
-        let current = herdr.create_tab(&run).await.unwrap();
+        let current = herdr.create_tab(&run, &run.repo).await.unwrap();
         let recovered = herdr.recover_target(&run).await.unwrap().unwrap();
         assert_eq!(recovered.tab_id, current.tab_id);
         assert_ne!(recovered.tab_id, retired.tab_id);
@@ -1869,7 +1872,7 @@ mod tests {
             listener
         });
         let observation = herdr
-            .start_agent(&target, &task, &dir.path().join("overlay.json"))
+            .start_agent(&target, &task, &task.repo, &dir.path().join("overlay.json"))
             .await
             .unwrap();
         assert_eq!(observation.status, "idle");
@@ -1943,7 +1946,7 @@ mod tests {
         });
         assert!(matches!(
             herdr
-                .resume_agent(&target, &run, &dir.path().join("overlay.json"))
+                .resume_agent(&target, &run, &run.repo, &dir.path().join("overlay.json"))
                 .await
                 .unwrap_err()
                 .downcast_ref::<HerdrError>(),
@@ -2058,7 +2061,7 @@ mod tests {
         });
         assert!(matches!(
             herdr
-                .create_tab(&run)
+                .create_tab(&run, &run.repo)
                 .await
                 .unwrap_err()
                 .downcast_ref::<HerdrError>(),
@@ -2105,7 +2108,7 @@ mod tests {
             .await;
             replacement
         });
-        let created = herdr.create_tab(&run).await.unwrap();
+        let created = herdr.create_tab(&run, &run.repo).await.unwrap();
         assert_eq!(created.server_identity, original.server_identity);
         assert_ne!(created.server_identity, herdr.identity().unwrap());
         assert!(matches!(

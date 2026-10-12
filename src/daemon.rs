@@ -5,6 +5,7 @@ use crate::{
     paths::{Paths, private_dir},
     prompt, schedule,
     store::Store,
+    worktree::{self, CommandFiles, Tools},
 };
 use chrono::{DateTime, Duration as TimeDelta, Utc};
 use eyre::{Context, Result, bail, eyre};
@@ -35,6 +36,16 @@ struct Incoming {
 }
 
 enum WorkerEvent {
+    Branch {
+        run_id: String,
+        branch: String,
+        ack: oneshot::Sender<Result<bool, String>>,
+    },
+    Worktree {
+        run_id: String,
+        path: PathBuf,
+        ack: oneshot::Sender<Result<(), String>>,
+    },
     Target {
         run_id: String,
         target: Target,
@@ -55,6 +66,10 @@ enum WorkerEvent {
     Failed {
         run_id: String,
         error: String,
+    },
+    Cleaned {
+        run_id: String,
+        result: Result<String, String>,
     },
 }
 
@@ -131,6 +146,7 @@ pub async fn run(paths: Paths) -> Result<()> {
     let mut engine = Engine {
         store: Store::open(&paths.database)?,
         config: Arc::new(config),
+        tools: Tools::default(),
         paths,
         config_error: None,
         config_stamp: None,
@@ -244,6 +260,7 @@ async fn serve_connection(stream: UnixStream, sender: mpsc::Sender<Incoming>) ->
 struct Engine {
     paths: Paths,
     config: Arc<Config>,
+    tools: Tools,
     config_error: Option<String>,
     config_stamp: Option<String>,
     next_due: HashMap<String, Option<DateTime<Utc>>>,
@@ -616,25 +633,54 @@ impl Engine {
 
     async fn launch(&mut self, run: RunRecord, config: Arc<Config>) -> Result<()> {
         let overlay = self.prepare_files(&run)?;
-        let text = prompt::initial(&config.tasks[&run.task_id], &run);
-        let mut payload = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(self.paths.run_dir(&run.id).join("initial-prompt.txt"))?;
-        std::io::Write::write_all(&mut payload, text.as_bytes())?;
-        payload.sync_all()?;
+        let directory = self.paths.run_dir(&run.id);
         let backend = self.backend(&run.herdr_session)?;
+        let tools = self.tools.clone();
         let sender = self.worker_tx.clone();
         let id = run.id.clone();
         self.workers.insert(
             id.clone(),
             tokio::spawn(async move {
+                let mut run = run;
                 let outcome = async {
-                    let target = backend.create_tab(&run).await?;
+                    let task = &config.tasks[&run.task_id];
+                    let log = directory.join("setup.log");
+                    let wt_output = directory.join("wt-switch.json");
+                    let prepared = worktree::prepare(
+                        &tools,
+                        &worktree::Base {
+                            repo: &run.repo,
+                            remote: &task.base_remote,
+                            branch: &task.base_branch,
+                        },
+                        &task.id,
+                        Utc::now().timestamp(),
+                        &CommandFiles {
+                            log: &log,
+                            wt_output: &wt_output,
+                        },
+                        |branch| {
+                            let sender = sender.clone();
+                            let id = id.clone();
+                            async move { reserve_branch(&sender, &id, &branch).await }
+                        },
+                    )
+                    .await
+                    .wrap_err("worktree setup failed")?;
+                    persist_worktree(&sender, &id, prepared.path.clone()).await?;
+                    run.branch = prepared.branch;
+                    let text = prompt::initial(task, &run, &prepared.path);
+                    let mut payload = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(directory.join("initial-prompt.txt"))?;
+                    std::io::Write::write_all(&mut payload, text.as_bytes())?;
+                    payload.sync_all()?;
+                    let target = backend.create_tab(&run, &prepared.path).await?;
                     persist_target(&sender, &id, target.clone()).await?;
                     let observation = backend
-                        .start_agent(&target, &config.tasks[&run.task_id], &overlay)
+                        .start_agent(&target, task, &prepared.path, &overlay)
                         .await?;
                     persist_ready(&sender, &id, observation).await?;
                     persist_fence(&sender, &id).await?;
@@ -659,6 +705,24 @@ impl Engine {
         }
         if self.slots()? >= self.config.settings.max_concurrent {
             bail!("global execution limit reached; resume later");
+        }
+        let Some(worktree) = run.worktree.clone() else {
+            bail!("run has no daemon-created worktree; it cannot be resumed");
+        };
+        if !worktree.is_dir() {
+            let summary = format!(
+                "worktree {} is missing; resume refused without recreating it",
+                worktree.display()
+            );
+            run.status = RunStatus::Failed;
+            run.finished_at = Some(Utc::now());
+            run.summary = Some(summary.clone());
+            self.persist(
+                &mut run,
+                "resume refused because the run worktree is missing",
+            )?;
+            self.notify(&run).await;
+            bail!(summary);
         }
         let backend = self.backend(&run.herdr_session)?;
         if let Some(target) = &run.target {
@@ -693,6 +757,7 @@ impl Engine {
         let overlay = self.prepare_files(&run)?;
         let text = prompt::resume(
             &run,
+            &worktree,
             &self.paths.run_dir(&run.id).join("initial-prompt.txt"),
             initial_not_submitted,
         );
@@ -709,14 +774,16 @@ impl Engine {
                             .await?
                         {
                             Observation::Gone | Observation::IdentityChanged => {
-                                backend.create_tab(&worker_run).await?
+                                backend.create_tab(&worker_run, &worktree).await?
                             }
                             Observation::Live(_) | Observation::Exited => target.clone(),
                         },
-                        None => backend.create_tab(&worker_run).await?,
+                        None => backend.create_tab(&worker_run, &worktree).await?,
                     };
                     persist_target(&sender, &id, target.clone()).await?;
-                    let observation = backend.resume_agent(&target, &worker_run, &overlay).await?;
+                    let observation = backend
+                        .resume_agent(&target, &worker_run, &worktree, &overlay)
+                        .await?;
                     persist_ready(&sender, &id, observation).await?;
                     persist_fence(&sender, &id).await?;
                     backend.prompt(&target, &text).await
@@ -730,6 +797,60 @@ impl Engine {
 
     async fn worker_event(&mut self, event: WorkerEvent) -> Result<()> {
         match event {
+            WorkerEvent::Branch {
+                run_id,
+                branch,
+                ack,
+            } => {
+                let result = (|| {
+                    let mut run = self.record(&run_id)?;
+                    if run.status != RunStatus::Starting {
+                        bail!("run no longer permits setup");
+                    }
+                    if self.store.branch_taken(&branch)? {
+                        return Ok(false);
+                    }
+                    run.branch = branch;
+                    self.persist(&mut run, "run-unique work branch reserved")?;
+                    Ok(true)
+                })();
+                let _ = ack.send(result.map_err(|error: eyre::Report| format!("{error:#}")));
+            }
+            WorkerEvent::Worktree { run_id, path, ack } => {
+                let result = (|| {
+                    let mut run = self.record(&run_id)?;
+                    run.worktree = Some(path);
+                    self.persist(&mut run, "run worktree created")?;
+                    if run.status != RunStatus::Starting {
+                        bail!("run no longer permits startup");
+                    }
+                    Ok(())
+                })();
+                let _ = ack.send(result.map_err(|error: eyre::Report| format!("{error:#}")));
+            }
+            WorkerEvent::Cleaned { run_id, result } => {
+                let mut run = self.record(&run_id)?;
+                match result {
+                    Ok(cleanup) => {
+                        run.cleanup = Some(cleanup);
+                        self.persist(&mut run, "worktree cleanup finished")?;
+                    }
+                    Err(error) => {
+                        run.cleanup = Some(format!("failed: {error}"));
+                        self.persist(
+                            &mut run,
+                            "worktree cleanup failed; worktree retained without blocking the task",
+                        )?;
+                        // The tab is already closed; notify without a stale target.
+                        self.send_notification(
+                            &run.herdr_session,
+                            &format!("reveil {}: worktree cleanup failed: {error}", run.task_id),
+                            None,
+                        )
+                        .await;
+                    }
+                }
+            }
             WorkerEvent::Target {
                 run_id,
                 target,
@@ -1067,8 +1188,13 @@ impl Engine {
                 Ok(()) => {
                     run.tab_closed = true;
                     self.persist(run, "only the owned successful run tab was closed")?;
+                    self.start_cleanup(run)?;
                 }
                 Err(error) => {
+                    if run.worktree.is_some() {
+                        run.cleanup =
+                            Some("skipped: run tab could not be closed; worktree retained".into());
+                    }
                     self.store.save(
                         run,
                         &format!(
@@ -1079,6 +1205,37 @@ impl Engine {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Remove a successful run's worktree in the background. Failure keeps the
+    /// worktree, is recorded on the run and notified, and never blocks the task.
+    fn start_cleanup(&mut self, run: &mut RunRecord) -> Result<()> {
+        if run.worktree.is_none() || run.branch.is_empty() {
+            return Ok(());
+        }
+        run.cleanup = Some("pending".into());
+        self.persist(run, "worktree cleanup started after the run tab closed")?;
+        let tools = self.tools.clone();
+        let repo = run.repo.clone();
+        let branch = run.branch.clone();
+        let directory = self.paths.run_dir(&run.id);
+        let sender = self.worker_tx.clone();
+        let id = run.id.clone();
+        tokio::spawn(async move {
+            let log = directory.join("cleanup.log");
+            let wt_output = directory.join("wt-remove.json");
+            let files = CommandFiles {
+                log: &log,
+                wt_output: &wt_output,
+            };
+            let result = worktree::remove(&tools, &repo, &branch, &files)
+                .await
+                .map_err(|error| format!("{error:#}"));
+            let _ = sender
+                .send(WorkerEvent::Cleaned { run_id: id, result })
+                .await;
+        });
         Ok(())
     }
 
@@ -1105,6 +1262,15 @@ impl Engine {
             }
             .into(),
         );
+        // A setup worker owns only git and wt subprocesses until it records
+        // the worktree; stopping it kills wt. Later phases must finish their
+        // Herdr mutation so the target identity is always recorded.
+        if run.target.is_none()
+            && run.worktree.is_none()
+            && let Some(worker) = self.workers.remove(&run.id)
+        {
+            worker.abort();
+        }
         run.awaiting_stop = run.target.is_some();
         run.interrupt_sent = false;
         self.persist(
@@ -1141,15 +1307,20 @@ impl Engine {
     }
 
     async fn notify(&mut self, run: &RunRecord) {
-        match self.backend(&run.herdr_session) {
+        let message = format!(
+            "reveil {}: {:?}: {}",
+            run.task_id,
+            run.status,
+            run.summary.as_deref().unwrap_or("inspect run history")
+        );
+        self.send_notification(&run.herdr_session, &message, run.target.as_ref())
+            .await;
+    }
+
+    async fn send_notification(&mut self, session: &str, message: &str, target: Option<&Target>) {
+        match self.backend(session) {
             Ok(backend) => {
-                let message = format!(
-                    "reveil {}: {:?}: {}",
-                    run.task_id,
-                    run.status,
-                    run.summary.as_deref().unwrap_or("inspect run history")
-                );
-                if let Err(error) = backend.notify(&message, run.target.as_ref()).await {
+                if let Err(error) = backend.notify(message, target).await {
                     tracing::warn!(%error, "Herdr notification unavailable");
                 }
             }
@@ -1232,21 +1403,12 @@ fn new_record(
     manual: bool,
 ) -> RunRecord {
     let id = ulid::Ulid::new().to_string().to_lowercase();
-    let slug: String = task
-        .id
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
-                character
-            } else {
-                '-'
-            }
-        })
-        .take(40)
-        .collect();
     let now = Utc::now();
     RunRecord {
-        branch: format!("reveil/{slug}/{id}"),
+        // The work branch and worktree are allocated when the run starts.
+        branch: String::new(),
+        worktree: None,
+        cleanup: None,
         result_path: paths.run_dir(&id).join("result.json"),
         id,
         task_id: task.id.clone(),
@@ -1292,6 +1454,38 @@ fn begin_segment(run: &mut RunRecord, now: DateTime<Utc>) -> Result<()> {
     run.prompt_submitted = false;
     run.saw_activity = false;
     Ok(())
+}
+
+async fn reserve_branch(
+    sender: &mpsc::Sender<WorkerEvent>,
+    id: &str,
+    branch: &str,
+) -> Result<bool> {
+    let (ack, response) = oneshot::channel();
+    sender
+        .send(WorkerEvent::Branch {
+            run_id: id.into(),
+            branch: branch.into(),
+            ack,
+        })
+        .await?;
+    response.await?.map_err(|error| eyre!(error))
+}
+
+async fn persist_worktree(
+    sender: &mpsc::Sender<WorkerEvent>,
+    id: &str,
+    path: PathBuf,
+) -> Result<()> {
+    let (ack, response) = oneshot::channel();
+    sender
+        .send(WorkerEvent::Worktree {
+            run_id: id.into(),
+            path,
+            ack,
+        })
+        .await?;
+    response.await?.map_err(|error| eyre!(error))
 }
 
 async fn persist_target(

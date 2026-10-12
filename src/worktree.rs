@@ -1,0 +1,577 @@
+//! Daemon-side worktree preparation and cleanup through git and wt.
+//!
+//! The daemon, not the agent, fetches the base branch, picks a run-unique
+//! work branch and creates the worktree. Setup therefore never depends on
+//! model behavior, and omp starts inside fresh code with that code's project
+//! context. Commands run without a terminal: wt refuses unapproved project
+//! hooks instead of prompting, and reveil never passes `--yes`.
+
+use eyre::{Context, Result, bail, eyre};
+use serde::Deserialize;
+use std::{
+    ffi::OsStr,
+    fs::{File, OpenOptions},
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    process::{ExitStatus, Stdio},
+    time::Duration,
+};
+
+/// Scheduled runs use the `<agent>/<unix seconds>-<slug>` shape of
+/// interactive omp branches, so their pull requests look like the rest.
+const BRANCH_PREFIX: &str = "omp";
+const SLUG_LIMIT: usize = 40;
+/// Names tried per run: the base name, then `-2` through `-100`.
+const MAX_CANDIDATES: u32 = 100;
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// External programs, resolved through `PATH` unless a test substitutes them.
+#[derive(Clone, Debug)]
+pub struct Tools {
+    pub git: PathBuf,
+    pub wt: PathBuf,
+}
+
+impl Default for Tools {
+    fn default() -> Self {
+        Self {
+            git: "git".into(),
+            wt: "wt".into(),
+        }
+    }
+}
+
+/// Branch-safe form of a task key. Distinct keys can share a slug (`a.b` and
+/// `a-b`, or a common first 40 characters), so slugs alone are not unique.
+pub fn branch_slug(task_id: &str) -> String {
+    task_id
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character
+            } else {
+                '-'
+            }
+        })
+        .take(SLUG_LIMIT)
+        .collect()
+}
+
+/// Work branch names in preference order for a run created at `seconds`.
+pub fn branch_candidates(seconds: i64, task_id: &str) -> impl Iterator<Item = String> {
+    let base = format!("{BRANCH_PREFIX}/{seconds}-{}", branch_slug(task_id));
+    (1..=MAX_CANDIDATES).map(move |n| {
+        if n == 1 {
+            base.clone()
+        } else {
+            format!("{base}-{n}")
+        }
+    })
+}
+
+/// Where a setup or cleanup command writes its evidence.
+pub struct CommandFiles<'a> {
+    /// Every command line, its output and exit status.
+    pub log: &'a Path,
+    /// wt's JSON result, kept apart from the log so it can be parsed.
+    pub wt_output: &'a Path,
+}
+
+pub struct Prepared {
+    pub branch: String,
+    pub path: PathBuf,
+}
+
+/// The primary checkout and the remote branch a run starts from.
+pub struct Base<'a> {
+    pub repo: &'a Path,
+    pub remote: &'a str,
+    pub branch: &'a str,
+}
+
+/// Fetch the base branch, reserve a free work branch and create its worktree.
+///
+/// `reserve` claims a name durably and returns `false` when another run
+/// already owns it. Names that exist locally or on the remote are skipped
+/// before reserving, so a branch created outside reveil is never reused.
+pub async fn prepare<F>(
+    tools: &Tools,
+    base: &Base<'_>,
+    task_id: &str,
+    seconds: i64,
+    files: &CommandFiles<'_>,
+    mut reserve: impl FnMut(String) -> F,
+) -> Result<Prepared>
+where
+    F: Future<Output = Result<bool>>,
+{
+    let Base {
+        repo,
+        remote,
+        branch: base_branch,
+    } = *base;
+    for (field, value) in [("base_remote", remote), ("base_branch", base_branch)] {
+        if value.starts_with('-') {
+            bail!("{field} {value:?} must not start with '-'");
+        }
+    }
+    let remote_ref = format!("refs/remotes/{remote}/{base_branch}");
+    let refspec = format!("+refs/heads/{base_branch}:{remote_ref}");
+    let status = run(
+        &tools.git,
+        &[
+            "fetch".as_ref(),
+            "--".as_ref(),
+            remote.as_ref(),
+            refspec.as_ref(),
+        ],
+        repo,
+        files.log,
+        None,
+    )
+    .await?;
+    if !status.success() {
+        bail!(
+            "git fetch of {remote}/{base_branch} failed ({status}); stale refs are never used. See {}",
+            files.log.display()
+        );
+    }
+    let mut branch = None;
+    for candidate in branch_candidates(seconds, task_id) {
+        if branch_exists(tools, repo, remote, &candidate, files.log).await? {
+            continue;
+        }
+        if reserve(candidate.clone()).await? {
+            branch = Some(candidate);
+            break;
+        }
+    }
+    let Some(branch) = branch else {
+        bail!("no free work branch name after {MAX_CANDIDATES} candidates");
+    };
+    let status = run(
+        &tools.wt,
+        &[
+            "switch".as_ref(),
+            "--create".as_ref(),
+            branch.as_ref(),
+            "--base".as_ref(),
+            remote_ref.as_ref(),
+            "--no-cd".as_ref(),
+            "--format".as_ref(),
+            "json".as_ref(),
+        ],
+        repo,
+        files.log,
+        Some(files.wt_output),
+    )
+    .await?;
+    if !status.success() {
+        bail!(
+            "wt switch --create {branch} failed ({status}); unapproved hooks need `wt config approvals add`. See {}",
+            files.log.display()
+        );
+    }
+    #[derive(Deserialize)]
+    struct Switched {
+        path: PathBuf,
+    }
+    let switched: Switched = serde_json::from_slice(
+        &std::fs::read(files.wt_output)
+            .wrap_err_with(|| format!("read {}", files.wt_output.display()))?,
+    )
+    .wrap_err("wt switch did not report the worktree path")?;
+    if !switched.path.is_absolute() || !switched.path.is_dir() {
+        bail!(
+            "wt switch reported an unusable worktree path {}",
+            switched.path.display()
+        );
+    }
+    Ok(Prepared {
+        branch,
+        path: switched.path,
+    })
+}
+
+async fn branch_exists(
+    tools: &Tools,
+    repo: &Path,
+    remote: &str,
+    branch: &str,
+    log: &Path,
+) -> Result<bool> {
+    let local = format!("refs/heads/{branch}");
+    let status = run(
+        &tools.git,
+        &[
+            "show-ref".as_ref(),
+            "--verify".as_ref(),
+            "--quiet".as_ref(),
+            local.as_ref(),
+        ],
+        repo,
+        log,
+        None,
+    )
+    .await?;
+    match status.code() {
+        Some(0) => return Ok(true),
+        Some(1) => {}
+        _ => bail!("git show-ref {local} failed ({status})"),
+    }
+    let status = run(
+        &tools.git,
+        &[
+            "ls-remote".as_ref(),
+            "--exit-code".as_ref(),
+            "--heads".as_ref(),
+            remote.as_ref(),
+            local.as_ref(),
+        ],
+        repo,
+        log,
+        None,
+    )
+    .await?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(2) => Ok(false),
+        _ => bail!("git ls-remote {remote} {local} failed ({status})"),
+    }
+}
+
+/// Remove a successful run's worktree without forcing anything. Returns a
+/// short description of what wt did with the branch.
+pub async fn remove(
+    tools: &Tools,
+    repo: &Path,
+    branch: &str,
+    files: &CommandFiles<'_>,
+) -> Result<String> {
+    let status = tokio::time::timeout(
+        CLEANUP_TIMEOUT,
+        run(
+            &tools.wt,
+            &[
+                "remove".as_ref(),
+                "--foreground".as_ref(),
+                "--format".as_ref(),
+                "json".as_ref(),
+                branch.as_ref(),
+            ],
+            repo,
+            files.log,
+            Some(files.wt_output),
+        ),
+    )
+    .await
+    .map_err(|_| eyre!("wt remove timed out after {CLEANUP_TIMEOUT:?}"))??;
+    if !status.success() {
+        bail!(
+            "wt remove {branch} failed ({status}); worktree retained. See {}",
+            files.log.display()
+        );
+    }
+    #[derive(Deserialize)]
+    struct Removed {
+        branch_outcome: String,
+    }
+    let removed: Vec<Removed> = serde_json::from_slice(
+        &std::fs::read(files.wt_output)
+            .wrap_err_with(|| format!("read {}", files.wt_output.display()))?,
+    )
+    .wrap_err("wt remove did not report its result")?;
+    let outcome = removed
+        .first()
+        .map(|entry| entry.branch_outcome.as_str())
+        .unwrap_or("unknown");
+    Ok(format!("worktree removed; branch {outcome}"))
+}
+
+/// Run one command non-interactively in `cwd`, appending its command line,
+/// output and status to `log`. Output goes to files rather than pipes, so
+/// background hook processes that inherit them cannot stall the daemon.
+async fn run(
+    program: &Path,
+    arguments: &[&OsStr],
+    cwd: &Path,
+    log: &Path,
+    stdout: Option<&Path>,
+) -> Result<ExitStatus> {
+    let mut sink = append(log)?;
+    writeln!(
+        sink,
+        "$ {} {}",
+        program.display(),
+        arguments
+            .iter()
+            .map(|argument| argument.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ")
+    )?;
+    let out = match stdout {
+        Some(path) => OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .wrap_err_with(|| format!("open {}", path.display()))?,
+        None => sink.try_clone()?,
+    };
+    let status = tokio::process::Command::new(program)
+        .args(arguments)
+        .current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(sink.try_clone()?)
+        .kill_on_drop(true)
+        .spawn()
+        .wrap_err_with(|| format!("execute {}", program.display()))?
+        .wait()
+        .await
+        .wrap_err_with(|| format!("wait for {}", program.display()))?;
+    writeln!(sink, "[{status}]")?;
+    Ok(status)
+}
+
+fn append(path: &Path) -> Result<File> {
+    OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)
+        .wrap_err_with(|| format!("open {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, collections::HashSet, os::unix::fs::PermissionsExt};
+
+    fn git(cwd: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// A checkout whose `origin` holds `main` with one commit.
+    fn repo_with_origin(root: &Path) -> PathBuf {
+        let origin = root.join("origin.git");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(root, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        std::fs::write(repo.join("file"), "x\n").unwrap();
+        git(&repo, &["add", "file"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
+        git(&repo, &["push", "-q", "origin", "main"]);
+        repo
+    }
+
+    /// Stand-in for wt: `switch` creates the branch and a directory and
+    /// prints wt's JSON; `remove` prints a deleted outcome. `fail` makes
+    /// every call exit 1 the way an unapproved hook does without a TTY.
+    fn fake_wt(root: &Path, fail: bool) -> PathBuf {
+        let path = root.join(if fail { "wt-fail" } else { "wt-ok" });
+        let script = if fail {
+            "#!/bin/sh\necho 'Cannot prompt for approval in non-interactive environment' >&2\nexit 1\n".to_string()
+        } else {
+            r#"#!/bin/sh
+cmd="$1"; shift
+branch=""; base=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --create) branch="$2"; shift 2 ;;
+    --base) base="$2"; shift 2 ;;
+    --format) shift 2 ;;
+    --*) shift ;;
+    *) branch="$1"; shift ;;
+  esac
+done
+dir="$PWD/../wt-$(printf %s "$branch" | tr / -)"
+case "$cmd" in
+  switch) git branch --no-track "$branch" "$base" >/dev/null && mkdir -p "$dir" && printf '{"path":"%s"}\n' "$dir" ;;
+  remove) rm -rf "$dir" && printf '[{"branch":"%s","branch_outcome":"deleted"}]\n' "$branch" ;;
+esac
+"#
+            .to_string()
+        };
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn tools(wt: PathBuf) -> Tools {
+        Tools {
+            git: "git".into(),
+            wt,
+        }
+    }
+
+    async fn prepare_in(
+        root: &Path,
+        repo: &Path,
+        tools: &Tools,
+        task: &str,
+        seconds: i64,
+        taken: &RefCell<HashSet<String>>,
+    ) -> Result<Prepared> {
+        let log = root.join(format!("{task}.log"));
+        let output = root.join(format!("{task}.json"));
+        let files = CommandFiles {
+            log: &log,
+            wt_output: &output,
+        };
+        let base = Base {
+            repo,
+            remote: "origin",
+            branch: "main",
+        };
+        prepare(tools, &base, task, seconds, &files, |name| {
+            let fresh = taken.borrow_mut().insert(name);
+            async move { Ok(fresh) }
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn task_keys_sharing_a_slug_get_distinct_branches_in_the_same_second() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let tools = tools(fake_wt(root.path(), false));
+        let taken = RefCell::new(HashSet::new());
+        let long = "x".repeat(SLUG_LIMIT);
+        let mut branches = Vec::new();
+        for task in [
+            "a.b",
+            "a-b",
+            &format!("{long}-first"),
+            &format!("{long}-second"),
+        ] {
+            let prepared = prepare_in(root.path(), &repo, &tools, task, 1_791_000_000, &taken)
+                .await
+                .unwrap();
+            assert!(prepared.path.is_dir());
+            branches.push(prepared.branch);
+        }
+        assert_eq!(
+            branches,
+            [
+                "omp/1791000000-a-b".to_string(),
+                "omp/1791000000-a-b-2".to_string(),
+                format!("omp/1791000000-{long}"),
+                format!("omp/1791000000-{long}-2"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn names_existing_locally_or_on_the_remote_are_never_reused() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        git(&repo, &["branch", "omp/1791000000-review"]);
+        git(
+            &repo,
+            &[
+                "push",
+                "-q",
+                "origin",
+                "main:refs/heads/omp/1791000000-review-2",
+            ],
+        );
+        let tools = tools(fake_wt(root.path(), false));
+        let taken = RefCell::new(HashSet::new());
+        let prepared = prepare_in(root.path(), &repo, &tools, "review", 1_791_000_000, &taken)
+            .await
+            .unwrap();
+        assert_eq!(prepared.branch, "omp/1791000000-review-3");
+    }
+
+    #[tokio::test]
+    async fn fetch_failure_stops_before_reserving_or_creating_anything() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        std::fs::remove_dir_all(root.path().join("origin.git")).unwrap();
+        let tools = tools(fake_wt(root.path(), false));
+        let taken = RefCell::new(HashSet::new());
+        let error = prepare_in(root.path(), &repo, &tools, "review", 1, &taken)
+            .await
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("git fetch"), "{error:#}");
+        assert!(taken.borrow().is_empty());
+        assert!(!root.path().join("wt-omp-1-review").exists());
+    }
+
+    #[tokio::test]
+    async fn refused_wt_setup_fails_with_its_log() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let tools = tools(fake_wt(root.path(), true));
+        let taken = RefCell::new(HashSet::new());
+        let error = prepare_in(root.path(), &repo, &tools, "review", 1, &taken)
+            .await
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("wt switch"), "{error:#}");
+        let log = std::fs::read_to_string(root.path().join("review.log")).unwrap();
+        assert!(log.contains("Cannot prompt for approval"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn cleanup_reports_the_branch_outcome_or_the_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let ok = tools(fake_wt(root.path(), false));
+        let taken = RefCell::new(HashSet::new());
+        let prepared = prepare_in(root.path(), &repo, &ok, "review", 1, &taken)
+            .await
+            .unwrap();
+        let log = root.path().join("cleanup.log");
+        let output = root.path().join("cleanup.json");
+        let files = CommandFiles {
+            log: &log,
+            wt_output: &output,
+        };
+        let failing = tools(fake_wt(root.path(), true));
+        assert!(
+            remove(&failing, &repo, &prepared.branch, &files)
+                .await
+                .is_err()
+        );
+        assert!(
+            prepared.path.is_dir(),
+            "a failed cleanup keeps the worktree"
+        );
+        assert_eq!(
+            remove(&ok, &repo, &prepared.branch, &files).await.unwrap(),
+            "worktree removed; branch deleted"
+        );
+        assert!(!prepared.path.exists());
+    }
+}
