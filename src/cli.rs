@@ -20,6 +20,36 @@ use std::process::Command as Process;
 // crate name is the only path this module must spell.
 use usage_rs::{Args, Subcommands};
 
+/// `print!` for command output. When the reader of stdout has gone away
+/// (`reveil task list | head -1`), the command ends quietly with status 0
+/// instead of panicking: its work is already done and only output is lost.
+macro_rules! out {
+    ($($arg:tt)*) => {
+        write_stdout(format_args!($($arg)*))
+    };
+}
+
+/// `println!` counterpart of [`out!`].
+macro_rules! outln {
+    () => {
+        write_stdout(format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        write_stdout(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
+
+fn write_stdout(text: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    if let Err(error) = std::io::stdout().lock().write_fmt(text) {
+        if error.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        eprintln!("reveil: cannot write to stdout: {error}");
+        std::process::exit(1);
+    }
+}
+
 /// Schedule recurring omp agent runs in Herdr workspaces.
 ///
 /// reveil's daemon dispatches configured tasks on their RRULE schedule into
@@ -351,14 +381,14 @@ async fn config_command(command: ConfigCmd, paths: &Paths, json: bool) -> Result
             emit(
                 json,
                 &json!({"path": paths.config.display().to_string()}),
-                || println!("created {}", paths.config.display()),
+                || outln!("created {}", paths.config.display()),
             )
         }
         Some(ConfigSub::Check) => {
             let config = config::load(&paths.config)
                 .wrap_err_with(|| format!("invalid config {}", paths.config.display()))?;
             emit(json, &config_json(&config), || {
-                println!(
+                outln!(
                     "{}: valid ({} task{})",
                     paths.config.display(),
                     config.tasks.len(),
@@ -376,11 +406,11 @@ async fn config_command(command: ConfigCmd, paths: &Paths, json: bool) -> Result
             if json {
                 let config = config::parse(&text)
                     .wrap_err_with(|| format!("invalid config {}", paths.config.display()))?;
-                println!("{}", serde_json::to_string_pretty(&config_json(&config))?);
+                outln!("{}", serde_json::to_string_pretty(&config_json(&config))?);
             } else {
-                print!("{text}");
+                out!("{text}");
                 if !text.ends_with('\n') {
-                    println!();
+                    outln!();
                 }
             }
             Ok(())
@@ -397,7 +427,7 @@ async fn config_command(command: ConfigCmd, paths: &Paths, json: bool) -> Result
             emit(
                 json,
                 &json!({"scope": &scope, "field": &field, "value": &value}),
-                || println!("set {scope}.{field} in {}", paths.config.display()),
+                || outln!("set {scope}.{field} in {}", paths.config.display()),
             )?;
             after_config_change(paths, json).await
         }
@@ -466,7 +496,7 @@ async fn task_command(command: TaskCmd, paths: &Paths, json: bool) -> Result<()>
             config::add_task(&paths.config, &id, &fields)
                 .wrap_err_with(|| format!("cannot add task {id}"))?;
             emit(json, &json!({"task": &id, "enabled": false}), || {
-                println!("added task {id} (disabled; enable with `reveil task enable {id}`)")
+                outln!("added task {id} (disabled; enable with `reveil task enable {id}`)")
             })?;
             after_config_change(paths, json).await
         }
@@ -478,7 +508,7 @@ async fn task_command(command: TaskCmd, paths: &Paths, json: bool) -> Result<()>
             emit(
                 json,
                 &json!({"task": &task, "field": &field, "value": &value}),
-                || println!("set {field} on task {task}"),
+                || outln!("set {field} on task {task}"),
             )?;
             after_config_change(paths, json).await
         }
@@ -499,7 +529,7 @@ async fn task_command(command: TaskCmd, paths: &Paths, json: bool) -> Result<()>
             config::remove_task(&paths.config, &remove.task)
                 .wrap_err_with(|| format!("cannot remove task {}", remove.task))?;
             emit(json, &json!({"removed": &remove.task}), || {
-                println!("removed task {}", remove.task)
+                outln!("removed task {}", remove.task)
             })?;
             after_config_change(paths, json).await
         }
@@ -519,7 +549,7 @@ async fn set_enabled(task: &str, enabled: bool, paths: &Paths, json: bool) -> Re
     )
     .wrap_err_with(|| format!("cannot set enabled on task {task}"))?;
     emit(json, &json!({"task": task, "enabled": enabled}), || {
-        println!(
+        outln!(
             "{} task {task}",
             if enabled { "enabled" } else { "disabled" }
         )
@@ -536,12 +566,12 @@ async fn after_config_change(paths: &Paths, json: bool) -> Result<()> {
     match ipc::call_opt(paths, crate::model::Command::Reload).await {
         Ok(Some(_)) => {
             if !json {
-                println!("reloaded running daemon");
+                outln!("reloaded running daemon");
             }
         }
         Ok(None) => {
             if !json {
-                println!("daemon not running; change applies at next start");
+                outln!("daemon not running; change applies at next start");
             }
         }
         Err(error) => {
@@ -555,11 +585,11 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
     let config = config::load(&paths.config)
         .wrap_err_with(|| format!("cannot load config {}", paths.config.display()))?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&config.tasks)?);
+        outln!("{}", serde_json::to_string_pretty(&config.tasks)?);
         return Ok(());
     }
     if config.tasks.is_empty() {
-        println!("no tasks configured; add one with `reveil task add`");
+        outln!("no tasks configured; add one with `reveil task add`");
         return Ok(());
     }
     let now = chrono::Utc::now();
@@ -652,12 +682,12 @@ async fn daemon_command(command: DaemonCmd, paths: Paths, json: bool) -> Result<
             match ipc::call_opt(&paths, crate::model::Command::Status).await? {
                 Some(result) => {
                     if !json {
-                        println!("reveil daemon is running");
+                        outln!("reveil daemon is running");
                     }
                     emit(json, &result, || print_value(&result))
                 }
                 None => {
-                    println!(
+                    outln!(
                         "reveil daemon is not running (socket: {})",
                         paths.socket.display()
                     );
@@ -725,7 +755,7 @@ fn plural(n: usize) -> &'static str {
 /// Print `detail` as JSON under --json, or run the human renderer.
 fn emit(json_mode: bool, detail: &Value, human: impl FnOnce()) -> Result<()> {
     if json_mode {
-        println!("{}", serde_json::to_string_pretty(detail)?);
+        outln!("{}", serde_json::to_string_pretty(detail)?);
     } else {
         human();
     }
@@ -743,19 +773,19 @@ fn looks_like_run(value: &Value) -> bool {
 /// Human rendering for daemon results.
 fn print_value(value: &Value) {
     match value {
-        Value::Null => println!("ok"),
+        Value::Null => outln!("ok"),
         Value::Array(items) => print_run_array(items),
         Value::Object(map) if map.contains_key("run") => print_show(map),
         Value::Object(map) if looks_like_run_map(map) => print_run_detail(value),
         Value::Object(map) => print_object(map),
-        scalar => println!("{}", scalar_text(scalar)),
+        scalar => outln!("{}", scalar_text(scalar)),
     }
 }
 
 /// An array result is almost always runs; tabulate those, else compact JSON.
 fn print_run_array(items: &[Value]) {
     if items.is_empty() {
-        println!("no runs recorded");
+        outln!("no runs recorded");
         return;
     }
     if items.iter().all(looks_like_run) {
@@ -775,7 +805,7 @@ fn print_run_array(items: &[Value]) {
         );
     } else {
         for item in items {
-            println!("{}", compact(item));
+            outln!("{}", compact(item));
         }
     }
 }
@@ -799,15 +829,15 @@ fn run_row(run: &Value) -> Vec<String> {
 fn print_show(map: &serde_json::Map<String, Value>) {
     match map.get("run") {
         Some(run @ Value::Object(_)) => print_run_detail(run),
-        Some(other) => println!("{}", compact(other)),
+        Some(other) => outln!("{}", compact(other)),
         None => {}
     }
     if let Some(Value::Array(events)) = map.get("events")
         && !events.is_empty()
     {
-        println!("events:");
+        outln!("events:");
         for event in events {
-            println!("  {}", compact(event));
+            outln!("  {}", compact(event));
         }
     }
 }
@@ -843,14 +873,14 @@ fn print_run_detail(run: &Value) {
             && !value.is_null()
             && value.as_str() != Some("")
         {
-            println!("{key}: {}", scalar_text(value));
+            outln!("{key}: {}", scalar_text(value));
         }
     }
     for key in ["artifacts", "target", "native_session"] {
         if let Some(value) = run.get(key) {
             let empty = value.is_null() || matches!(value, Value::Array(a) if a.is_empty());
             if !empty {
-                println!("{key}: {}", compact(value));
+                outln!("{key}: {}", compact(value));
             }
         }
     }
@@ -861,22 +891,22 @@ fn print_run_detail(run: &Value) {
 fn print_object(map: &serde_json::Map<String, Value>) {
     for (key, value) in map {
         if !value.is_null() && !matches!(value, Value::Array(_) | Value::Object(_)) {
-            println!("{key}: {}", scalar_text(value));
+            outln!("{key}: {}", scalar_text(value));
         }
     }
     for (key, value) in map {
         match value {
             Value::Array(items) if !items.is_empty() => {
-                println!("{key}:");
+                outln!("{key}:");
                 if items.iter().all(looks_like_run) {
                     print_run_array(items);
                 } else {
                     for item in items {
-                        println!("  {}", compact(item));
+                        outln!("  {}", compact(item));
                     }
                 }
             }
-            Value::Object(_) => println!("{key}: {}", compact(value)),
+            Value::Object(_) => outln!("{key}: {}", compact(value)),
             _ => {}
         }
     }
@@ -897,7 +927,7 @@ fn print_table(header: &[&str], rows: &[Vec<String>], indent: &str) {
                 out.push_str("  ");
             }
         }
-        println!("{}", out.trim_end());
+        outln!("{}", out.trim_end());
     };
     render(header);
     for row in rows {
