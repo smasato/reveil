@@ -1,6 +1,7 @@
-//! TOML configuration: load, validate, and edit the user-wide config file.
+//! TOML configuration: load, validate, and edit the user-wide config file
+//! and the task files next to it.
 //!
-//! Layout (one file, no repository-local discovery):
+//! Main file (`config.toml`, no repository-local discovery):
 //!
 //! ```toml
 //! [settings]
@@ -23,11 +24,18 @@
 //! dtstart = "2025-01-01T08:00:04" # fixed local anchor, seconds preserved
 //! ```
 //!
+//! Task files (`tasks/*.toml` beside the main file, read in name order) group
+//! related tasks. Each may hold `[defaults]` that override the main file's
+//! defaults for its tasks only, a `[prompt]` table whose `header`/`footer`
+//! wrap every task prompt in that file, and `[tasks.<id>]` tables. Task keys
+//! are unique across all files.
+//!
 //! `Config` merges shared defaults into each task so consumers always see the
 //! effective values. Edits go through `toml_edit` to preserve comments, key
 //! order, and quoting; every mutation locks a stable sibling sidecar (`fs2`),
-//! opens and re-reads the target under the lock, validates the merged result,
-//! then atomically replaces the symlink-resolved target and syncs it.
+//! opens and re-reads the target under the lock, validates the merged result
+//! of all files, then atomically replaces the symlink-resolved target and
+//! syncs it.
 
 use chrono::{DateTime, TimeDelta, Utc};
 use chrono_tz::Tz;
@@ -46,7 +54,12 @@ use crate::model::{Settings, Task};
 pub struct Config {
     pub settings: Settings,
     pub tasks: BTreeMap<String, Task>,
+    /// File that defines each task: the main config or a task file.
+    pub sources: BTreeMap<String, PathBuf>,
 }
+
+/// Directory of task files, beside the main config file.
+const TASKS_DIR: &str = "tasks";
 
 /// Fields accepted in `[settings]`.
 const SETTINGS_FIELDS: &[&str] = &["max_concurrent", "herdr_session"];
@@ -101,6 +114,25 @@ struct RawFile {
     tasks: BTreeMap<String, RawTask>,
 }
 
+/// A `tasks/*.toml` file: no `[settings]`, optional shared prompt parts.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTaskFile {
+    #[serde(default)]
+    defaults: RawDefaults,
+    #[serde(default)]
+    prompt: RawPrompt,
+    #[serde(default)]
+    tasks: BTreeMap<String, RawTask>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPrompt {
+    header: Option<String>,
+    footer: Option<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSettings {
@@ -109,14 +141,14 @@ struct RawSettings {
 }
 
 /// `timeout` accepts a duration string ("2h") or bare integer seconds.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
 enum RawTimeout {
     String(String),
     Seconds(i64),
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDefaults {
     repo: Option<String>,
@@ -126,6 +158,27 @@ struct RawDefaults {
     timeout: Option<RawTimeout>,
     model: Option<String>,
     thinking: Option<String>,
+}
+
+impl RawDefaults {
+    /// `self` (a task file's defaults) wins field by field over `base`.
+    fn over(&self, base: &RawDefaults) -> RawDefaults {
+        RawDefaults {
+            repo: self.repo.clone().or_else(|| base.repo.clone()),
+            base_remote: self
+                .base_remote
+                .clone()
+                .or_else(|| base.base_remote.clone()),
+            base_branch: self
+                .base_branch
+                .clone()
+                .or_else(|| base.base_branch.clone()),
+            timezone: self.timezone.clone().or_else(|| base.timezone.clone()),
+            timeout: self.timeout.clone().or_else(|| base.timeout.clone()),
+            model: self.model.clone().or_else(|| base.model.clone()),
+            thinking: self.thinking.clone().or_else(|| base.thinking.clone()),
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -149,23 +202,154 @@ struct RawTask {
 // Loading / parsing
 // ---------------------------------------------------------------------------
 
-/// Read and validate the config file, resolving symlinks first.
+/// Read and validate the main config and every task file, resolving
+/// symlinks first.
 pub fn load(path: &Path) -> Result<Config> {
-    let target = resolve(path)?;
-    let text = std::fs::read_to_string(&target)
-        .wrap_err_with(|| format!("read config {}", target.display()))?;
-    parse(&text).wrap_err_with(|| format!("invalid config {}", target.display()))
+    load_with(path, None)
 }
 
-/// Parse config text into a merged, validated `Config`.
+/// Like `load`, but `replace` substitutes the text of one resolved file, so
+/// an edit is validated together with every other file before it is written.
+fn load_with(path: &Path, replace: Option<(&Path, &str)>) -> Result<Config> {
+    let read = |file: &Path| -> Result<String> {
+        let target = resolve(file)?;
+        if let Some((replaced, text)) = replace
+            && replaced == target
+        {
+            return Ok(text.to_string());
+        }
+        std::fs::read_to_string(&target)
+            .wrap_err_with(|| format!("read config {}", target.display()))
+    };
+    let main_text = read(path)?;
+    let raw: RawFile = toml::from_str(&main_text)
+        .wrap_err("invalid TOML config")
+        .wrap_err_with(|| format!("invalid config {}", path.display()))?;
+    let mut files = Vec::new();
+    for file in task_files(path)? {
+        let text = read(&file)?;
+        let parsed: RawTaskFile = toml::from_str(&text)
+            .wrap_err("invalid TOML task file")
+            .wrap_err_with(|| format!("invalid task file {}", file.display()))?;
+        files.push((file, parsed));
+    }
+    build_config(path, &raw, &files)
+}
+
+/// Parse main config text alone (no task files) into a validated `Config`.
 pub fn parse(text: &str) -> Result<Config> {
     let raw: RawFile = toml::from_str(text).wrap_err("invalid TOML config")?;
-    build_config(&raw)
+    build_config(Path::new("config.toml"), &raw, &[])
 }
 
-fn build_config(raw: &RawFile) -> Result<Config> {
+/// The task directory that belongs to the main config at `path`.
+pub fn tasks_dir(path: &Path) -> PathBuf {
+    path.parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(TASKS_DIR)
+}
+
+/// Task files in name order: visible `*.toml` entries of the task
+/// directory that are (or link to) regular files. A missing directory means
+/// no task files.
+pub fn task_files(path: &Path) -> Result<Vec<PathBuf>> {
+    let dir = tasks_dir(path);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).wrap_err_with(|| format!("read task directory {}", dir.display()));
+        }
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.wrap_err_with(|| format!("read task directory {}", dir.display()))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') || !name.ends_with(".toml") {
+            continue;
+        }
+        let file = entry.path();
+        if std::fs::metadata(&file)
+            .wrap_err_with(|| format!("stat task file {}", file.display()))?
+            .is_file()
+        {
+            files.push(file);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Change detector for the main config and the task files, including files
+/// added or removed. `None` when the main config does not exist.
+pub fn stamp(path: &Path) -> Result<Option<String>> {
+    use std::os::unix::fs::MetadataExt;
+    let describe = |file: &Path| -> Result<Option<String>> {
+        match std::fs::metadata(file) {
+            Ok(meta) => Ok(Some(format!(
+                "{}:{}:{}:{}:{}:{}",
+                file.display(),
+                meta.dev(),
+                meta.ino(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.len()
+            ))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).wrap_err_with(|| format!("stat {}", file.display())),
+        }
+    };
+    let Some(mut out) = describe(path)? else {
+        return Ok(None);
+    };
+    for file in task_files(path)? {
+        if let Some(part) = describe(&file)? {
+            out.push('|');
+            out.push_str(&part);
+        }
+    }
+    Ok(Some(out))
+}
+
+fn build_config(path: &Path, raw: &RawFile, files: &[(PathBuf, RawTaskFile)]) -> Result<Config> {
     let settings = build_settings(&raw.settings)?;
-    if let Some(timeout) = &raw.defaults.timeout {
+    check_default_timeout(&raw.defaults)?;
+    let mut tasks = BTreeMap::new();
+    let mut sources: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for (id, raw_task) in &raw.tasks {
+        check_task_id(id)?;
+        tasks.insert(id.clone(), build_task(id, raw_task, &raw.defaults)?);
+        sources.insert(id.clone(), path.to_path_buf());
+    }
+    for (file, task_file) in files {
+        let context = || format!("invalid task file {}", file.display());
+        check_default_timeout(&task_file.defaults).wrap_err_with(context)?;
+        let defaults = task_file.defaults.over(&raw.defaults);
+        for (id, raw_task) in &task_file.tasks {
+            check_task_id(id).wrap_err_with(context)?;
+            if let Some(previous) = sources.get(id) {
+                return Err(eyre!(
+                    "task '{id}' is defined in both {} and {}",
+                    previous.display(),
+                    file.display()
+                ));
+            }
+            let mut task = build_task(id, raw_task, &defaults).wrap_err_with(context)?;
+            task.prompt = wrap_prompt(&task_file.prompt, &task.prompt);
+            tasks.insert(id.clone(), task);
+            sources.insert(id.clone(), file.clone());
+        }
+    }
+    Ok(Config {
+        settings,
+        tasks,
+        sources,
+    })
+}
+
+fn check_default_timeout(defaults: &RawDefaults) -> Result<()> {
+    if let Some(timeout) = &defaults.timeout {
         match timeout {
             RawTimeout::String(value) => {
                 parse_timeout(value)?;
@@ -175,12 +359,25 @@ fn build_config(raw: &RawFile) -> Result<Config> {
             }
         }
     }
-    let mut tasks = BTreeMap::new();
-    for (id, raw_task) in &raw.tasks {
-        check_task_id(id)?;
-        tasks.insert(id.clone(), build_task(id, raw_task, &raw.defaults)?);
+    Ok(())
+}
+
+/// Surround a task prompt with its file's shared header and footer, one
+/// blank line apart. Without either part the prompt is kept verbatim.
+fn wrap_prompt(shared: &RawPrompt, prompt: &str) -> String {
+    let header = shared.header.as_deref().map(|text| text.trim_matches('\n'));
+    let footer = shared.footer.as_deref().map(|text| text.trim_matches('\n'));
+    if header.is_none_or(|text| text.trim().is_empty())
+        && footer.is_none_or(|text| text.trim().is_empty())
+    {
+        return prompt.to_string();
     }
-    Ok(Config { settings, tasks })
+    [header, Some(prompt.trim_matches('\n')), footer]
+        .into_iter()
+        .flatten()
+        .filter(|part| !part.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 fn build_settings(raw: &RawSettings) -> Result<Settings> {
@@ -403,7 +600,8 @@ pub fn initialize(path: &Path) -> Result<()> {
     Ok(())
 }
 
-const INITIAL_CONFIG: &str = r#"# reveil configuration — a single user-wide file; tasks are defined below.
+const INITIAL_CONFIG: &str = r#"# reveil configuration — user-wide; tasks are defined below or in
+# tasks/*.toml next to this file.
 # See `reveil task add --help` for task fields; all keys are validated on load.
 
 [settings]
@@ -442,15 +640,20 @@ fn resolve(path: &Path) -> Result<PathBuf> {
     })
 }
 
-/// Perform `mutate` on the parsed document under an exclusive lock, then
-/// validate the merged result and atomically replace the file.
-fn edit(path: &Path, mutate: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>) -> Result<()> {
-    let target = resolve(path)?;
+/// Perform `mutate` on the parsed document of `file` (the main config at
+/// `config` or one of its task files) under an exclusive lock, then validate
+/// the merged result of all files and atomically replace `file`.
+fn edit(
+    config: &Path,
+    file: &Path,
+    mutate: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>,
+) -> Result<()> {
+    let target = resolve(file)?;
     let lock = open_edit_lock(&target)?;
     lock.lock_exclusive()
         .wrap_err_with(|| format!("lock config {}", target.display()))?;
 
-    let result = edit_locked(&target, mutate);
+    let result = edit_locked(config, &target, mutate);
 
     let _ = lock.unlock();
     result
@@ -474,6 +677,7 @@ fn open_edit_lock(target: &Path) -> Result<std::fs::File> {
 }
 
 fn edit_locked(
+    config: &Path,
     target: &Path,
     mutate: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>,
 ) -> Result<()> {
@@ -490,9 +694,11 @@ fn edit_locked(
 
     mutate(&mut doc)?;
 
-    // The mutated file must still load as a fully valid config before write.
+    // The mutated file must still load, with every other file, as a fully
+    // valid config before write.
     let out = doc.to_string();
-    parse(&out).wrap_err("refusing to write: resulting config is invalid")?;
+    load_with(config, Some((target, &out)))
+        .wrap_err("refusing to write: resulting config is invalid")?;
 
     atomic_write(target, out.as_bytes())
 }
@@ -762,7 +968,11 @@ pub fn set_value(
     let label = scope_label(scope, task_id);
     let item = scalar_item(&label, field, value)?;
 
-    edit(path, |doc| {
+    let file = match (scope, task_id) {
+        ("task" | "tasks", Some(id)) => task_file(path, id)?,
+        _ => path.to_path_buf(),
+    };
+    edit(path, &file, |doc| {
         match scope {
             "settings" | "defaults" => {
                 let table = table_for_write(doc, scope)?;
@@ -785,10 +995,56 @@ pub fn set_value(
     })
 }
 
-/// Add a new `[tasks.<id>]` table. `fields` must include `prompt`, `rrule`
+/// The file that defines task `id`: the main config at `path` or a task
+/// file. Only TOML syntax is required, so a task can still be edited while
+/// another part of the config is invalid.
+pub fn task_file(path: &Path, id: &str) -> Result<PathBuf> {
+    find_task_file(path, id)?.ok_or_else(|| eyre!("task '{id}' does not exist"))
+}
+
+fn find_task_file(path: &Path, id: &str) -> Result<Option<PathBuf>> {
+    for file in std::iter::once(path.to_path_buf()).chain(task_files(path)?) {
+        let text = std::fs::read_to_string(&file)
+            .wrap_err_with(|| format!("read config {}", file.display()))?;
+        let table: toml::Table = toml::from_str(&text)
+            .wrap_err_with(|| format!("config {} is not valid TOML", file.display()))?;
+        if table
+            .get("tasks")
+            .and_then(|tasks| tasks.as_table())
+            .is_some_and(|tasks| tasks.contains_key(id))
+        {
+            return Ok(Some(file));
+        }
+    }
+    Ok(None)
+}
+
+/// Task file path for a `--file` name such as `deps` or `deps.toml`.
+fn named_task_file(path: &Path, name: &str) -> Result<PathBuf> {
+    let stem = name.strip_suffix(".toml").unwrap_or(name);
+    let valid = !stem.is_empty()
+        && !stem.starts_with('.')
+        && stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !valid {
+        return Err(eyre!(
+            "task file name '{name}' is invalid; use letters, digits and ._- only"
+        ));
+    }
+    Ok(tasks_dir(path).join(format!("{stem}.toml")))
+}
+
+/// Add a new `[tasks.<id>]` table to the main config, or to the task file
+/// `file` (created when missing). `fields` must include `prompt`, `rrule`
 /// and `dtstart`; any other listed task field (including `enabled`) may be
 /// supplied. The merged result is validated before writing.
-pub fn add_task(path: &Path, id: &str, fields: &BTreeMap<String, String>) -> Result<()> {
+pub fn add_task(
+    path: &Path,
+    id: &str,
+    fields: &BTreeMap<String, String>,
+    file: Option<&str>,
+) -> Result<()> {
     check_task_id(id)?;
     for field in fields.keys() {
         if !(COMMON_FIELDS.contains(&field.as_str()) || TASK_LOCAL_FIELDS.contains(&field.as_str()))
@@ -817,8 +1073,32 @@ pub fn add_task(path: &Path, id: &str, fields: &BTreeMap<String, String>) -> Res
             items.push((field, item));
         }
     }
+    if let Some(existing) = find_task_file(path, id)? {
+        return Err(eyre!(
+            "task '{id}' already exists in {}",
+            existing.display()
+        ));
+    }
+    let (target, created) = match file {
+        None => (path.to_path_buf(), false),
+        Some(name) => {
+            let target = named_task_file(path, name)?;
+            let dir = tasks_dir(path);
+            std::fs::create_dir_all(&dir)
+                .wrap_err_with(|| format!("create task directory {}", dir.display()))?;
+            let created = match std::fs::File::create_new(&target) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(error) => {
+                    return Err(error)
+                        .wrap_err_with(|| format!("create task file {}", target.display()));
+                }
+            };
+            (target, created)
+        }
+    };
 
-    edit(path, |doc| {
+    let result = edit(path, &target, |doc| {
         let tasks = table_for_write(doc, "tasks")?;
         if tasks.contains_key(id) {
             return Err(eyre!("task '{id}' already exists"));
@@ -834,12 +1114,18 @@ pub fn add_task(path: &Path, id: &str, fields: &BTreeMap<String, String>) -> Res
         }
         tasks.insert(id, toml_edit::Item::Table(task_table));
         Ok(())
-    })
+    });
+    if result.is_err() && created {
+        let _ = std::fs::remove_file(&target);
+    }
+    result
 }
 
-/// Remove `[tasks.<id>]`. Fails when the task does not exist.
+/// Remove `[tasks.<id>]` from the file that defines it. Fails when the task
+/// does not exist.
 pub fn remove_task(path: &Path, id: &str) -> Result<()> {
-    edit(path, |doc| {
+    let file = task_file(path, id)?;
+    edit(path, &file, |doc| {
         let tasks = doc
             .get_mut("tasks")
             .and_then(|i| i.as_table_mut())
@@ -1044,7 +1330,7 @@ enabled = true
             let target = resolve(&link)?;
             let lock = open_edit_lock(&target)?;
             lock.lock_exclusive()?;
-            edit_locked(&target, |doc| {
+            edit_locked(&target, &target, |doc| {
                 doc["settings"]["herdr_session"] = toml_edit::value("ops");
                 locked_tx.send(()).unwrap();
                 write_rx.recv().unwrap();
@@ -1066,7 +1352,7 @@ enabled = true
         let second_path = path.clone();
         let second = std::thread::spawn(move || {
             second_lock.lock_exclusive().unwrap();
-            edit_locked(&second_path, |doc| {
+            edit_locked(&second_path, &second_path, |doc| {
                 doc["settings"]["max_concurrent"] = toml_edit::value(5);
                 Ok(())
             })
@@ -1207,7 +1493,7 @@ enabled = true
         fields.insert("description".to_string(), "weekly thing".to_string());
         fields.insert("enabled".to_string(), "true".to_string());
         fields.insert("timezone".to_string(), "UTC".to_string());
-        add_task(&path, "new-task", &fields).unwrap();
+        add_task(&path, "new-task", &fields, None).unwrap();
 
         let c = load(&path).unwrap();
         let t = &c.tasks["new-task"];
@@ -1227,12 +1513,12 @@ enabled = true
         // Missing required / duplicate / unknown field.
         let mut bad = BTreeMap::new();
         bad.insert("rrule".to_string(), "FREQ=DAILY".to_string());
-        assert!(add_task(&path, "b", &bad).is_err());
-        assert!(add_task(&path, "new-task", &fields).is_err());
+        assert!(add_task(&path, "b", &bad, None).is_err());
+        assert!(add_task(&path, "new-task", &fields, None).is_err());
         let mut extra = fields.clone();
         extra.insert("argv".to_string(), "--yolo".to_string());
-        assert!(add_task(&path, "c", &extra).is_err());
-        assert!(add_task(&path, "bad id!", &fields).is_err());
+        assert!(add_task(&path, "c", &extra, None).is_err());
+        assert!(add_task(&path, "bad id!", &fields, None).is_err());
 
         remove_task(&path, "new-task").unwrap();
         assert!(!load(&path).unwrap().tasks.contains_key("new-task"));
@@ -1292,5 +1578,140 @@ enabled = true
         let second = load(&path).unwrap();
         assert_eq!(first.tasks["a"].rrule, "FREQ=DAILY");
         assert_eq!(second.tasks["a"].rrule, "FREQ=DAILY;INTERVAL=3");
+    }
+
+    fn task_file_at(dir: &Path, name: &str, text: &str) -> PathBuf {
+        let tasks = dir.join(TASKS_DIR);
+        std::fs::create_dir_all(&tasks).unwrap();
+        let file = tasks.join(name);
+        std::fs::write(&file, text).unwrap();
+        file
+    }
+
+    #[test]
+    fn task_files_wrap_prompts_and_layer_defaults() {
+        let dir = dir();
+        let path = base_file(dir.path());
+        let deps = task_file_at(
+            dir.path(),
+            "deps.toml",
+            r#"
+[defaults]
+timeout = "3h"
+base_branch = "staging"
+
+[prompt]
+header = """
+Shared rules."""
+footer = """
+Shared report.
+"""
+
+[tasks.b]
+prompt = """
+Update b."""
+rrule = "FREQ=DAILY"
+dtstart = "2025-01-01T08:00:00"
+
+[tasks.c]
+prompt = "Update c."
+timeout = "10m"
+rrule = "FREQ=DAILY"
+dtstart = "2025-01-01T09:00:00"
+"#,
+        );
+        task_file_at(dir.path(), "notes.txt", "not toml");
+        task_file_at(dir.path(), ".hidden.toml", "garbage = [");
+
+        let config = load(&path).unwrap();
+        assert_eq!(
+            config.tasks["a"].prompt, "do a",
+            "main tasks are not wrapped"
+        );
+        assert_eq!(config.tasks["a"].timeout_secs, 7200);
+        let b = &config.tasks["b"];
+        assert_eq!(b.prompt, "Shared rules.\n\nUpdate b.\n\nShared report.");
+        assert_eq!(b.timeout_secs, 3 * 3600, "file defaults beat main defaults");
+        assert_eq!(b.base_branch, "staging");
+        assert!(
+            b.repo.ends_with("src/example"),
+            "unset file defaults inherit main ones"
+        );
+        assert_eq!(
+            config.tasks["c"].timeout_secs, 600,
+            "task beats file defaults"
+        );
+        assert_eq!(config.sources["a"], path);
+        assert_eq!(config.sources["b"], deps);
+    }
+
+    #[test]
+    fn task_keys_are_unique_across_files() {
+        let dir = dir();
+        let path = base_file(dir.path());
+        let task =
+            "[tasks.a]\nprompt = 'p'\nrrule = 'FREQ=DAILY'\ndtstart = '2025-01-01T00:00:00'\n";
+        task_file_at(dir.path(), "dup.toml", task);
+        let error = format!("{:#}", load(&path).unwrap_err());
+        assert!(error.contains("task 'a' is defined in both"), "{error}");
+    }
+
+    #[test]
+    fn edits_target_the_file_that_defines_the_task() {
+        let dir = dir();
+        let path = base_file(dir.path());
+        let main_before = std::fs::read_to_string(&path).unwrap();
+        let mut fields = BTreeMap::new();
+        fields.insert("prompt".to_string(), "Update d.".to_string());
+        fields.insert("rrule".to_string(), "FREQ=DAILY".to_string());
+        fields.insert("dtstart".to_string(), "2025-01-01T08:00:00".to_string());
+
+        add_task(&path, "d", &fields, Some("deps")).unwrap();
+        let deps = tasks_dir(&path).join("deps.toml");
+        assert_eq!(task_file(&path, "d").unwrap(), deps);
+        set_value(&path, "task", Some("d"), "enabled", "true").unwrap();
+        assert!(
+            std::fs::read_to_string(&deps)
+                .unwrap()
+                .contains("enabled = true")
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), main_before);
+        assert!(load(&path).unwrap().tasks["d"].enabled);
+
+        // A key used in another file is rejected, and a failed add into a new
+        // file leaves no empty file behind.
+        assert!(add_task(&path, "a", &fields, Some("other")).is_err());
+        assert!(!tasks_dir(&path).join("other.toml").exists());
+        assert!(add_task(&path, "d", &fields, None).is_err());
+        assert!(add_task(&path, "e", &fields, Some("../escape")).is_err());
+
+        // Main edits are validated with the task files: d needs a repo.
+        std::fs::write(
+            &path,
+            main_before.replace("repo = \"~/src/example\"   # keep me\n", ""),
+        )
+        .unwrap();
+        assert!(load(&path).is_err());
+        assert!(set_value(&path, "settings", None, "max_concurrent", "3").is_err());
+
+        std::fs::write(&path, &main_before).unwrap();
+        remove_task(&path, "d").unwrap();
+        assert!(
+            !std::fs::read_to_string(&deps)
+                .unwrap()
+                .contains("[tasks.d]")
+        );
+        assert!(!load(&path).unwrap().tasks.contains_key("d"));
+    }
+
+    #[test]
+    fn stamp_changes_when_a_task_file_appears() {
+        let dir = dir();
+        let path = base_file(dir.path());
+        let before = stamp(&path).unwrap();
+        assert!(before.is_some());
+        task_file_at(dir.path(), "new.toml", "");
+        assert_ne!(stamp(&path).unwrap(), before);
+        assert!(stamp(&dir.path().join("missing.toml")).unwrap().is_none());
     }
 }

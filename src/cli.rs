@@ -13,7 +13,7 @@ use eyre::{Context, Result, bail, eyre};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -129,9 +129,10 @@ struct ConfigCmd {
 enum ConfigSub {
     /// Create a new config file with documented defaults; never overwrites.
     Init,
-    /// Validate the config file and report what is wrong.
+    /// Validate the config file and task files and report what is wrong.
     Check,
-    /// Print the config: file contents, or the effective merged JSON when
+    /// Print the config file and every task file, or the effective merged
+    /// JSON (task prompts include their file's header and footer) when
     /// --json is set.
     Show,
     /// Set one field in the settings or defaults table.
@@ -223,6 +224,10 @@ struct TaskAdd {
         choices("off", "minimal", "low", "medium", "high", "xhigh", "max", "auto")
     )]
     thinking: Option<String>,
+    /// Task file to add the task to, e.g. "deps" for tasks/deps.toml next to
+    /// the config; created when missing. Omit to use the config file itself.
+    #[usage(long, value_name = "NAME")]
+    file: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -402,9 +407,15 @@ async fn config_command(command: ConfigCmd, paths: &Paths, json: bool) -> Result
         Some(ConfigSub::Check) => {
             let config = config::load(&paths.config)
                 .wrap_err_with(|| format!("invalid config {}", paths.config.display()))?;
-            emit(json, &config_json(&config), || {
+            let files = config::task_files(&paths.config)?.len();
+            emit(json, &config_json(&config, paths), || {
+                let files = if files == 0 {
+                    String::new()
+                } else {
+                    format!("; {} task file{}", files, plural(files))
+                };
                 outln!(
-                    "{}: valid ({} task{})",
+                    "{}: valid ({} task{}{files})",
                     paths.config.display(),
                     config.tasks.len(),
                     plural(config.tasks.len())
@@ -419,13 +430,26 @@ async fn config_command(command: ConfigCmd, paths: &Paths, json: bool) -> Result
                 )
             })?;
             if json {
-                let config = config::parse(&text)
+                let config = config::load(&paths.config)
                     .wrap_err_with(|| format!("invalid config {}", paths.config.display()))?;
-                outln!("{}", serde_json::to_string_pretty(&config_json(&config))?);
+                outln!(
+                    "{}",
+                    serde_json::to_string_pretty(&config_json(&config, paths))?
+                );
             } else {
                 out!("{text}");
                 if !text.ends_with('\n') {
                     outln!();
+                }
+                for file in config::task_files(&paths.config)? {
+                    let text = std::fs::read_to_string(&file)
+                        .wrap_err_with(|| format!("cannot read task file {}", file.display()))?;
+                    outln!();
+                    outln!("# ==> {} <==", source_label(paths, &file));
+                    out!("{text}");
+                    if !text.ends_with('\n') {
+                        outln!();
+                    }
                 }
             }
             Ok(())
@@ -508,11 +532,18 @@ async fn task_command(command: TaskCmd, paths: &Paths, json: bool) -> Result<()>
                     fields.insert(key.to_string(), value);
                 }
             }
-            config::add_task(&paths.config, &id, &fields)
+            config::add_task(&paths.config, &id, &fields, add.file.as_deref())
                 .wrap_err_with(|| format!("cannot add task {id}"))?;
-            emit(json, &json!({"task": &id, "enabled": false}), || {
-                outln!("added task {id} (disabled; enable with `reveil task enable {id}`)")
-            })?;
+            let file = source_label(paths, &config::task_file(&paths.config, &id)?);
+            emit(
+                json,
+                &json!({"task": &id, "enabled": false, "file": &file}),
+                || {
+                    outln!(
+                        "added task {id} to {file} (disabled; enable with `reveil task enable {id}`)"
+                    )
+                },
+            )?;
             after_config_change(paths, json).await
         }
         Some(TaskSub::Set(set)) => {
@@ -531,14 +562,14 @@ async fn task_command(command: TaskCmd, paths: &Paths, json: bool) -> Result<()>
             require_config(paths)?;
             let config = config::load(&paths.config)
                 .wrap_err_with(|| format!("cannot load config {}", paths.config.display()))?;
-            if !config.tasks.contains_key(&remove.task) {
+            let Some(file) = config.sources.get(&remove.task) else {
                 bail!("no task {} in {}", remove.task, paths.config.display());
-            }
+            };
             if !remove.yes {
                 confirm(&format!(
                     "remove task {} from {}?",
                     remove.task,
-                    paths.config.display()
+                    file.display()
                 ))?;
             }
             config::remove_task(&paths.config, &remove.task)
@@ -600,7 +631,10 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
     let config = config::load(&paths.config)
         .wrap_err_with(|| format!("cannot load config {}", paths.config.display()))?;
     if json {
-        outln!("{}", serde_json::to_string_pretty(&config.tasks)?);
+        outln!(
+            "{}",
+            serde_json::to_string_pretty(&tasks_json(&config, paths))?
+        );
         return Ok(());
     }
     if config.tasks.is_empty() {
@@ -625,6 +659,11 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
                 task.id.clone(),
                 task.enabled.to_string(),
                 next,
+                config
+                    .sources
+                    .get(&task.id)
+                    .map(|file| source_label(paths, file))
+                    .unwrap_or_default(),
                 task.repo.display().to_string(),
                 humantime::format_duration(std::time::Duration::from_secs(task.timeout_secs))
                     .to_string(),
@@ -637,6 +676,7 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
             "ID",
             "ENABLED",
             "NEXT RUN (UTC)",
+            "FILE",
             "REPO",
             "TIMEOUT",
             "DESCRIPTION",
@@ -756,11 +796,39 @@ fn confirm(prompt: &str) -> Result<()> {
 }
 
 /// JSON view of the effective config (settings + merged tasks).
-fn config_json(config: &config::Config) -> Value {
+fn config_json(config: &config::Config, paths: &Paths) -> Value {
     json!({
         "settings": &config.settings,
-        "tasks": &config.tasks,
+        "tasks": tasks_json(config, paths),
     })
+}
+
+/// Effective tasks keyed by id, each with the file that defines it.
+fn tasks_json(config: &config::Config, paths: &Paths) -> Value {
+    let tasks = config
+        .tasks
+        .iter()
+        .map(|(id, task)| {
+            let mut value = serde_json::to_value(task).unwrap_or(Value::Null);
+            if let (Value::Object(map), Some(file)) = (&mut value, config.sources.get(id)) {
+                map.insert("source".into(), Value::String(source_label(paths, file)));
+            }
+            (id.clone(), value)
+        })
+        .collect::<serde_json::Map<_, _>>();
+    Value::Object(tasks)
+}
+
+/// A config file path relative to the config directory, e.g.
+/// `tasks/deps.toml`, falling back to the full path.
+fn source_label(paths: &Paths, file: &Path) -> String {
+    paths
+        .config
+        .parent()
+        .and_then(|dir| file.strip_prefix(dir).ok())
+        .unwrap_or(file)
+        .display()
+        .to_string()
 }
 
 fn plural(n: usize) -> &'static str {

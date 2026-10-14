@@ -48,7 +48,7 @@ reveil config init
 reveil config edit
 ```
 
-既定の設定ファイルは `~/.config/reveil/config.toml` です。リポジトリ内の設定ファイルは自動探索しません。
+既定の設定ファイルは `~/.config/reveil/config.toml` です。同じディレクトリの `tasks/*.toml` もタスクファイルとして読み込みます（後述）。リポジトリ内の設定ファイルは自動探索しません。
 
 以下は chezmoi リポジトリでの読み取り確認用の例です。`repo` と `base_branch` は対象に合わせて変更してください。
 
@@ -117,6 +117,35 @@ reveil が準備した worktree 内の mise.toml と hk.pkl を読み、
 
 `prompt_file`、cron、任意の omp 引数、認証プロファイル切り替え、承認回避の設定には対応しません。プロンプトに認証情報を埋め込まないでください。
 
+### タスクファイル
+
+同系統のタスクは、設定ファイルと同じディレクトリの `tasks/` に置いた TOML ファイルにまとめられます。`tasks/` 直下の `.toml` ファイルをファイル名の順にすべて読み込みます。`.` で始まるファイルや、拡張子が `.toml` 以外のファイルは読みません。
+
+```toml
+# ~/.config/reveil/tasks/deps.toml
+[defaults]
+timeout = "3h"
+
+[prompt]
+header = """
+このファイルのタスクに共通する前置き"""
+footer = """
+このファイルのタスクに共通する後書き"""
+
+[tasks.deps-example]
+description = "例"
+prompt = """
+タスク固有の指示"""
+rrule = "FREQ=DAILY"
+dtstart = "2026-01-01T09:00:00"
+```
+
+- `[defaults]` には設定ファイルの `[defaults]` と同じキーを書けます。そのファイルのタスクにだけ適用され、設定ファイルの既定値より優先します。タスク個別の指定はさらに優先します。
+- `[prompt]` の `header` と `footer` は、そのファイルの各タスクの `prompt` の前後に、空行を 1 つ挟んで付きます。omp に渡すプロンプトと `--json config show` は結合後の内容です。設定ファイルに書いたタスクには付きません。
+- `[settings]` は設定ファイルにだけ書けます。
+- タスクキーはすべてのファイルを通して一意です。重複すると設定エラーになり、新しい実行を停止します。
+- 設定ファイルの `[tasks.*]` も引き続き使えます。
+
 ### RRULE と時刻
 
 - 例の `FREQ=DAILY` は毎日 09:00:17 JST に対応します。秒を 00 に丸めません。
@@ -136,7 +165,7 @@ reveil config set settings max_concurrent 2
 reveil task set dotfiles-smoke timeout 10m
 ```
 
-`config show` は TOML、`--json config show` は既定値を反映した設定を表示します。CLI による編集はコメントを保持し、同じ設定ファイルを更新します。デーモンは変更を再読み込みし、不正な設定では新しい実行を停止します。
+`config show` は設定ファイルと各タスクファイルの TOML、`--json config show` は既定値と header・footer を反映した設定と、各タスクの定義元（`source`）を表示します。`task list` の `FILE` 列も定義元です。CLI による編集はコメントを保持し、そのタスクを定義しているファイルを更新します。`task add` は `--file deps` のように指定すると `tasks/deps.toml` に追加し、ファイルがなければ作成します。省略時は設定ファイルに追加します。編集後は、すべてのファイルを合わせて検証してから書き込みます。デーモンはタスクファイルの追加・削除を含めて変更を再読み込みし、不正な設定では新しい実行を停止します。
 
 chezmoi などで管理する場合は、管理元を編集して適用してください。配布先だけを CLI で編集すると、次の適用で変更が失われることがあります。
 
@@ -295,6 +324,7 @@ Herdr の `idle` / `done` だけでは成功としません。omp が worktree �
 | 保存先                                | 内容                                             |
 | ------------------------------------- | ------------------------------------------------ |
 | `~/.config/reveil/config.toml`        | 設定とインラインプロンプト                       |
+| `~/.config/reveil/tasks/*.toml`       | タスクファイル（任意）                           |
 | `~/.local/state/reveil/state.sqlite3` | 実行状態、履歴、会話参照                         |
 | `~/.local/state/reveil/daemon.sock`   | CLI とデーモン間の Unix socket                   |
 | `~/.local/state/reveil/daemon.log`    | LaunchAgent の標準出力・標準エラー               |

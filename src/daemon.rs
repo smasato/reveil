@@ -299,7 +299,8 @@ impl Engine {
     }
 
     fn reload(&mut self, force: bool) -> Result<()> {
-        let stamp = file_stamp(&self.paths.config)?;
+        // Covers the task files too, including ones added or removed.
+        let stamp = config::stamp(&self.paths.config)?;
         if !force && stamp == self.config_stamp {
             return Ok(());
         }
@@ -347,7 +348,7 @@ impl Engine {
     }
 
     async fn recover(&mut self) -> Result<()> {
-        self.config_stamp = file_stamp(&self.paths.config)?;
+        self.config_stamp = config::stamp(&self.paths.config)?;
         self.cancel_queue("pending queue discarded after scheduler restart")?;
         for mut run in self.store.tracked()? {
             if run.target.is_none()

@@ -38,6 +38,7 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
             herdr_session: session,
         },
         tasks: BTreeMap::from([(task.id.clone(), task.clone())]),
+        sources: BTreeMap::new(),
     };
     std::fs::write(&paths.config, "[settings]\n").unwrap();
     let (worker_tx, _) = mpsc::channel(8);
