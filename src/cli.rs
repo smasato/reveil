@@ -792,7 +792,10 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
                 "disabled".to_string()
             } else {
                 match schedule::next_after(task, now) {
-                    Ok(Some(instant)) => instant.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    // `Local` follows `TZ`, falling back to /etc/localtime.
+                    Ok(Some(instant)) => instant
+                        .with_timezone(&chrono::Local)
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
                     Ok(None) => "never".to_string(),
                     Err(_) => "invalid schedule".to_string(),
                 }
@@ -817,7 +820,7 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
         &[
             "ID",
             "ENABLED",
-            "NEXT RUN (UTC)",
+            "NEXT RUN",
             "FILE",
             "REPO",
             "TIMEOUT",

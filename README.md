@@ -166,7 +166,7 @@ preflight = ["pnpm exec portless doctor | grep -q 'Proxy is responding on port 4
 - 例の `FREQ=DAILY` は毎日 09:00:17 JST に対応します。秒を 00 に丸めません。
 - `dtstart` は固定の基準日時です。デーモン起動時刻で置き換えません。`Z` や UTC オフセットを付けず、`timezone` 内の日時を指定します。
 - 一度だけ起動する場合は `FREQ=DAILY;COUNT=1` と未来の `dtstart` を組み合わせます。過去の日時では追いかけ実行しません。
-- `reveil task list` の `NEXT RUN` は UTC 表示です。
+- `reveil task list` の `NEXT RUN` は現地時間を UTC オフセット付きで表示します（例: `2026-10-14T22:30:00+09:00`）。タイムゾーンは環境変数 `TZ` に従い、未設定ならシステム設定（`/etc/localtime`）を使います。
 - RRULE の探索量には上限があります。上限に達した場合はエラーを返し、途中までの結果を完全なスケジュールとして扱いません。
 
 ### 検証と編集
