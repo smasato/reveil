@@ -511,6 +511,55 @@ async fn failed_preflight_skips_without_holding_the_slot_or_the_task() {
     );
 }
 
+#[tokio::test]
+async fn locks_belong_to_one_active_run_and_end_with_its_slot() {
+    let (_root, mut engine, task) = fixture();
+    let holder = active_run(&mut engine, &task);
+    let mut other_task = task.clone();
+    other_task.id = "second".into();
+    let mut other = active_run(&mut engine, &other_task);
+    let acquire = |run_id: &str| Command::LockAcquire {
+        name: "ui-verify".into(),
+        run_id: run_id.into(),
+    };
+
+    let first = engine.command(acquire(&holder.id)).await.unwrap();
+    assert_eq!(first["acquired"], true);
+    let busy = engine.command(acquire(&other.id)).await.unwrap();
+    assert_eq!(busy["acquired"], false);
+    assert_eq!(busy["lock"]["run_id"], holder.id.as_str());
+    let again = engine.command(acquire(&holder.id)).await.unwrap();
+    assert_eq!(again["acquired"], true, "re-acquiring is idempotent");
+    assert!(
+        engine
+            .command(Command::LockRelease {
+                name: "ui-verify".into(),
+                run_id: Some(other.id.clone()),
+                force: false,
+            })
+            .await
+            .is_err(),
+        "only the holder releases without --force"
+    );
+
+    // The holder waits for a human: its slot and its lock are gone.
+    engine
+        .apply_observation(&holder.id, native("blocked"))
+        .await
+        .unwrap();
+    let next = engine.command(acquire(&other.id)).await.unwrap();
+    assert_eq!(next["acquired"], true);
+
+    other.status = RunStatus::Success;
+    engine.persist(&mut other, "finished").unwrap();
+    let listed = engine.command(Command::LockList).await.unwrap();
+    assert_eq!(listed["locks"].as_array().unwrap().len(), 0);
+    assert!(
+        engine.command(acquire(&other.id)).await.is_err(),
+        "a finished run cannot take a lock"
+    );
+}
+
 async fn reserve(engine: &mut Engine, run: &RunRecord, branch: &str) -> Result<bool, String> {
     let (ack, response) = oneshot::channel();
     engine

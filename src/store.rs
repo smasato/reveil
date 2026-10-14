@@ -12,11 +12,11 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::model::{NativeSession, RunRecord, RunStatus, Target};
+use crate::model::{LockRecord, NativeSession, RunRecord, RunStatus, Target};
 
 /// On-disk schema generation. Bump only with a deliberate migration; opening
 /// a database written by a newer build is a hard error, never a reset.
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 4;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -71,6 +71,11 @@ CREATE INDEX IF NOT EXISTS idx_events_run ON events (run_id, id);
 CREATE TABLE IF NOT EXISTS cursors (
     task_id TEXT PRIMARY KEY,
     value INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS locks (
+    name TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs (id),
+    acquired_at INTEGER NOT NULL
 );";
 
 /// Version 1 stored a per-run ULID branch at queue time and let the agent
@@ -89,6 +94,14 @@ const MIGRATE_V2_TO_V3: &str = "ALTER TABLE runs ADD COLUMN first_started_at INT
 
 /// Columns added by version 3; a version-2 database lacks exactly these.
 const V3_COLUMNS: &[&str] = &["first_started_at"];
+
+/// Version 4 adds named locks that active runs hold for shared resources.
+const MIGRATE_V3_TO_V4: &str = "\
+CREATE TABLE IF NOT EXISTS locks (
+    name TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs (id),
+    acquired_at INTEGER NOT NULL
+);";
 
 /// Every RunRecord field persisted, in schema order.
 const RUN_COLUMNS: &[&str] = &[
@@ -271,6 +284,22 @@ fn migrate_v2(conn: &Connection) -> Result<()> {
         )
         .wrap_err("backfill first_started_at from started_at")?;
     transaction
+        .pragma_update(None, "user_version", 3)
+        .wrap_err("record schema version")?;
+    transaction.commit().wrap_err("commit schema migration")
+}
+
+/// Upgrade a verified version-3 database to version 4 (empty lock table).
+fn migrate_v3(conn: &Connection) -> Result<()> {
+    check_tables(conn, 3)?;
+    check_runs_columns(conn, RUN_COLUMNS)?;
+    let transaction = conn
+        .unchecked_transaction()
+        .wrap_err("begin schema migration")?;
+    transaction
+        .execute_batch(MIGRATE_V3_TO_V4)
+        .wrap_err("migrate schema v3 to v4")?;
+    transaction
         .pragma_update(None, "user_version", SCHEMA_VERSION)
         .wrap_err("record schema version")?;
     transaction.commit().wrap_err("commit schema migration")
@@ -296,7 +325,12 @@ fn check_required_schema(conn: &Connection) -> Result<()> {
 }
 
 fn check_tables(conn: &Connection, version: u32) -> Result<()> {
-    for table in ["runs", "events", "cursors"] {
+    let tables: &[&str] = if version >= 4 {
+        &["runs", "events", "cursors", "locks"]
+    } else {
+        &["runs", "events", "cursors"]
+    };
+    for table in tables {
         let count: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -424,10 +458,16 @@ impl Store {
             1 => {
                 migrate_v1(&conn)?;
                 migrate_v2(&conn)?;
+                migrate_v3(&conn)?;
                 check_required_schema(&conn)?;
             }
             2 => {
                 migrate_v2(&conn)?;
+                migrate_v3(&conn)?;
+                check_required_schema(&conn)?;
+            }
+            3 => {
+                migrate_v3(&conn)?;
                 check_required_schema(&conn)?;
             }
             SCHEMA_VERSION => check_required_schema(&conn)?,
@@ -690,6 +730,74 @@ impl Store {
             .map(|raw| decode_json::<serde_json::Value>(raw, "event"))
             .collect()
     }
+
+    pub fn lock(&self, name: &str) -> Result<Option<LockRecord>> {
+        self.conn
+            .query_row(
+                "SELECT name, run_id, acquired_at FROM locks WHERE name = ?1",
+                [name],
+                lock_from_row,
+            )
+            .optional()
+            .wrap_err("read lock")
+    }
+
+    pub fn locks(&self) -> Result<Vec<LockRecord>> {
+        self.conn
+            .prepare("SELECT name, run_id, acquired_at FROM locks ORDER BY name")
+            .wrap_err("prepare locks query")?
+            .query_map([], lock_from_row)
+            .wrap_err("run locks query")?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .wrap_err("read locks")
+    }
+
+    /// Give lock `name` to `run_id`, replacing any previous holder.
+    pub fn put_lock(&mut self, name: &str, run_id: &str, at: DateTime<Utc>) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO locks (name, run_id, acquired_at) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (name) DO UPDATE SET run_id = excluded.run_id, \
+                 acquired_at = excluded.acquired_at",
+                params![name, run_id, encode_time(at)],
+            )
+            .wrap_err("write lock")?;
+        Ok(())
+    }
+
+    /// Remove lock `name`; `false` when nobody held it.
+    pub fn delete_lock(&mut self, name: &str) -> Result<bool> {
+        let removed = self
+            .conn
+            .execute("DELETE FROM locks WHERE name = ?1", [name])
+            .wrap_err("delete lock")?;
+        Ok(removed > 0)
+    }
+
+    /// Release every lock whose run no longer holds an execution slot.
+    pub fn release_inactive_locks(&mut self) -> Result<usize> {
+        self.conn
+            .execute(
+                "DELETE FROM locks WHERE run_id NOT IN \
+                 (SELECT id FROM runs WHERE status IN ('starting', 'working'))",
+                [],
+            )
+            .wrap_err("release inactive locks")
+    }
+}
+
+fn lock_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LockRecord> {
+    Ok(LockRecord {
+        name: row.get(0)?,
+        run_id: row.get(1)?,
+        acquired_at: decode_time(row.get(2)?).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Integer,
+                error.into(),
+            )
+        })?,
+    })
 }
 
 #[cfg(test)]

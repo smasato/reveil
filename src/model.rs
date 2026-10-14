@@ -162,6 +162,14 @@ pub enum Observation {
     IdentityChanged,
 }
 
+/// A named lock an active run holds for a shared resource.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LockRecord {
+    pub name: String,
+    pub run_id: String,
+    pub acquired_at: DateTime<Utc>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
@@ -187,6 +195,18 @@ pub enum Command {
     },
     Reload,
     Stop,
+    /// Take the named lock for an active run; never waits.
+    LockAcquire {
+        name: String,
+        run_id: String,
+    },
+    /// Return a named lock. Without `force` only its holder may release it.
+    LockRelease {
+        name: String,
+        run_id: Option<String>,
+        force: bool,
+    },
+    LockList,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

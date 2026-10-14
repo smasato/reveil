@@ -116,6 +116,12 @@ enum Commands {
     Daemon(DaemonCmd),
     /// Manage the macOS user LaunchAgent.
     Service(ServiceCmd),
+    /// Hold named locks for shared resources during a run.
+    ///
+    /// A lock belongs to one run; reveil releases it when that run stops
+    /// holding an execution slot (finished, waiting for a human, interrupted,
+    /// timed out) or the daemon restarts without it.
+    Lock(LockCmd),
 }
 
 #[derive(Debug, Args)]
@@ -304,6 +310,52 @@ enum DaemonSub {
 
 #[derive(Debug, Args)]
 #[usage(arg_required_else_help)]
+struct LockCmd {
+    #[usage(subcommand)]
+    command: Option<LockSub>,
+}
+
+#[derive(Debug, Subcommands)]
+enum LockSub {
+    /// Take a lock for a running run, optionally waiting for it.
+    ///
+    /// Exits 0 once the run holds the lock (also when it already did) and 3
+    /// when the wait ends while another run still holds it.
+    Acquire(LockAcquire),
+    /// Return a lock held by a run.
+    Release(LockRelease),
+    /// List held locks.
+    List,
+}
+
+#[derive(Debug, Args)]
+struct LockAcquire {
+    /// Lock name, e.g. "ui-verify".
+    #[usage(value_name = "NAME")]
+    name: String,
+    /// Run that takes the lock; it must be starting or working.
+    #[usage(long, value_name = "RUN")]
+    run: String,
+    /// How long to wait for another holder, like "30m"; omit to try once.
+    #[usage(long, value_name = "DURATION")]
+    wait: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct LockRelease {
+    /// Lock name.
+    #[usage(value_name = "NAME")]
+    name: String,
+    /// Run that holds the lock.
+    #[usage(long, value_name = "RUN")]
+    run: Option<String>,
+    /// Release the lock whoever holds it.
+    #[usage(long)]
+    force: bool,
+}
+
+#[derive(Debug, Args)]
+#[usage(arg_required_else_help)]
 struct ServiceCmd {
     #[usage(subcommand)]
     command: Option<ServiceSub>,
@@ -383,6 +435,96 @@ pub async fn run() -> Result<()> {
         Some(Commands::Show(command)) => show(&command.run, &paths, json).await,
         Some(Commands::Daemon(command)) => daemon_command(command, paths, json).await,
         Some(Commands::Service(command)) => service_command(command, &paths, json).await,
+        Some(Commands::Lock(command)) => lock_command(command, &paths, json).await,
+    }
+}
+
+/// Exit status of `lock acquire` when the wait ends without the lock.
+const LOCK_BUSY_EXIT: i32 = 3;
+
+/// Delay between attempts while waiting for a lock.
+const LOCK_POLL: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn lock_command(command: LockCmd, paths: &Paths, json: bool) -> Result<()> {
+    match command.command {
+        None => Ok(()),
+        Some(LockSub::Acquire(acquire)) => {
+            let wait = acquire
+                .wait
+                .as_deref()
+                .map(humantime::parse_duration)
+                .transpose()
+                .wrap_err("--wait must be a duration like 30m")?
+                .unwrap_or_default();
+            let deadline = tokio::time::Instant::now() + wait;
+            loop {
+                let result = ipc::call(
+                    paths,
+                    crate::model::Command::LockAcquire {
+                        name: acquire.name.clone(),
+                        run_id: acquire.run.clone(),
+                    },
+                )
+                .await?;
+                if result["acquired"].as_bool() == Some(true) {
+                    return emit(json, &result, || {
+                        outln!("run {} holds lock {}", acquire.run, acquire.name)
+                    });
+                }
+                if tokio::time::Instant::now() + LOCK_POLL > deadline {
+                    emit(json, &result, || {
+                        eprintln!(
+                            "reveil: lock {} is held by run {}",
+                            acquire.name,
+                            result["lock"]["run_id"].as_str().unwrap_or("?")
+                        )
+                    })?;
+                    std::process::exit(LOCK_BUSY_EXIT);
+                }
+                tokio::time::sleep(LOCK_POLL).await;
+            }
+        }
+        Some(LockSub::Release(release)) => {
+            if release.run.is_none() && !release.force {
+                bail!("pass --run RUN to release a run's lock, or --force");
+            }
+            let result = ipc::call(
+                paths,
+                crate::model::Command::LockRelease {
+                    name: release.name.clone(),
+                    run_id: release.run,
+                    force: release.force,
+                },
+            )
+            .await?;
+            emit(json, &result, || {
+                if result["released"].as_bool() == Some(true) {
+                    outln!("released lock {}", release.name)
+                } else {
+                    outln!("lock {} was not held", release.name)
+                }
+            })
+        }
+        Some(LockSub::List) => {
+            let result = ipc::call(paths, crate::model::Command::LockList).await?;
+            emit(json, &result, || {
+                let locks = result["locks"].as_array().cloned().unwrap_or_default();
+                if locks.is_empty() {
+                    outln!("no locks held");
+                    return;
+                }
+                let rows = locks
+                    .iter()
+                    .map(|lock| {
+                        ["name", "run_id", "acquired_at"]
+                            .iter()
+                            .map(|key| field(lock, key))
+                            .collect()
+                    })
+                    .collect::<Vec<_>>();
+                print_table(&["NAME", "RUN", "ACQUIRED"], &rows, "");
+            })
+        }
     }
 }
 

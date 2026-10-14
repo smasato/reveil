@@ -140,6 +140,9 @@ fn method(command: &Command) -> &'static str {
         Command::Show { .. } => "show",
         Command::Reload => "reload",
         Command::Stop => "stop",
+        Command::LockAcquire { .. } => "lock acquire",
+        Command::LockRelease { .. } => "lock release",
+        Command::LockList => "lock list",
     }
 }
 

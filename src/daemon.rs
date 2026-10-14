@@ -294,7 +294,12 @@ impl Engine {
 
     fn persist(&mut self, run: &mut RunRecord, reason: &str) -> Result<()> {
         run.updated_at = Utc::now();
-        self.store.save(run, reason)
+        self.store.save(run, reason)?;
+        if !run.status.holds_slot() {
+            // A run that gave up its slot cannot keep shared resources.
+            self.store.release_inactive_locks()?;
+        }
+        Ok(())
     }
 
     fn record(&self, run_id: &str) -> Result<RunRecord> {
@@ -354,6 +359,7 @@ impl Engine {
 
     async fn recover(&mut self) -> Result<()> {
         self.config_stamp = config::stamp(&self.paths.config)?;
+        self.store.release_inactive_locks()?;
         self.cancel_queue("pending queue discarded after scheduler restart")?;
         for mut run in self.store.tracked()? {
             if run.target.is_none()
@@ -1452,8 +1458,60 @@ impl Engine {
                 )?;
                 Ok(serde_json::to_value(run)?)
             }
+            Command::LockAcquire { name, run_id } => {
+                check_lock_name(&name)?;
+                let run = self.record(&run_id)?;
+                if !run.status.holds_slot() {
+                    bail!(
+                        "run {run_id} is {:?}; only a starting or working run can hold a lock",
+                        run.status
+                    );
+                }
+                self.store.release_inactive_locks()?;
+                let acquired = match self.store.lock(&name)? {
+                    Some(lock) => lock.run_id == run_id,
+                    None => {
+                        self.store.put_lock(&name, &run_id, Utc::now())?;
+                        true
+                    }
+                };
+                Ok(json!({"acquired": acquired, "lock": self.store.lock(&name)?}))
+            }
+            Command::LockRelease {
+                name,
+                run_id,
+                force,
+            } => {
+                let Some(lock) = self.store.lock(&name)? else {
+                    return Ok(json!({"released": false, "lock": null}));
+                };
+                if !force && run_id.as_deref() != Some(lock.run_id.as_str()) {
+                    bail!(
+                        "lock {name} is held by run {}; release it as that run or pass --force",
+                        lock.run_id
+                    );
+                }
+                self.store.delete_lock(&name)?;
+                Ok(json!({"released": true, "lock": lock}))
+            }
+            Command::LockList => {
+                self.store.release_inactive_locks()?;
+                Ok(json!({"locks": self.store.locks()?}))
+            }
         }
     }
+}
+
+/// Lock names share the task key alphabet.
+fn check_lock_name(name: &str) -> Result<()> {
+    let valid = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !valid {
+        bail!("lock name '{name}' is invalid; use letters, digits and ._- only");
+    }
+    Ok(())
 }
 
 fn new_record(
