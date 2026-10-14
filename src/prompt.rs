@@ -58,6 +58,15 @@ over the result path) as soon as the final outcome is known. If the outcome \
 changes, replace it again. A missing or malformed file is recorded as unknown; \
 never claim success without completing the task.\n\
 \n\
+If a human writes to you in this run tab after you reported (for example, a \
+reply to needs_attention), that message starts a new segment of this run. \
+Before acting on it, re-check the facts your earlier decisions relied on that \
+may have changed while you waited, such as releases, pull request and CI \
+state, or the base branch. When you finish handling it, write {result_path} \
+again, even if the outcome and summary are unchanged: reveil accepts only a \
+report written after the segment started and otherwise records the run as \
+unknown.\n\
+\n\
 {timeout_note}",
         task_id = task.id,
         run_id = run.id,
@@ -92,8 +101,12 @@ repeat completed external effects such as commits, pushes or PR creation.\n\
 Never create another branch or worktree, never modify the primary checkout \
 at {repo}, and never move or close this run tab.\n\
 - {timeout_note}\n\
+- Before continuing, re-check the facts your earlier decisions relied on that \
+may have changed since the previous segment, such as releases, pull request \
+and CI state, or the base branch.\n\
 - When the final outcome is known, atomically replace {result_path} with the \
-same result schema as before:\n\
+same result schema as before, even if the outcome is unchanged; a report from \
+an earlier segment does not count:\n\
   {{\"outcome\": \"success\" | \"no_changes\" | \"needs_attention\" | \
 \"failed\", \"summary\": \"...\", \"artifacts\": [\"...\"]}}\n\
   The last write wins; a missing or malformed file records the run as unknown.",
