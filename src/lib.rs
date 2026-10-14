@@ -5,6 +5,7 @@ pub mod herdr;
 pub mod ipc;
 pub mod model;
 pub mod paths;
+pub mod preflight;
 pub mod prompt;
 pub mod schedule;
 pub mod service;

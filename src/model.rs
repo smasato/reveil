@@ -23,6 +23,10 @@ pub struct Task {
     pub thinking: Option<String>,
     pub rrule: String,
     pub dtstart: String,
+    /// Shell commands that must all succeed in `repo` before a run is
+    /// prepared; otherwise the occurrence is skipped.
+    #[serde(default)]
+    pub preflight: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

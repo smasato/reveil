@@ -408,6 +408,7 @@ mod tests {
             thinking: None,
             rrule: rrule.into(),
             dtstart: dtstart.into(),
+            preflight: Vec::new(),
         }
     }
 

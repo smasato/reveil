@@ -3,7 +3,7 @@ use crate::{
     herdr::Herdr,
     model::*,
     paths::{Paths, private_dir},
-    prompt, schedule,
+    preflight, prompt, schedule,
     store::Store,
     worktree::{self, CommandFiles, Tools},
 };
@@ -65,6 +65,11 @@ enum WorkerEvent {
     },
     Finished {
         run_id: String,
+    },
+    /// A preflight check failed before any worktree or tab existed.
+    Skipped {
+        run_id: String,
+        summary: String,
     },
     Failed {
         run_id: String,
@@ -650,6 +655,17 @@ impl Engine {
                     let task = &config.tasks[&run.task_id];
                     let log = directory.join("setup.log");
                     let wt_output = directory.join("wt-switch.json");
+                    if !task.preflight.is_empty()
+                        && let Some(failure) = preflight::run(
+                            &task.preflight,
+                            &run.repo,
+                            &directory.join("preflight.log"),
+                        )
+                        .await
+                        .wrap_err("preflight could not run")?
+                    {
+                        return Ok(Some(failure));
+                    }
                     let prepared = worktree::prepare(
                         &tools,
                         &worktree::Base {
@@ -688,10 +704,21 @@ impl Engine {
                         .await?;
                     persist_ready(&sender, &id, observation).await?;
                     persist_fence(&sender, &id).await?;
-                    backend.prompt(&target, &text).await
+                    backend.prompt(&target, &text).await?;
+                    Ok(None)
                 }
                 .await;
-                report_worker(&sender, id, outcome).await;
+                match outcome {
+                    Ok(Some(summary)) => {
+                        let _ = sender
+                            .send(WorkerEvent::Skipped {
+                                run_id: id,
+                                summary,
+                            })
+                            .await;
+                    }
+                    outcome => report_worker(&sender, id, outcome.map(|_| ())).await,
+                }
             }),
         );
         Ok(())
@@ -905,6 +932,24 @@ impl Engine {
                     self.persist(&mut run, "prompt submission intent committed")
                 })();
                 let _ = ack.send(result.map_err(|error: eyre::Report| format!("{error:#}")));
+            }
+            WorkerEvent::Skipped { run_id, summary } => {
+                self.workers.remove(&run_id);
+                let mut run = self.record(&run_id)?;
+                if run.status != RunStatus::Starting {
+                    return Ok(());
+                }
+                run.status = RunStatus::Skipped;
+                run.released = true;
+                run.awaiting_stop = false;
+                run.deadline = None;
+                run.finished_at = Some(Utc::now());
+                run.summary = Some(format!(
+                    "{summary} (rerun with `reveil run {}` once fixed)",
+                    run.task_id
+                ));
+                self.persist(&mut run, "preflight failed; occurrence skipped")?;
+                self.notify(&run).await;
             }
             WorkerEvent::Finished { run_id } => {
                 self.workers.remove(&run_id);

@@ -29,6 +29,7 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         thinking: None,
         rrule: "FREQ=DAILY".into(),
         dtstart: "2026-10-01T08:00:04".into(),
+        preflight: Vec::new(),
     };
     // A unique nonexistent Herdr namespace keeps failure notifications away from live sessions.
     let session = format!("rv-{}", ulid::Ulid::new().to_string().to_lowercase());
@@ -479,6 +480,35 @@ fn starting_run(engine: &mut Engine, task: &Task) -> RunRecord {
     begin_segment(&mut run, Utc::now()).unwrap();
     engine.persist(&mut run, "test setup started").unwrap();
     run
+}
+
+#[tokio::test]
+async fn failed_preflight_skips_without_holding_the_slot_or_the_task() {
+    let (_root, mut engine, task) = fixture();
+    let run = starting_run(&mut engine, &task);
+    assert_eq!(engine.slots().unwrap(), 1);
+    engine
+        .worker_event(WorkerEvent::Skipped {
+            run_id: run.id.clone(),
+            summary: "preflight `false` exited with exit status: 1".into(),
+        })
+        .await
+        .unwrap();
+    let skipped = engine.record(&run.id).unwrap();
+    assert_eq!(skipped.status, RunStatus::Skipped);
+    assert!(skipped.deadline.is_none());
+    assert!(skipped.worktree.is_none());
+    assert!(
+        skipped
+            .summary
+            .unwrap()
+            .contains(&format!("reveil run {}", task.id))
+    );
+    assert_eq!(engine.slots().unwrap(), 0);
+    assert!(
+        engine.enqueue(&task, fixed_time(), true).is_ok(),
+        "a skipped occurrence must not lock the task"
+    );
 }
 
 async fn reserve(engine: &mut Engine, run: &RunRecord, branch: &str) -> Result<bool, String> {

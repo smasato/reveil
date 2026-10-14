@@ -102,6 +102,7 @@ reveil が準備した worktree 内の mise.toml と hk.pkl を読み、
 | `timeout`     | `"2h"`         | 1 回の実行区間の制限時間。`"10m"` などの文字列または正の整数秒           |
 | `model`       | 指定なし       | omp のモデル指定。省略時は通常の omp 設定を継承                          |
 | `thinking`    | 指定なし       | `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` / `auto` |
+| `preflight`   | 指定なし       | 起動前チェックのシェルコマンドの配列（後述）                             |
 
 以下は `[tasks.<task-key>]` にのみ指定します。
 
@@ -145,6 +146,20 @@ dtstart = "2026-01-01T09:00:00"
 - `[settings]` は設定ファイルにだけ書けます。
 - タスクキーはすべてのファイルを通して一意です。重複すると設定エラーになり、新しい実行を停止します。
 - 設定ファイルの `[tasks.*]` も引き続き使えます。
+
+### 起動前チェック
+
+`preflight` に書いたコマンドは、定期実行と `reveil run` で worktree を作る前に、`repo` をカレントディレクトリにして `/bin/sh -c` で順に実行します。PATH などの環境はデーモンのものです。1 つのコマンドの制限時間は 60 秒です。
+
+```toml
+[defaults]
+preflight = ["pnpm exec portless doctor | grep -q 'Proxy is responding on port 443'"]
+```
+
+- どれかが 0 以外で終了するか時間切れになると、その回は `skipped` になり、omp は起動しません。失敗したコマンドと出力の末尾を summary に残し、Herdr に通知します。出力全体は `runs/RUN_ID/preflight.log` に残ります。
+- `skipped` は同じタスクをブロックしません。原因を直したら `reveil run TASK` で実行できます。次の定期実行も通常どおり行います。
+- `resume` と Herdr からの直接再開では実行しません。
+- タスク側の `preflight` はファイルや設定ファイルの既定値を置き換えます。空の配列 `[]` で無効にできます。CLI の `task set` と `config set` では編集できないため、ファイルを直接編集してください。
 
 ### RRULE と時刻
 
@@ -291,7 +306,7 @@ Herdr の `idle` / `done` だけでは成功としません。omp が worktree �
 | `attention`                                        | 承認や確認など、人の対応を待つ。タブを保持する         |
 | `failed` / `timed_out` / `interrupted` / `unknown` | 今後の同じタスクをブロックし、明示的な復旧を待つ       |
 | `missed`                                           | 起動すべき時刻に実行できず、追いかけ実行しなかった予定 |
-| `skipped`                                          | 同じタスクの実行・ロックと重複した予定                 |
+| `skipped`                                          | 同じタスクの実行・ロックと重複した予定、または起動前チェックに失敗した予定 |
 | `cancelled`                                        | 開始前に取り消されたキュー項目                         |
 
 レポートの outcome は `success`、`no_changes`、`needs_attention`、`failed` です。欠落・不正なレポートは `unknown` とし、成功扱いにはしません。
@@ -334,7 +349,7 @@ Herdr の `idle` / `done` だけでは成功としません。omp が worktree �
 
 omp の会話は元の保存先を参照し、トランスクリプトや認証ファイルを複製しません。
 
-通常の完了・承認通知は Herdr の仕組みを使います。スケジューラ側の失敗やタイムアウトと、`needs_attention`・`failed`・`unknown` で終わった実行も、タスク名と summary の先頭を Herdr の通知 API に送ります。Herdr で通知が無効なら表示されず、reveil 独自の OS 通知には切り替えません。
+通常の完了・承認通知は Herdr の仕組みを使います。スケジューラ側の失敗やタイムアウトと、`needs_attention`・`failed`・`unknown` で終わった実行、起動前チェックで `skipped` になった予定も、タスク名と summary の先頭を Herdr の通知 API に送ります。Herdr で通知が無効なら表示されず、reveil 独自の OS 通知には切り替えません。
 
 ## 開発
 

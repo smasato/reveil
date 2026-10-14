@@ -1360,6 +1360,7 @@ mod tests {
             thinking: None,
             rrule: "FREQ=DAILY".into(),
             dtstart: "2026-01-01T00:00:00".into(),
+            preflight: Vec::new(),
         }
     }
 

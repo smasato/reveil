@@ -158,6 +158,7 @@ struct RawDefaults {
     timeout: Option<RawTimeout>,
     model: Option<String>,
     thinking: Option<String>,
+    preflight: Option<Vec<String>>,
 }
 
 impl RawDefaults {
@@ -177,6 +178,7 @@ impl RawDefaults {
             timeout: self.timeout.clone().or_else(|| base.timeout.clone()),
             model: self.model.clone().or_else(|| base.model.clone()),
             thinking: self.thinking.clone().or_else(|| base.thinking.clone()),
+            preflight: self.preflight.clone().or_else(|| base.preflight.clone()),
         }
     }
 }
@@ -196,6 +198,7 @@ struct RawTask {
     timeout: Option<RawTimeout>,
     model: Option<String>,
     thinking: Option<String>,
+    preflight: Option<Vec<String>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -443,6 +446,15 @@ fn build_task(id: &str, raw: &RawTask, defaults: &RawDefaults) -> Result<Task> {
         .map(check_thinking)
         .transpose()
         .map_err(|e| fail(&e.to_string()))?;
+    let preflight = raw
+        .preflight
+        .as_ref()
+        .or(defaults.preflight.as_ref())
+        .cloned()
+        .unwrap_or_default();
+    if preflight.iter().any(|command| command.trim().is_empty()) {
+        return Err(fail("preflight commands must not be empty"));
+    }
 
     // Task-local fields: present only on the task itself, never inherited.
     let description = raw.description.clone().unwrap_or_default();
@@ -483,6 +495,7 @@ fn build_task(id: &str, raw: &RawTask, defaults: &RawDefaults) -> Result<Task> {
         thinking,
         rrule,
         dtstart,
+        preflight,
     })
 }
 
@@ -1599,6 +1612,7 @@ enabled = true
 [defaults]
 timeout = "3h"
 base_branch = "staging"
+preflight = ["pnpm exec portless doctor"]
 
 [prompt]
 header = """
@@ -1616,6 +1630,7 @@ dtstart = "2025-01-01T08:00:00"
 [tasks.c]
 prompt = "Update c."
 timeout = "10m"
+preflight = []
 rrule = "FREQ=DAILY"
 dtstart = "2025-01-01T09:00:00"
 "#,
@@ -1641,6 +1656,12 @@ dtstart = "2025-01-01T09:00:00"
             config.tasks["c"].timeout_secs, 600,
             "task beats file defaults"
         );
+        assert_eq!(b.preflight, ["pnpm exec portless doctor"]);
+        assert!(
+            config.tasks["c"].preflight.is_empty(),
+            "a task replaces inherited preflight"
+        );
+        assert!(config.tasks["a"].preflight.is_empty());
         assert_eq!(config.sources["a"], path);
         assert_eq!(config.sources["b"], deps);
     }
