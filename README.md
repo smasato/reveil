@@ -275,8 +275,8 @@ Herdr の `idle` / `done` だけでは成功としません。omp が worktree �
 
 | コマンド                  | 用途                                               |
 | ------------------------- | -------------------------------------------------- |
-| `reveil status`           | 設定エラー、実行枠、追跡中の処理を確認             |
-| `reveil history TASK`     | タスクの実行履歴を確認                             |
+| `reveil status`           | 設定エラー、実行枠、追跡中の処理とそのブランチを確認 |
+| `reveil history TASK`     | タスクの実行履歴とブランチを確認                   |
 | `reveil show RUN_ID`      | 実行詳細・結果・状態遷移を確認                     |
 | `reveil interrupt RUN_ID` | 処理を中断する。未開始ならキューを取り消す         |
 | `reveil resume RUN_ID`    | 保存された同じ omp 会話を、同じ worktree で新しい制限時間で再開 |

@@ -810,6 +810,7 @@ fn print_run_array(items: &[Value]) {
                 "ID",
                 "TASK",
                 "STATUS",
+                "BRANCH",
                 "SCHEDULED",
                 "STARTED",
                 "DEADLINE",
@@ -826,18 +827,23 @@ fn print_run_array(items: &[Value]) {
 }
 
 fn run_row(run: &Value) -> Vec<String> {
-    [
-        "id",
-        "task_id",
-        "status",
-        "scheduled_at",
-        "started_at",
-        "deadline",
-        "released",
-    ]
-    .iter()
-    .map(|key| truncate(&field(run, key), 30))
-    .collect()
+    let mut row = ["id", "task_id", "status"]
+        .iter()
+        .map(|key| truncate(&field(run, key), 30))
+        .collect::<Vec<_>>();
+    // Branch names are copied into git/gh commands, so they are never cut.
+    let branch = field(run, "branch");
+    row.push(if branch.is_empty() {
+        "-".to_string()
+    } else {
+        branch
+    });
+    row.extend(
+        ["scheduled_at", "started_at", "deadline", "released"]
+            .iter()
+            .map(|key| truncate(&field(run, key), 30)),
+    );
+    row
 }
 
 /// `reveil show` result: `{run, events}`.
