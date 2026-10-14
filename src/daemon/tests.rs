@@ -291,6 +291,11 @@ async fn human_attention_frees_capacity_but_manual_resume_is_counted() {
     let resumed = engine.record(&run.id).unwrap();
     assert_eq!(resumed.segment, run.segment + 1);
     assert_eq!(
+        resumed.first_started_at, run.first_started_at,
+        "a resume must not move the first start"
+    );
+    assert!(run.first_started_at.is_some());
+    assert_eq!(
         resumed.deadline.unwrap() - resumed.started_at.unwrap(),
         TimeDelta::seconds(180)
     );

@@ -1416,6 +1416,7 @@ fn new_record(
         created_at: now,
         updated_at: now,
         started_at: None,
+        first_started_at: None,
         finished_at: None,
         status: RunStatus::Queued,
         repo: task.repo.clone(),
@@ -1447,6 +1448,7 @@ fn begin_segment(run: &mut RunRecord, now: DateTime<Utc>) -> Result<()> {
         .ok_or_else(|| eyre!("timeout deadline is outside supported dates"))?;
     run.status = RunStatus::Starting;
     run.started_at = Some(now);
+    run.first_started_at.get_or_insert(now);
     run.finished_at = None;
     run.deadline = Some(deadline);
     run.awaiting_stop = false;

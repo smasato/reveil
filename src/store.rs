@@ -16,7 +16,7 @@ use crate::model::{NativeSession, RunRecord, RunStatus, Target};
 
 /// On-disk schema generation. Bump only with a deliberate migration; opening
 /// a database written by a newer build is a hard error, never a reset.
-const SCHEMA_VERSION: u32 = 2;
+const SCHEMA_VERSION: u32 = 3;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS runs (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     started_at INTEGER,
+    first_started_at INTEGER,
     finished_at INTEGER,
     status TEXT NOT NULL,
     blocked INTEGER NOT NULL GENERATED ALWAYS AS (
@@ -83,6 +84,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_branch ON runs (branch) WHERE branch 
 /// Columns added by version 2; a version-1 database lacks exactly these.
 const V2_COLUMNS: &[&str] = &["worktree", "cleanup"];
 
+/// Version 3 keeps the first segment's start next to the current one.
+const MIGRATE_V2_TO_V3: &str = "ALTER TABLE runs ADD COLUMN first_started_at INTEGER;";
+
+/// Columns added by version 3; a version-2 database lacks exactly these.
+const V3_COLUMNS: &[&str] = &["first_started_at"];
+
 /// Every RunRecord field persisted, in schema order.
 const RUN_COLUMNS: &[&str] = &[
     "id",
@@ -91,6 +98,7 @@ const RUN_COLUMNS: &[&str] = &[
     "created_at",
     "updated_at",
     "started_at",
+    "first_started_at",
     "finished_at",
     "status",
     "repo",
@@ -183,14 +191,14 @@ fn apply_schema(conn: &Connection) -> Result<()> {
         .wrap_err("commit schema initialization")
 }
 
-/// Upgrade a verified version-1 database in place. Existing branch values
+/// Upgrade a verified version-1 database to version 2. Existing branch values
 /// are unique ULID names, so the unique index cannot reject them.
 fn migrate_v1(conn: &Connection) -> Result<()> {
     check_tables(conn, 1)?;
     let v1_columns: Vec<&str> = RUN_COLUMNS
         .iter()
         .copied()
-        .filter(|name| !V2_COLUMNS.contains(name))
+        .filter(|name| !V2_COLUMNS.contains(name) && !V3_COLUMNS.contains(name))
         .collect();
     check_runs_columns(conn, &v1_columns)?;
     let transaction = conn
@@ -199,6 +207,69 @@ fn migrate_v1(conn: &Connection) -> Result<()> {
     transaction
         .execute_batch(MIGRATE_V1_TO_V2)
         .wrap_err("migrate schema v1 to v2")?;
+    transaction
+        .pragma_update(None, "user_version", 2)
+        .wrap_err("record schema version")?;
+    transaction.commit().wrap_err("commit schema migration")
+}
+
+/// Upgrade a verified version-2 database to version 3. The first start of
+/// existing runs is recovered from their audit events, which snapshot the
+/// whole record on every save; runs without such an event fall back to
+/// their current `started_at`.
+fn migrate_v2(conn: &Connection) -> Result<()> {
+    check_tables(conn, 2)?;
+    let v2_columns: Vec<&str> = RUN_COLUMNS
+        .iter()
+        .copied()
+        .filter(|name| !V3_COLUMNS.contains(name))
+        .collect();
+    check_runs_columns(conn, &v2_columns)?;
+    let transaction = conn
+        .unchecked_transaction()
+        .wrap_err("begin schema migration")?;
+    transaction
+        .execute_batch(MIGRATE_V2_TO_V3)
+        .wrap_err("migrate schema v2 to v3")?;
+    let mut first = std::collections::HashMap::<String, i64>::new();
+    {
+        let mut events = transaction
+            .prepare("SELECT run_id, data FROM events ORDER BY id")
+            .wrap_err("read events for migration")?;
+        let rows = events
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .wrap_err("query events for migration")?;
+        for row in rows {
+            let (run_id, data) = row.wrap_err("read event for migration")?;
+            if first.contains_key(&run_id) {
+                continue;
+            }
+            let event: serde_json::Value = decode_json(&data, "event")?;
+            let started = &event["run"]["started_at"];
+            if started.is_null() {
+                continue;
+            }
+            let started: DateTime<Utc> = serde_json::from_value(started.clone())
+                .wrap_err_with(|| format!("event of run {run_id} has an invalid started_at"))?;
+            first.insert(run_id, encode_time(started));
+        }
+    }
+    for (run_id, started) in &first {
+        transaction
+            .execute(
+                "UPDATE runs SET first_started_at = ?1 WHERE id = ?2",
+                params![started, run_id],
+            )
+            .wrap_err("backfill first_started_at")?;
+    }
+    transaction
+        .execute(
+            "UPDATE runs SET first_started_at = started_at WHERE first_started_at IS NULL",
+            [],
+        )
+        .wrap_err("backfill first_started_at from started_at")?;
     transaction
         .pragma_update(None, "user_version", SCHEMA_VERSION)
         .wrap_err("record schema version")?;
@@ -275,6 +346,7 @@ fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         created_at: decode_time(row.get("created_at")?).map_err(field)?,
         updated_at: decode_time(row.get("updated_at")?).map_err(field)?,
         started_at: decode_opt_time(row.get("started_at")?).map_err(field)?,
+        first_started_at: decode_opt_time(row.get("first_started_at")?).map_err(field)?,
         finished_at: decode_opt_time(row.get("finished_at")?).map_err(field)?,
         status: decode_status(&row.get::<_, String>("status")?).map_err(field)?,
         repo: PathBuf::from(row.get::<_, String>("repo")?),
@@ -351,6 +423,11 @@ impl Store {
             }
             1 => {
                 migrate_v1(&conn)?;
+                migrate_v2(&conn)?;
+                check_required_schema(&conn)?;
+            }
+            2 => {
+                migrate_v2(&conn)?;
                 check_required_schema(&conn)?;
             }
             SCHEMA_VERSION => check_required_schema(&conn)?,
@@ -424,8 +501,9 @@ impl Store {
              started_at, finished_at, status, repo, timeout_secs, herdr_session, branch, \
              worktree, cleanup, \
              result_path, target, native_session, deadline, summary, artifacts, released, \
-             prompt_submitted, saw_activity, tab_closed, segment, report_stamp, awaiting_stop, manual, interrupt_sent) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29) \
+             prompt_submitted, saw_activity, tab_closed, segment, report_stamp, awaiting_stop, manual, interrupt_sent, \
+             first_started_at) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30) \
              ON CONFLICT (id) DO UPDATE SET \
              task_id=excluded.task_id, scheduled_at=excluded.scheduled_at, \
              created_at=excluded.created_at, updated_at=excluded.updated_at, \
@@ -439,7 +517,8 @@ impl Store {
              released=excluded.released, prompt_submitted=excluded.prompt_submitted, \
              saw_activity=excluded.saw_activity, tab_closed=excluded.tab_closed, \
              segment=excluded.segment, report_stamp=excluded.report_stamp, \
-             awaiting_stop=excluded.awaiting_stop, manual=excluded.manual, interrupt_sent=excluded.interrupt_sent",
+             awaiting_stop=excluded.awaiting_stop, manual=excluded.manual, interrupt_sent=excluded.interrupt_sent, \
+             first_started_at=excluded.first_started_at",
             params![
                 run.id,
                 run.task_id,
@@ -470,6 +549,7 @@ impl Store {
                 run.awaiting_stop,
                 run.manual,
                 run.interrupt_sent,
+                encode_opt_time(run.first_started_at),
             ],
         )
         .wrap_err("insert run row")?;
@@ -633,6 +713,7 @@ mod tests {
             created_at: base() + ChronoDuration::seconds(4) + ChronoDuration::milliseconds(250),
             updated_at: base() + ChronoDuration::seconds(5) + ChronoDuration::microseconds(123_456),
             started_at: Some(base() + ChronoDuration::seconds(6)),
+            first_started_at: Some(base() + ChronoDuration::seconds(6)),
             finished_at: None,
             status: RunStatus::Working,
             repo: PathBuf::from("/Users/smasato/dev/repo"),
@@ -972,6 +1053,61 @@ PRAGMA user_version = 1;";
         assert!(
             store.save(&second, "duplicate").is_err(),
             "the index rejects a second owner even if a caller skips branch_taken"
+        );
+    }
+
+    #[test]
+    fn version_two_history_recovers_the_first_start_of_resumed_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        let first = base() + ChronoDuration::minutes(1);
+        let resumed = base() + ChronoDuration::hours(5);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(V1_SCHEMA).unwrap();
+            migrate_v1(&conn).unwrap();
+            assert_eq!(user_version(&conn).unwrap(), 2);
+            conn.execute(
+                "INSERT INTO runs (id, task_id, scheduled_at, created_at, updated_at, started_at, \
+                 status, repo, timeout_secs, herdr_session, branch, result_path, artifacts) \
+                 VALUES ('resumed', 'nightly', 0, 0, 0, ?1, 'success', '/repo', 60, 'default', \
+                 'omp/1-nightly', '/tmp/r.json', '[]'), \
+                 ('no-events', 'nightly', 0, 0, 0, ?2, 'failed', '/repo', 60, 'default', \
+                 'omp/2-nightly', '/tmp/r.json', '[]')",
+                params![encode_time(resumed), encode_time(first)],
+            )
+            .unwrap();
+            for started in [None, Some(first), Some(resumed)] {
+                let data = serde_json::json!({ "run": { "started_at": started } }).to_string();
+                conn.execute(
+                    "INSERT INTO events (run_id, at, reason, data) VALUES ('resumed', 0, 'save', ?1)",
+                    [data],
+                )
+                .unwrap();
+            }
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(user_version(&store.conn).unwrap(), SCHEMA_VERSION);
+        let run = store.get("resumed").unwrap().unwrap();
+        assert_eq!(
+            run.started_at,
+            Some(resumed),
+            "current segment start is kept"
+        );
+        assert_eq!(
+            run.first_started_at,
+            Some(first),
+            "first start comes from events"
+        );
+        let fallback = store.get("no-events").unwrap().unwrap();
+        assert_eq!(fallback.first_started_at, Some(first));
+        assert!(
+            store
+                .get("old")
+                .unwrap()
+                .unwrap()
+                .first_started_at
+                .is_none()
         );
     }
 

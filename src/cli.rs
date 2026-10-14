@@ -872,6 +872,7 @@ fn print_run_detail(run: &Value) {
         "manual",
         "scheduled_at",
         "created_at",
+        "first_started_at",
         "started_at",
         "finished_at",
         "deadline",

@@ -1372,6 +1372,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             started_at: None,
+            first_started_at: None,
             finished_at: None,
             status: crate::model::RunStatus::Starting,
             repo: repo.to_path_buf(),

@@ -92,7 +92,11 @@ pub struct RunRecord {
     pub scheduled_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Start of the current segment; a resume overwrites it.
     pub started_at: Option<DateTime<Utc>>,
+    /// Start of the first segment; never changes once set.
+    #[serde(default)]
+    pub first_started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
     pub status: RunStatus,
     pub repo: PathBuf,
