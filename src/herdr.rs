@@ -766,9 +766,9 @@ impl Herdr {
         Ok(())
     }
 
-    /// Send a Herdr notification (scheduler failures/timeouts only). Display
-    /// is best-effort: a delivered but unshown notification is logged, not an
-    /// error.
+    /// Send a Herdr notification (scheduler failures, timeouts and runs that
+    /// end waiting for a human). Display is best-effort: a delivered but
+    /// unshown notification is logged, not an error.
     pub async fn notify(&self, message: &str, target: Option<&Target>) -> Result<()> {
         let identity = match target {
             Some(t) => t.server_identity.clone(),

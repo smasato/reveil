@@ -304,7 +304,7 @@ Herdr の `idle` / `done` だけでは成功としません。omp が worktree �
 
 omp の会話は元の保存先を参照し、トランスクリプトや認証ファイルを複製しません。
 
-通常の完了・承認通知は Herdr の仕組みを使います。スケジューラ側の失敗やタイムアウトも Herdr の通知 API に送ります。Herdr で通知が無効なら表示されず、reveil 独自の OS 通知には切り替えません。
+通常の完了・承認通知は Herdr の仕組みを使います。スケジューラ側の失敗やタイムアウトと、`needs_attention`・`failed`・`unknown` で終わった実行も、タスク名と summary の先頭を Herdr の通知 API に送ります。Herdr で通知が無効なら表示されず、reveil 独自の OS 通知には切り替えません。
 
 ## 開発
 

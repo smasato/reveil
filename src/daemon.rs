@@ -28,6 +28,9 @@ use tokio::{
 
 const MAX_FRAME: u64 = 1024 * 1024;
 const CLOCK_GAP_SECONDS: i64 = 5;
+/// Herdr shows notifications as short toasts; the full summary stays in
+/// `reveil show`.
+const NOTIFICATION_SUMMARY_CHARS: usize = 200;
 type Reply = oneshot::Sender<Result<Value, String>>;
 
 struct Incoming {
@@ -1142,6 +1145,13 @@ impl Engine {
                                 self.persist(&mut run, "business result and native session committed before tab cleanup")?;
                                 if run.status.is_success() {
                                     self.close_success(&mut run).await?;
+                                } else if matches!(
+                                    run.status,
+                                    RunStatus::Attention | RunStatus::Failed
+                                ) {
+                                    // The agent is done and waits for a human; Herdr's own
+                                    // idle notice does not say that.
+                                    self.notify(&run).await;
                                 }
                                 return Ok(());
                             }
@@ -1307,12 +1317,17 @@ impl Engine {
     }
 
     async fn notify(&mut self, run: &RunRecord) {
-        let message = format!(
-            "reveil {}: {:?}: {}",
-            run.task_id,
-            run.status,
-            run.summary.as_deref().unwrap_or("inspect run history")
-        );
+        let summary = run.summary.as_deref().unwrap_or("inspect run history");
+        let summary = if summary.chars().count() > NOTIFICATION_SUMMARY_CHARS {
+            let cut: String = summary
+                .chars()
+                .take(NOTIFICATION_SUMMARY_CHARS - 1)
+                .collect();
+            format!("{cut}…")
+        } else {
+            summary.to_string()
+        };
+        let message = format!("reveil {}: {:?}: {summary}", run.task_id, run.status);
         self.send_notification(&run.herdr_session, &message, run.target.as_ref())
             .await;
     }
