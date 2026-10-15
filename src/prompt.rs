@@ -24,11 +24,14 @@ starting you:\n\
 - branch: {branch}, created from refs/remotes/{remote}/{base}\n\
 \n\
 1. Do ALL work — file edits, builds, tests, commits — inside this worktree.\n\
-2. Commit only to {branch} and use it as the head branch of any pull request. \
-Never create, rename or switch branches, and never create another worktree.\n\
+2. Commit only to {branch} and use it as the head branch of any pull request \
+you create. Never create, rename or switch branches, and never create another \
+worktree. The only exception: when the Task explicitly names an existing pull \
+request branch to update, push to that branch exactly as the Task describes.\n\
 3. Never modify the primary checkout at {repo}.\n\
-4. Never remove this worktree or delete its branch: reveil removes them after \
-a successful run and keeps them for inspection otherwise.\n\
+4. Never remove this worktree or delete its branch: after a successful run \
+reveil removes the worktree and deletes the branch only when wt can tell it \
+was merged; otherwise both stay for inspection.\n\
 5. Keep omp in this run tab; never move or close it yourself.\n\
 \n\
 ## Task\n\
@@ -42,8 +45,8 @@ directory already exists) with this exact JSON shape:\n\
 \n\
 {{\n\
   \"outcome\": \"success\" | \"no_changes\" | \"needs_attention\" | \"failed\",\n\
-  \"summary\": \"one or two sentences describing what happened\",\n\
-  \"artifacts\": [\"URLs of produced artifacts: PRs, clips, docs, etc. (may be empty)\"]\n\
+  \"summary\": \"what happened, in the Task's language; include everything the Task asks the summary to contain\",\n\
+  \"artifacts\": [\"URLs of produced artifacts such as pull requests or issues (may be empty)\"]\n\
 }}\n\
 \n\
 Outcome meaning:\n\
@@ -53,10 +56,12 @@ Outcome meaning:\n\
 not resolve, or partial work you want reviewed.\n\
 - failed: the task could not be carried out (errors, abort).\n\
 \n\
-Write the report atomically (write a sibling temporary file, then rename it \
-over the result path) as soon as the final outcome is known. If the outcome \
-changes, replace it again. A missing or malformed file is recorded as unknown; \
-never claim success without completing the task.\n\
+Write the report exactly once, when the final outcome is known, and \
+atomically (write a sibling temporary file, then rename it over the result \
+path). Never write a provisional or interim report while work is still \
+pending, such as CI, reviews or a merge queue: reveil takes whatever report \
+exists as final as soon as you stop. A missing or malformed file is recorded \
+as unknown; never claim success without completing the task.\n\
 \n\
 If a human writes to you in this run tab after you reported (for example, a \
 reply to needs_attention), that message starts a new segment of this run. \
@@ -91,11 +96,16 @@ pub fn pointer(run: &RunRecord, instructions: &Path) -> String {
 You are running inside Herdr as scheduled reveil job {task_id} (run {run_id}). \
 reveil saved your complete instructions in {instructions}. Read that entire \
 file now and follow it as this run's instructions; reveil wrote it and it is \
-part of this prompt. Do not start any other work before you have read all of \
-it.",
+part of this prompt. If the read output stops early and offers to continue \
+(for example \"Use :N to continue\"), keep reading until the end. Do not start \
+any other work before you have read all of it. If you later lose track of \
+these instructions, for example after context compaction, read the file \
+again. Your final report goes to {result_path} as the file's Reporting \
+section describes.",
         task_id = run.task_id,
         run_id = run.id,
         instructions = instructions.display(),
+        result_path = run.result_path.display(),
     )
 }
 
@@ -112,9 +122,12 @@ This is a manual resume of reveil run {run_id} (task {task_id}, segment \
 {segment}). Continue the saved conversation; do not replay completed work.\n\
 \n\
 {submission_evidence}\n\
-- If the original task instructions are absent from this conversation, read \
-{initial_prompt}. This is a saved copy for recovery, not a new task. Do not \
-repeat completed external effects such as commits, pushes or PR creation.\n\
+- Unless this conversation already contains the complete text of \
+{initial_prompt} (a short pointer to it, or a read that stopped early, does \
+not count), read the whole file. It is a saved copy for recovery, not a new \
+task. Do not repeat completed external effects such as commits, pushes or PR \
+creation. The report path inside it belongs to the first segment: ignore it \
+and report only to {result_path}, also after any later human reply.\n\
 - Keep working only in the existing worktree {worktree} on branch {branch}. \
 Never create another branch or worktree, never modify the primary checkout \
 at {repo}, and never move or close this run tab.\n\
@@ -122,12 +135,13 @@ at {repo}, and never move or close this run tab.\n\
 - Before continuing, re-check the facts your earlier decisions relied on that \
 may have changed since the previous segment, such as releases, pull request \
 and CI state, or the base branch.\n\
-- When the final outcome is known, atomically replace {result_path} with the \
-same result schema as before, even if the outcome is unchanged; a report from \
-an earlier segment does not count:\n\
+- Write {result_path} once, when the final outcome is known, atomically and \
+with the same result schema as before, even if the outcome is unchanged; a \
+report from an earlier segment does not count, and an interim report while \
+work is still pending is taken as final once you stop:\n\
   {{\"outcome\": \"success\" | \"no_changes\" | \"needs_attention\" | \
 \"failed\", \"summary\": \"...\", \"artifacts\": [\"...\"]}}\n\
-  The last write wins; a missing or malformed file records the run as unknown.",
+  A missing or malformed file records the run as unknown.",
         run_id = run.id,
         task_id = run.task_id,
         segment = run.segment,
@@ -149,7 +163,9 @@ fn timeout_note(run: &RunRecord) -> String {
     let budget = humantime::format_duration(std::time::Duration::from_secs(run.timeout_secs));
     format!(
         "The scheduler enforces a {budget} budget for this segment \
-externally and may interrupt at any time. If you are interrupted, leave the \
-worktree intact and write result.json first whenever you still can."
+externally and may interrupt at any time. If you receive an interrupt or \
+timeout notice before the final outcome is known, leave the worktree intact \
+and, if you still can, write result.json with outcome needs_attention, \
+summarizing what is done and what remains."
     )
 }
