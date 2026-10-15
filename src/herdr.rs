@@ -338,10 +338,14 @@ impl Herdr {
             "args": args,
             "timeout_ms": AGENT_START_TIMEOUT_MS,
         });
+        // Last pre-queue rejection, reported instead of a bare timeout so a
+        // persistent cause (e.g. a closed pty) stays diagnosable.
+        let mut rejection: Option<eyre::Report> = None;
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return Err(HerdrError::Timeout(AGENT_START_READY_TIMEOUT).into());
+                return Err(rejection
+                    .unwrap_or_else(|| HerdrError::Timeout(AGENT_START_READY_TIMEOUT).into()));
             }
             match self
                 .call_with(
@@ -366,11 +370,15 @@ impl Herdr {
                 Err(error)
                     if matches!(
                         error.downcast_ref::<HerdrError>(),
-                        Some(HerdrError::Remote { code, .. }) if code == "agent_pane_busy"
+                        Some(HerdrError::Remote { code, .. })
+                            if code == "agent_pane_busy" || code == "agent_start_input_failed"
                     ) =>
                 {
-                    // Native Herdr rejects this before queuing or sending input.
-                    // A new shell may still be running its startup commands.
+                    // Native Herdr rejects both before sending any input:
+                    // busy while shell startup commands run, input_failed when
+                    // macOS canonical mode would truncate the command line
+                    // before the shell's line editor takes over the tty.
+                    rejection = Some(error);
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     let pane = self.verify_pane(target).await?;
                     if pane.get("agent").is_some_and(|agent| !agent.is_null()) {
@@ -1840,15 +1848,24 @@ mod tests {
             let (mut stream, req) = request(&listener, "pane.get").await;
             respond(&mut stream, &req, json!({"result":{"pane":shell_pane()}})).await;
 
-            let (mut stream, req) = request(&listener, "agent.start").await;
-            respond(
-                &mut stream,
-                &req,
-                json!({"error":{"code":"agent_pane_busy","message":"shell startup is running"}}),
-            )
-            .await;
-            let (mut stream, req) = request(&listener, "pane.get").await;
-            respond(&mut stream, &req, json!({"result":{"pane":shell_pane()}})).await;
+            // Both pre-queue rejections are retried without resending input.
+            for (code, message) in [
+                ("agent_pane_busy", "shell startup is running"),
+                (
+                    "agent_start_input_failed",
+                    "input contains a 1100-byte line but the terminal is in canonical mode with a 1024-byte limit; wait for the shell prompt and retry",
+                ),
+            ] {
+                let (mut stream, req) = request(&listener, "agent.start").await;
+                respond(
+                    &mut stream,
+                    &req,
+                    json!({"error":{"code":code,"message":message}}),
+                )
+                .await;
+                let (mut stream, req) = request(&listener, "pane.get").await;
+                respond(&mut stream, &req, json!({"result":{"pane":shell_pane()}})).await;
+            }
 
             let ready = agent_json("w1:p9", "term_42", "w1", "w1:t5");
             let mut queued = ready.clone();
