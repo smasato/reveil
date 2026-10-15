@@ -696,11 +696,12 @@ impl Engine {
                     persist_worktree(&sender, &id, prepared.path.clone()).await?;
                     run.branch = prepared.branch;
                     let text = prompt::initial(task, &run, &prepared.path);
+                    let instructions = directory.join("initial-prompt.txt");
                     let mut payload = OpenOptions::new()
                         .write(true)
                         .create_new(true)
                         .mode(0o600)
-                        .open(directory.join("initial-prompt.txt"))?;
+                        .open(&instructions)?;
                     std::io::Write::write_all(&mut payload, text.as_bytes())?;
                     payload.sync_all()?;
                     let target = backend.create_tab(&run, &prepared.path).await?;
@@ -710,7 +711,9 @@ impl Engine {
                         .await?;
                     persist_ready(&sender, &id, observation).await?;
                     persist_fence(&sender, &id).await?;
-                    backend.prompt(&target, &text).await?;
+                    backend
+                        .prompt(&target, &prompt::pointer(&run, &instructions))
+                        .await?;
                     Ok(None)
                 }
                 .await;

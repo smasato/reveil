@@ -81,6 +81,24 @@ unknown.\n\
     )
 }
 
+/// Short message actually submitted to omp for a fresh run. The full
+/// instructions from [`initial`] live in `instructions`: Herdr submissions of
+/// pastes above roughly 12 KB stayed unsubmitted in omp's editor
+/// (`agent_prompt_stalled`), so only this pointer goes through the terminal.
+pub fn pointer(run: &RunRecord, instructions: &Path) -> String {
+    format!(
+        "\
+You are running inside Herdr as scheduled reveil job {task_id} (run {run_id}). \
+reveil saved your complete instructions in {instructions}. Read that entire \
+file now and follow it as this run's instructions; reveil wrote it and it is \
+part of this prompt. Do not start any other work before you have read all of \
+it.",
+        task_id = run.task_id,
+        run_id = run.id,
+        instructions = instructions.display(),
+    )
+}
+
 /// Continue a saved conversation without replaying completed work.
 pub fn resume(
     run: &RunRecord,
