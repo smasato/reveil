@@ -327,7 +327,7 @@ Herdr の `idle` / `done` だけでは成功としません。omp が worktree �
 
 レポートの outcome は `success`、`no_changes`、`needs_attention`、`failed` です。欠落・不正なレポートは `unknown` とし、成功扱いにはしません。
 
-`success` / `no_changes` では、タブを閉じた後に `wt remove` で worktree を削除します。`-f` や `-D` は付けません。未コミットの変更がある場合は削除に失敗して worktree が残り、マージ済みと判定できないブランチも wt の判断で残ります。結果は `reveil show` の `cleanup` に記録します。削除の失敗は Herdr に通知しますが、同じタスクはブロックしません。
+`success` / `no_changes` では、タブを閉じた後に `wt remove` で worktree を削除します。`-f` や `-D` は付けません。削除の前に、設定にあるタスクの `base_remote` / `base_branch` を fetch し直し、実行中にマージされたブランチを wt が最新の参照と比べて判定できるようにします。fetch に失敗しても削除は続け、その旨を `cleanup` とログに残します。未コミットの変更がある場合は削除に失敗して worktree が残り、マージ済みと判定できないブランチも wt の判断で残ります。結果は `reveil show` の `cleanup` に記録します。削除の失敗は Herdr に通知しますが、同じタスクはブロックしません。
 
 それ以外の状態では、調査のため worktree とブランチを残します。履歴・結果・omp のネイティブ会話は自動削除しません。
 

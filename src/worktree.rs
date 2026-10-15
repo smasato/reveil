@@ -111,26 +111,8 @@ where
         remote,
         branch: base_branch,
     } = *base;
-    for (field, value) in [("base_remote", remote), ("base_branch", base_branch)] {
-        if value.starts_with('-') {
-            bail!("{field} {value:?} must not start with '-'");
-        }
-    }
     let remote_ref = format!("refs/remotes/{remote}/{base_branch}");
-    let refspec = format!("+refs/heads/{base_branch}:{remote_ref}");
-    let status = run(
-        &tools.git,
-        &[
-            "fetch".as_ref(),
-            "--".as_ref(),
-            remote.as_ref(),
-            refspec.as_ref(),
-        ],
-        repo,
-        files.log,
-        None,
-    )
-    .await?;
+    let status = fetch_base(tools, base, files.log).await?;
     if !status.success() {
         bail!(
             "git fetch of {remote}/{base_branch} failed ({status}); stale refs are never used. See {}",
@@ -241,14 +223,59 @@ async fn branch_exists(
     }
 }
 
+/// Fetch exactly `remote`/`branch` into its remote-tracking ref.
+async fn fetch_base(tools: &Tools, base: &Base<'_>, log: &Path) -> Result<ExitStatus> {
+    for (field, value) in [("base_remote", base.remote), ("base_branch", base.branch)] {
+        if value.starts_with('-') {
+            bail!("{field} {value:?} must not start with '-'");
+        }
+    }
+    let refspec = format!(
+        "+refs/heads/{}:refs/remotes/{}/{}",
+        base.branch, base.remote, base.branch
+    );
+    run(
+        &tools.git,
+        &[
+            "fetch".as_ref(),
+            "--".as_ref(),
+            base.remote.as_ref(),
+            refspec.as_ref(),
+        ],
+        base.repo,
+        log,
+        None,
+    )
+    .await
+}
+
 /// Remove a successful run's worktree without forcing anything. Returns a
 /// short description of what wt did with the branch.
+///
+/// `base`, when known, is fetched again first: the run's pull request was
+/// usually merged after setup, and wt only recognizes a squash-merged branch
+/// as integrated against an up-to-date remote ref. A failed refresh does not
+/// stop the removal; it is noted in the result and the log.
 pub async fn remove(
     tools: &Tools,
     repo: &Path,
+    base: Option<&Base<'_>>,
     branch: &str,
     files: &CommandFiles<'_>,
 ) -> Result<String> {
+    let mut note = "";
+    if let Some(base) = base {
+        let refreshed = tokio::time::timeout(CLEANUP_TIMEOUT, fetch_base(tools, base, files.log))
+            .await
+            .map_err(|_| eyre!("timed out"))
+            .and_then(|status| status);
+        if !matches!(refreshed, Ok(status) if status.success()) {
+            if let Err(error) = &refreshed {
+                writeln!(append(files.log)?, "[base refresh failed: {error:#}]")?;
+            }
+            note = "; base refresh failed, so wt judged it against the setup-time ref";
+        }
+    }
     let status = tokio::time::timeout(
         CLEANUP_TIMEOUT,
         run(
@@ -286,7 +313,7 @@ pub async fn remove(
         .first()
         .map(|entry| entry.branch_outcome.as_str())
         .unwrap_or("unknown");
-    Ok(format!("worktree removed; branch {outcome}"))
+    Ok(format!("worktree removed; branch {outcome}{note}"))
 }
 
 /// Run one command non-interactively in `cwd`, appending its command line,
@@ -560,7 +587,7 @@ esac
         };
         let failing = tools(fake_wt(root.path(), true));
         assert!(
-            remove(&failing, &repo, &prepared.branch, &files)
+            remove(&failing, &repo, None, &prepared.branch, &files)
                 .await
                 .is_err()
         );
@@ -569,9 +596,90 @@ esac
             "a failed cleanup keeps the worktree"
         );
         assert_eq!(
-            remove(&ok, &repo, &prepared.branch, &files).await.unwrap(),
+            remove(&ok, &repo, None, &prepared.branch, &files)
+                .await
+                .unwrap(),
             "worktree removed; branch deleted"
         );
         assert!(!prepared.path.exists());
+    }
+
+    #[tokio::test]
+    async fn cleanup_refreshes_the_base_first_and_still_removes_when_that_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let ok = tools(fake_wt(root.path(), false));
+        let taken = RefCell::new(HashSet::new());
+        let merged = prepare_in(root.path(), &repo, &ok, "merged", 1, &taken)
+            .await
+            .unwrap();
+        let offline = prepare_in(root.path(), &repo, &ok, "offline", 1, &taken)
+            .await
+            .unwrap();
+        // The pull request lands on origin after setup fetched the base.
+        let other = root.path().join("other");
+        git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                root.path().join("origin.git").to_str().unwrap(),
+                "other",
+            ],
+        );
+        git(
+            &other,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "squash merge",
+            ],
+        );
+        git(&other, &["push", "-q", "origin", "main"]);
+        let rev = |cwd: &Path, name: &str| {
+            let output = std::process::Command::new("git")
+                .args(["rev-parse", name])
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let log = root.path().join("cleanup.log");
+        let output = root.path().join("cleanup.json");
+        let files = CommandFiles {
+            log: &log,
+            wt_output: &output,
+        };
+        let base = Base {
+            repo: &repo,
+            remote: "origin",
+            branch: "main",
+        };
+        assert_eq!(
+            remove(&ok, &repo, Some(&base), &merged.branch, &files)
+                .await
+                .unwrap(),
+            "worktree removed; branch deleted"
+        );
+        assert_eq!(
+            rev(&repo, "refs/remotes/origin/main"),
+            rev(&other, "HEAD"),
+            "wt must judge the branch against the merged base"
+        );
+        std::fs::remove_dir_all(root.path().join("origin.git")).unwrap();
+        let removed = remove(&ok, &repo, Some(&base), &offline.branch, &files)
+            .await
+            .unwrap();
+        assert!(
+            removed.starts_with("worktree removed; branch deleted; base refresh failed"),
+            "{removed}"
+        );
+        assert!(!offline.path.exists());
     }
 }

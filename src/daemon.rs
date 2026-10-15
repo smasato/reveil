@@ -1284,6 +1284,14 @@ impl Engine {
         let tools = self.tools.clone();
         let repo = run.repo.clone();
         let branch = run.branch.clone();
+        // The base is configuration, not run state; refresh it only while the
+        // task still points at this repository.
+        let base = self
+            .config
+            .tasks
+            .get(&run.task_id)
+            .filter(|task| task.repo == run.repo)
+            .map(|task| (task.base_remote.clone(), task.base_branch.clone()));
         let directory = self.paths.run_dir(&run.id);
         let sender = self.worker_tx.clone();
         let id = run.id.clone();
@@ -1294,7 +1302,12 @@ impl Engine {
                 log: &log,
                 wt_output: &wt_output,
             };
-            let result = worktree::remove(&tools, &repo, &branch, &files)
+            let base = base.as_ref().map(|(remote, base_branch)| worktree::Base {
+                repo: &repo,
+                remote,
+                branch: base_branch,
+            });
+            let result = worktree::remove(&tools, &repo, base.as_ref(), &branch, &files)
                 .await
                 .map_err(|error| format!("{error:#}"));
             let _ = sender
