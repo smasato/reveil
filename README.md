@@ -236,6 +236,8 @@ reveil daemon status
 
 実行ファイル・設定ファイル・state directory の絶対パスと、登録時の `PATH` を保存します。`--config` / `--state-dir` や環境変数で選んだ設定・状態の保存先を、以後の service 操作でも同じように指定してください。認証情報やシェルの環境全体はコピーしません。同じパスのバイナリを更新した後は `service restart` を使います。`service install` は登録内容が変わらず正常稼働中なら再起動しません。
 
+リポジトリ内で開発中の版に常駐版を入れ替える場合は、`mise run deploy` で release ビルド、`~/.local/bin/reveil` へのインストール、`service restart` をまとめて実行できます。初回の `service install` は行わないため、未登録の場合は先に登録してください。`--config` / `--state-dir` を既定以外にしている場合は、`REVEIL_CONFIG` / `REVEIL_STATE_DIR` を同じ値にして実行します。
+
 既定ではログイン時に起動し、異常終了時だけ再起動します。`KeepAlive.SuccessfulExit=false` と `ThrottleInterval=10` を使い、`reveil daemon stop` による正常終了の直後は再起動しません。停止した登録済みサービスは `service install` または `service restart` で再び起動できます。登録と更新をアプリ側が管理する設計と、このクラッシュ再起動の方針は [pitchfork の BootManager](https://github.com/jdx/pitchfork/blob/main/src/boot_manager.rs) を参考にしています。root 向け登録や他の OS の仕組みは取り込んでいません。
 
 標準出力と標準エラーは state directory 内の `daemon.log` に保存します。既定のパスは `~/.local/state/reveil/daemon.log` です。登録時にログの保存先も準備するので、plist へログ設定を追加する必要はありません。
@@ -375,6 +377,7 @@ Rust 2024、Tokio、usage-rs、toml_edit、RRULE、rusqlite を使用してい�
 mise run fmt
 mise run check
 mise run ci
+mise run deploy
 ```
 
-`ci` はフォーマット確認、警告をエラー扱いにした Clippy、テストを実行します。`hk check` / `hk fix` も利用できますが、このリポジトリは Git フックを自動インストールしません。
+`ci` はフォーマット確認、警告をエラー扱いにした Clippy、テストを実行します。`deploy` は常駐版の入れ替えです（上記「launchd による常駐」を参照）。`hk check` / `hk fix` も利用できますが、このリポジトリは Git フックを自動インストールしません。

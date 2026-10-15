@@ -27,6 +27,15 @@ run = "cargo build"
 description = "Build the release binary"
 run = "cargo build --release"
 
+[tasks.deploy]
+description = "Build the release binary, install it to ~/.local/bin and restart the LaunchAgent"
+run = [
+  "cargo build --locked --release",
+  "install -d \"$HOME/.local/bin\"",
+  "install -m 755 target/release/reveil \"$HOME/.local/bin/reveil\"",
+  "\"$HOME/.local/bin/reveil\" service restart",
+]
+
 [tasks.ci]
 description = "Format check, Clippy and tests — what to run before pushing"
 run = ["cargo fmt --all -- --check", "cargo clippy --all-targets -- -D warnings", "cargo test"]
