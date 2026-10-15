@@ -66,10 +66,10 @@ enum WorkerEvent {
     Finished {
         run_id: String,
     },
-    /// A preflight check failed before any worktree or tab existed.
-    Skipped {
+    /// Preflight stopped the run before any worktree or tab existed.
+    Preflight {
         run_id: String,
-        summary: String,
+        stop: preflight::Stop,
     },
     Failed {
         run_id: String,
@@ -662,7 +662,7 @@ impl Engine {
                     let log = directory.join("setup.log");
                     let wt_output = directory.join("wt-switch.json");
                     if !task.preflight.is_empty()
-                        && let Some(failure) = preflight::run(
+                        && let Some(stop) = preflight::run(
                             &task.preflight,
                             &run.repo,
                             &directory.join("preflight.log"),
@@ -670,7 +670,7 @@ impl Engine {
                         .await
                         .wrap_err("preflight could not run")?
                     {
-                        return Ok(Some(failure));
+                        return Ok(Some(stop));
                     }
                     let prepared = worktree::prepare(
                         &tools,
@@ -718,12 +718,9 @@ impl Engine {
                 }
                 .await;
                 match outcome {
-                    Ok(Some(summary)) => {
+                    Ok(Some(stop)) => {
                         let _ = sender
-                            .send(WorkerEvent::Skipped {
-                                run_id: id,
-                                summary,
-                            })
+                            .send(WorkerEvent::Preflight { run_id: id, stop })
                             .await;
                     }
                     outcome => report_worker(&sender, id, outcome.map(|_| ())).await,
@@ -942,23 +939,35 @@ impl Engine {
                 })();
                 let _ = ack.send(result.map_err(|error: eyre::Report| format!("{error:#}")));
             }
-            WorkerEvent::Skipped { run_id, summary } => {
+            WorkerEvent::Preflight { run_id, stop } => {
                 self.workers.remove(&run_id);
                 let mut run = self.record(&run_id)?;
                 if run.status != RunStatus::Starting {
                     return Ok(());
                 }
-                run.status = RunStatus::Skipped;
                 run.released = true;
                 run.awaiting_stop = false;
                 run.deadline = None;
                 run.finished_at = Some(Utc::now());
-                run.summary = Some(format!(
-                    "{summary} (rerun with `reveil run {}` once fixed)",
-                    run.task_id
-                ));
-                self.persist(&mut run, "preflight failed; occurrence skipped")?;
-                self.notify(&run).await;
+                match stop {
+                    preflight::Stop::Failed(summary) => {
+                        run.status = RunStatus::Skipped;
+                        run.summary = Some(format!(
+                            "{summary} (rerun with `reveil run {}` once fixed)",
+                            run.task_id
+                        ));
+                        self.persist(&mut run, "preflight failed; occurrence skipped")?;
+                        self.notify(&run).await;
+                    }
+                    preflight::Stop::NothingToDo(summary) => {
+                        run.status = RunStatus::NoChanges;
+                        run.summary = Some(summary);
+                        self.persist(
+                            &mut run,
+                            "preflight reported nothing to do; omp not started",
+                        )?;
+                    }
+                }
             }
             WorkerEvent::Finished { run_id } => {
                 self.workers.remove(&run_id);

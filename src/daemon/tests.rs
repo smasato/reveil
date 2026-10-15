@@ -488,9 +488,11 @@ async fn failed_preflight_skips_without_holding_the_slot_or_the_task() {
     let run = starting_run(&mut engine, &task);
     assert_eq!(engine.slots().unwrap(), 1);
     engine
-        .worker_event(WorkerEvent::Skipped {
+        .worker_event(WorkerEvent::Preflight {
             run_id: run.id.clone(),
-            summary: "preflight `false` exited with exit status: 1".into(),
+            stop: crate::preflight::Stop::Failed(
+                "preflight `false` exited with exit status: 1".into(),
+            ),
         })
         .await
         .unwrap();
@@ -508,6 +510,32 @@ async fn failed_preflight_skips_without_holding_the_slot_or_the_task() {
     assert!(
         engine.enqueue(&task, fixed_time(), true).is_ok(),
         "a skipped occurrence must not lock the task"
+    );
+}
+
+#[tokio::test]
+async fn nothing_to_do_preflight_records_no_changes_without_holding_anything() {
+    let (_root, mut engine, task) = fixture();
+    let run = starting_run(&mut engine, &task);
+    engine
+        .worker_event(WorkerEvent::Preflight {
+            run_id: run.id.clone(),
+            stop: crate::preflight::Stop::NothingToDo("pino 10.4.0 is already the latest".into()),
+        })
+        .await
+        .unwrap();
+    let done = engine.record(&run.id).unwrap();
+    assert_eq!(done.status, RunStatus::NoChanges);
+    assert_eq!(
+        done.summary.as_deref(),
+        Some("pino 10.4.0 is already the latest")
+    );
+    assert!(done.deadline.is_none());
+    assert!(done.worktree.is_none());
+    assert_eq!(engine.slots().unwrap(), 0);
+    assert!(
+        engine.enqueue(&task, fixed_time(), true).is_ok(),
+        "nothing to do must not lock the task"
     );
 }
 

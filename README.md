@@ -157,6 +157,7 @@ preflight = ["pnpm exec portless doctor | grep -q 'Proxy is responding on port 4
 ```
 
 - どれかが 0 以外で終了するか時間切れになると、その回は `skipped` になり、omp は起動しません。失敗したコマンドと出力の末尾を summary に残し、Herdr に通知します。出力全体は `runs/RUN_ID/preflight.log` に残ります。
+- 終了コード `10` は「やることなし」を表します。その回は `no_changes` になり、残りのコマンドは実行せず、worktree・タブ・omp を起動しません。出力の末尾を summary に残し、Herdr には通知しません。更新対象がないことをシェルで判定できるタスクに使います。
 - `skipped` は同じタスクをブロックしません。原因を直したら `reveil run TASK` で実行できます。次の定期実行も通常どおり行います。
 - `resume` と Herdr からの直接再開では実行しません。
 - タスク側の `preflight` はファイルや設定ファイルの既定値を置き換えます。空の配列 `[]` で無効にできます。CLI の `task set` と `config set` では編集できないため、ファイルを直接編集してください。
@@ -318,7 +319,7 @@ Herdr の `idle` / `done` だけでは成功としません。omp が worktree �
 
 | 実行状態                                           | 扱い                                                   |
 | -------------------------------------------------- | ------------------------------------------------------ |
-| `success` / `no_changes`                           | 結果と会話参照を保存後、実行タブを閉じて worktree を削除する |
+| `success` / `no_changes`                           | 結果と会話参照を保存後、実行タブを閉じて worktree を削除する。起動前チェックが「やることなし」と判定した `no_changes` は、worktree もタブも作らない |
 | `attention`                                        | 承認や確認など、人の対応を待つ。タブを保持する         |
 | `failed` / `timed_out` / `interrupted` / `unknown` | 今後の同じタスクをブロックし、明示的な復旧を待つ       |
 | `missed`                                           | 起動すべき時刻に実行できず、追いかけ実行しなかった予定 |
