@@ -159,6 +159,7 @@ struct RawDefaults {
     model: Option<String>,
     thinking: Option<String>,
     preflight: Option<Vec<String>>,
+    worktree_preflight: Option<Vec<String>>,
 }
 
 impl RawDefaults {
@@ -179,6 +180,10 @@ impl RawDefaults {
             model: self.model.clone().or_else(|| base.model.clone()),
             thinking: self.thinking.clone().or_else(|| base.thinking.clone()),
             preflight: self.preflight.clone().or_else(|| base.preflight.clone()),
+            worktree_preflight: self
+                .worktree_preflight
+                .clone()
+                .or_else(|| base.worktree_preflight.clone()),
         }
     }
 }
@@ -199,6 +204,7 @@ struct RawTask {
     model: Option<String>,
     thinking: Option<String>,
     preflight: Option<Vec<String>>,
+    worktree_preflight: Option<Vec<String>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -446,15 +452,23 @@ fn build_task(id: &str, raw: &RawTask, defaults: &RawDefaults) -> Result<Task> {
         .map(check_thinking)
         .transpose()
         .map_err(|e| fail(&e.to_string()))?;
-    let preflight = raw
-        .preflight
-        .as_ref()
-        .or(defaults.preflight.as_ref())
-        .cloned()
-        .unwrap_or_default();
-    if preflight.iter().any(|command| command.trim().is_empty()) {
-        return Err(fail("preflight commands must not be empty"));
-    }
+    let checks = |field: &str, own: &Option<Vec<String>>, inherited: &Option<Vec<String>>| {
+        let commands = own
+            .as_ref()
+            .or(inherited.as_ref())
+            .cloned()
+            .unwrap_or_default();
+        if commands.iter().any(|command| command.trim().is_empty()) {
+            return Err(fail(&format!("{field} commands must not be empty")));
+        }
+        Ok(commands)
+    };
+    let preflight = checks("preflight", &raw.preflight, &defaults.preflight)?;
+    let worktree_preflight = checks(
+        "worktree_preflight",
+        &raw.worktree_preflight,
+        &defaults.worktree_preflight,
+    )?;
 
     // Task-local fields: present only on the task itself, never inherited.
     let description = raw.description.clone().unwrap_or_default();
@@ -496,6 +510,7 @@ fn build_task(id: &str, raw: &RawTask, defaults: &RawDefaults) -> Result<Task> {
         rrule,
         dtstart,
         preflight,
+        worktree_preflight,
     })
 }
 

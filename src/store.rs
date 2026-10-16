@@ -16,7 +16,7 @@ use crate::model::{LockRecord, NativeSession, RunRecord, RunStatus, Target};
 
 /// On-disk schema generation. Bump only with a deliberate migration; opening
 /// a database written by a newer build is a hard error, never a reset.
-const SCHEMA_VERSION: u32 = 4;
+const SCHEMA_VERSION: u32 = 5;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -54,7 +54,8 @@ CREATE TABLE IF NOT EXISTS runs (
     report_stamp TEXT,
     awaiting_stop INTEGER NOT NULL DEFAULT 0,
     manual INTEGER NOT NULL DEFAULT 0,
-    interrupt_sent INTEGER NOT NULL DEFAULT 0
+    interrupt_sent INTEGER NOT NULL DEFAULT 0,
+    preflight_key TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_runs_task_created ON runs (task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_task_blocked ON runs (task_id, blocked, released);
@@ -103,6 +104,12 @@ CREATE TABLE IF NOT EXISTS locks (
     acquired_at INTEGER NOT NULL
 );";
 
+/// Version 5 keeps the state preflight checks reported for each run.
+const MIGRATE_V4_TO_V5: &str = "ALTER TABLE runs ADD COLUMN preflight_key TEXT;";
+
+/// Columns added by version 5; a version-4 database lacks exactly these.
+const V5_COLUMNS: &[&str] = &["preflight_key"];
+
 /// Every RunRecord field persisted, in schema order.
 const RUN_COLUMNS: &[&str] = &[
     "id",
@@ -135,6 +142,7 @@ const RUN_COLUMNS: &[&str] = &[
     "awaiting_stop",
     "manual",
     "interrupt_sent",
+    "preflight_key",
 ];
 
 fn run_projection() -> &'static str {
@@ -211,7 +219,9 @@ fn migrate_v1(conn: &Connection) -> Result<()> {
     let v1_columns: Vec<&str> = RUN_COLUMNS
         .iter()
         .copied()
-        .filter(|name| !V2_COLUMNS.contains(name) && !V3_COLUMNS.contains(name))
+        .filter(|name| {
+            !V2_COLUMNS.contains(name) && !V3_COLUMNS.contains(name) && !V5_COLUMNS.contains(name)
+        })
         .collect();
     check_runs_columns(conn, &v1_columns)?;
     let transaction = conn
@@ -235,7 +245,7 @@ fn migrate_v2(conn: &Connection) -> Result<()> {
     let v2_columns: Vec<&str> = RUN_COLUMNS
         .iter()
         .copied()
-        .filter(|name| !V3_COLUMNS.contains(name))
+        .filter(|name| !V3_COLUMNS.contains(name) && !V5_COLUMNS.contains(name))
         .collect();
     check_runs_columns(conn, &v2_columns)?;
     let transaction = conn
@@ -292,7 +302,7 @@ fn migrate_v2(conn: &Connection) -> Result<()> {
 /// Upgrade a verified version-3 database to version 4 (empty lock table).
 fn migrate_v3(conn: &Connection) -> Result<()> {
     check_tables(conn, 3)?;
-    check_runs_columns(conn, RUN_COLUMNS)?;
+    check_runs_columns(conn, &v4_columns())?;
     let transaction = conn
         .unchecked_transaction()
         .wrap_err("begin schema migration")?;
@@ -300,9 +310,35 @@ fn migrate_v3(conn: &Connection) -> Result<()> {
         .execute_batch(MIGRATE_V3_TO_V4)
         .wrap_err("migrate schema v3 to v4")?;
     transaction
+        .pragma_update(None, "user_version", 4)
+        .wrap_err("record schema version")?;
+    transaction.commit().wrap_err("commit schema migration")
+}
+
+/// Upgrade a verified version-4 database to version 5. Existing runs have no
+/// preflight key, so the first keyed run of each task always starts omp.
+fn migrate_v4(conn: &Connection) -> Result<()> {
+    check_tables(conn, 4)?;
+    check_runs_columns(conn, &v4_columns())?;
+    let transaction = conn
+        .unchecked_transaction()
+        .wrap_err("begin schema migration")?;
+    transaction
+        .execute_batch(MIGRATE_V4_TO_V5)
+        .wrap_err("migrate schema v4 to v5")?;
+    transaction
         .pragma_update(None, "user_version", SCHEMA_VERSION)
         .wrap_err("record schema version")?;
     transaction.commit().wrap_err("commit schema migration")
+}
+
+/// Run columns of versions 3 and 4, which share the runs layout.
+fn v4_columns() -> Vec<&'static str> {
+    RUN_COLUMNS
+        .iter()
+        .copied()
+        .filter(|name| !V5_COLUMNS.contains(name))
+        .collect()
 }
 
 /// The tables, columns and branch uniqueness index the current schema requires.
@@ -412,6 +448,7 @@ fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         awaiting_stop: row.get("awaiting_stop")?,
         manual: row.get("manual")?,
         interrupt_sent: row.get("interrupt_sent")?,
+        preflight_key: row.get("preflight_key")?,
     })
 }
 
@@ -459,15 +496,22 @@ impl Store {
                 migrate_v1(&conn)?;
                 migrate_v2(&conn)?;
                 migrate_v3(&conn)?;
+                migrate_v4(&conn)?;
                 check_required_schema(&conn)?;
             }
             2 => {
                 migrate_v2(&conn)?;
                 migrate_v3(&conn)?;
+                migrate_v4(&conn)?;
                 check_required_schema(&conn)?;
             }
             3 => {
                 migrate_v3(&conn)?;
+                migrate_v4(&conn)?;
+                check_required_schema(&conn)?;
+            }
+            4 => {
+                migrate_v4(&conn)?;
                 check_required_schema(&conn)?;
             }
             SCHEMA_VERSION => check_required_schema(&conn)?,
@@ -542,8 +586,8 @@ impl Store {
              worktree, cleanup, \
              result_path, target, native_session, deadline, summary, artifacts, released, \
              prompt_submitted, saw_activity, tab_closed, segment, report_stamp, awaiting_stop, manual, interrupt_sent, \
-             first_started_at) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30) \
+             first_started_at, preflight_key) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31) \
              ON CONFLICT (id) DO UPDATE SET \
              task_id=excluded.task_id, scheduled_at=excluded.scheduled_at, \
              created_at=excluded.created_at, updated_at=excluded.updated_at, \
@@ -558,7 +602,7 @@ impl Store {
              saw_activity=excluded.saw_activity, tab_closed=excluded.tab_closed, \
              segment=excluded.segment, report_stamp=excluded.report_stamp, \
              awaiting_stop=excluded.awaiting_stop, manual=excluded.manual, interrupt_sent=excluded.interrupt_sent, \
-             first_started_at=excluded.first_started_at",
+             first_started_at=excluded.first_started_at, preflight_key=excluded.preflight_key",
             params![
                 run.id,
                 run.task_id,
@@ -590,6 +634,7 @@ impl Store {
                 run.manual,
                 run.interrupt_sent,
                 encode_opt_time(run.first_started_at),
+                run.preflight_key,
             ],
         )
         .wrap_err("insert run row")?;
@@ -687,6 +732,24 @@ impl Store {
             )
             .optional()
             .wrap_err("read blocking run")
+    }
+
+    /// The newest run of `task_id`, other than `except`, that recorded a
+    /// preflight key.
+    pub fn last_keyed(&self, task_id: &str, except: &str) -> Result<Option<RunRecord>> {
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT {} FROM runs \
+                     WHERE task_id = ?1 AND id != ?2 AND preflight_key IS NOT NULL \
+                     ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    run_projection()
+                ),
+                params![task_id, except],
+                run_from_row,
+            )
+            .optional()
+            .wrap_err("read last keyed run")
     }
 
     pub fn cursor(&self, task_id: &str) -> Result<Option<DateTime<Utc>>> {
@@ -859,6 +922,7 @@ mod tests {
             awaiting_stop: false,
             interrupt_sent: false,
             manual: false,
+            preflight_key: Some("pino 10.4.0>10.4.1~".into()),
         }
     }
 

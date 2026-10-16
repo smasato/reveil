@@ -30,6 +30,7 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         rrule: "FREQ=DAILY".into(),
         dtstart: "2026-10-01T08:00:04".into(),
         preflight: Vec::new(),
+        worktree_preflight: Vec::new(),
     };
     // A unique nonexistent Herdr namespace keeps failure notifications away from live sessions.
     let session = format!("rv-{}", ulid::Ulid::new().to_string().to_lowercase());
@@ -539,6 +540,127 @@ async fn nothing_to_do_preflight_records_no_changes_without_holding_anything() {
         engine.enqueue(&task, fixed_time(), true).is_ok(),
         "nothing to do must not lock the task"
     );
+}
+
+/// A scheduled (not manual) run that reserved its slot.
+fn scheduled_start(engine: &mut Engine, task: &Task) -> RunRecord {
+    let mut run = engine.enqueue(task, fixed_time(), false).unwrap();
+    begin_segment(&mut run, Utc::now()).unwrap();
+    engine.persist(&mut run, "test setup started").unwrap();
+    run
+}
+
+/// The daemon's reply to a run reporting `key`.
+async fn report_key(engine: &mut Engine, run: &RunRecord, key: &str) -> Option<String> {
+    let (ack, response) = oneshot::channel();
+    engine
+        .worker_event(WorkerEvent::Key {
+            run_id: run.id.clone(),
+            key: key.into(),
+            ack,
+        })
+        .await
+        .unwrap();
+    response.await.unwrap().unwrap()
+}
+
+fn finish(engine: &mut Engine, run: &RunRecord, status: RunStatus, summary: &str) {
+    let mut run = engine.record(&run.id).unwrap();
+    run.status = status;
+    run.released = true;
+    run.summary = Some(summary.into());
+    engine.persist(&mut run, "test run finished").unwrap();
+}
+
+#[tokio::test]
+async fn an_unchanged_key_after_no_changes_skips_omp_until_something_else_ran() {
+    let (_root, mut engine, task) = fixture();
+    let first = scheduled_start(&mut engine, &task);
+    assert_eq!(
+        report_key(&mut engine, &first, "pino 10.4.0>10.4.1~").await,
+        None
+    );
+    assert_eq!(
+        engine.record(&first.id).unwrap().preflight_key.as_deref(),
+        Some("pino 10.4.0>10.4.1~")
+    );
+    finish(
+        &mut engine,
+        &first,
+        RunStatus::NoChanges,
+        "待機: 10.4.1 は 10-18 に条件を満たす",
+    );
+
+    let second = scheduled_start(&mut engine, &task);
+    let Some(summary) = report_key(&mut engine, &second, "pino 10.4.0>10.4.1~").await else {
+        panic!("an unchanged key after no_changes must skip omp");
+    };
+    assert!(summary.contains(&first.id), "{summary}");
+    assert!(
+        summary.ends_with("待機: 10.4.1 は 10-18 に条件を満たす"),
+        "{summary}"
+    );
+    engine
+        .worker_event(WorkerEvent::Preflight {
+            run_id: second.id.clone(),
+            stop: crate::preflight::Stop::Unchanged(summary.clone()),
+        })
+        .await
+        .unwrap();
+    let skipped = engine.record(&second.id).unwrap();
+    assert_eq!(skipped.status, RunStatus::NoChanges);
+    assert_eq!(engine.slots().unwrap(), 0);
+    assert!(engine.store.blocking(&task.id, None).unwrap().is_none());
+
+    let third = scheduled_start(&mut engine, &task);
+    assert_eq!(
+        report_key(&mut engine, &third, "pino 10.4.0>10.4.1~").await,
+        Some(summary),
+        "a chain of skips keeps naming the run that concluded"
+    );
+    finish(&mut engine, &third, RunStatus::NoChanges, "unused");
+
+    let changed = scheduled_start(&mut engine, &task);
+    assert_eq!(
+        report_key(&mut engine, &changed, "pino 10.4.0>10.4.2~").await,
+        None,
+        "a changed key starts omp"
+    );
+    finish(&mut engine, &changed, RunStatus::NoChanges, "待機: 10.4.2");
+    let manual = starting_run(&mut engine, &task);
+    assert_eq!(
+        report_key(&mut engine, &manual, "pino 10.4.0>10.4.2~").await,
+        None,
+        "a manual run always starts omp"
+    );
+    finish(&mut engine, &manual, RunStatus::Success, "merged");
+    let after = scheduled_start(&mut engine, &task);
+    assert_eq!(
+        report_key(&mut engine, &after, "pino 10.4.0>10.4.2~").await,
+        None,
+        "only a previous no_changes run can be repeated"
+    );
+}
+
+#[tokio::test]
+async fn a_worktree_preflight_stop_removes_the_unused_worktree() {
+    let (_root, mut engine, task) = fixture();
+    engine.tools.wt = "/usr/bin/false".into();
+    let mut run = scheduled_start(&mut engine, &task);
+    run.branch = "omp/1791000000-review".into();
+    run.worktree = Some(engine.paths.state_dir.join("worktree"));
+    engine.persist(&mut run, "test worktree created").unwrap();
+    engine
+        .worker_event(WorkerEvent::Preflight {
+            run_id: run.id.clone(),
+            stop: crate::preflight::Stop::NothingToDo("pnpm dedupe --check passed".into()),
+        })
+        .await
+        .unwrap();
+    let done = engine.record(&run.id).unwrap();
+    assert_eq!(done.status, RunStatus::NoChanges);
+    assert_eq!(done.cleanup.as_deref(), Some("pending"));
+    assert!(engine.store.blocking(&task.id, None).unwrap().is_none());
 }
 
 #[tokio::test]

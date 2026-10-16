@@ -79,10 +79,18 @@ enum WorkerEvent {
     Finished {
         run_id: String,
     },
-    /// Preflight stopped the run before any worktree or tab existed.
+    /// Preflight stopped the run before any tab existed; a worktree exists
+    /// when a `worktree_preflight` check stopped it.
     Preflight {
         run_id: String,
         stop: preflight::Stop,
+    },
+    /// The checks reported a key. The reply carries the previous `no_changes`
+    /// conclusion when the key is unchanged and the run should not start omp.
+    Key {
+        run_id: String,
+        key: String,
+        ack: oneshot::Sender<Result<Option<String>, String>>,
     },
     Failed {
         run_id: String,
@@ -708,6 +716,7 @@ impl Engine {
                     let task = &config.tasks[&run.task_id];
                     let log = directory.join("setup.log");
                     let wt_output = directory.join("wt-switch.json");
+                    let key = directory.join("preflight.key");
                     if !task.preflight.is_empty() {
                         // Checks may fetch the base themselves; keep them
                         // apart from every other fetch of this repository.
@@ -716,12 +725,20 @@ impl Engine {
                             &task.preflight,
                             &run.repo,
                             &directory.join("preflight.log"),
+                            &key,
+                            preflight::COMMAND_TIMEOUT,
                         )
                         .await
                         .wrap_err("preflight could not run")?
                         {
                             return Ok(Some(stop));
                         }
+                    }
+                    // Compare the key once every check that may write it ran.
+                    if task.worktree_preflight.is_empty()
+                        && let Some(stop) = compare_key(&sender, &id, &key).await?
+                    {
+                        return Ok(Some(stop));
                     }
                     let prepared = worktree::prepare(
                         &tools,
@@ -746,6 +763,23 @@ impl Engine {
                     .wrap_err("worktree setup failed")?;
                     persist_worktree(&sender, &id, prepared.path.clone()).await?;
                     run.branch = prepared.branch;
+                    if !task.worktree_preflight.is_empty() {
+                        if let Some(stop) = preflight::run(
+                            &task.worktree_preflight,
+                            &prepared.path,
+                            &directory.join("worktree-preflight.log"),
+                            &key,
+                            preflight::WORKTREE_COMMAND_TIMEOUT,
+                        )
+                        .await
+                        .wrap_err("worktree preflight could not run")?
+                        {
+                            return Ok(Some(stop));
+                        }
+                        if let Some(stop) = compare_key(&sender, &id, &key).await? {
+                            return Ok(Some(stop));
+                        }
+                    }
                     let text = prompt::initial(task, &run, &prepared.path);
                     let instructions = directory.join("initial-prompt.txt");
                     let mut payload = OpenOptions::new()
@@ -1018,7 +1052,40 @@ impl Engine {
                             "preflight reported nothing to do; omp not started",
                         )?;
                     }
+                    preflight::Stop::Unchanged(summary) => {
+                        run.status = RunStatus::NoChanges;
+                        run.summary = Some(summary);
+                        self.persist(
+                            &mut run,
+                            "preflight key unchanged since the last no_changes run; omp not started",
+                        )?;
+                    }
                 }
+                // A worktree preflight leaves a worktree nobody will use.
+                self.start_cleanup(&mut run)?;
+            }
+            WorkerEvent::Key { run_id, key, ack } => {
+                let result = (|| {
+                    let mut run = self.record(&run_id)?;
+                    if run.status != RunStatus::Starting {
+                        bail!("run no longer permits startup");
+                    }
+                    // A manual run is a request to look again.
+                    let unchanged = if run.manual {
+                        None
+                    } else {
+                        self.store
+                            .last_keyed(&run.task_id, &run.id)?
+                            .filter(|previous| {
+                                previous.status == RunStatus::NoChanges
+                                    && previous.preflight_key.as_deref() == Some(key.as_str())
+                            })
+                    };
+                    run.preflight_key = Some(key);
+                    self.persist(&mut run, "preflight key recorded")?;
+                    Ok(unchanged.map(|previous| unchanged_summary(&previous)))
+                })();
+                let _ = ack.send(result.map_err(|error: eyre::Report| format!("{error:#}")));
             }
             WorkerEvent::Finished { run_id } => {
                 self.workers.remove(&run_id);
@@ -1789,6 +1856,7 @@ fn new_record(
         awaiting_stop: false,
         interrupt_sent: false,
         manual,
+        preflight_key: None,
     }
 }
 
@@ -1873,6 +1941,42 @@ async fn persist_ready(
         })
         .await?;
     response.await?.map_err(|error| eyre!(error))
+}
+
+/// Report the key the checks wrote, if any. Returns why the run stops when
+/// the key is unchanged since the task's last `no_changes` run.
+async fn compare_key(
+    sender: &mpsc::Sender<WorkerEvent>,
+    id: &str,
+    path: &Path,
+) -> Result<Option<preflight::Stop>> {
+    let Some(key) = preflight::read_key(path)? else {
+        return Ok(None);
+    };
+    let (ack, response) = oneshot::channel();
+    sender
+        .send(WorkerEvent::Key {
+            run_id: id.into(),
+            key,
+            ack,
+        })
+        .await?;
+    Ok(response
+        .await?
+        .map_err(|error| eyre!(error))?
+        .map(preflight::Stop::Unchanged))
+}
+
+/// Summary of a run skipped because its key is unchanged. It names the run
+/// that reached the conclusion, also through a chain of such skips.
+fn unchanged_summary(previous: &RunRecord) -> String {
+    const PREFIX: &str = "preflight state unchanged since run ";
+    let summary = previous.summary.as_deref().unwrap_or("no summary");
+    if summary.starts_with(PREFIX) {
+        summary.to_string()
+    } else {
+        format!("{PREFIX}{}: {summary}", previous.id)
+    }
 }
 
 async fn persist_fence(sender: &mpsc::Sender<WorkerEvent>, id: &str) -> Result<()> {

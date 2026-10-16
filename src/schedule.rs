@@ -409,6 +409,7 @@ mod tests {
             rrule: rrule.into(),
             dtstart: dtstart.into(),
             preflight: Vec::new(),
+            worktree_preflight: Vec::new(),
         }
     }
 

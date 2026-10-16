@@ -27,6 +27,10 @@ pub struct Task {
     /// prepared; otherwise the occurrence is skipped.
     #[serde(default)]
     pub preflight: Vec<String>,
+    /// Shell commands with the same contract, run in the fresh worktree
+    /// after setup and before the Herdr tab exists.
+    #[serde(default)]
+    pub worktree_preflight: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -128,6 +132,10 @@ pub struct RunRecord {
     pub awaiting_stop: bool,
     pub interrupt_sent: bool,
     pub manual: bool,
+    /// State the preflight checks reported; an unchanged key after a
+    /// `no_changes` run lets the next scheduled run skip omp.
+    #[serde(default)]
+    pub preflight_key: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
