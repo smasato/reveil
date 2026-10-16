@@ -103,6 +103,7 @@ reveil が準備した worktree 内の mise.toml と hk.pkl を読み、
 | `model`       | 指定なし       | omp のモデル指定。省略時は通常の omp 設定を継承                          |
 | `thinking`    | 指定なし       | `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` / `auto` |
 | `preflight`   | 指定なし       | 起動前チェックのシェルコマンドの配列（後述）                             |
+| `worktree_preflight` | 指定なし | worktree を作った後に実行する起動前チェックの配列（後述）        |
 
 以下は `[tasks.<task-key>]` にのみ指定します。
 
@@ -161,6 +162,21 @@ preflight = ["pnpm exec portless doctor | grep -q 'Proxy is responding on port 4
 - `skipped` は同じタスクをブロックしません。原因を直したら `reveil run TASK` で実行できます。次の定期実行も通常どおり行います。
 - `resume` と Herdr からの直接再開では実行しません。
 - タスク側の `preflight` はファイルや設定ファイルの既定値を置き換えます。空の配列 `[]` で無効にできます。CLI の `task set` と `config set` では編集できないため、ファイルを直接編集してください。
+
+`worktree_preflight` に書いたコマンドは、worktree を作って wt のフックが終わった後、タブを作る前に、worktree をカレントディレクトリにして同じ規則で実行します。依存のインストール後の状態を調べる確認（`pnpm dedupe --check` や `pnpm audit` など）に使います。1 つのコマンドの制限時間は 5 分で、出力は `runs/RUN_ID/worktree-preflight.log` に残ります。`skipped` または `no_changes` で止まった場合は、worktree を削除します。
+
+#### 状態のキー
+
+確認したい状態を判定できても、「やることなし」とまでは言い切れない場合があります。たとえば新しい版はあるが、公開からの日数が足りず、早めに採用するかは omp に判断させたい場合です。このような場合、チェックは見た状態を表す文字列（キー）を、環境変数 `REVEIL_PREFLIGHT_KEY` が指すファイルに書けます。
+
+```sh
+printf '%s\n' "pino 10.4.0>10.4.1~" > "$REVEIL_PREFLIGHT_KEY"
+```
+
+- すべてのチェックが終わった後、reveil はキーを実行に記録し、同じタスクでキーを記録した直前の実行と比べます。直前の実行が `no_changes` で終わり、キーが同じなら、その回は omp を起動せずに `no_changes` にします。summary には、判断した実行の ID とその summary を残します。
+- 直前の実行が `no_changes` 以外で終わった場合や、キーが変わった場合は、通常どおり omp を起動します。日時で判断が変わる場合は、その変化もキーに含めてください（例: 公開から日数が経った版の印）。
+- `reveil run` による手動実行は、キーが同じでも必ず omp を起動します。
+- キーを書くのは終了コード 0 のときだけ意味があります。`worktree_preflight` がある場合は、worktree を作る前ではなく、その後で比べます。最後に書かれた内容がキーです。空のファイルや 64 KiB を超える内容はキーとして扱いません。
 
 ### RRULE と時刻
 
@@ -326,7 +342,7 @@ Herdr の `idle` / `done` だけでは成功としません。omp が worktree �
 
 | 実行状態                                           | 扱い                                                   |
 | -------------------------------------------------- | ------------------------------------------------------ |
-| `success` / `no_changes`                           | 結果と会話参照を保存後、実行タブを閉じて worktree を削除する。起動前チェックが「やることなし」と判定した `no_changes` は、worktree もタブも作らない |
+| `success` / `no_changes`                           | 結果と会話参照を保存後、実行タブを閉じて worktree を削除する。起動前チェックが「やることなし」と判定した `no_changes` と、キーが変わらなかった `no_changes` はタブを作らない。`worktree_preflight` で止まった場合だけ worktree を作り、その後で削除する |
 | `attention`                                        | 承認や確認など、人の対応を待つ。タブを保持する         |
 | `failed` / `timed_out` / `interrupted` / `unknown` | 今後の同じタスクをブロックし、明示的な復旧を待つ。タブも worktree も作る前の失敗と、プロンプトが omp に届かなかった失敗はブロックしない |
 | `missed`                                           | 起動すべき時刻に実行できず、追いかけ実行しなかった予定 |
