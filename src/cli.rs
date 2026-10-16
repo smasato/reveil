@@ -306,6 +306,12 @@ enum DaemonSub {
     Status,
     /// Ask the daemon to shut down.
     Stop,
+    /// Resume automatic dispatch after repeated startup failures suspended it.
+    ///
+    /// The daemon suspends dispatch when several runs in a row fail to start;
+    /// `daemon status` shows why. Fix the cause first: occurrences skipped
+    /// meanwhile are not caught up.
+    Resume,
 }
 
 #[derive(Debug, Args)]
@@ -896,6 +902,16 @@ async fn daemon_command(command: DaemonCmd, paths: Paths, json: bool) -> Result<
             }
         }
         Some(DaemonSub::Stop) => dispatch(&paths, crate::model::Command::Stop, json).await,
+        Some(DaemonSub::Resume) => {
+            let result = ipc::call(&paths, crate::model::Command::ResumeDispatch).await?;
+            emit(json, &result, || {
+                if result["resumed"].as_bool() == Some(true) {
+                    outln!("automatic dispatch resumed");
+                } else {
+                    outln!("automatic dispatch was not suspended");
+                }
+            })
+        }
     }
 }
 

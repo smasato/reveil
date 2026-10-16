@@ -195,6 +195,8 @@ pub enum Command {
     },
     Reload,
     Stop,
+    /// Resume automatic dispatch suspended after repeated startup failures.
+    ResumeDispatch,
     /// Take the named lock for an active run; never waits.
     LockAcquire {
         name: String,

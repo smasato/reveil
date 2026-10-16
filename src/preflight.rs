@@ -1,7 +1,9 @@
 //! Task preflight: shell commands that must succeed before a run is prepared.
 //!
 //! They run with the daemon's environment in the task repository, one after
-//! another, before any worktree exists. A failure skips the occurrence; exit
+//! another, before any worktree exists. The daemon holds the repository guard
+//! (`worktree::repository_guard`) meanwhile, so a check may fetch the base
+//! without racing reveil's own fetches. A failure skips the occurrence; exit
 //! status [`NOTHING_TO_DO`] records it as `no_changes` without starting omp.
 
 use std::fs::OpenOptions;

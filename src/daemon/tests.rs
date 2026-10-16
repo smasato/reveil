@@ -58,6 +58,8 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         worker_tx,
         events_tx,
         backend_uncertain: false,
+        startup_failures: 0,
+        dispatch_suspended: None,
         last_tick: fixed_time(),
     };
     (root, engine, task)
@@ -639,22 +641,270 @@ async fn colliding_task_slugs_get_distinct_durable_branches_in_the_same_second()
 }
 
 #[tokio::test]
-async fn setup_failure_fails_the_run_and_locks_the_task() {
+async fn setup_failure_before_any_tab_or_worktree_does_not_lock_the_task() {
     let (_root, mut engine, task) = fixture();
     let run = starting_run(&mut engine, &task);
     engine
         .worker_event(WorkerEvent::Failed {
             run_id: run.id.clone(),
-            error: "worktree setup failed: wt switch --create refused".into(),
+            error: "worktree setup failed: git fetch of origin/main failed".into(),
         })
         .await
         .unwrap();
     let failed = engine.record(&run.id).unwrap();
     assert_eq!(failed.status, RunStatus::Failed);
     assert!(failed.summary.unwrap().contains("worktree setup failed"));
+    assert!(failed.finished_at.is_some());
+    assert_eq!(engine.slots().unwrap(), 0);
+    assert!(engine.store.blocking(&task.id, None).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn setup_failure_after_the_worktree_exists_keeps_the_task_locked() {
+    let (_root, mut engine, task) = fixture();
+    let mut run = starting_run(&mut engine, &task);
+    run.branch = "omp/1791000000-review".into();
+    run.worktree = Some(engine.paths.state_dir.join("worktree"));
+    engine.persist(&mut run, "test worktree created").unwrap();
+    engine
+        .worker_event(WorkerEvent::Failed {
+            run_id: run.id.clone(),
+            error: "Herdr tab creation failed".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(engine.record(&run.id).unwrap().status, RunStatus::Failed);
     assert_eq!(
         engine.store.blocking(&task.id, None).unwrap().unwrap().id,
         run.id
+    );
+}
+
+/// Fake Herdr server for one idle run agent whose tab can be closed. The
+/// first `busy` notifications are not shown because another toast is up.
+/// Returns the client, the run target and the methods the server receives.
+fn fake_herdr(
+    root: &Path,
+    native: &NativeSession,
+    mut busy: usize,
+) -> (Herdr, Target, mpsc::UnboundedReceiver<String>) {
+    let socket = root.join("herdr.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (herdr, identity) = Herdr::at_test_socket(socket);
+    let target = Target {
+        server_identity: identity,
+        workspace_id: "w1".into(),
+        tab_id: "w1:t5".into(),
+        pane_id: "w1:p9".into(),
+        terminal_id: "term_42".into(),
+        agent_name: "rv-run".into(),
+    };
+    let pane = json!({"pane_id": "w1:p9", "terminal_id": "term_42", "workspace_id": "w1", "tab_id": "w1:t5"});
+    let mut agent = pane.clone();
+    agent["agent"] = json!("omp");
+    agent["name"] = json!("rv-run");
+    agent["agent_status"] = json!("idle");
+    agent["agent_session"] = serde_json::to_value(native).unwrap();
+    let (seen, calls) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let method = request["method"].as_str().unwrap_or_default().to_string();
+                let result = match method.as_str() {
+                    "agent.get" => json!({"result": {"agent": agent}}),
+                    "tab.get" => json!({"result": {"tab": {"workspace_id": "w1", "label": "run"}}}),
+                    "pane.list" => json!({"result": {"panes": [pane]}}),
+                    "tab.close" => json!({"result": {"type": "ok"}}),
+                    "notification.show" if busy > 0 => {
+                        busy -= 1;
+                        json!({"result": {"type": "notification_show", "shown": false, "reason": "busy"}})
+                    }
+                    "notification.show" => {
+                        json!({"result": {"type": "notification_show", "shown": true}})
+                    }
+                    _ => json!({"error": {"code": "unexpected", "message": method}}),
+                };
+                let _ = seen.send(method);
+                let mut response = result;
+                response["id"] = request["id"].clone();
+                write
+                    .write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    (herdr, target, calls)
+}
+
+/// Methods the fake Herdr server has received so far.
+fn received(calls: &mut mpsc::UnboundedReceiver<String>) -> Vec<String> {
+    std::iter::from_fn(|| calls.try_recv().ok()).collect()
+}
+
+#[tokio::test]
+async fn a_notification_skipped_while_another_toast_is_up_is_shown_later() {
+    let (root, mut engine, _task) = fixture();
+    let native = NativeSession {
+        source: "herdr:omp".into(),
+        agent: "omp".into(),
+        kind: "path".into(),
+        value: root.path().join("native.jsonl").display().to_string(),
+    };
+    let (herdr, _target, mut calls) = fake_herdr(root.path(), &native, 1);
+    let session = engine.config.settings.herdr_session.clone();
+    engine.backends.insert(session.clone(), herdr);
+    engine
+        .send_notification(&session, "reveil review: Failed: setup failed", None)
+        .await;
+    let mut shows = 0;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while shows < 2 {
+            if calls.recv().await.as_deref() == Some("notification.show") {
+                shows += 1;
+            }
+        }
+    })
+    .await
+    .expect("the skipped notification was not shown again");
+}
+
+/// A starting run whose prompt submission failed against an idle agent with
+/// the given omp transcript.
+async fn stalled_submission(
+    root: &Path,
+    engine: &mut Engine,
+    task: &Task,
+    transcript: &str,
+) -> (RunRecord, Vec<String>) {
+    let path = root.join("native.jsonl");
+    std::fs::write(&path, transcript).unwrap();
+    let native = NativeSession {
+        source: "herdr:omp".into(),
+        agent: "omp".into(),
+        kind: "path".into(),
+        value: path.display().to_string(),
+    };
+    let (herdr, target, mut calls) = fake_herdr(root, &native, 0);
+    engine
+        .backends
+        .insert(engine.config.settings.herdr_session.clone(), herdr);
+    let mut run = starting_run(engine, task);
+    run.target = Some(target);
+    run.native_session = Some(native);
+    run.prompt_submitted = true;
+    engine
+        .persist(&mut run, "test prompt submission intent")
+        .unwrap();
+    engine
+        .worker_event(WorkerEvent::Failed {
+            run_id: run.id.clone(),
+            error: "herdr request failed: agent_prompt_stalled: current status is idle".into(),
+        })
+        .await
+        .unwrap();
+    (engine.record(&run.id).unwrap(), received(&mut calls))
+}
+
+const HEADER_ONLY: &str = "{\"type\":\"session\",\"version\":3}\n{\"type\":\"model_change\"}\n";
+
+#[tokio::test]
+async fn a_prompt_that_never_reached_omp_closes_the_run_without_locking_the_task() {
+    let (root, mut engine, task) = fixture();
+    let (run, calls) = stalled_submission(root.path(), &mut engine, &task, HEADER_ONLY).await;
+    assert_eq!(run.status, RunStatus::Failed);
+    assert!(run.tab_closed);
+    assert!(run.summary.unwrap().contains("prompt never reached omp"));
+    assert!(calls.iter().any(|method| method == "tab.close"));
+    assert_eq!(engine.slots().unwrap(), 0);
+    assert!(engine.store.blocking(&task.id, None).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_stalled_submission_with_a_recorded_prompt_is_kept_for_recovery() {
+    let (root, mut engine, task) = fixture();
+    let transcript = format!(
+        "{HEADER_ONLY}{{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"run\"}}}}\n"
+    );
+    let (run, calls) = stalled_submission(root.path(), &mut engine, &task, &transcript).await;
+    assert_eq!(run.status, RunStatus::Unknown);
+    assert!(!run.tab_closed);
+    assert!(!calls.iter().any(|method| method == "tab.close"));
+    assert_eq!(
+        engine.store.blocking(&task.id, None).unwrap().unwrap().id,
+        run.id
+    );
+}
+
+async fn fail_startup(engine: &mut Engine, task: &Task) {
+    let run = starting_run(engine, task);
+    engine
+        .worker_event(WorkerEvent::Failed {
+            run_id: run.id,
+            error: "worktree setup failed: git fetch of origin/main failed".into(),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn consecutive_startup_failures_suspend_dispatch_until_resumed() {
+    let (_root, mut engine, task) = fixture();
+    fail_startup(&mut engine, &task).await;
+    fail_startup(&mut engine, &task).await;
+    // A prompt Herdr acknowledged proves startup works again.
+    let started = starting_run(&mut engine, &task);
+    engine
+        .worker_event(WorkerEvent::Finished {
+            run_id: started.id.clone(),
+        })
+        .await
+        .unwrap();
+    let mut started = engine.record(&started.id).unwrap();
+    started.status = RunStatus::NoChanges;
+    engine.persist(&mut started, "test run finished").unwrap();
+    fail_startup(&mut engine, &task).await;
+    fail_startup(&mut engine, &task).await;
+    assert!(engine.dispatch_suspended.is_none());
+
+    let mut other = task.clone();
+    other.id = "other".into();
+    let queued = engine.enqueue(&other, fixed_time(), false).unwrap();
+    fail_startup(&mut engine, &task).await;
+    assert!(engine.dispatch_suspended.is_some());
+    assert_eq!(
+        engine.record(&queued.id).unwrap().status,
+        RunStatus::Cancelled
+    );
+
+    engine
+        .store
+        .set_cursor(&task.id, fixed_time() - TimeDelta::seconds(1))
+        .unwrap();
+    engine.next_due.insert(task.id.clone(), Some(fixed_time()));
+    engine.tick_at(fixed_time()).unwrap();
+    let skipped = engine.store.history(Some(&task.id), 1).unwrap().remove(0);
+    assert_eq!(skipped.status, RunStatus::Skipped);
+    assert!(skipped.summary.unwrap().contains("reveil daemon resume"));
+    assert!(
+        engine
+            .store
+            .tracked()
+            .unwrap()
+            .iter()
+            .all(|run| run.status != RunStatus::Queued)
+    );
+
+    let resumed = engine.command(Command::ResumeDispatch).await.unwrap();
+    assert_eq!(resumed["resumed"], json!(true));
+    assert!(engine.dispatch_suspended.is_none());
+    fail_startup(&mut engine, &task).await;
+    assert!(
+        engine.dispatch_suspended.is_none(),
+        "resume restarts the failure count"
     );
 }
 

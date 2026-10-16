@@ -31,6 +31,19 @@ const CLOCK_GAP_SECONDS: i64 = 5;
 /// Herdr shows notifications as short toasts; the full summary stays in
 /// `reveil show`.
 const NOTIFICATION_SUMMARY_CHARS: usize = 200;
+/// Consecutive startup failures that suspend automatic dispatch. Failures in
+/// a row usually share a cause (Herdr, omp, network) that later runs would
+/// hit too.
+const STARTUP_FAILURE_LIMIT: u32 = 3;
+/// Delays before showing a notification again that Herdr did not show
+/// because another toast was up or the last one was under a second ago.
+const NOTIFICATION_RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+];
 type Reply = oneshot::Sender<Result<Value, String>>;
 
 struct Incoming {
@@ -165,6 +178,8 @@ pub async fn run(paths: Paths) -> Result<()> {
         worker_tx,
         events_tx,
         backend_uncertain: false,
+        startup_failures: 0,
+        dispatch_suspended: None,
         last_tick: Utc::now(),
     };
     let result = async {
@@ -279,6 +294,11 @@ struct Engine {
     worker_tx: mpsc::Sender<WorkerEvent>,
     events_tx: mpsc::Sender<()>,
     backend_uncertain: bool,
+    /// Startup failures since Herdr last acknowledged a prompt.
+    startup_failures: u32,
+    /// Why automatic dispatch stopped after repeated startup failures.
+    /// Cleared by `reveil daemon resume` or a restart.
+    dispatch_suspended: Option<String>,
     last_tick: DateTime<Utc>,
 }
 
@@ -495,23 +515,42 @@ impl Engine {
                 self.record_missed(task, cursor, now, "scheduler clock gap")?;
             } else if schedule::next_after(task, due)?.is_some_and(|next| next <= now) {
                 self.record_missed(task, cursor, now, "multiple unobserved recurrence ticks")?;
-            } else if self.store.blocking(&task.id, None)?.is_some() {
-                let mut skipped = new_record(
-                    task,
-                    &config.settings.herdr_session,
-                    &self.paths,
-                    due,
-                    false,
-                );
-                skipped.status = RunStatus::Skipped;
-                skipped.released = true;
-                skipped.finished_at = Some(now);
-                skipped.summary = Some(
-                    "task already queued, running, awaiting attention or manually blocked".into(),
-                );
-                self.persist(&mut skipped, "same-task overlap skipped")?;
             } else {
-                self.enqueue(task, due, false)?;
+                let skip = if let Some(reason) = &self.dispatch_suspended {
+                    Some((
+                        format!(
+                            "automatic dispatch suspended ({reason}); fix the cause, then run `reveil daemon resume`"
+                        ),
+                        "occurrence skipped while dispatch is suspended",
+                    ))
+                } else if self.store.blocking(&task.id, None)?.is_some() {
+                    Some((
+                        "task already queued, running, awaiting attention or manually blocked"
+                            .to_string(),
+                        "same-task overlap skipped",
+                    ))
+                } else {
+                    None
+                };
+                match skip {
+                    Some((summary, reason)) => {
+                        let mut skipped = new_record(
+                            task,
+                            &config.settings.herdr_session,
+                            &self.paths,
+                            due,
+                            false,
+                        );
+                        skipped.status = RunStatus::Skipped;
+                        skipped.released = true;
+                        skipped.finished_at = Some(now);
+                        skipped.summary = Some(summary);
+                        self.persist(&mut skipped, reason)?;
+                    }
+                    None => {
+                        self.enqueue(task, due, false)?;
+                    }
+                }
             }
             self.store.set_cursor(&task.id, now)?;
             self.next_due
@@ -562,7 +601,10 @@ impl Engine {
     }
 
     async fn dispatch(&mut self) -> Result<()> {
-        if self.config_error.is_some() || self.backend_uncertain {
+        if self.config_error.is_some()
+            || self.backend_uncertain
+            || self.dispatch_suspended.is_some()
+        {
             return Ok(());
         }
         let mut available = self
@@ -581,7 +623,8 @@ impl Engine {
             .collect();
         let config = Arc::clone(&self.config);
         for mut run in queue {
-            if available == 0 {
+            // A failure in this loop may suspend dispatch and cancel the queue.
+            if available == 0 || self.dispatch_suspended.is_some() {
                 break;
             }
             let task = config
@@ -621,8 +664,12 @@ impl Engine {
                 run.status = RunStatus::Failed;
                 run.summary = Some(format!("unable to prepare run: {error:#}"));
                 run.finished_at = Some(Utc::now());
+                run.deadline = None;
+                // Nothing outside reveil's state exists yet.
+                run.released = true;
                 self.persist(&mut run, "run preparation failed")?;
                 self.notify(&run).await;
+                self.startup_failed(&run).await?;
             }
         }
         Ok(())
@@ -661,16 +708,20 @@ impl Engine {
                     let task = &config.tasks[&run.task_id];
                     let log = directory.join("setup.log");
                     let wt_output = directory.join("wt-switch.json");
-                    if !task.preflight.is_empty()
-                        && let Some(stop) = preflight::run(
+                    if !task.preflight.is_empty() {
+                        // Checks may fetch the base themselves; keep them
+                        // apart from every other fetch of this repository.
+                        let _guard = worktree::repository_guard(&run.repo).await;
+                        if let Some(stop) = preflight::run(
                             &task.preflight,
                             &run.repo,
                             &directory.join("preflight.log"),
                         )
                         .await
                         .wrap_err("preflight could not run")?
-                    {
-                        return Ok(Some(stop));
+                        {
+                            return Ok(Some(stop));
+                        }
                     }
                     let prepared = worktree::prepare(
                         &tools,
@@ -979,6 +1030,7 @@ impl Engine {
                         &mut run,
                         "prompt submission acknowledged; awaiting native activity or report",
                     )?;
+                    self.startup_failures = 0;
                 } else if run.awaiting_stop {
                     self.signal_interrupt(&mut run).await?;
                 }
@@ -1037,6 +1089,13 @@ impl Engine {
                             "reattached observed execution after uncertain submission reply",
                         )?;
                         return Ok(());
+                    } else if run.prompt_submitted
+                        && matches!(observation.status.as_str(), "idle" | "done")
+                        && transcript_has_no_messages(run.native_session.as_ref())
+                        && self.close_unstarted(&mut run, &error).await?
+                    {
+                        self.startup_failed(&run).await?;
+                        return Ok(());
                     } else {
                         run.status = if run.prompt_submitted {
                             RunStatus::Unknown
@@ -1055,11 +1114,26 @@ impl Engine {
                 run.summary = Some(format!(
                     "startup/submission failed; no automatic retry: {error}"
                 ));
+                // Without a tab or worktree there is nothing to inspect or
+                // recover, so the failure must not hold the task.
+                let nothing_created = run.target.is_none() && run.worktree.is_none();
+                if nothing_created {
+                    run.released = true;
+                    run.deadline = None;
+                    run.finished_at = Some(Utc::now());
+                }
                 self.persist(
                     &mut run,
-                    "uncertain or failed startup retained for manual recovery",
+                    if nothing_created {
+                        "startup failed before any tab or worktree existed; task not locked"
+                    } else {
+                        "uncertain or failed startup retained for manual recovery"
+                    },
                 )?;
                 self.notify(&run).await;
+                if run.status != RunStatus::Attention {
+                    self.startup_failed(&run).await?;
+                }
             }
         }
         Ok(())
@@ -1394,36 +1468,103 @@ impl Engine {
     }
 
     async fn notify(&mut self, run: &RunRecord) {
-        let summary = run.summary.as_deref().unwrap_or("inspect run history");
-        let summary = if summary.chars().count() > NOTIFICATION_SUMMARY_CHARS {
-            let cut: String = summary
-                .chars()
-                .take(NOTIFICATION_SUMMARY_CHARS - 1)
-                .collect();
-            format!("{cut}…")
-        } else {
-            summary.to_string()
-        };
+        let summary = shorten(run.summary.as_deref().unwrap_or("inspect run history"));
         let message = format!("reveil {}: {:?}: {summary}", run.task_id, run.status);
         self.send_notification(&run.herdr_session, &message, run.target.as_ref())
             .await;
     }
 
+    /// Show a Herdr notification. One that Herdr skipped only because another
+    /// toast was up or the previous one was too recent is shown again later in
+    /// the background, so a burst of events does not lose any of them.
     async fn send_notification(&mut self, session: &str, message: &str, target: Option<&Target>) {
-        match self.backend(session) {
-            Ok(backend) => {
-                if let Err(error) = backend.notify(message, target).await {
-                    tracing::warn!(%error, "Herdr notification unavailable");
-                }
+        let backend = match self.backend(session) {
+            Ok(backend) => backend,
+            Err(error) => {
+                tracing::warn!(%error, "Herdr notification unavailable");
+                return;
             }
-            Err(error) => tracing::warn!(%error, "Herdr notification unavailable"),
+        };
+        match backend.notify(message, target).await {
+            Ok(Some(reason)) if retryable_notification(&reason) => {
+                let message = message.to_owned();
+                let target = target.cloned();
+                tokio::spawn(async move {
+                    for delay in NOTIFICATION_RETRY_DELAYS {
+                        tokio::time::sleep(delay).await;
+                        match backend.notify(&message, target.as_ref()).await {
+                            Ok(Some(reason)) if retryable_notification(&reason) => {}
+                            outcome => return log_notification(outcome),
+                        }
+                    }
+                    tracing::warn!(%message, "herdr notification not shown after retries");
+                });
+            }
+            outcome => log_notification(outcome),
         }
+    }
+
+    /// Count a run that failed to start. Enough in a row suspend automatic
+    /// dispatch: the queue is cancelled, later occurrences are recorded as
+    /// skipped, and one notification says how to resume.
+    async fn startup_failed(&mut self, run: &RunRecord) -> Result<()> {
+        self.startup_failures += 1;
+        if self.startup_failures < STARTUP_FAILURE_LIMIT || self.dispatch_suspended.is_some() {
+            return Ok(());
+        }
+        let reason = format!(
+            "{} consecutive runs failed to start; last {}: {}",
+            self.startup_failures,
+            run.task_id,
+            shorten(run.summary.as_deref().unwrap_or("no summary"))
+        );
+        tracing::error!(%reason, "automatic dispatch suspended");
+        self.cancel_queue("automatic dispatch suspended after repeated startup failures")?;
+        self.send_notification(
+            &run.herdr_session,
+            &format!("reveil: dispatch suspended until `reveil daemon resume`: {reason}"),
+            None,
+        )
+        .await;
+        self.dispatch_suspended = Some(reason);
+        Ok(())
+    }
+
+    /// Close a run whose prompt never reached omp: submission failed, the
+    /// agent is idle and its transcript holds no message. Closing the tab
+    /// discards any unsent input, so no work can follow; the worktree is
+    /// removed and the task is not locked. Returns `false`, changing nothing,
+    /// when the tab cannot be closed safely.
+    async fn close_unstarted(&mut self, run: &mut RunRecord, error: &str) -> Result<bool> {
+        let Some(target) = run.target.clone() else {
+            return Ok(false);
+        };
+        let backend = self.backend(&run.herdr_session)?;
+        if let Err(close_error) = backend
+            .close_tab(&target, run.native_session.as_ref())
+            .await
+        {
+            tracing::warn!(run = %run.id, error = %close_error, "unstarted run tab retained");
+            return Ok(false);
+        }
+        run.tab_closed = true;
+        run.status = RunStatus::Failed;
+        run.released = true;
+        run.deadline = None;
+        run.finished_at = Some(Utc::now());
+        run.summary = Some(format!(
+            "prompt never reached omp; tab closed and worktree removed, no automatic retry: {error}"
+        ));
+        self.persist(run, "prompt never reached omp; run closed without work")?;
+        self.start_cleanup(run)?;
+        self.notify(run).await;
+        Ok(true)
     }
 
     async fn command(&mut self, command: Command) -> Result<Value> {
         match command {
             Command::Status => Ok(
-                json!({"pid":std::process::id(),"config":self.paths.config,"state_dir":self.paths.state_dir,"config_error":self.config_error,"max_concurrent":self.config.settings.max_concurrent,"occupied_slots":self.slots()?,"backend_uncertain":self.backend_uncertain,"runs":self.store.tracked()?}),
+                json!({"pid":std::process::id(),"config":self.paths.config,"state_dir":self.paths.state_dir,"config_error":self.config_error,"max_concurrent":self.config.settings.max_concurrent,"occupied_slots":self.slots()?,"backend_uncertain":self.backend_uncertain,"dispatch_suspended":self.dispatch_suspended,"runs":self.store.tracked()?}),
             ),
             Command::History { task_id, limit } => Ok(serde_json::to_value(
                 self.store.history(task_id.as_deref(), limit)?,
@@ -1439,10 +1580,20 @@ impl Engine {
                 Ok(json!({"reloaded":true}))
             }
             Command::Stop => Ok(json!({"stopping":true,"agents_interrupted":false})),
+            Command::ResumeDispatch => {
+                let suspended = self.dispatch_suspended.take();
+                self.startup_failures = 0;
+                Ok(json!({"resumed": suspended.is_some(), "reason": suspended}))
+            }
             Command::Run { task_id } => {
                 self.reload(true)?;
                 if let Some(error) = &self.config_error {
                     bail!("configuration rejected: {error}");
+                }
+                if let Some(reason) = &self.dispatch_suspended {
+                    bail!(
+                        "automatic dispatch is suspended ({reason}); fix the cause, then run `reveil daemon resume`"
+                    );
                 }
                 let config = Arc::clone(&self.config);
                 let task = config
@@ -1537,6 +1688,64 @@ fn check_lock_name(name: &str) -> Result<()> {
         bail!("lock name '{name}' is invalid; use letters, digits and ._- only");
     }
     Ok(())
+}
+
+/// Summary text cut to fit a Herdr toast.
+fn shorten(summary: &str) -> String {
+    if summary.chars().count() > NOTIFICATION_SUMMARY_CHARS {
+        let cut: String = summary
+            .chars()
+            .take(NOTIFICATION_SUMMARY_CHARS - 1)
+            .collect();
+        format!("{cut}…")
+    } else {
+        summary.to_string()
+    }
+}
+
+/// Herdr skips a notification while another toast is up (`busy`) or within a
+/// second of the previous one (`rate_limited`); both pass on their own.
+fn retryable_notification(reason: &str) -> bool {
+    matches!(reason, "busy" | "rate_limited")
+}
+
+fn log_notification(outcome: Result<Option<String>>) {
+    match outcome {
+        Ok(None) => {}
+        Ok(Some(reason)) => tracing::warn!(%reason, "herdr notification not shown"),
+        Err(error) => tracing::warn!(%error, "Herdr notification unavailable"),
+    }
+}
+
+/// Whether omp's transcript proves that no prompt was ever accepted: it can
+/// be read and holds entries, none of them a message. Anything unreadable or
+/// unrecognized counts as possible work.
+fn transcript_has_no_messages(native: Option<&NativeSession>) -> bool {
+    use std::io::BufRead;
+    let Some(native) = native.filter(|native| native.agent == "omp" && native.kind == "path")
+    else {
+        return false;
+    };
+    let Ok(file) = File::open(&native.value) else {
+        return false;
+    };
+    let mut entries = 0;
+    for line in std::io::BufReader::new(file).lines() {
+        let Ok(entry) = line
+            .map_err(eyre::Report::from)
+            .and_then(|line| serde_json::from_str::<Value>(&line).map_err(eyre::Report::from))
+        else {
+            return false;
+        };
+        if matches!(
+            entry.get("type").and_then(Value::as_str),
+            Some("message" | "custom_message")
+        ) {
+            return false;
+        }
+        entries += 1;
+    }
+    entries > 0
 }
 
 fn new_record(

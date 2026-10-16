@@ -102,6 +102,20 @@ impl Herdr {
         })
     }
 
+    /// A client of a fake server already listening on `socket`, with that
+    /// server's identity, for daemon tests.
+    #[cfg(test)]
+    pub(crate) fn at_test_socket(socket: PathBuf) -> (Herdr, String) {
+        let herdr = Herdr {
+            inner: Arc::new(Inner {
+                session: "test".into(),
+                socket,
+            }),
+        };
+        let identity = herdr.identity().unwrap();
+        (herdr, identity)
+    }
+
     /// Current server-socket identity (dev/ino/ctime-ns). Detects a restarted
     /// or replaced server even when protocol and version are unchanged.
     fn identity(&self) -> Result<String> {
@@ -775,9 +789,10 @@ impl Herdr {
     }
 
     /// Send a Herdr notification (scheduler failures, timeouts and runs that
-    /// end waiting for a human). Display is best-effort: a delivered but
-    /// unshown notification is logged, not an error.
-    pub async fn notify(&self, message: &str, target: Option<&Target>) -> Result<()> {
+    /// end waiting for a human). Returns why Herdr did not show it, such as
+    /// `busy` while another toast is up or `rate_limited` within a second of
+    /// the previous one; `None` means it was shown.
+    pub async fn notify(&self, message: &str, target: Option<&Target>) -> Result<Option<String>> {
         let identity = match target {
             Some(t) => t.server_identity.clone(),
             None => self.identity()?,
@@ -812,16 +827,15 @@ impl Herdr {
             ))
             .into());
         }
-        if !res.get("shown").and_then(Value::as_bool).unwrap_or(false) {
-            tracing::warn!(
-                reason = res
-                    .get("reason")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("unknown"),
-                "herdr notification not shown"
-            );
+        if res.get("shown").and_then(Value::as_bool).unwrap_or(false) {
+            return Ok(None);
         }
-        Ok(())
+        Ok(Some(
+            res.get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string(),
+        ))
     }
 
     /// Subscribe to global lifecycle events and forward one invalidation

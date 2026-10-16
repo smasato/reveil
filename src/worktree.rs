@@ -9,14 +9,17 @@
 use eyre::{Context, Result, bail, eyre};
 use serde::Deserialize;
 use std::{
+    collections::HashMap,
     ffi::OsStr,
     fs::{File, OpenOptions},
     io::Write,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
+    sync::{Arc, LazyLock, Mutex, PoisonError},
     time::Duration,
 };
+use tokio::sync::OwnedMutexGuard;
 
 /// Scheduled runs use the `<agent>/<unix seconds>-<slug>` shape of
 /// interactive omp branches, so their pull requests look like the rest.
@@ -40,6 +43,25 @@ impl Default for Tools {
             wt: "wt".into(),
         }
     }
+}
+
+/// Exclusive access to one repository's base refs.
+///
+/// Base fetches and task preflight checks hold it, so they never overlap:
+/// two concurrent fetches of the same remote-tracking ref fail with
+/// `cannot lock ref`, and preflight checks may fetch that ref themselves.
+/// Waiters are served in order; the guard ends when dropped.
+pub async fn repository_guard(repo: &Path) -> OwnedMutexGuard<()> {
+    static GATES: LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
+        LazyLock::new(Mutex::default);
+    let gate = Arc::clone(
+        GATES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(repo.to_path_buf())
+            .or_default(),
+    );
+    gate.lock_owned().await
 }
 
 /// Branch-safe form of a task key. Distinct keys can share a slug (`a.b` and
@@ -223,7 +245,8 @@ async fn branch_exists(
     }
 }
 
-/// Fetch exactly `remote`/`branch` into its remote-tracking ref.
+/// Fetch exactly `remote`/`branch` into its remote-tracking ref while holding
+/// the repository guard.
 async fn fetch_base(tools: &Tools, base: &Base<'_>, log: &Path) -> Result<ExitStatus> {
     for (field, value) in [("base_remote", base.remote), ("base_branch", base.branch)] {
         if value.starts_with('-') {
@@ -234,6 +257,7 @@ async fn fetch_base(tools: &Tools, base: &Base<'_>, log: &Path) -> Result<ExitSt
         "+refs/heads/{}:refs/remotes/{}/{}",
         base.branch, base.remote, base.branch
     );
+    let _guard = repository_guard(base.repo).await;
     run(
         &tools.git,
         &[
@@ -553,6 +577,26 @@ esac
         assert!(format!("{error:#}").contains("git fetch"), "{error:#}");
         assert!(taken.borrow().is_empty());
         assert!(!root.path().join("wt-omp-1-review").exists());
+    }
+
+    #[tokio::test]
+    async fn base_fetch_waits_while_a_preflight_holds_the_repository() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let tools = tools(fake_wt(root.path(), false));
+        let log = root.path().join("fetch.log");
+        let base = Base {
+            repo: &repo,
+            remote: "origin",
+            branch: "main",
+        };
+        let preflight = repository_guard(&repo).await;
+        let waited =
+            tokio::time::timeout(Duration::from_millis(300), fetch_base(&tools, &base, &log)).await;
+        assert!(waited.is_err(), "the fetch must wait for the holder");
+        assert!(!log.exists(), "git ran while the repository was held");
+        drop(preflight);
+        assert!(fetch_base(&tools, &base, &log).await.unwrap().success());
     }
 
     #[tokio::test]
