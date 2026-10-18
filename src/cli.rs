@@ -790,26 +790,29 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
         return Ok(());
     }
     let now = chrono::Utc::now();
-    let rows = config
+    let mut rows = config
         .tasks
         .values()
         .map(|task| {
-            let next = if !task.enabled {
-                "disabled".to_string()
+            let (next, label) = if !task.enabled {
+                (None, "disabled".to_string())
             } else {
                 match schedule::next_after(task, now) {
                     // `Local` follows `TZ`, falling back to /etc/localtime.
-                    Ok(Some(instant)) => instant
-                        .with_timezone(&chrono::Local)
-                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
-                    Ok(None) => "never".to_string(),
-                    Err(_) => "invalid schedule".to_string(),
+                    Ok(Some(instant)) => (
+                        Some(instant),
+                        instant
+                            .with_timezone(&chrono::Local)
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+                    ),
+                    Ok(None) => (None, "never".to_string()),
+                    Err(_) => (None, "invalid schedule".to_string()),
                 }
             };
-            vec![
+            let row = vec![
                 task.id.clone(),
                 task.enabled.to_string(),
-                next,
+                label,
                 config
                     .sources
                     .get(&task.id)
@@ -819,9 +822,14 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
                 humantime::format_duration(std::time::Duration::from_secs(task.timeout_secs))
                     .to_string(),
                 truncate(&task.description, 48),
-            ]
+            ];
+            (next, row)
         })
         .collect::<Vec<_>>();
+    // Soonest run first; tasks without one follow. The stable sort keeps id
+    // order for ties.
+    rows.sort_by_key(|(next, _)| (next.is_none(), *next));
+    let rows = rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>();
     print_table(
         &[
             "ID",
