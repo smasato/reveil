@@ -818,7 +818,7 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
                     .get(&task.id)
                     .map(|file| source_label(paths, file))
                     .unwrap_or_default(),
-                task.repo.display().to_string(),
+                repo_label(&task.repo),
                 humantime::format_duration(std::time::Duration::from_secs(task.timeout_secs))
                     .to_string(),
                 truncate(&task.description, 48),
@@ -996,6 +996,17 @@ fn source_label(paths: &Paths, file: &Path) -> String {
         .parent()
         .and_then(|dir| file.strip_prefix(dir).ok())
         .unwrap_or(file)
+        .display()
+        .to_string()
+}
+
+/// The last two components of a repo path, e.g. `owner/repo` for a ghq
+/// checkout, falling back to the full path.
+fn repo_label(repo: &Path) -> String {
+    repo.parent()
+        .and_then(Path::parent)
+        .and_then(|base| repo.strip_prefix(base).ok())
+        .unwrap_or(repo)
         .display()
         .to_string()
 }
