@@ -28,12 +28,16 @@ const SLUG_LIMIT: usize = 40;
 /// Names tried per run: the base name, then `-2` through `-100`.
 const MAX_CANDIDATES: u32 = 100;
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(600);
+/// Pause before the single retry of a failed base fetch.
+const FETCH_RETRY_DELAY: Duration = Duration::from_secs(10);
 
-/// External programs, resolved through `PATH` unless a test substitutes them.
+/// External programs, resolved through `PATH` unless a test substitutes them,
+/// and the pause before retrying a failed base fetch.
 #[derive(Clone, Debug)]
 pub struct Tools {
     pub git: PathBuf,
     pub wt: PathBuf,
+    pub fetch_retry_delay: Duration,
 }
 
 impl Default for Tools {
@@ -41,6 +45,7 @@ impl Default for Tools {
         Self {
             git: "git".into(),
             wt: "wt".into(),
+            fetch_retry_delay: FETCH_RETRY_DELAY,
         }
     }
 }
@@ -134,10 +139,10 @@ where
         branch: base_branch,
     } = *base;
     let remote_ref = format!("refs/remotes/{remote}/{base_branch}");
-    let status = fetch_base(tools, base, files.log).await?;
+    let status = refresh_base(tools, base, files.log).await?;
     if !status.success() {
         bail!(
-            "git fetch of {remote}/{base_branch} failed ({status}); stale refs are never used. See {}",
+            "git fetch of {remote}/{base_branch} failed ({status}) after one retry; stale refs are never used. See {}",
             files.log.display()
         );
     }
@@ -273,6 +278,26 @@ async fn fetch_base(tools: &Tools, base: &Base<'_>, log: &Path) -> Result<ExitSt
     .await
 }
 
+/// [`fetch_base`], retried once after `tools.fetch_retry_delay` when git
+/// exits unsuccessfully. Such failures are often transient: git processes
+/// outside reveil, such as an agent fetching in a run worktree, share the
+/// primary checkout's refs and can hold the remote-tracking ref's lock, and
+/// the network can drop briefly. The repository guard is released while
+/// waiting.
+async fn refresh_base(tools: &Tools, base: &Base<'_>, log: &Path) -> Result<ExitStatus> {
+    let status = fetch_base(tools, base, log).await?;
+    if status.success() {
+        return Ok(status);
+    }
+    writeln!(
+        append(log)?,
+        "[retrying the fetch once in {:?}]",
+        tools.fetch_retry_delay
+    )?;
+    tokio::time::sleep(tools.fetch_retry_delay).await;
+    fetch_base(tools, base, log).await
+}
+
 /// Remove a successful run's worktree without forcing anything. Returns a
 /// short description of what wt did with the branch.
 ///
@@ -289,7 +314,7 @@ pub async fn remove(
 ) -> Result<String> {
     let mut note = "";
     if let Some(base) = base {
-        let refreshed = tokio::time::timeout(CLEANUP_TIMEOUT, fetch_base(tools, base, files.log))
+        let refreshed = tokio::time::timeout(CLEANUP_TIMEOUT, refresh_base(tools, base, files.log))
             .await
             .map_err(|_| eyre!("timed out"))
             .and_then(|status| status);
@@ -481,7 +506,15 @@ esac
         Tools {
             git: "git".into(),
             wt,
+            fetch_retry_delay: Duration::ZERO,
         }
+    }
+
+    fn fetch_attempts(log: &Path) -> usize {
+        std::fs::read_to_string(log)
+            .unwrap()
+            .matches(" fetch -- origin ")
+            .count()
     }
 
     async fn prepare_in(
@@ -575,8 +608,38 @@ esac
             .err()
             .unwrap();
         assert!(format!("{error:#}").contains("git fetch"), "{error:#}");
+        assert_eq!(fetch_attempts(&root.path().join("review.log")), 2);
         assert!(taken.borrow().is_empty());
         assert!(!root.path().join("wt-omp-1-review").exists());
+    }
+
+    #[tokio::test]
+    async fn a_failed_fetch_is_retried_once_before_setup_gives_up() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        // git that fails its first call the way a concurrent fetch holding
+        // the remote-tracking ref's lock does, then behaves normally.
+        let flaky = root.path().join("git-flaky");
+        let marker = root.path().join("failed-once");
+        std::fs::write(
+            &flaky,
+            format!(
+                "#!/bin/sh\nif [ ! -e '{0}' ]; then touch '{0}'; echo 'error: cannot lock ref' >&2; exit 1; fi\nexec git \"$@\"\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&flaky, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = Tools {
+            git: flaky,
+            ..tools(fake_wt(root.path(), false))
+        };
+        let taken = RefCell::new(HashSet::new());
+        let prepared = prepare_in(root.path(), &repo, &tools, "review", 1, &taken)
+            .await
+            .unwrap();
+        assert!(prepared.path.is_dir());
+        assert_eq!(fetch_attempts(&root.path().join("review.log")), 2);
     }
 
     #[tokio::test]
