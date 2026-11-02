@@ -639,10 +639,8 @@ impl Store {
             }),
             "event",
         )?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .wrap_err("begin save transaction")?;
+        // A savepoint, so a save can join a caller's `atomically` block.
+        let tx = self.conn.savepoint().wrap_err("begin save transaction")?;
         tx.execute(
             "INSERT INTO runs (id, task_id, scheduled_at, created_at, updated_at, \
              started_at, finished_at, status, repo, timeout_secs, herdr_session, branch, \
@@ -709,6 +707,27 @@ impl Store {
         )
         .wrap_err("insert run event")?;
         tx.commit().wrap_err("commit save transaction")
+    }
+
+    /// Start a group of changes that commit together or not at all: end it
+    /// with [`Store::commit_group`] or [`Store::rollback_group`]. Groups and
+    /// saves may nest inside one.
+    pub fn begin_group(&self) -> Result<()> {
+        self.conn
+            .execute_batch("SAVEPOINT grouped")
+            .wrap_err("begin grouped store update")
+    }
+
+    pub fn commit_group(&self) -> Result<()> {
+        self.conn
+            .execute_batch("RELEASE grouped")
+            .wrap_err("commit grouped store update")
+    }
+
+    pub fn rollback_group(&self) -> Result<()> {
+        self.conn
+            .execute_batch("ROLLBACK TO grouped; RELEASE grouped")
+            .wrap_err("roll back grouped store update")
     }
 
     /// Whether any run, in any state, already owns `branch`.

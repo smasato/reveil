@@ -1392,3 +1392,85 @@ async fn reschedule_command_sets_and_clears_a_human_override() {
     assert!(engine.store.overrides().unwrap().is_empty());
     assert_ne!(engine.next_due[&task.id], Some(due));
 }
+
+/// Make every insert into `table` fail, as a crash before that write would.
+fn fail_inserts(engine: &Engine, table: &str) {
+    rusqlite::Connection::open(&engine.paths.database)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_{table} BEFORE INSERT ON {table} \
+             BEGIN SELECT RAISE(ABORT, 'simulated crash'); END;"
+        ))
+        .unwrap();
+}
+
+fn allow_inserts(engine: &Engine, table: &str) {
+    rusqlite::Connection::open(&engine.paths.database)
+        .unwrap()
+        .execute_batch(&format!("DROP TRIGGER fail_{table};"))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_report_is_not_kept_without_the_next_run_it_requests() {
+    let (_root, mut engine, task) = fixture();
+    opt_in(&mut engine, &task);
+    let run = active_run(&mut engine, &task);
+    std::fs::write(
+        &run.result_path,
+        r#"{"outcome":"no_changes","summary":"wait","artifacts":[],"next_run":{"after":"3h"}}"#,
+    )
+    .unwrap();
+    fail_inserts(&engine, "overrides");
+    assert!(
+        engine
+            .apply_observation(&run.id, native("done"))
+            .await
+            .is_err()
+    );
+    let kept = engine.record(&run.id).unwrap();
+    assert_eq!(
+        kept.status,
+        RunStatus::Working,
+        "the report was rolled back"
+    );
+    assert_eq!(kept.report_stamp, None);
+    assert!(engine.store.overrides().unwrap().is_empty());
+
+    // After a restart the same report is read again and both land.
+    allow_inserts(&engine, "overrides");
+    let mut restarted = engine_for(engine.paths.clone(), (*engine.config).clone());
+    restarted
+        .apply_observation(&run.id, native("done"))
+        .await
+        .unwrap();
+    assert_eq!(
+        restarted.record(&run.id).unwrap().status,
+        RunStatus::NoChanges
+    );
+    assert_eq!(restarted.store.overrides().unwrap().len(), 1);
+}
+
+#[test]
+fn an_override_is_not_used_up_without_the_run_it_starts() {
+    let (_root, mut engine, task) = fixture();
+    let due = fixed_time() + TimeDelta::hours(1);
+    engine.store.set_cursor(&task.id, fixed_time()).unwrap();
+    engine.set_override(human_override(&task, due)).unwrap();
+    fail_inserts(&engine, "runs");
+    engine.last_tick = due - TimeDelta::seconds(1);
+    assert!(engine.tick_at(due).is_err());
+    assert_eq!(engine.store.overrides().unwrap().len(), 1);
+    assert_eq!(engine.store.cursor(&task.id).unwrap(), Some(fixed_time()));
+    assert!(engine.overrides.contains_key(&task.id));
+    assert_eq!(engine.next_due[&task.id], Some(due));
+
+    allow_inserts(&engine, "runs");
+    engine.last_tick = due;
+    engine.tick_at(due + TimeDelta::seconds(1)).unwrap();
+    let history = engine.store.history(None, 10).unwrap();
+    assert_eq!(history.len(), 1);
+    assert!(history[0].rescheduled);
+    assert_eq!(history[0].scheduled_at, due);
+    assert!(engine.store.overrides().unwrap().is_empty());
+}

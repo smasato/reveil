@@ -377,33 +377,63 @@ impl Engine {
         Ok(taken)
     }
 
+    /// Run `body` so that its store changes commit together or not at all.
+    /// After a rollback the in-memory schedule follows the store again.
+    fn atomically<T>(&mut self, body: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.store.begin_group()?;
+        match body(self) {
+            Ok(value) => {
+                self.store.commit_group()?;
+                Ok(value)
+            }
+            Err(error) => {
+                self.store.rollback_group()?;
+                self.overrides = self
+                    .store
+                    .overrides()?
+                    .into_iter()
+                    .map(|value| (value.task_id.clone(), value))
+                    .collect();
+                let config = Arc::clone(&self.config);
+                for task in config.tasks.values() {
+                    let due = self.next_due_for(task, self.last_tick)?;
+                    self.next_due.insert(task.id.clone(), due);
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// Drop the task's override and return it to its regular schedule from
     /// now. The requesting run's history records why.
     fn discard_override(&mut self, task_id: &str, why: &str) -> Result<()> {
-        let Some(old) = self.take_override(task_id)? else {
-            return Ok(());
-        };
-        let now = Utc::now();
-        tracing::info!(task = %task_id, due = %old.due_at, %why, "next-run override discarded");
-        if let Some(run_id) = &old.source_run {
-            self.store.note(
-                run_id,
-                now,
-                &format!("next-run override discarded: {why}"),
-                json!({"override": old}),
-            )?;
-        }
-        match self.config.tasks.get(task_id).cloned() {
-            Some(task) => {
-                self.store.set_cursor(task_id, now)?;
-                self.next_due
-                    .insert(task_id.to_owned(), schedule::next_after(&task, now)?);
+        self.atomically(|engine| {
+            let Some(old) = engine.take_override(task_id)? else {
+                return Ok(());
+            };
+            let now = Utc::now();
+            tracing::info!(task = %task_id, due = %old.due_at, %why, "next-run override discarded");
+            if let Some(run_id) = &old.source_run {
+                engine.store.note(
+                    run_id,
+                    now,
+                    &format!("next-run override discarded: {why}"),
+                    json!({"override": old}),
+                )?;
             }
-            None => {
-                self.next_due.remove(task_id);
+            match engine.config.tasks.get(task_id).cloned() {
+                Some(task) => {
+                    engine.store.set_cursor(task_id, now)?;
+                    engine
+                        .next_due
+                        .insert(task_id.to_owned(), schedule::next_after(&task, now)?);
+                }
+                None => {
+                    engine.next_due.remove(task_id);
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Discard every override the current configuration no longer allows.
@@ -533,20 +563,23 @@ impl Engine {
                             || old.timezone != task.timezone
                     });
                     if was_invalid || changed_schedule {
-                        if was_invalid
-                            && previous.is_some_and(|old| old.enabled)
-                            && let Some(cursor) = self.store.cursor(id)?
-                        {
-                            self.record_gap(
-                                task,
-                                cursor,
-                                now,
-                                "invalid configuration suspended dispatch",
-                            )?;
-                        }
-                        self.store.set_cursor(id, now)?;
-                        let due = self.next_due_for(task, now)?;
-                        self.next_due.insert(id.clone(), due);
+                        self.atomically(|engine| {
+                            if was_invalid
+                                && previous.is_some_and(|old| old.enabled)
+                                && let Some(cursor) = engine.store.cursor(id)?
+                            {
+                                engine.record_gap(
+                                    task,
+                                    cursor,
+                                    now,
+                                    "invalid configuration suspended dispatch",
+                                )?;
+                            }
+                            engine.store.set_cursor(id, now)?;
+                            let due = engine.next_due_for(task, now)?;
+                            engine.next_due.insert(id.clone(), due);
+                            Ok(())
+                        })?;
                     }
                 }
                 self.next_due.retain(|id, _| config.tasks.contains_key(id));
@@ -597,14 +630,17 @@ impl Engine {
         let now = Utc::now();
         let config = Arc::clone(&self.config);
         for task in config.tasks.values() {
-            if task.enabled
-                && let Some(cursor) = self.store.cursor(&task.id)?
-            {
-                self.record_gap(task, cursor, now, "scheduler was not running")?;
-            }
-            self.store.set_cursor(&task.id, now)?;
-            let due = self.next_due_for(task, now)?;
-            self.next_due.insert(task.id.clone(), due);
+            self.atomically(|engine| {
+                if task.enabled
+                    && let Some(cursor) = engine.store.cursor(&task.id)?
+                {
+                    engine.record_gap(task, cursor, now, "scheduler was not running")?;
+                }
+                engine.store.set_cursor(&task.id, now)?;
+                let due = engine.next_due_for(task, now)?;
+                engine.next_due.insert(task.id.clone(), due);
+                Ok(())
+            })?;
         }
         self.last_tick = now;
         Ok(())
@@ -732,26 +768,39 @@ impl Engine {
             if due > now {
                 continue;
             }
-            let cursor = self
-                .store
-                .cursor(&task.id)?
-                .ok_or_else(|| eyre!("missing durable schedule cursor for {}", task.id))?;
-            let rescheduled = self.overrides.contains_key(&task.id);
-            // A suspended process did not observe these scheduling ticks; do not replay them.
-            if gap > TimeDelta::seconds(CLOCK_GAP_SECONDS) {
-                self.record_gap(task, cursor, now, "scheduler clock gap")?;
-            } else if rescheduled {
-                self.take_override(&task.id)?;
-                self.fire(task, due, now, true)?;
-            } else if schedule::next_after(task, due)?.is_some_and(|next| next <= now) {
-                self.record_missed(task, cursor, now, "multiple unobserved recurrence ticks")?;
-            } else {
-                self.fire(task, due, now, false)?;
-            }
-            self.store.set_cursor(&task.id, now)?;
-            let next = self.next_due_for(task, now)?;
-            self.next_due.insert(task.id.clone(), next);
+            // The occurrence, the override it uses up and the cursor commit
+            // together: a crash in between neither loses nor repeats it.
+            self.atomically(|engine| engine.tick_task(task, due, gap, now))?;
         }
+        Ok(())
+    }
+
+    fn tick_task(
+        &mut self,
+        task: &Task,
+        due: DateTime<Utc>,
+        gap: TimeDelta,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let cursor = self
+            .store
+            .cursor(&task.id)?
+            .ok_or_else(|| eyre!("missing durable schedule cursor for {}", task.id))?;
+        let rescheduled = self.overrides.contains_key(&task.id);
+        // A suspended process did not observe these scheduling ticks; do not replay them.
+        if gap > TimeDelta::seconds(CLOCK_GAP_SECONDS) {
+            self.record_gap(task, cursor, now, "scheduler clock gap")?;
+        } else if rescheduled {
+            self.take_override(&task.id)?;
+            self.fire(task, due, now, true)?;
+        } else if schedule::next_after(task, due)?.is_some_and(|next| next <= now) {
+            self.record_missed(task, cursor, now, "multiple unobserved recurrence ticks")?;
+        } else {
+            self.fire(task, due, now, false)?;
+        }
+        self.store.set_cursor(&task.id, now)?;
+        let next = self.next_due_for(task, now)?;
+        self.next_due.insert(task.id.clone(), next);
         Ok(())
     }
 
@@ -1595,8 +1644,13 @@ impl Engine {
                                 run.report_stamp = fresh;
                                 run.finished_at = Some(Utc::now());
                                 run.deadline = None;
-                                self.persist(&mut run, "business result and native session committed before tab cleanup")?;
-                                self.apply_next_run(&run, next_run)?;
+                                // The report and the next run it requests
+                                // commit together, so a crash cannot keep one
+                                // without the other.
+                                self.atomically(|engine| {
+                                    engine.persist(&mut run, "business result and native session committed before tab cleanup")?;
+                                    engine.apply_next_run(&run, next_run)
+                                })?;
                                 if run.status.is_success() {
                                     self.close_success(&mut run).await?;
                                 } else if matches!(
