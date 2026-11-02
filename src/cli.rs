@@ -145,9 +145,9 @@ enum ConfigSub {
     ///
     /// FIELD is the TOML key: settings accepts max_concurrent and
     /// herdr_session; defaults accepts repo, base_remote, base_branch,
-    /// timezone, timeout, model and thinking. Timeout takes humantime ("2h")
-    /// or seconds ("7200"); an empty VALUE removes optional fields like
-    /// model or thinking.
+    /// timezone, timeout, model, thinking, reschedule, reschedule_min and
+    /// reschedule_max. Durations take humantime ("2h") or seconds ("7200");
+    /// an empty VALUE removes optional fields like model or thinking.
     Set(ConfigSet),
     /// Open the config file in $VISUAL or $EDITOR, then validate it.
     Edit,
@@ -178,8 +178,8 @@ enum TaskSub {
     /// Add a disabled task; enable it separately with `task enable`.
     Add(Box<TaskAdd>),
     /// Set one field on a task: description, prompt, enabled, repo,
-    /// base_remote, base_branch, timezone, timeout, model, thinking, rrule
-    /// or dtstart.
+    /// base_remote, base_branch, timezone, timeout, model, thinking,
+    /// reschedule, reschedule_min, reschedule_max, rrule or dtstart.
     Set(TaskSet),
     /// Remove a task from the config; its history is kept.
     Remove(TaskRemove),
@@ -187,6 +187,32 @@ enum TaskSub {
     Enable(TaskRef),
     /// Disable a task's schedule without deleting it.
     Disable(TaskRef),
+    /// Replace a task's next run once, or clear that replacement.
+    ///
+    /// reveil skips the regular occurrences until the given time, starts
+    /// the task once, then returns to the regular schedule. It works on any
+    /// enabled task without reschedule bounds; a schedule change, disabling
+    /// or removing the task discards it. Needs the running daemon.
+    Reschedule(TaskReschedule),
+}
+
+#[derive(Debug, Args)]
+struct TaskReschedule {
+    /// Task key.
+    #[usage(value_name = "TASK")]
+    task: String,
+    /// Run next after this long from now, like "30m" or "2d".
+    #[usage(long, value_name = "DURATION")]
+    after: Option<String>,
+    /// Run next at this RFC 3339 time, like "2026-11-03T09:00:00+09:00".
+    #[usage(long, value_name = "TIME")]
+    at: Option<String>,
+    /// Remove the replacement so the regular schedule applies.
+    #[usage(long)]
+    clear: bool,
+    /// Short note shown with the replaced next run.
+    #[usage(long)]
+    reason: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -729,7 +755,71 @@ async fn task_command(command: TaskCmd, paths: &Paths, json: bool) -> Result<()>
         }
         Some(TaskSub::Enable(TaskRef { task })) => set_enabled(&task, true, paths, json).await,
         Some(TaskSub::Disable(TaskRef { task })) => set_enabled(&task, false, paths, json).await,
+        Some(TaskSub::Reschedule(reschedule)) => task_reschedule(reschedule, paths, json).await,
     }
+}
+
+async fn task_reschedule(command: TaskReschedule, paths: &Paths, json: bool) -> Result<()> {
+    let TaskReschedule {
+        task,
+        after,
+        at,
+        clear,
+        reason,
+    } = command;
+    let due_at = match (after, at, clear) {
+        (Some(after), None, false) => {
+            let delay = humantime::parse_duration(after.trim())
+                .wrap_err("--after must be a duration like 30m or 2d")?;
+            let delay = chrono::TimeDelta::from_std(delay).wrap_err("--after is out of range")?;
+            Some(
+                chrono::Utc::now()
+                    .checked_add_signed(delay)
+                    .ok_or_else(|| eyre!("--after is out of range"))?,
+            )
+        }
+        (None, Some(at), false) => Some(
+            chrono::DateTime::parse_from_rfc3339(at.trim())
+                .wrap_err("--at must be an RFC 3339 time like 2026-11-03T09:00:00+09:00")?
+                .with_timezone(&chrono::Utc),
+        ),
+        (None, None, true) => {
+            if reason.is_some() {
+                bail!("--reason applies only with --after or --at");
+            }
+            None
+        }
+        _ => bail!("pass exactly one of --after, --at or --clear"),
+    };
+    let request = crate::model::Command::Reschedule {
+        task_id: task.clone(),
+        due_at,
+        reason,
+    };
+    let result = ipc::call(paths, request).await?;
+    emit(json, &result, || {
+        match result["override"]["due_at"].as_str() {
+            Some(due) => outln!("task {task} runs next at {}", local_time(due)),
+            None => match result["next_due"].as_str() {
+                Some(due) => outln!(
+                    "task {task} follows its regular schedule; next run at {}",
+                    local_time(due)
+                ),
+                None => outln!("task {task} follows its regular schedule"),
+            },
+        }
+    })
+}
+
+/// An RFC 3339 instant from the daemon shown in the local timezone.
+fn local_time(value: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .map(|instant| {
+            instant
+                .with_timezone(&chrono::Local)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+        })
+        .unwrap_or_else(|_| value.to_string())
 }
 
 async fn set_enabled(task: &str, enabled: bool, paths: &Paths, json: bool) -> Result<()> {
@@ -778,11 +868,26 @@ async fn after_config_change(paths: &Paths, json: bool) -> Result<()> {
 fn task_list(paths: &Paths, json: bool) -> Result<()> {
     let config = config::load(&paths.config)
         .wrap_err_with(|| format!("cannot load config {}", paths.config.display()))?;
+    // Only overrides the daemon would still honor; it discards the rest.
+    let overrides: BTreeMap<String, crate::model::Override> = saved_overrides(paths)
+        .into_iter()
+        .filter(|value| {
+            value
+                .invalid_for(config.tasks.get(&value.task_id))
+                .is_none()
+        })
+        .map(|value| (value.task_id.clone(), value))
+        .collect();
     if json {
-        outln!(
-            "{}",
-            serde_json::to_string_pretty(&tasks_json(&config, paths))?
-        );
+        let mut tasks = tasks_json(&config, paths);
+        if let Value::Object(map) = &mut tasks {
+            for (id, value) in &overrides {
+                if let Some(Value::Object(task)) = map.get_mut(id) {
+                    task.insert("next_run_override".into(), serde_json::to_value(value)?);
+                }
+            }
+        }
+        outln!("{}", serde_json::to_string_pretty(&tasks)?);
         return Ok(());
     }
     if config.tasks.is_empty() {
@@ -790,21 +895,31 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
         return Ok(());
     }
     let now = chrono::Utc::now();
+    // `Local` follows `TZ`, falling back to /etc/localtime.
+    let local = |instant: chrono::DateTime<chrono::Utc>| {
+        instant
+            .with_timezone(&chrono::Local)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+    };
     let mut rows = config
         .tasks
         .values()
         .map(|task| {
             let (next, label) = if !task.enabled {
                 (None, "disabled".to_string())
+            } else if let Some(value) = overrides.get(&task.id) {
+                let reason = value
+                    .reason
+                    .as_deref()
+                    .map(|reason| format!(": {}", truncate(reason, 40)))
+                    .unwrap_or_default();
+                (
+                    Some(value.due_at),
+                    format!("{} (rescheduled{reason})", local(value.due_at)),
+                )
             } else {
                 match schedule::next_after(task, now) {
-                    // `Local` follows `TZ`, falling back to /etc/localtime.
-                    Ok(Some(instant)) => (
-                        Some(instant),
-                        instant
-                            .with_timezone(&chrono::Local)
-                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
-                    ),
+                    Ok(Some(instant)) => (Some(instant), local(instant)),
                     Ok(None) => (None, "never".to_string()),
                     Err(_) => (None, "invalid schedule".to_string()),
                 }
@@ -844,6 +959,22 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
         "",
     );
     Ok(())
+}
+
+/// Next-run overrides saved by the daemon. The task list works without a
+/// store, so an unreadable one only produces a warning.
+fn saved_overrides(paths: &Paths) -> Vec<crate::model::Override> {
+    match paths.database.try_exists() {
+        Ok(true) => {}
+        _ => return Vec::new(),
+    }
+    match Store::open_readonly(&paths.database).and_then(|store| store.overrides()) {
+        Ok(overrides) => overrides,
+        Err(error) => {
+            eprintln!("reveil: rescheduled next runs unavailable: {error:#}");
+            Vec::new()
+        }
+    }
 }
 
 async fn history(command: HistoryCmd, paths: &Paths, json: bool) -> Result<()> {

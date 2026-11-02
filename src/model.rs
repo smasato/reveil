@@ -31,6 +31,68 @@ pub struct Task {
     /// after setup and before the Herdr tab exists.
     #[serde(default)]
     pub worktree_preflight: Vec<String>,
+    /// Present when the agent may choose when the task runs next.
+    #[serde(default)]
+    pub reschedule: Option<Reschedule>,
+}
+
+/// Bounds on the delay an agent may request through `next_run`, counted
+/// from when reveil reads its report.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Reschedule {
+    pub min_secs: u64,
+    pub max_secs: u64,
+}
+
+/// A one-time replacement for a task's next scheduled run: reveil skips the
+/// regular occurrences until `due_at`, starts the task once, then returns
+/// to the regular schedule.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Override {
+    pub task_id: String,
+    pub due_at: DateTime<Utc>,
+    /// The run whose report requested it; `None` when a human set it.
+    pub source_run: Option<String>,
+    pub reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+    /// Schedule fields of the task when the override was saved; a mismatch
+    /// means the schedule changed and the override no longer applies.
+    pub schedule: String,
+}
+
+impl Override {
+    /// Why this override no longer applies to `task`, if it does not.
+    pub fn invalid_for(&self, task: Option<&Task>) -> Option<&'static str> {
+        let Some(task) = task else {
+            return Some("task removed from the configuration");
+        };
+        if !task.enabled {
+            return Some("task disabled");
+        }
+        if self.schedule != task.schedule_fingerprint() {
+            return Some("task schedule changed");
+        }
+        if self.source_run.is_some() {
+            let Some(bounds) = task.reschedule else {
+                return Some("task no longer lets the agent reschedule it");
+            };
+            let max = i64::try_from(bounds.max_secs).unwrap_or(i64::MAX);
+            if (self.due_at - self.created_at).num_seconds() > max {
+                return Some("requested time is beyond the task's reschedule_max");
+            }
+        }
+        None
+    }
+}
+
+impl Task {
+    /// The fields that define the task's occurrences.
+    pub fn schedule_fingerprint(&self) -> String {
+        format!(
+            "timezone={}\ndtstart={}\nrrule={}",
+            self.timezone, self.dtstart, self.rrule
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -132,12 +194,17 @@ pub struct RunRecord {
     pub awaiting_stop: bool,
     pub interrupt_sent: bool,
     pub manual: bool,
+    /// Started by an override instead of the regular schedule.
+    #[serde(default)]
+    pub rescheduled: bool,
     /// State the preflight checks reported; an unchanged key after a
     /// `no_changes` run lets the next scheduled run skip omp.
     #[serde(default)]
     pub preflight_key: Option<String>,
 }
 
+/// The business fields of `result.json`. `next_run` is parsed separately so
+/// a malformed request cannot discard the outcome.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunResult {
@@ -145,6 +212,16 @@ pub struct RunResult {
     pub summary: String,
     #[serde(default)]
     pub artifacts: Vec<String>,
+}
+
+/// An agent's request for when its task runs next.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NextRun {
+    /// Duration such as "30m", "6h" or "2d".
+    pub after: String,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -217,6 +294,13 @@ pub enum Command {
         force: bool,
     },
     LockList,
+    /// Replace the task's next run with `due_at`, or with `None` remove the
+    /// override so the regular schedule applies.
+    Reschedule {
+        task_id: String,
+        due_at: Option<DateTime<Utc>>,
+        reason: Option<String>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

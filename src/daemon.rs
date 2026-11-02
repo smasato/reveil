@@ -180,6 +180,7 @@ pub async fn run(paths: Paths) -> Result<()> {
         config_error: None,
         config_stamp: None,
         next_due: HashMap::new(),
+        overrides: HashMap::new(),
         backends: HashMap::new(),
         workers: HashMap::new(),
         subscriptions: HashMap::new(),
@@ -295,6 +296,8 @@ struct Engine {
     config_error: Option<String>,
     config_stamp: Option<String>,
     next_due: HashMap<String, Option<DateTime<Utc>>>,
+    /// One-time next-run overrides by task, mirroring the store.
+    overrides: HashMap<String, Override>,
     store: Store,
     backends: HashMap<String, Herdr>,
     workers: HashMap<String, JoinHandle<()>>,
@@ -327,7 +330,178 @@ impl Engine {
             // A run that gave up its slot cannot keep shared resources.
             self.store.release_inactive_locks()?;
         }
+        // A next run requested by a run that later needs a human or failed
+        // is not trusted.
+        if matches!(
+            run.status,
+            RunStatus::Attention
+                | RunStatus::Failed
+                | RunStatus::TimedOut
+                | RunStatus::Interrupted
+                | RunStatus::Unknown
+        ) && self
+            .overrides
+            .get(&run.task_id)
+            .is_some_and(|value| value.source_run.as_deref() == Some(run.id.as_str()))
+        {
+            let why = format!("the requesting run ended {:?}", run.status);
+            self.discard_override(&run.task_id, &why)?;
+        }
         Ok(())
+    }
+
+    /// When `task` runs next: its override, else its regular schedule.
+    fn next_due_for(&self, task: &Task, now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>> {
+        match self.overrides.get(&task.id) {
+            Some(value) => Ok(Some(value.due_at)),
+            None => schedule::next_after(task, now),
+        }
+    }
+
+    /// Save `value` as the task's next run, replacing any earlier override.
+    fn set_override(&mut self, value: Override) -> Result<()> {
+        self.store.put_override(&value)?;
+        self.next_due
+            .insert(value.task_id.clone(), Some(value.due_at));
+        self.overrides.insert(value.task_id.clone(), value);
+        Ok(())
+    }
+
+    /// Remove the task's override because it was used. Occurrences it
+    /// replaced are not caught up.
+    fn take_override(&mut self, task_id: &str) -> Result<Option<Override>> {
+        let taken = self.overrides.remove(task_id);
+        if taken.is_some() {
+            self.store.delete_override(task_id)?;
+        }
+        Ok(taken)
+    }
+
+    /// Drop the task's override and return it to its regular schedule from
+    /// now. The requesting run's history records why.
+    fn discard_override(&mut self, task_id: &str, why: &str) -> Result<()> {
+        let Some(old) = self.take_override(task_id)? else {
+            return Ok(());
+        };
+        let now = Utc::now();
+        tracing::info!(task = %task_id, due = %old.due_at, %why, "next-run override discarded");
+        if let Some(run_id) = &old.source_run {
+            self.store.note(
+                run_id,
+                now,
+                &format!("next-run override discarded: {why}"),
+                json!({"override": old}),
+            )?;
+        }
+        match self.config.tasks.get(task_id).cloned() {
+            Some(task) => {
+                self.store.set_cursor(task_id, now)?;
+                self.next_due
+                    .insert(task_id.to_owned(), schedule::next_after(&task, now)?);
+            }
+            None => {
+                self.next_due.remove(task_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Discard every override the current configuration no longer allows.
+    fn validate_overrides(&mut self) -> Result<()> {
+        let config = Arc::clone(&self.config);
+        let invalid: Vec<_> = self
+            .overrides
+            .values()
+            .filter_map(|value| {
+                value
+                    .invalid_for(config.tasks.get(&value.task_id))
+                    .map(|why| (value.task_id.clone(), why))
+            })
+            .collect();
+        for (task_id, why) in invalid {
+            self.discard_override(&task_id, why)?;
+        }
+        Ok(())
+    }
+
+    /// Apply the `next_run` request of a run whose report was just saved.
+    fn apply_next_run(
+        &mut self,
+        run: &RunRecord,
+        request: Option<Result<NextRun, String>>,
+    ) -> Result<()> {
+        let Some(request) = request else {
+            return Ok(());
+        };
+        let at = run.finished_at.unwrap_or_else(Utc::now);
+        let config = Arc::clone(&self.config);
+        let task = config.tasks.get(&run.task_id);
+        let outcome = (|| {
+            if !run.status.is_success() {
+                return Err(format!(
+                    "outcome is {:?}; only success and no_changes may set next_run",
+                    run.status
+                ));
+            }
+            let next = request.map_err(|error| format!("invalid next_run: {error}"))?;
+            let requested = humantime::parse_duration(next.after.trim())
+                .map_err(|_| {
+                    format!(
+                        "next_run.after '{}' is not a duration like 30m or 6h",
+                        next.after
+                    )
+                })?
+                .as_secs();
+            let task = task.ok_or("task no longer exists")?;
+            if !task.enabled {
+                return Err("task is disabled".into());
+            }
+            let bounds = task
+                .reschedule
+                .ok_or("task does not set reschedule = true")?;
+            let secs = requested.clamp(bounds.min_secs, bounds.max_secs);
+            let delay = i64::try_from(secs)
+                .ok()
+                .and_then(TimeDelta::try_seconds)
+                .ok_or("next_run.after is out of range")?;
+            let due_at = at
+                .checked_add_signed(delay)
+                .ok_or("next_run.after is out of range")?;
+            let reason = next
+                .reason
+                .map(|reason| reason.trim().to_owned())
+                .filter(|reason| !reason.is_empty());
+            Ok((
+                Override {
+                    task_id: task.id.clone(),
+                    due_at,
+                    source_run: Some(run.id.clone()),
+                    reason,
+                    created_at: at,
+                    schedule: task.schedule_fingerprint(),
+                },
+                (secs != requested).then_some((next.after, secs)),
+            ))
+        })();
+        match outcome {
+            Ok((value, clamped)) => {
+                let note = match &clamped {
+                    Some((after, secs)) => format!(
+                        "next run rescheduled; requested {after}, kept within bounds as {}",
+                        humantime::format_duration(Duration::from_secs(*secs))
+                    ),
+                    None => "next run rescheduled".to_owned(),
+                };
+                self.store
+                    .note(&run.id, at, &note, json!({"override": &value}))?;
+                self.set_override(value)
+            }
+            Err(why) => {
+                tracing::info!(run = %run.id, %why, "next_run ignored");
+                self.store
+                    .note(&run.id, at, &format!("next_run ignored: {why}"), json!({}))
+            }
+        }
     }
 
     fn record(&self, run_id: &str) -> Result<RunRecord> {
@@ -346,8 +520,11 @@ impl Engine {
         match config::load(&self.paths.config) {
             Ok(next) => {
                 let now = Utc::now();
-                let previous_config = Arc::clone(&self.config);
-                for (id, task) in &next.tasks {
+                let previous_config = std::mem::replace(&mut self.config, Arc::new(next));
+                let was_invalid = self.config_error.take().is_some();
+                self.validate_overrides()?;
+                let config = Arc::clone(&self.config);
+                for (id, task) in &config.tasks {
                     let previous = previous_config.tasks.get(id);
                     let changed_schedule = previous.is_none_or(|old| {
                         !old.enabled && task.enabled
@@ -355,12 +532,12 @@ impl Engine {
                             || old.dtstart != task.dtstart
                             || old.timezone != task.timezone
                     });
-                    if self.config_error.is_some() || changed_schedule {
-                        if self.config_error.is_some()
+                    if was_invalid || changed_schedule {
+                        if was_invalid
                             && previous.is_some_and(|old| old.enabled)
                             && let Some(cursor) = self.store.cursor(id)?
                         {
-                            self.record_missed(
+                            self.record_gap(
                                 task,
                                 cursor,
                                 now,
@@ -368,13 +545,11 @@ impl Engine {
                             )?;
                         }
                         self.store.set_cursor(id, now)?;
-                        self.next_due
-                            .insert(id.clone(), schedule::next_after(task, now)?);
+                        let due = self.next_due_for(task, now)?;
+                        self.next_due.insert(id.clone(), due);
                     }
                 }
-                self.next_due.retain(|id, _| next.tasks.contains_key(id));
-                self.config = Arc::new(next);
-                self.config_error = None;
+                self.next_due.retain(|id, _| config.tasks.contains_key(id));
             }
             Err(error) => {
                 let message = format!("{error:#}");
@@ -387,6 +562,14 @@ impl Engine {
 
     async fn recover(&mut self) -> Result<()> {
         self.config_stamp = config::stamp(&self.paths.config)?;
+        self.overrides = self
+            .store
+            .overrides()?
+            .into_iter()
+            .map(|value| (value.task_id.clone(), value))
+            .collect();
+        // The configuration may have changed while the daemon was stopped.
+        self.validate_overrides()?;
         self.store.release_inactive_locks()?;
         self.cancel_queue("pending queue discarded after scheduler restart")?;
         for mut run in self.store.tracked()? {
@@ -417,11 +600,11 @@ impl Engine {
             if task.enabled
                 && let Some(cursor) = self.store.cursor(&task.id)?
             {
-                self.record_missed(task, cursor, now, "scheduler was not running")?;
+                self.record_gap(task, cursor, now, "scheduler was not running")?;
             }
             self.store.set_cursor(&task.id, now)?;
-            self.next_due
-                .insert(task.id.clone(), schedule::next_after(task, now)?);
+            let due = self.next_due_for(task, now)?;
+            self.next_due.insert(task.id.clone(), due);
         }
         self.last_tick = now;
         Ok(())
@@ -496,6 +679,41 @@ impl Engine {
         Ok(())
     }
 
+    /// Record the occurrences the scheduler did not observe between `cursor`
+    /// and `through`. A pending override replaces the regular occurrences
+    /// before it; one that fell due is used up as missed.
+    fn record_gap(
+        &mut self,
+        task: &Task,
+        cursor: DateTime<Utc>,
+        through: DateTime<Utc>,
+        reason: &str,
+    ) -> Result<()> {
+        match self.overrides.get(&task.id).map(|value| value.due_at) {
+            Some(due) if due <= through => {
+                self.take_override(&task.id)?;
+                let mut record = new_record(
+                    task,
+                    &self.config.settings.herdr_session,
+                    &self.paths,
+                    due,
+                    false,
+                );
+                record.rescheduled = true;
+                record.status = RunStatus::Missed;
+                record.released = true;
+                record.finished_at = Some(through);
+                record.summary = Some(format!(
+                    "{reason}; the rescheduled run at {due} was skipped, without catch-up"
+                ));
+                self.persist(&mut record, "missed rescheduled run")?;
+                self.record_missed(task, due, through, reason)
+            }
+            Some(_) => Ok(()),
+            None => self.record_missed(task, cursor, through, reason),
+        }
+    }
+
     fn tick(&mut self) -> Result<()> {
         self.tick_at(Utc::now())
     }
@@ -518,51 +736,68 @@ impl Engine {
                 .store
                 .cursor(&task.id)?
                 .ok_or_else(|| eyre!("missing durable schedule cursor for {}", task.id))?;
+            let rescheduled = self.overrides.contains_key(&task.id);
             // A suspended process did not observe these scheduling ticks; do not replay them.
             if gap > TimeDelta::seconds(CLOCK_GAP_SECONDS) {
-                self.record_missed(task, cursor, now, "scheduler clock gap")?;
+                self.record_gap(task, cursor, now, "scheduler clock gap")?;
+            } else if rescheduled {
+                self.take_override(&task.id)?;
+                self.fire(task, due, now, true)?;
             } else if schedule::next_after(task, due)?.is_some_and(|next| next <= now) {
                 self.record_missed(task, cursor, now, "multiple unobserved recurrence ticks")?;
             } else {
-                let skip = if let Some(reason) = &self.dispatch_suspended {
-                    Some((
-                        format!(
-                            "automatic dispatch suspended ({reason}); fix the cause, then run `reveil daemon resume`"
-                        ),
-                        "occurrence skipped while dispatch is suspended",
-                    ))
-                } else if self.store.blocking(&task.id, None)?.is_some() {
-                    Some((
-                        "task already queued, running, awaiting attention or manually blocked"
-                            .to_string(),
-                        "same-task overlap skipped",
-                    ))
-                } else {
-                    None
-                };
-                match skip {
-                    Some((summary, reason)) => {
-                        let mut skipped = new_record(
-                            task,
-                            &config.settings.herdr_session,
-                            &self.paths,
-                            due,
-                            false,
-                        );
-                        skipped.status = RunStatus::Skipped;
-                        skipped.released = true;
-                        skipped.finished_at = Some(now);
-                        skipped.summary = Some(summary);
-                        self.persist(&mut skipped, reason)?;
-                    }
-                    None => {
-                        self.enqueue(task, due, false)?;
-                    }
-                }
+                self.fire(task, due, now, false)?;
             }
             self.store.set_cursor(&task.id, now)?;
-            self.next_due
-                .insert(task.id.clone(), schedule::next_after(task, now)?);
+            let next = self.next_due_for(task, now)?;
+            self.next_due.insert(task.id.clone(), next);
+        }
+        Ok(())
+    }
+
+    /// Queue the occurrence due at `due`, or record it as skipped when the
+    /// task or dispatch cannot take it.
+    fn fire(
+        &mut self,
+        task: &Task,
+        due: DateTime<Utc>,
+        now: DateTime<Utc>,
+        rescheduled: bool,
+    ) -> Result<()> {
+        let skip = if let Some(reason) = &self.dispatch_suspended {
+            Some((
+                format!(
+                    "automatic dispatch suspended ({reason}); fix the cause, then run `reveil daemon resume`"
+                ),
+                "occurrence skipped while dispatch is suspended",
+            ))
+        } else if self.store.blocking(&task.id, None)?.is_some() {
+            Some((
+                "task already queued, running, awaiting attention or manually blocked".to_string(),
+                "same-task overlap skipped",
+            ))
+        } else {
+            None
+        };
+        match skip {
+            Some((summary, reason)) => {
+                let mut skipped = new_record(
+                    task,
+                    &self.config.settings.herdr_session,
+                    &self.paths,
+                    due,
+                    false,
+                );
+                skipped.rescheduled = rescheduled;
+                skipped.status = RunStatus::Skipped;
+                skipped.released = true;
+                skipped.finished_at = Some(now);
+                skipped.summary = Some(summary);
+                self.persist(&mut skipped, reason)?;
+            }
+            None => {
+                self.queue(task, due, false, rescheduled)?;
+            }
         }
         Ok(())
     }
@@ -572,6 +807,16 @@ impl Engine {
         task: &Task,
         scheduled_at: DateTime<Utc>,
         manual: bool,
+    ) -> Result<RunRecord> {
+        self.queue(task, scheduled_at, manual, false)
+    }
+
+    fn queue(
+        &mut self,
+        task: &Task,
+        scheduled_at: DateTime<Utc>,
+        manual: bool,
+        rescheduled: bool,
     ) -> Result<RunRecord> {
         if let Some(blocker) = self.store.blocking(&task.id, None)? {
             bail!(
@@ -588,10 +833,13 @@ impl Engine {
             scheduled_at,
             manual,
         );
+        record.rescheduled = rescheduled;
         self.persist(
             &mut record,
             if manual {
                 "manual run queued"
+            } else if rescheduled {
+                "rescheduled run queued"
             } else {
                 "scheduled run queued"
             },
@@ -1070,8 +1318,8 @@ impl Engine {
                     if run.status != RunStatus::Starting {
                         bail!("run no longer permits startup");
                     }
-                    // A manual run is a request to look again.
-                    let unchanged = if run.manual {
+                    // A manual or rescheduled run is a request to look again.
+                    let unchanged = if run.manual || run.rescheduled {
                         None
                     } else {
                         self.store
@@ -1335,7 +1583,7 @@ impl Engine {
                             return Ok(());
                         }
                         match read_result(&run.result_path) {
-                            Ok(result) => {
+                            Ok((result, next_run)) => {
                                 run.status = match result.outcome {
                                     Outcome::Success => RunStatus::Success,
                                     Outcome::NoChanges => RunStatus::NoChanges,
@@ -1348,6 +1596,7 @@ impl Engine {
                                 run.finished_at = Some(Utc::now());
                                 run.deadline = None;
                                 self.persist(&mut run, "business result and native session committed before tab cleanup")?;
+                                self.apply_next_run(&run, next_run)?;
                                 if run.status.is_success() {
                                     self.close_success(&mut run).await?;
                                 } else if matches!(
@@ -1631,7 +1880,7 @@ impl Engine {
     async fn command(&mut self, command: Command) -> Result<Value> {
         match command {
             Command::Status => Ok(
-                json!({"pid":std::process::id(),"config":self.paths.config,"state_dir":self.paths.state_dir,"config_error":self.config_error,"max_concurrent":self.config.settings.max_concurrent,"occupied_slots":self.slots()?,"backend_uncertain":self.backend_uncertain,"dispatch_suspended":self.dispatch_suspended,"runs":self.store.tracked()?}),
+                json!({"pid":std::process::id(),"config":self.paths.config,"state_dir":self.paths.state_dir,"config_error":self.config_error,"max_concurrent":self.config.settings.max_concurrent,"occupied_slots":self.slots()?,"backend_uncertain":self.backend_uncertain,"dispatch_suspended":self.dispatch_suspended,"overrides":self.store.overrides()?,"runs":self.store.tracked()?}),
             ),
             Command::History { task_id, limit } => Ok(serde_json::to_value(
                 self.store.history(task_id.as_deref(), limit)?,
@@ -1740,6 +1989,50 @@ impl Engine {
             Command::LockList => {
                 self.store.release_inactive_locks()?;
                 Ok(json!({"locks": self.store.locks()?}))
+            }
+            Command::Reschedule {
+                task_id,
+                due_at,
+                reason,
+            } => {
+                self.reload(true)?;
+                if let Some(error) = &self.config_error {
+                    bail!("configuration rejected: {error}");
+                }
+                let config = Arc::clone(&self.config);
+                let task = config
+                    .tasks
+                    .get(&task_id)
+                    .ok_or_else(|| eyre!("unknown task {task_id}"))?;
+                let Some(due_at) = due_at else {
+                    let cleared = self.overrides.contains_key(&task_id);
+                    self.discard_override(&task_id, "cleared by `reveil task reschedule --clear`")?;
+                    return Ok(json!({
+                        "task": task_id,
+                        "cleared": cleared,
+                        "next_due": self.next_due.get(&task_id).copied().flatten(),
+                    }));
+                };
+                if !task.enabled {
+                    bail!("task {task_id} is disabled; enable it before rescheduling");
+                }
+                let now = Utc::now();
+                if due_at <= now {
+                    bail!("the next run must be in the future, got {due_at}");
+                }
+                let value = Override {
+                    task_id: task_id.clone(),
+                    due_at,
+                    source_run: None,
+                    reason: reason
+                        .map(|reason| reason.trim().to_owned())
+                        .filter(|reason| !reason.is_empty()),
+                    created_at: now,
+                    schedule: task.schedule_fingerprint(),
+                };
+                self.set_override(value.clone())?;
+                tracing::info!(task = %task_id, due = %due_at, "next run rescheduled by hand");
+                Ok(json!({"task": task_id, "override": value}))
             }
         }
     }
@@ -1856,6 +2149,7 @@ fn new_record(
         awaiting_stop: false,
         interrupt_sent: false,
         manual,
+        rescheduled: false,
         preflight_key: None,
     }
 }
@@ -2016,7 +2310,10 @@ fn file_stamp(path: &Path) -> Result<Option<String>> {
     }
 }
 
-fn read_result(path: &Path) -> Result<RunResult> {
+/// The business result of `result.json` and, when present, its `next_run`
+/// request. A malformed request is returned as an error string instead of
+/// failing the whole report.
+fn read_result(path: &Path) -> Result<(RunResult, Option<Result<NextRun, String>>)> {
     let file = File::open(path)?;
     if file.metadata()?.len() > MAX_FRAME {
         bail!("result.json exceeds 1 MiB");
@@ -2027,7 +2324,13 @@ fn read_result(path: &Path) -> Result<RunResult> {
     if content.len() as u64 > MAX_FRAME {
         bail!("result.json exceeds 1 MiB");
     }
-    let result: RunResult = serde_json::from_str(&content)?;
+    let mut value: Value = serde_json::from_str(&content)?;
+    let next_run = value
+        .as_object_mut()
+        .and_then(|fields| fields.remove("next_run"))
+        .filter(|next_run| !next_run.is_null())
+        .map(|next_run| serde_json::from_value::<NextRun>(next_run).map_err(|e| e.to_string()));
+    let result: RunResult = serde_json::from_value(value)?;
     if result.summary.trim().is_empty() {
         bail!("summary must not be empty");
     }
@@ -2046,7 +2349,7 @@ fn read_result(path: &Path) -> Result<RunResult> {
             bail!("invalid artifact URL: {artifact}");
         }
     }
-    Ok(result)
+    Ok((result, next_run))
 }
 
 #[cfg(test)]

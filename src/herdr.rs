@@ -1384,6 +1384,7 @@ mod tests {
             dtstart: "2026-01-01T00:00:00".into(),
             preflight: Vec::new(),
             worktree_preflight: Vec::new(),
+            reschedule: None,
         }
     }
 
@@ -1420,6 +1421,7 @@ mod tests {
             awaiting_stop: false,
             interrupt_sent: false,
             manual: false,
+            rescheduled: false,
             preflight_key: None,
         }
     }

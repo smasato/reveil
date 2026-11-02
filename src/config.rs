@@ -15,6 +15,8 @@
 //! timezone = "Asia/Tokyo"
 //! timeout = "2h"
 //! # model / "thinking" optional; omission means omp native inheritance
+//! # reschedule = true lets the agent choose the next run, within
+//! # reschedule_min (default 15m) and reschedule_max (default 7d)
 //!
 //! [tasks.my-task]
 //! description = "display label"
@@ -47,7 +49,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use crate::model::{Settings, Task};
+use crate::model::{Reschedule, Settings, Task};
 
 /// Loaded configuration with task defaults already merged in.
 #[derive(Clone, Debug)]
@@ -73,10 +75,17 @@ const COMMON_FIELDS: &[&str] = &[
     "timeout",
     "model",
     "thinking",
+    "reschedule",
+    "reschedule_min",
+    "reschedule_max",
 ];
 
 /// Fields that exist only inside `[tasks.<id>]` and are never inherited.
 const TASK_LOCAL_FIELDS: &[&str] = &["description", "prompt", "enabled", "rrule", "dtstart"];
+
+/// Default bounds on an agent's `next_run` request: 15 minutes and 7 days.
+const RESCHEDULE_MIN_SECS: u64 = 15 * 60;
+const RESCHEDULE_MAX_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// omp `--thinking` accepts exactly these values.
 const THINKING_VALUES: &[&str] = &[
@@ -95,6 +104,9 @@ const TASK_WRITE_ORDER: &[&str] = &[
     "timeout",
     "model",
     "thinking",
+    "reschedule",
+    "reschedule_min",
+    "reschedule_max",
     "rrule",
     "dtstart",
 ];
@@ -140,10 +152,10 @@ struct RawSettings {
     herdr_session: Option<String>,
 }
 
-/// `timeout` accepts a duration string ("2h") or bare integer seconds.
+/// A duration field accepts a duration string ("2h") or bare integer seconds.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
-enum RawTimeout {
+enum RawDuration {
     String(String),
     Seconds(i64),
 }
@@ -155,11 +167,14 @@ struct RawDefaults {
     base_remote: Option<String>,
     base_branch: Option<String>,
     timezone: Option<String>,
-    timeout: Option<RawTimeout>,
+    timeout: Option<RawDuration>,
     model: Option<String>,
     thinking: Option<String>,
     preflight: Option<Vec<String>>,
     worktree_preflight: Option<Vec<String>>,
+    reschedule: Option<bool>,
+    reschedule_min: Option<RawDuration>,
+    reschedule_max: Option<RawDuration>,
 }
 
 impl RawDefaults {
@@ -184,6 +199,15 @@ impl RawDefaults {
                 .worktree_preflight
                 .clone()
                 .or_else(|| base.worktree_preflight.clone()),
+            reschedule: self.reschedule.or(base.reschedule),
+            reschedule_min: self
+                .reschedule_min
+                .clone()
+                .or_else(|| base.reschedule_min.clone()),
+            reschedule_max: self
+                .reschedule_max
+                .clone()
+                .or_else(|| base.reschedule_max.clone()),
         }
     }
 }
@@ -200,11 +224,14 @@ struct RawTask {
     base_remote: Option<String>,
     base_branch: Option<String>,
     timezone: Option<String>,
-    timeout: Option<RawTimeout>,
+    timeout: Option<RawDuration>,
     model: Option<String>,
     thinking: Option<String>,
     preflight: Option<Vec<String>>,
     worktree_preflight: Option<Vec<String>>,
+    reschedule: Option<bool>,
+    reschedule_min: Option<RawDuration>,
+    reschedule_max: Option<RawDuration>,
 }
 
 // ---------------------------------------------------------------------------
@@ -358,14 +385,13 @@ fn build_config(path: &Path, raw: &RawFile, files: &[(PathBuf, RawTaskFile)]) ->
 }
 
 fn check_default_timeout(defaults: &RawDefaults) -> Result<()> {
-    if let Some(timeout) = &defaults.timeout {
-        match timeout {
-            RawTimeout::String(value) => {
-                parse_timeout(value)?;
-            }
-            RawTimeout::Seconds(seconds) => {
-                check_timeout_secs(u64::try_from(*seconds).unwrap_or(0), Utc::now())?;
-            }
+    for (field, value) in [
+        ("timeout", &defaults.timeout),
+        ("reschedule_min", &defaults.reschedule_min),
+        ("reschedule_max", &defaults.reschedule_max),
+    ] {
+        if let Some(value) = value {
+            duration_secs(field, value)?;
         }
     }
     Ok(())
@@ -430,20 +456,10 @@ fn build_task(id: &str, raw: &RawTask, defaults: &RawDefaults) -> Result<Task> {
         .transpose()
         .map_err(|e| fail(&e.to_string()))?
         .unwrap_or_else(|| "Asia/Tokyo".to_string());
-    let raw_timeout = raw.timeout.as_ref().or(defaults.timeout.as_ref());
-    let timeout_secs = match raw_timeout {
+    let timeout_secs = match raw.timeout.as_ref().or(defaults.timeout.as_ref()) {
         None => 2 * 60 * 60,
-        Some(RawTimeout::String(s)) => parse_timeout(s)
-            .map(|(_, secs)| secs)
-            .map_err(|e| fail(&e.to_string()))?,
-        Some(RawTimeout::Seconds(n)) if *n > 0 => {
-            u64::try_from(*n).map_err(|_| fail("timeout is out of range"))?
-        }
-        Some(RawTimeout::Seconds(n)) => {
-            return Err(fail(&format!("timeout must be positive, got {n}")));
-        }
+        Some(value) => duration_secs("timeout", value).map_err(|e| fail(&e.to_string()))?,
     };
-    check_timeout_secs(timeout_secs, Utc::now()).map_err(|e| fail(&e.to_string()))?;
     let model = pick(&raw.model, &defaults.model)
         .map(|s| check_nonempty("model", s))
         .transpose()
@@ -469,6 +485,36 @@ fn build_task(id: &str, raw: &RawTask, defaults: &RawDefaults) -> Result<Task> {
         &raw.worktree_preflight,
         &defaults.worktree_preflight,
     )?;
+    let reschedule = if raw.reschedule.or(defaults.reschedule).unwrap_or(false) {
+        let bound = |field: &str, own: &Option<RawDuration>, inherited: &Option<RawDuration>| {
+            own.as_ref()
+                .or(inherited.as_ref())
+                .map(|value| duration_secs(field, value).map_err(|e| fail(&e.to_string())))
+                .transpose()
+        };
+        let min_secs = bound(
+            "reschedule_min",
+            &raw.reschedule_min,
+            &defaults.reschedule_min,
+        )?
+        .unwrap_or(RESCHEDULE_MIN_SECS);
+        let max_secs = bound(
+            "reschedule_max",
+            &raw.reschedule_max,
+            &defaults.reschedule_max,
+        )?
+        .unwrap_or(RESCHEDULE_MAX_SECS);
+        if min_secs > max_secs {
+            return Err(fail(&format!(
+                "reschedule_min ({}) must not exceed reschedule_max ({})",
+                humantime::format_duration(std::time::Duration::from_secs(min_secs)),
+                humantime::format_duration(std::time::Duration::from_secs(max_secs)),
+            )));
+        }
+        Some(Reschedule { min_secs, max_secs })
+    } else {
+        None
+    };
 
     // Task-local fields: present only on the task itself, never inherited.
     let description = raw.description.clone().unwrap_or_default();
@@ -511,6 +557,7 @@ fn build_task(id: &str, raw: &RawTask, defaults: &RawDefaults) -> Result<Task> {
         dtstart,
         preflight,
         worktree_preflight,
+        reschedule,
     })
 }
 
@@ -543,31 +590,52 @@ fn check_thinking(value: &str) -> Result<String> {
     }
 }
 
-/// `timeout` accepts a humantime duration ("2h", "90m", "3600s") or a bare
-/// integer meaning seconds. Returns the normalized file spelling and seconds.
-fn parse_timeout(value: &str) -> Result<(String, u64)> {
+/// A duration field (`timeout`, `reschedule_min`, `reschedule_max`) accepts a
+/// humantime duration ("2h", "90m", "3600s") or a bare integer meaning
+/// seconds. Returns the normalized file spelling and seconds.
+fn parse_duration(field: &str, value: &str) -> Result<(String, u64)> {
     let trimmed = value.trim();
     let (normalized, secs) = if trimmed.chars().all(|c| c.is_ascii_digit()) {
-        let secs: u64 = trimmed.parse().wrap_err("timeout is out of range")?;
+        let secs: u64 = trimmed
+            .parse()
+            .wrap_err_with(|| format!("{field} is out of range"))?;
         (format!("{secs}s"), secs)
     } else {
         let d = humantime::parse_duration(trimmed)
-            .map_err(|_| eyre!("timeout '{value}' is not a duration like 2h or 30m"))?;
+            .map_err(|_| eyre!("{field} '{value}' is not a duration like 2h or 30m"))?;
         (trimmed.to_string(), d.as_secs())
     };
-    check_timeout_secs(secs, Utc::now())?;
+    check_duration_secs(field, secs, Utc::now())?;
     Ok((normalized, secs))
 }
 
-fn check_timeout_secs(secs: u64, now: DateTime<Utc>) -> Result<()> {
-    if secs == 0 {
-        return Err(eyre!("timeout must be greater than zero"));
+fn duration_secs(field: &str, value: &RawDuration) -> Result<u64> {
+    match value {
+        RawDuration::String(text) => parse_duration(field, text).map(|(_, secs)| secs),
+        RawDuration::Seconds(n) if *n > 0 => {
+            let secs = u64::try_from(*n).map_err(|_| eyre!("{field} is out of range"))?;
+            check_duration_secs(field, secs, Utc::now())?;
+            Ok(secs)
+        }
+        RawDuration::Seconds(n) => Err(eyre!("{field} must be positive, got {n}")),
     }
-    let seconds = i64::try_from(secs).wrap_err("timeout exceeds supported duration")?;
+}
+
+#[cfg(test)]
+fn check_timeout_secs(secs: u64, now: DateTime<Utc>) -> Result<()> {
+    check_duration_secs("timeout", secs, now)
+}
+
+fn check_duration_secs(field: &str, secs: u64, now: DateTime<Utc>) -> Result<()> {
+    if secs == 0 {
+        return Err(eyre!("{field} must be greater than zero"));
+    }
+    let seconds =
+        i64::try_from(secs).wrap_err_with(|| format!("{field} exceeds supported duration"))?;
     let duration = TimeDelta::try_seconds(seconds)
-        .ok_or_else(|| eyre!("timeout exceeds supported duration"))?;
+        .ok_or_else(|| eyre!("{field} exceeds supported duration"))?;
     now.checked_add_signed(duration)
-        .ok_or_else(|| eyre!("timeout deadline is outside supported dates"))?;
+        .ok_or_else(|| eyre!("{field} deadline is outside supported dates"))?;
     Ok(())
 }
 
@@ -637,7 +705,8 @@ max_concurrent = 2
 herdr_session = "default"
 
 # Shared task defaults. Only these fields may live here:
-# repo / base_remote / base_branch / timezone / timeout / model / thinking
+# repo / base_remote / base_branch / timezone / timeout / model / thinking /
+# reschedule / reschedule_min / reschedule_max
 [defaults]
 # repo = "~/src/example"
 # base_branch = "main"          # required per task, here or in the task
@@ -796,13 +865,13 @@ fn scalar_item(scope_label: &str, field: &str, value: &str) -> Result<Option<tom
     }
 
     let item = match field {
-        "enabled" => {
+        "enabled" | "reschedule" => {
             let b = match value {
                 "true" => true,
                 "false" => false,
                 _ => {
                     return Err(eyre!(
-                        "{scope_label}.enabled must be true or false, got '{value}'"
+                        "{scope_label}.{field} must be true or false, got '{value}'"
                     ));
                 }
             };
@@ -817,9 +886,9 @@ fn scalar_item(scope_label: &str, field: &str, value: &str) -> Result<Option<tom
             }
             Item::Value(Value::from(n))
         }
-        "timeout" => {
+        "timeout" | "reschedule_min" | "reschedule_max" => {
             let (normalized, _) =
-                parse_timeout(value).map_err(|e| eyre!("{scope_label}.timeout: {}", e))?;
+                parse_duration(field, value).map_err(|e| eyre!("{scope_label}.{}", e))?;
             Item::Value(Value::from(normalized))
         }
         "timezone" => {
@@ -1606,6 +1675,68 @@ enabled = true
         let second = load(&path).unwrap();
         assert_eq!(first.tasks["a"].rrule, "FREQ=DAILY");
         assert_eq!(second.tasks["a"].rrule, "FREQ=DAILY;INTERVAL=3");
+    }
+
+    #[test]
+    fn reschedule_is_opt_in_and_bounds_layer_like_defaults() {
+        let dir = dir();
+        let path = base_file(dir.path());
+        task_file_at(
+            dir.path(),
+            "deps.toml",
+            r#"
+[defaults]
+reschedule = true
+reschedule_max = "2d"
+
+[tasks.b]
+prompt = "Update b."
+rrule = "FREQ=DAILY"
+dtstart = "2025-01-01T08:00:00"
+
+[tasks.c]
+prompt = "Update c."
+reschedule_min = 1800
+rrule = "FREQ=DAILY"
+dtstart = "2025-01-01T09:00:00"
+
+[tasks.d]
+prompt = "Update d."
+reschedule = false
+rrule = "FREQ=DAILY"
+dtstart = "2025-01-01T10:00:00"
+"#,
+        );
+        let config = load(&path).unwrap();
+        assert_eq!(config.tasks["a"].reschedule, None, "off unless enabled");
+        assert_eq!(
+            config.tasks["b"].reschedule,
+            Some(Reschedule {
+                min_secs: RESCHEDULE_MIN_SECS,
+                max_secs: 2 * 24 * 3600
+            })
+        );
+        assert_eq!(
+            config.tasks["c"].reschedule.map(|bounds| bounds.min_secs),
+            Some(1800)
+        );
+        assert_eq!(config.tasks["d"].reschedule, None);
+
+        set_value(&path, "task", Some("a"), "reschedule", "true").unwrap();
+        set_value(&path, "task", Some("a"), "reschedule_min", "3d").unwrap();
+        assert_eq!(
+            load(&path).unwrap().tasks["a"].reschedule,
+            Some(Reschedule {
+                min_secs: 3 * 24 * 3600,
+                max_secs: RESCHEDULE_MAX_SECS
+            })
+        );
+        let error = set_value(&path, "task", Some("a"), "reschedule_min", "8d").unwrap_err();
+        assert!(
+            format!("{error:#}")
+                .contains("reschedule_min (8days) must not exceed reschedule_max (7days)"),
+            "{error:#}"
+        );
     }
 
     fn task_file_at(dir: &Path, name: &str, text: &str) -> PathBuf {

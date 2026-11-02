@@ -12,11 +12,11 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::model::{LockRecord, NativeSession, RunRecord, RunStatus, Target};
+use crate::model::{LockRecord, NativeSession, Override, RunRecord, RunStatus, Target};
 
 /// On-disk schema generation. Bump only with a deliberate migration; opening
 /// a database written by a newer build is a hard error, never a reset.
-const SCHEMA_VERSION: u32 = 5;
+const SCHEMA_VERSION: u32 = 6;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -55,7 +55,8 @@ CREATE TABLE IF NOT EXISTS runs (
     awaiting_stop INTEGER NOT NULL DEFAULT 0,
     manual INTEGER NOT NULL DEFAULT 0,
     interrupt_sent INTEGER NOT NULL DEFAULT 0,
-    preflight_key TEXT
+    preflight_key TEXT,
+    rescheduled INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_runs_task_created ON runs (task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_task_blocked ON runs (task_id, blocked, released);
@@ -77,6 +78,14 @@ CREATE TABLE IF NOT EXISTS locks (
     name TEXT PRIMARY KEY,
     run_id TEXT NOT NULL REFERENCES runs (id),
     acquired_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS overrides (
+    task_id TEXT PRIMARY KEY,
+    due_at INTEGER NOT NULL,
+    source_run TEXT REFERENCES runs (id),
+    reason TEXT,
+    created_at INTEGER NOT NULL,
+    schedule TEXT NOT NULL
 );";
 
 /// Version 1 stored a per-run ULID branch at queue time and let the agent
@@ -109,6 +118,21 @@ const MIGRATE_V4_TO_V5: &str = "ALTER TABLE runs ADD COLUMN preflight_key TEXT;"
 
 /// Columns added by version 5; a version-4 database lacks exactly these.
 const V5_COLUMNS: &[&str] = &["preflight_key"];
+
+/// Version 6 adds one-time next-run overrides and marks the runs they start.
+const MIGRATE_V5_TO_V6: &str = "\
+ALTER TABLE runs ADD COLUMN rescheduled INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS overrides (
+    task_id TEXT PRIMARY KEY,
+    due_at INTEGER NOT NULL,
+    source_run TEXT REFERENCES runs (id),
+    reason TEXT,
+    created_at INTEGER NOT NULL,
+    schedule TEXT NOT NULL
+);";
+
+/// Columns added by version 6; a version-5 database lacks exactly these.
+const V6_COLUMNS: &[&str] = &["rescheduled"];
 
 /// Every RunRecord field persisted, in schema order.
 const RUN_COLUMNS: &[&str] = &[
@@ -143,6 +167,7 @@ const RUN_COLUMNS: &[&str] = &[
     "manual",
     "interrupt_sent",
     "preflight_key",
+    "rescheduled",
 ];
 
 fn run_projection() -> &'static str {
@@ -220,7 +245,10 @@ fn migrate_v1(conn: &Connection) -> Result<()> {
         .iter()
         .copied()
         .filter(|name| {
-            !V2_COLUMNS.contains(name) && !V3_COLUMNS.contains(name) && !V5_COLUMNS.contains(name)
+            !V2_COLUMNS.contains(name)
+                && !V3_COLUMNS.contains(name)
+                && !V5_COLUMNS.contains(name)
+                && !V6_COLUMNS.contains(name)
         })
         .collect();
     check_runs_columns(conn, &v1_columns)?;
@@ -245,7 +273,9 @@ fn migrate_v2(conn: &Connection) -> Result<()> {
     let v2_columns: Vec<&str> = RUN_COLUMNS
         .iter()
         .copied()
-        .filter(|name| !V3_COLUMNS.contains(name) && !V5_COLUMNS.contains(name))
+        .filter(|name| {
+            !V3_COLUMNS.contains(name) && !V5_COLUMNS.contains(name) && !V6_COLUMNS.contains(name)
+        })
         .collect();
     check_runs_columns(conn, &v2_columns)?;
     let transaction = conn
@@ -327,6 +357,28 @@ fn migrate_v4(conn: &Connection) -> Result<()> {
         .execute_batch(MIGRATE_V4_TO_V5)
         .wrap_err("migrate schema v4 to v5")?;
     transaction
+        .pragma_update(None, "user_version", 5)
+        .wrap_err("record schema version")?;
+    transaction.commit().wrap_err("commit schema migration")
+}
+
+/// Upgrade a verified version-5 database to version 6. Existing runs were
+/// all started by the regular schedule or by hand, and no override exists.
+fn migrate_v5(conn: &Connection) -> Result<()> {
+    check_tables(conn, 5)?;
+    let v5_columns: Vec<&str> = RUN_COLUMNS
+        .iter()
+        .copied()
+        .filter(|name| !V6_COLUMNS.contains(name))
+        .collect();
+    check_runs_columns(conn, &v5_columns)?;
+    let transaction = conn
+        .unchecked_transaction()
+        .wrap_err("begin schema migration")?;
+    transaction
+        .execute_batch(MIGRATE_V5_TO_V6)
+        .wrap_err("migrate schema v5 to v6")?;
+    transaction
         .pragma_update(None, "user_version", SCHEMA_VERSION)
         .wrap_err("record schema version")?;
     transaction.commit().wrap_err("commit schema migration")
@@ -337,7 +389,7 @@ fn v4_columns() -> Vec<&'static str> {
     RUN_COLUMNS
         .iter()
         .copied()
-        .filter(|name| !V5_COLUMNS.contains(name))
+        .filter(|name| !V5_COLUMNS.contains(name) && !V6_COLUMNS.contains(name))
         .collect()
 }
 
@@ -361,7 +413,9 @@ fn check_required_schema(conn: &Connection) -> Result<()> {
 }
 
 fn check_tables(conn: &Connection, version: u32) -> Result<()> {
-    let tables: &[&str] = if version >= 4 {
+    let tables: &[&str] = if version >= 6 {
+        &["runs", "events", "cursors", "locks", "overrides"]
+    } else if version >= 4 {
         &["runs", "events", "cursors", "locks"]
     } else {
         &["runs", "events", "cursors"]
@@ -449,6 +503,7 @@ fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         manual: row.get("manual")?,
         interrupt_sent: row.get("interrupt_sent")?,
         preflight_key: row.get("preflight_key")?,
+        rescheduled: row.get("rescheduled")?,
     })
 }
 
@@ -497,21 +552,29 @@ impl Store {
                 migrate_v2(&conn)?;
                 migrate_v3(&conn)?;
                 migrate_v4(&conn)?;
+                migrate_v5(&conn)?;
                 check_required_schema(&conn)?;
             }
             2 => {
                 migrate_v2(&conn)?;
                 migrate_v3(&conn)?;
                 migrate_v4(&conn)?;
+                migrate_v5(&conn)?;
                 check_required_schema(&conn)?;
             }
             3 => {
                 migrate_v3(&conn)?;
                 migrate_v4(&conn)?;
+                migrate_v5(&conn)?;
                 check_required_schema(&conn)?;
             }
             4 => {
                 migrate_v4(&conn)?;
+                migrate_v5(&conn)?;
+                check_required_schema(&conn)?;
+            }
+            5 => {
+                migrate_v5(&conn)?;
                 check_required_schema(&conn)?;
             }
             SCHEMA_VERSION => check_required_schema(&conn)?,
@@ -586,8 +649,8 @@ impl Store {
              worktree, cleanup, \
              result_path, target, native_session, deadline, summary, artifacts, released, \
              prompt_submitted, saw_activity, tab_closed, segment, report_stamp, awaiting_stop, manual, interrupt_sent, \
-             first_started_at, preflight_key) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31) \
+             first_started_at, preflight_key, rescheduled) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32) \
              ON CONFLICT (id) DO UPDATE SET \
              task_id=excluded.task_id, scheduled_at=excluded.scheduled_at, \
              created_at=excluded.created_at, updated_at=excluded.updated_at, \
@@ -602,7 +665,8 @@ impl Store {
              saw_activity=excluded.saw_activity, tab_closed=excluded.tab_closed, \
              segment=excluded.segment, report_stamp=excluded.report_stamp, \
              awaiting_stop=excluded.awaiting_stop, manual=excluded.manual, interrupt_sent=excluded.interrupt_sent, \
-             first_started_at=excluded.first_started_at, preflight_key=excluded.preflight_key",
+             first_started_at=excluded.first_started_at, preflight_key=excluded.preflight_key, \
+             rescheduled=excluded.rescheduled",
             params![
                 run.id,
                 run.task_id,
@@ -635,6 +699,7 @@ impl Store {
                 run.interrupt_sent,
                 encode_opt_time(run.first_started_at),
                 run.preflight_key,
+                run.rescheduled,
             ],
         )
         .wrap_err("insert run row")?;
@@ -794,6 +859,73 @@ impl Store {
             .collect()
     }
 
+    /// Append an audit event to `run_id` that does not change the run, such
+    /// as what became of the next run its report requested.
+    pub fn note(
+        &mut self,
+        run_id: &str,
+        at: DateTime<Utc>,
+        reason: &str,
+        data: serde_json::Value,
+    ) -> Result<()> {
+        let event = json_string(
+            &serde_json::json!({"at": at, "reason": reason, "data": data}),
+            "event",
+        )?;
+        self.conn
+            .execute(
+                "INSERT INTO events (run_id, at, reason, data) VALUES (?1, ?2, ?3, ?4)",
+                params![run_id, encode_time(at), reason, event],
+            )
+            .wrap_err("insert run note")?;
+        Ok(())
+    }
+
+    /// Every saved next-run override, by task.
+    pub fn overrides(&self) -> Result<Vec<Override>> {
+        self.conn
+            .prepare(
+                "SELECT task_id, due_at, source_run, reason, created_at, schedule \
+                 FROM overrides ORDER BY task_id",
+            )
+            .wrap_err("prepare overrides query")?
+            .query_map([], override_from_row)
+            .wrap_err("run overrides query")?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .wrap_err("read overrides")
+    }
+
+    /// Save `value`, replacing any override of the same task.
+    pub fn put_override(&mut self, value: &Override) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO overrides (task_id, due_at, source_run, reason, created_at, schedule) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                 ON CONFLICT (task_id) DO UPDATE SET due_at = excluded.due_at, \
+                 source_run = excluded.source_run, reason = excluded.reason, \
+                 created_at = excluded.created_at, schedule = excluded.schedule",
+                params![
+                    value.task_id,
+                    encode_time(value.due_at),
+                    value.source_run,
+                    value.reason,
+                    encode_time(value.created_at),
+                    value.schedule,
+                ],
+            )
+            .wrap_err("write override")?;
+        Ok(())
+    }
+
+    /// Remove the override of `task_id`; `false` when there was none.
+    pub fn delete_override(&mut self, task_id: &str) -> Result<bool> {
+        let removed = self
+            .conn
+            .execute("DELETE FROM overrides WHERE task_id = ?1", [task_id])
+            .wrap_err("delete override")?;
+        Ok(removed > 0)
+    }
+
     pub fn lock(&self, name: &str) -> Result<Option<LockRecord>> {
         self.conn
             .query_row(
@@ -863,6 +995,26 @@ fn lock_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LockRecord> {
     })
 }
 
+fn override_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Override> {
+    let time = |index: usize| {
+        decode_time(row.get(index)?).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                index,
+                rusqlite::types::Type::Integer,
+                error.into(),
+            )
+        })
+    };
+    Ok(Override {
+        task_id: row.get(0)?,
+        due_at: time(1)?,
+        source_run: row.get(2)?,
+        reason: row.get(3)?,
+        created_at: time(4)?,
+        schedule: row.get(5)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -922,6 +1074,7 @@ mod tests {
             awaiting_stop: false,
             interrupt_sent: false,
             manual: false,
+            rescheduled: false,
             preflight_key: Some("pino 10.4.0>10.4.1~".into()),
         }
     }

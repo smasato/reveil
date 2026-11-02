@@ -71,6 +71,7 @@ state, or the base branch. When you finish handling it, write {result_path} \
 again, even if the outcome and summary are unchanged: reveil accepts only a \
 report written after the segment started and otherwise records the run as \
 unknown.\n\
+{next_run_note}\
 \n\
 {timeout_note}",
         task_id = task.id,
@@ -82,7 +83,33 @@ unknown.\n\
         repo = run.repo.display(),
         prompt = task.prompt,
         result_path = run.result_path.display(),
+        next_run_note = next_run_note(task),
         timeout_note = timeout_note(run),
+    )
+}
+
+/// How the agent may choose the next run, for tasks that allow it.
+fn next_run_note(task: &Task) -> String {
+    let Some(bounds) = task.reschedule else {
+        return String::new();
+    };
+    let format = |secs| humantime::format_duration(std::time::Duration::from_secs(secs));
+    format!(
+        "\n\
+Next run (optional): this task lets you choose when reveil starts it next. \
+To do so, add this field to the report object:\n\
+\n\
+  \"next_run\": {{\"after\": \"6h\", \"reason\": \"one short sentence on why\"}}\n\
+\n\
+- after: a duration such as 30m, 6h or 2d, counted from when reveil reads \
+your report. reveil keeps it between {min} and {max}.\n\
+- reveil skips the regular schedule until that time, starts this task once, \
+and then returns to the regular schedule.\n\
+- It takes effect only with outcome success or no_changes. Omit the field to \
+keep the regular schedule.\n\
+- Follow the Task's guidance on when to set it; without guidance, omit it.\n",
+        min = format(bounds.min_secs),
+        max = format(bounds.max_secs),
     )
 }
 

@@ -31,6 +31,7 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         dtstart: "2026-10-01T08:00:04".into(),
         preflight: Vec::new(),
         worktree_preflight: Vec::new(),
+        reschedule: None,
     };
     // A unique nonexistent Herdr namespace keeps failure notifications away from live sessions.
     let session = format!("rv-{}", ulid::Ulid::new().to_string().to_lowercase());
@@ -43,9 +44,15 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         sources: BTreeMap::new(),
     };
     std::fs::write(&paths.config, "[settings]\n").unwrap();
+    let engine = engine_for(paths, config);
+    (root, engine, task)
+}
+
+/// An engine over the state at `paths`, as a restarted daemon would open it.
+fn engine_for(paths: Paths, config: Config) -> Engine {
     let (worker_tx, _) = mpsc::channel(8);
     let (events_tx, _) = mpsc::channel(8);
-    let engine = Engine {
+    Engine {
         store: Store::open(&paths.database).unwrap(),
         paths,
         config: Arc::new(config),
@@ -53,6 +60,7 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         config_error: None,
         config_stamp: None,
         next_due: HashMap::new(),
+        overrides: HashMap::new(),
         backends: HashMap::new(),
         workers: HashMap::new(),
         subscriptions: HashMap::new(),
@@ -62,8 +70,7 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         startup_failures: 0,
         dispatch_suspended: None,
         last_tick: fixed_time(),
-    };
-    (root, engine, task)
+    }
 }
 
 fn active_run(engine: &mut Engine, task: &Task) -> RunRecord {
@@ -417,7 +424,7 @@ fn result_boundary_rejects_partial_or_misleading_outcomes() {
     assert!(read_result(&result).is_err());
     std::fs::write(&result, r#"{"outcome":"needs_attention","summary":"PR requires review","artifacts":["https://example.test/pull/1"]}"#).unwrap();
     assert!(matches!(
-        read_result(&result).unwrap().outcome,
+        read_result(&result).unwrap().0.outcome,
         Outcome::NeedsAttention
     ));
 }
@@ -1074,4 +1081,314 @@ async fn resume_refuses_to_recreate_a_missing_worktree() {
     assert_eq!(refused.segment, run.segment, "no new segment was started");
     assert!(engine.workers.is_empty());
     assert!(!engine.paths.state_dir.join("removed-worktree").exists());
+}
+
+/// Let the agent reschedule `task` within 15 minutes to 7 days.
+fn opt_in(engine: &mut Engine, task: &Task) -> Task {
+    let config = Arc::make_mut(&mut engine.config);
+    let task = config.tasks.get_mut(&task.id).unwrap();
+    task.reschedule = Some(Reschedule {
+        min_secs: 15 * 60,
+        max_secs: 7 * 24 * 60 * 60,
+    });
+    task.clone()
+}
+
+/// Finish `run` with the report `body`.
+async fn report(engine: &mut Engine, run: &RunRecord, body: &str) -> RunRecord {
+    std::fs::write(&run.result_path, body).unwrap();
+    engine
+        .apply_observation(&run.id, native("done"))
+        .await
+        .unwrap();
+    engine.record(&run.id).unwrap()
+}
+
+fn event_reasons(engine: &Engine, run: &RunRecord) -> Vec<String> {
+    engine
+        .store
+        .events(&run.id)
+        .unwrap()
+        .iter()
+        .map(|event| event["reason"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+fn human_override(task: &Task, due_at: DateTime<Utc>) -> Override {
+    Override {
+        task_id: task.id.clone(),
+        due_at,
+        source_run: None,
+        reason: None,
+        created_at: fixed_time(),
+        schedule: task.schedule_fingerprint(),
+    }
+}
+
+#[tokio::test]
+async fn next_run_in_a_report_replaces_the_next_occurrence() {
+    let (_root, mut engine, task) = fixture();
+    opt_in(&mut engine, &task);
+    let run = active_run(&mut engine, &task);
+    let done = report(
+        &mut engine,
+        &run,
+        r#"{"outcome":"no_changes","summary":"CI pending","artifacts":[],"next_run":{"after":"3h","reason":"CI is still running"}}"#,
+    )
+    .await;
+    assert_eq!(done.status, RunStatus::NoChanges);
+    let saved = engine.store.overrides().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(
+        saved[0].due_at,
+        done.finished_at.unwrap() + TimeDelta::hours(3)
+    );
+    assert_eq!(saved[0].source_run.as_deref(), Some(run.id.as_str()));
+    assert_eq!(saved[0].reason.as_deref(), Some("CI is still running"));
+    assert_eq!(engine.next_due[&task.id], Some(saved[0].due_at));
+    assert!(event_reasons(&engine, &run).contains(&"next run rescheduled".to_owned()));
+}
+
+#[test]
+fn an_override_suppresses_regular_occurrences_and_fires_once() {
+    let (_root, mut engine, task) = fixture();
+    // Regular occurrences fall daily at fixed_time; the override skips two.
+    let due = fixed_time() + TimeDelta::days(2) + TimeDelta::hours(1);
+    engine.store.set_cursor(&task.id, fixed_time()).unwrap();
+    engine.set_override(human_override(&task, due)).unwrap();
+    for now in [
+        fixed_time() + TimeDelta::days(1),
+        fixed_time() + TimeDelta::days(2),
+    ] {
+        engine.last_tick = now - TimeDelta::seconds(1);
+        engine.tick_at(now).unwrap();
+    }
+    assert!(engine.store.history(None, 10).unwrap().is_empty());
+
+    engine.last_tick = due - TimeDelta::seconds(1);
+    engine.tick_at(due).unwrap();
+    let history = engine.store.history(None, 10).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].status, RunStatus::Queued);
+    assert_eq!(history[0].scheduled_at, due);
+    assert!(history[0].rescheduled && !history[0].manual);
+    assert!(engine.store.overrides().unwrap().is_empty());
+    assert_eq!(
+        engine.next_due[&task.id],
+        Some(fixed_time() + TimeDelta::days(3)),
+        "the regular schedule resumes after the override"
+    );
+}
+
+#[tokio::test]
+async fn next_run_is_kept_within_the_task_bounds() {
+    let (_root, mut engine, task) = fixture();
+    opt_in(&mut engine, &task);
+    let run = active_run(&mut engine, &task);
+    let done = report(
+        &mut engine,
+        &run,
+        r#"{"outcome":"success","summary":"merged","artifacts":[],"next_run":{"after":"1m"}}"#,
+    )
+    .await;
+    let saved = &engine.store.overrides().unwrap()[0];
+    assert_eq!(
+        saved.due_at,
+        done.finished_at.unwrap() + TimeDelta::minutes(15)
+    );
+    assert!(
+        event_reasons(&engine, &run)
+            .iter()
+            .any(|reason| reason.contains("requested 1m, kept within bounds as 15m")),
+        "{:?}",
+        event_reasons(&engine, &run)
+    );
+}
+
+#[tokio::test]
+async fn a_bad_or_unallowed_next_run_never_costs_the_outcome() {
+    let (_root, mut engine, task) = fixture();
+    // Not opted in: the request is ignored.
+    let run = active_run(&mut engine, &task);
+    let done = report(
+        &mut engine,
+        &run,
+        r#"{"outcome":"no_changes","summary":"nothing","artifacts":[],"next_run":{"after":"1h"}}"#,
+    )
+    .await;
+    assert_eq!(done.status, RunStatus::NoChanges);
+    assert!(engine.store.overrides().unwrap().is_empty());
+    assert!(
+        event_reasons(&engine, &run)
+            .contains(&"next_run ignored: task does not set reschedule = true".to_owned())
+    );
+
+    opt_in(&mut engine, &task);
+    for body in [
+        r#"{"outcome":"no_changes","summary":"nothing","artifacts":[],"next_run":{"after":"soon"}}"#,
+        r#"{"outcome":"no_changes","summary":"nothing","artifacts":[],"next_run":{"after":"1h","when":"later"}}"#,
+        r#"{"outcome":"needs_attention","summary":"review","artifacts":[],"next_run":{"after":"1h"}}"#,
+    ] {
+        let run = active_run(&mut engine, &task);
+        let done = report(&mut engine, &run, body).await;
+        assert_ne!(done.status, RunStatus::Unknown, "{body}");
+        assert!(engine.store.overrides().unwrap().is_empty(), "{body}");
+        assert!(
+            event_reasons(&engine, &run)
+                .iter()
+                .any(|reason| reason.starts_with("next_run ignored")),
+            "{body}"
+        );
+        if done.status == RunStatus::Attention {
+            finish(&mut engine, &done, RunStatus::Attention, "cleared");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_requesting_run_that_later_needs_a_human_discards_its_next_run() {
+    let (_root, mut engine, task) = fixture();
+    opt_in(&mut engine, &task);
+    let run = active_run(&mut engine, &task);
+    report(
+        &mut engine,
+        &run,
+        r#"{"outcome":"success","summary":"done","artifacts":[],"next_run":{"after":"2h"}}"#,
+    )
+    .await;
+    assert_eq!(engine.store.overrides().unwrap().len(), 1);
+    // A human continues the conversation and the agent then asks for help.
+    for status in ["working", "blocked"] {
+        engine
+            .apply_observation(&run.id, native(status))
+            .await
+            .unwrap();
+    }
+    assert_eq!(engine.record(&run.id).unwrap().status, RunStatus::Attention);
+    assert!(engine.store.overrides().unwrap().is_empty());
+    assert!(engine.overrides.is_empty());
+    assert_eq!(
+        engine.next_due[&task.id],
+        schedule::next_after(&task, Utc::now()).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_schedule_changed_while_stopped_discards_the_override_on_restart() {
+    let (_root, mut engine, task) = fixture();
+    let due = Utc::now() + TimeDelta::hours(5);
+    engine.store.set_cursor(&task.id, Utc::now()).unwrap();
+    engine.set_override(human_override(&task, due)).unwrap();
+
+    // Unchanged schedule: the restarted daemon keeps the override.
+    let config = (*engine.config).clone();
+    let mut restarted = engine_for(engine.paths.clone(), config.clone());
+    restarted.recover().await.unwrap();
+    assert_eq!(restarted.next_due[&task.id], Some(due));
+    assert_eq!(restarted.store.overrides().unwrap().len(), 1);
+
+    // The RRULE changed while the daemon was stopped.
+    let mut changed = config;
+    let edited = changed.tasks.get_mut(&task.id).unwrap();
+    edited.rrule = "FREQ=WEEKLY".into();
+    let edited = edited.clone();
+    let mut restarted = engine_for(engine.paths.clone(), changed);
+    restarted.recover().await.unwrap();
+    assert!(restarted.store.overrides().unwrap().is_empty());
+    assert_ne!(restarted.next_due[&edited.id], Some(due));
+    assert_eq!(
+        restarted.next_due[&edited.id],
+        schedule::next_after(&edited, Utc::now()).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn an_override_due_while_stopped_is_missed_without_catch_up() {
+    let (_root, mut engine, task) = fixture();
+    let due = Utc::now() - TimeDelta::hours(1);
+    engine
+        .store
+        .set_cursor(&task.id, due - TimeDelta::hours(1))
+        .unwrap();
+    engine.set_override(human_override(&task, due)).unwrap();
+    engine.recover().await.unwrap();
+    let history = engine.store.history(None, 10).unwrap();
+    let missed: Vec<_> = history.iter().filter(|run| run.rescheduled).collect();
+    assert_eq!(missed.len(), 1);
+    assert_eq!(missed[0].status, RunStatus::Missed);
+    assert_eq!(missed[0].scheduled_at, due);
+    assert!(
+        history
+            .iter()
+            .all(|run| matches!(run.status, RunStatus::Missed))
+    );
+    assert!(engine.store.overrides().unwrap().is_empty());
+    assert_eq!(
+        engine.next_due[&task.id],
+        schedule::next_after(&task, Utc::now()).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_rescheduled_run_looks_again_despite_an_unchanged_key() {
+    let (_root, mut engine, task) = fixture();
+    let first = scheduled_start(&mut engine, &task);
+    report_key(&mut engine, &first, "same").await;
+    finish(&mut engine, &first, RunStatus::NoChanges, "nothing new");
+    let mut second = engine.queue(&task, fixed_time(), false, true).unwrap();
+    begin_segment(&mut second, Utc::now()).unwrap();
+    engine.persist(&mut second, "test setup started").unwrap();
+    assert_eq!(report_key(&mut engine, &second, "same").await, None);
+}
+
+#[tokio::test]
+async fn reschedule_command_sets_and_clears_a_human_override() {
+    let (_root, mut engine, task) = fixture();
+    std::fs::write(
+        &engine.paths.config,
+        format!(
+            "[settings]\nherdr_session = \"{}\"\n\n[tasks.{}]\nprompt = \"x\"\nrepo = \"{}\"\nbase_branch = \"main\"\nenabled = true\nrrule = \"{}\"\ndtstart = \"{}\"\n",
+            engine.config.settings.herdr_session,
+            task.id,
+            task.repo.display(),
+            task.rrule,
+            task.dtstart,
+        ),
+    )
+    .unwrap();
+    let past = engine
+        .command(Command::Reschedule {
+            task_id: task.id.clone(),
+            due_at: Some(Utc::now() - TimeDelta::minutes(1)),
+            reason: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(format!("{past:#}").contains("must be in the future"));
+
+    let due = Utc::now() + TimeDelta::hours(1);
+    engine
+        .command(Command::Reschedule {
+            task_id: task.id.clone(),
+            due_at: Some(due),
+            reason: Some("deploy freeze".into()),
+        })
+        .await
+        .unwrap();
+    let saved = engine.store.overrides().unwrap();
+    assert_eq!(saved[0].due_at, due);
+    assert_eq!(saved[0].source_run, None);
+    assert_eq!(engine.next_due[&task.id], Some(due));
+
+    let cleared = engine
+        .command(Command::Reschedule {
+            task_id: task.id.clone(),
+            due_at: None,
+            reason: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(cleared["cleared"], true);
+    assert!(engine.store.overrides().unwrap().is_empty());
+    assert_ne!(engine.next_due[&task.id], Some(due));
 }
