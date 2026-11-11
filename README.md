@@ -252,7 +252,7 @@ preflight = ["pnpm exec portless doctor | grep -q 'Proxy is responding on port 4
 
 - コマンドは `/bin/sh -c` で順に実行します。PATH などの環境はデーモンのものです。
 - 定期実行と `reveil run` で実行します。`resume` と Herdr からの直接再開では実行しません。
-- 同じ repo の起動前チェックと、デーモンによる base の fetch は同時に実行しません。チェックの中で base を fetch しても、別の実行の fetch と競合しません。
+- 同じ repo の `preflight` と、デーモンによる base の fetch は同時に実行しません。`preflight` の中で base を fetch しても、別の実行の fetch と競合しません。`worktree_preflight` にはこの排他がないため、その中で base を fetch しないでください。
 - タスク側の指定は、タスクファイルや設定ファイルの既定値を置き換えます。空の配列 `[]` で無効にできます。
 - `worktree_preflight` は、依存のインストール後の状態を調べる確認（`pnpm dedupe --check` や `pnpm audit` など）に使います。
 
