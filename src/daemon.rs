@@ -198,7 +198,6 @@ pub async fn run(paths: Paths) -> Result<()> {
         usage_attempted: None,
         usage_tx,
         pulled: HashSet::new(),
-        pulled_runs: HashSet::new(),
     };
     let result = async {
         engine.recover().await?;
@@ -336,9 +335,6 @@ struct Engine {
     usage_tx: mpsc::Sender<Result<usage::Snapshot, String>>,
     /// Early runs already queued: (task, window, reset of that window).
     pulled: HashSet<(String, String, DateTime<Utc>)>,
-    /// Queued runs started early for usage; a low window drops them instead
-    /// of deferring the task.
-    pulled_runs: HashSet<String>,
 }
 
 impl Engine {
@@ -494,7 +490,16 @@ impl Engine {
         let at = run.finished_at.unwrap_or_else(Utc::now);
         let config = Arc::clone(&self.config);
         let task = config.tasks.get(&run.task_id);
+        // An early run is extra; it must not move the task's regular runs.
+        let pulled = self
+            .store
+            .run_has_event(&run.id, usage::PULL_REASON_PREFIX)?;
         let outcome = (|| {
+            if pulled {
+                return Err(
+                    "the run was pulled forward for usage; the task keeps its schedule".to_owned(),
+                );
+            }
             if !run.status.is_success() {
                 return Err(format!(
                     "outcome is {:?}; only success and no_changes may set next_run",
@@ -1121,7 +1126,6 @@ impl Engine {
             self.persist(&mut record, &reason)?;
             tracing::info!(task = %task.id, run = %record.id, %reason, "run pulled forward for usage");
             self.pulled.insert(mark);
-            self.pulled_runs.insert(record.id);
             available -= 1;
         }
         Ok(())
@@ -1193,7 +1197,11 @@ impl Engine {
                 self.persist(&mut run, "queued task no longer eligible")?;
                 continue;
             };
-            let pulled = self.pulled_runs.remove(&run.id);
+            // An early run is extra: a low window drops it instead of
+            // deferring the task.
+            let pulled = self
+                .store
+                .run_has_event(&run.id, usage::PULL_REASON_PREFIX)?;
             if let Some(blocker) = self.store.blocking(&run.task_id, Some(&run.id))? {
                 run.status = RunStatus::Skipped;
                 run.released = true;

@@ -923,6 +923,18 @@ impl Store {
             .wrap_err("read event reasons")
     }
 
+    /// Whether `run_id` has an event whose reason starts with `prefix`.
+    pub fn run_has_event(&self, run_id: &str, prefix: &str) -> Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM events WHERE run_id = ?1 \
+                 AND substr(reason, 1, length(?2)) = ?2)",
+                params![run_id, prefix],
+                |row| row.get(0),
+            )
+            .wrap_err("query run events")
+    }
+
     /// Every saved next-run override, by task.
     pub fn overrides(&self) -> Result<Vec<Override>> {
         self.conn

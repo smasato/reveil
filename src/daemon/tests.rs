@@ -80,7 +80,6 @@ fn engine_for(paths: Paths, config: Config) -> Engine {
         usage_attempted: None,
         usage_tx,
         pulled: HashSet::new(),
-        pulled_runs: HashSet::new(),
     }
 }
 
@@ -1786,4 +1785,55 @@ async fn a_restart_does_not_pull_a_task_again_before_the_same_reset() {
     );
     restarted.pull_forward(now).unwrap();
     assert_eq!(queued(&restarted).len(), 1);
+}
+
+#[tokio::test]
+async fn an_early_run_cannot_move_the_regular_schedule_with_next_run() {
+    let (_root, mut engine, mut task) = fixture();
+    task.model = Some("anthropic/claude-opus-5-5".into());
+    task.reschedule = Some(Reschedule {
+        min_secs: 15 * 60,
+        max_secs: 7 * 24 * 3600,
+    });
+    let now = Utc::now();
+    with_usage(&mut engine, &[&task], 60.0, now + TimeDelta::minutes(90));
+    let regular = now + TimeDelta::minutes(30);
+    engine.next_due.insert(task.id.clone(), Some(regular));
+    engine.pull_forward(now).unwrap();
+    let mut early = queued(&engine).remove(0);
+    early.status = RunStatus::NoChanges;
+    early.released = true;
+    early.finished_at = Some(now);
+    engine.persist(&mut early, "test run finished").unwrap();
+
+    let request = || {
+        Some(Ok(NextRun {
+            after: "2h".into(),
+            reason: None,
+        }))
+    };
+    engine.apply_next_run(&early, request()).unwrap();
+    assert!(engine.overrides.is_empty());
+    assert_eq!(
+        engine.next_due[&task.id],
+        Some(regular),
+        "the regular run stays"
+    );
+    assert!(
+        engine.store.events(&early.id).unwrap().iter().any(|event| {
+            event["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("pulled forward for usage; the task keeps"))
+        }),
+        "the ignored request is recorded"
+    );
+
+    // A regular run's request still moves the schedule.
+    let mut scheduled = engine.enqueue(&task, now, false).unwrap();
+    scheduled.status = RunStatus::NoChanges;
+    scheduled.released = true;
+    scheduled.finished_at = Some(now);
+    engine.persist(&mut scheduled, "test run finished").unwrap();
+    engine.apply_next_run(&scheduled, request()).unwrap();
+    assert_eq!(engine.overrides[&task.id].due_at, now + TimeDelta::hours(2));
 }
