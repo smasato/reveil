@@ -1510,6 +1510,7 @@ fn usage_policy() -> usage::UsagePolicy {
                     within_secs: 2 * 3600,
                     min_remaining: 30.0,
                 }),
+                pull_floor: None,
             },
         )]),
     }
@@ -1836,4 +1837,29 @@ async fn an_early_run_cannot_move_the_regular_schedule_with_next_run() {
     engine.persist(&mut scheduled, "test run finished").unwrap();
     engine.apply_next_run(&scheduled, request()).unwrap();
     assert_eq!(engine.overrides[&task.id].due_at, now + TimeDelta::hours(2));
+}
+
+#[test]
+fn a_pull_floor_keeps_early_runs_off_a_busy_window() {
+    let (_root, mut engine, mut task) = fixture();
+    task.model = Some("anthropic/claude-opus-5-5".into());
+    let now = Utc::now();
+    with_usage(&mut engine, &[&task], 60.0, now + TimeDelta::minutes(90));
+    let config = Arc::make_mut(&mut engine.config);
+    let policy = config.settings.usage.as_mut().unwrap();
+    policy.windows.get_mut("anthropic/5h").unwrap().pull_floor = Some(70.0);
+    engine
+        .next_due
+        .insert(task.id.clone(), Some(now + TimeDelta::hours(1)));
+    engine.pull_forward(now).unwrap();
+    assert!(
+        queued(&engine).is_empty(),
+        "60% left is under the 70% floor"
+    );
+
+    let config = Arc::make_mut(&mut engine.config);
+    let policy = config.settings.usage.as_mut().unwrap();
+    policy.windows.get_mut("anthropic/5h").unwrap().pull_floor = Some(50.0);
+    engine.pull_forward(now).unwrap();
+    assert_eq!(queued(&engine).len(), 1);
 }

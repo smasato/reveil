@@ -1089,7 +1089,13 @@ impl Engine {
                 continue;
             }
             let (main, advisor) = policy.providers(task);
-            if main.is_some_and(|provider| policy.block(&snapshot, provider, now).is_some()) {
+            // Every provider the task uses needs room: not low enough to
+            // defer, and at or above each window's pull floor.
+            if ![main, advisor]
+                .into_iter()
+                .flatten()
+                .all(|provider| policy.allows_pull(&snapshot, provider, now))
+            {
                 continue;
             }
             let Some(surplus) = [main, advisor]

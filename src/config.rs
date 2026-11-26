@@ -31,6 +31,7 @@
 //! defer_below = 15                      # percent left
 //! pull_within = "2h"                    # with pull_min_remaining
 //! pull_min_remaining = 30
+//! pull_floor = 50                       # no early runs below this percent
 //!
 //! [tasks.my-task]
 //! description = "display label"
@@ -172,6 +173,7 @@ struct RawUsageWindow {
     defer_below: Option<f64>,
     pull_within: Option<RawDuration>,
     pull_min_remaining: Option<f64>,
+    pull_floor: Option<f64>,
 }
 
 /// A `tasks/*.toml` file: no `[settings]`, optional shared prompt parts.
@@ -670,12 +672,20 @@ fn build_usage(raw: &RawUsage) -> Result<UsagePolicy> {
                 return Err(fail("set pull_within and pull_min_remaining together"));
             }
         };
-        if defer_below.is_none() && pull.is_none() {
+        let pull_floor = percent("pull_floor", window.pull_floor)?;
+        if defer_below.is_none() && pull.is_none() && pull_floor.is_none() {
             return Err(fail(
-                "set defer_below, or pull_within with pull_min_remaining",
+                "set defer_below, pull_floor, or pull_within with pull_min_remaining",
             ));
         }
-        windows.insert(key.clone(), WindowPolicy { defer_below, pull });
+        windows.insert(
+            key.clone(),
+            WindowPolicy {
+                defer_below,
+                pull,
+                pull_floor,
+            },
+        );
     }
     if windows.is_empty() {
         return Err(eyre!("usage.windows must name at least one window"));
@@ -2314,7 +2324,7 @@ dtstart = "2025-01-01T08:00:00"
                     [tasks.b]\nprompt = 'p'\nusage_defer = true\nrrule = 'FREQ=DAILY'\ndtstart = '2025-01-01T00:00:00'\n";
         let config = parse(&format!(
             "{base}[usage]\nadvisor_provider = 'openai-codex'\n\
-             [usage.windows.\"anthropic/5h\"]\ndefer_below = 15\npull_within = '2h'\npull_min_remaining = 30\n"
+             [usage.windows.\"anthropic/5h\"]\ndefer_below = 15\npull_within = '2h'\npull_min_remaining = 30\npull_floor = 50\n"
         ))
         .unwrap();
         let usage = config.settings.usage.unwrap();
@@ -2325,6 +2335,7 @@ dtstart = "2025-01-01T08:00:00"
         assert_eq!(usage.advisor_provider.as_deref(), Some("openai-codex"));
         let window = &usage.windows["anthropic/5h"];
         assert_eq!(window.defer_below, Some(15.0));
+        assert_eq!(window.pull_floor, Some(50.0));
         assert_eq!(
             window.pull,
             Some(Pull {

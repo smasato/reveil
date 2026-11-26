@@ -55,6 +55,10 @@ pub struct WindowPolicy {
     pub defer_below: Option<f64>,
     /// When to start extra runs before the window resets.
     pub pull: Option<Pull>,
+    /// Extra runs start only while the window has at least this percent
+    /// left, whichever window triggered them.
+    #[serde(default)]
+    pub pull_floor: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -199,9 +203,31 @@ impl UsagePolicy {
         best
     }
 
+    /// Whether `account` may take an early run at `now`: no window is below
+    /// its `defer_below` or its `pull_floor`.
+    fn pullable(&self, account: &Account, now: DateTime<Utc>) -> bool {
+        self.low(account, now).is_empty()
+            && account.windows.iter().all(|window| {
+                self.windows
+                    .get(&window.key)
+                    .and_then(|policy| policy.pull_floor)
+                    .is_none_or(|floor| window.remaining_at(now) >= floor)
+            })
+    }
+
+    /// Whether a task using `provider` may get an early run at `now`: some
+    /// account is [pullable](Self::pullable), or the report says nothing
+    /// about the provider.
+    pub fn allows_pull(&self, snapshot: &Snapshot, provider: &str, now: DateTime<Utc>) -> bool {
+        snapshot
+            .providers
+            .get(provider)
+            .is_none_or(|accounts| accounts.iter().any(|account| self.pullable(account, now)))
+    }
+
     /// The earliest-resetting window of `provider` that resets within its
-    /// `pull` time with at least its `pull` share left, on an account that
-    /// is not blocked.
+    /// `pull` time with at least its `pull` share left, on a pullable
+    /// account.
     pub fn surplus(
         &self,
         snapshot: &Snapshot,
@@ -212,7 +238,7 @@ impl UsagePolicy {
             .providers
             .get(provider)?
             .iter()
-            .filter(|account| self.low(account, now).is_empty())
+            .filter(|account| self.pullable(account, now))
             .flat_map(|account| &account.windows)
             .filter(|window| {
                 let Some(pull) = self.windows.get(&window.key).and_then(|policy| policy.pull)
@@ -405,6 +431,7 @@ mod tests {
                 within_secs,
                 min_remaining,
             }),
+            pull_floor: None,
         };
         UsagePolicy {
             command: vec!["omp".into()],
@@ -492,6 +519,56 @@ mod tests {
                 remaining: 60.0,
                 resets_at: at("2026-11-29T00:00:00Z"),
             })
+        );
+    }
+
+    #[test]
+    fn a_pull_floor_holds_early_runs_until_its_window_has_room() {
+        let now = at("2026-11-26T10:00:00Z");
+        let snapshot = |five_hours: f64| Snapshot {
+            fetched_at: now,
+            providers: BTreeMap::from([(
+                "anthropic".into(),
+                vec![Account {
+                    windows: vec![
+                        Window {
+                            key: "anthropic/5h".into(),
+                            remaining: five_hours,
+                            resets_at: at("2026-11-26T13:00:00Z"),
+                        },
+                        Window {
+                            key: "anthropic/7d".into(),
+                            remaining: 60.0,
+                            resets_at: at("2026-11-26T20:00:00Z"),
+                        },
+                    ],
+                }],
+            )]),
+        };
+        let mut policy = policy();
+        policy.windows.get_mut("anthropic/5h").unwrap().pull_floor = Some(50.0);
+        let tight = snapshot(40.0);
+        assert!(!policy.allows_pull(&tight, "anthropic", now));
+        assert_eq!(
+            policy.surplus(&tight, "anthropic", now),
+            None,
+            "7d alone is not enough"
+        );
+        assert!(
+            policy.block(&tight, "anthropic", now).is_none(),
+            "the floor never defers"
+        );
+        let roomy = snapshot(70.0);
+        assert!(policy.allows_pull(&roomy, "anthropic", now));
+        assert_eq!(
+            policy
+                .surplus(&roomy, "anthropic", now)
+                .map(|surplus| surplus.key),
+            Some("anthropic/7d".into())
+        );
+        assert!(
+            policy.allows_pull(&tight, "openai-codex", now),
+            "an unknown provider passes"
         );
     }
 
