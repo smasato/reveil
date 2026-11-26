@@ -33,6 +33,7 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         preflight: Vec::new(),
         worktree_preflight: Vec::new(),
         reschedule: None,
+        usage_defer: true,
     };
     // A unique nonexistent Herdr namespace keeps failure notifications away from live sessions.
     let session = format!("rv-{}", ulid::Ulid::new().to_string().to_lowercase());
@@ -40,6 +41,7 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         settings: Settings {
             max_concurrent: 2,
             herdr_session: session,
+            usage: None,
         },
         tasks: BTreeMap::from([(task.id.clone(), task.clone())]),
         sources: BTreeMap::new(),
@@ -53,6 +55,7 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
 fn engine_for(paths: Paths, config: Config) -> Engine {
     let (worker_tx, _) = mpsc::channel(8);
     let (events_tx, _) = mpsc::channel(8);
+    let (usage_tx, _) = mpsc::channel(8);
     Engine {
         store: Store::open(&paths.database).unwrap(),
         paths,
@@ -71,6 +74,13 @@ fn engine_for(paths: Paths, config: Config) -> Engine {
         startup_failures: 0,
         dispatch_suspended: None,
         last_tick: fixed_time(),
+        usage: None,
+        usage_error: None,
+        usage_fetching: false,
+        usage_attempted: None,
+        usage_tx,
+        pulled: HashSet::new(),
+        pulled_runs: HashSet::new(),
     }
 }
 
@@ -1483,5 +1493,207 @@ fn overlay_sets_the_advisor_model_only_when_the_task_has_one() {
     assert_eq!(
         overlay_text(Some("anthropic/claude-opus-5-5:high")),
         format!("{base}modelRoles:\n  advisor: \"anthropic/claude-opus-5-5:high\"\n")
+    );
+}
+
+fn usage_policy() -> usage::UsagePolicy {
+    usage::UsagePolicy {
+        command: vec!["omp".into()],
+        refresh_secs: 300,
+        defer_margin_secs: 300,
+        pull_lookahead_secs: 5 * 3600,
+        advisor_provider: None,
+        windows: BTreeMap::from([(
+            "anthropic/5h".into(),
+            usage::WindowPolicy {
+                defer_below: Some(15.0),
+                pull: Some(usage::Pull {
+                    within_secs: 2 * 3600,
+                    min_remaining: 30.0,
+                }),
+            },
+        )]),
+    }
+}
+
+/// Give `engine` the usage policy, `tasks`, and a fresh report of one
+/// Claude 5h window.
+fn with_usage(engine: &mut Engine, tasks: &[&Task], remaining: f64, resets_at: DateTime<Utc>) {
+    let mut config = (*engine.config).clone();
+    config.settings.usage = Some(usage_policy());
+    for task in tasks {
+        config.tasks.insert(task.id.clone(), (*task).clone());
+    }
+    engine.config = Arc::new(config);
+    engine.usage = Some(Arc::new(usage::Snapshot {
+        fetched_at: Utc::now(),
+        providers: BTreeMap::from([(
+            "anthropic".into(),
+            vec![usage::Account {
+                windows: vec![usage::Window {
+                    key: "anthropic/5h".into(),
+                    remaining,
+                    resets_at,
+                }],
+            }],
+        )]),
+    }));
+}
+
+fn queued(engine: &Engine) -> Vec<RunRecord> {
+    engine
+        .store
+        .tracked()
+        .unwrap()
+        .into_iter()
+        .filter(|run| run.status == RunStatus::Queued)
+        .collect()
+}
+
+#[tokio::test]
+async fn low_usage_defers_a_scheduled_run_until_the_window_resets() {
+    let (_root, mut engine, mut task) = fixture();
+    task.model = Some("anthropic/claude-opus-5-5".into());
+    let reset = Utc::now() + TimeDelta::hours(1);
+    with_usage(&mut engine, &[&task], 10.0, reset);
+    let run = engine.enqueue(&task, fixed_time(), false).unwrap();
+    engine.dispatch().await.unwrap();
+
+    let run = engine.record(&run.id).unwrap();
+    assert_eq!(run.status, RunStatus::Skipped);
+    assert!(
+        run.summary.unwrap().contains("anthropic/5h 10% left < 15%"),
+        "the summary says why"
+    );
+    let due = reset + TimeDelta::minutes(5);
+    let value = &engine.overrides[&task.id];
+    assert_eq!(
+        value.due_at, due,
+        "the task runs once after the reset and margin"
+    );
+    assert_eq!(
+        value.reason.as_deref(),
+        Some("usage: anthropic/5h 10% left < 15%")
+    );
+    assert_eq!(engine.next_due[&task.id], Some(due));
+    assert_eq!(
+        engine.store.overrides().unwrap().len(),
+        1,
+        "the deferral is durable"
+    );
+}
+
+#[tokio::test]
+async fn low_usage_leaves_manual_runs_exempt_tasks_and_unknown_providers_alone() {
+    let (_root, mut engine, mut task) = fixture();
+    task.model = Some("anthropic/claude-opus-5-5".into());
+    let mut exempt = task.clone();
+    exempt.id = "exempt".into();
+    exempt.usage_defer = false;
+    let mut other = task.clone();
+    other.id = "other".into();
+    other.model = Some("openai-codex/gpt-6.2-astra".into());
+    with_usage(
+        &mut engine,
+        &[&task, &exempt, &other],
+        10.0,
+        Utc::now() + TimeDelta::hours(1),
+    );
+    Arc::make_mut(&mut engine.config).settings.max_concurrent = 3;
+    let manual = engine.enqueue(&task, fixed_time(), true).unwrap();
+    let exempt_run = engine.enqueue(&exempt, fixed_time(), false).unwrap();
+    let other_run = engine.enqueue(&other, fixed_time(), false).unwrap();
+    engine.dispatch().await.unwrap();
+
+    for id in [&manual.id, &exempt_run.id, &other_run.id] {
+        let run = engine.record(id).unwrap();
+        assert_ne!(run.status, RunStatus::Skipped, "{}", run.task_id);
+        assert_ne!(
+            run.status,
+            RunStatus::Queued,
+            "{} was dispatched",
+            run.task_id
+        );
+    }
+    assert!(engine.overrides.is_empty());
+}
+
+#[test]
+fn a_window_about_to_reset_pulls_near_tasks_forward_once() {
+    let (_root, mut engine, mut task) = fixture();
+    task.model = Some("anthropic/claude-opus-5-5".into());
+    let mut far = task.clone();
+    far.id = "far".into();
+    let now = Utc::now();
+    let reset = now + TimeDelta::minutes(90);
+    with_usage(&mut engine, &[&task, &far], 60.0, reset);
+    let next = now + TimeDelta::hours(3);
+    engine.next_due.insert(task.id.clone(), Some(next));
+    engine
+        .next_due
+        .insert(far.id.clone(), Some(now + TimeDelta::hours(6)));
+
+    engine.pull_forward(now).unwrap();
+    let early = queued(&engine);
+    assert_eq!(early.len(), 1, "only the task within the lookahead");
+    assert_eq!(early[0].task_id, task.id);
+    assert!(
+        !early[0].manual && !early[0].rescheduled,
+        "preflight keys still apply"
+    );
+    assert_eq!(
+        engine.next_due[&task.id],
+        Some(next),
+        "the regular run stays"
+    );
+
+    let mut done = early[0].clone();
+    done.status = RunStatus::NoChanges;
+    done.released = true;
+    done.finished_at = Some(now);
+    engine.persist(&mut done, "test run finished").unwrap();
+    engine.pull_forward(now).unwrap();
+    assert!(queued(&engine).is_empty(), "once per reset of the window");
+
+    // The next reset of the window may pull the task again.
+    with_usage(&mut engine, &[&task], 60.0, reset + TimeDelta::minutes(10));
+    engine.pull_forward(now).unwrap();
+    assert_eq!(queued(&engine).len(), 1);
+}
+
+#[test]
+fn no_pull_forward_without_room_or_when_the_reset_is_far() {
+    let (_root, mut engine, mut task) = fixture();
+    task.model = Some("anthropic/claude-opus-5-5".into());
+    let now = Utc::now();
+    engine
+        .next_due
+        .insert(task.id.clone(), Some(now + TimeDelta::hours(1)));
+    for (remaining, resets_in) in [
+        (20.0, TimeDelta::minutes(30)),
+        (10.0, TimeDelta::minutes(30)),
+        (90.0, TimeDelta::hours(3)),
+    ] {
+        with_usage(&mut engine, &[&task], remaining, now + resets_in);
+        engine.pull_forward(now).unwrap();
+        assert!(
+            queued(&engine).is_empty(),
+            "{remaining}% resetting in {resets_in}"
+        );
+    }
+    // The same report pulls the task while fresh, and not once stale.
+    with_usage(&mut engine, &[&task], 90.0, now + TimeDelta::minutes(30));
+    engine.pull_forward(now + TimeDelta::minutes(10)).unwrap();
+    assert_eq!(queued(&engine).len(), 1);
+    for mut run in queued(&engine) {
+        run.status = RunStatus::Cancelled;
+        run.released = true;
+        engine.persist(&mut run, "test cleanup").unwrap();
+    }
+    engine.pulled.clear();
+    engine.pull_forward(now + TimeDelta::minutes(16)).unwrap();
+    assert!(
+        queued(&engine).is_empty(),
+        "a report older than three refreshes"
     );
 }

@@ -6,6 +6,9 @@ use std::path::PathBuf;
 pub struct Settings {
     pub max_concurrent: usize,
     pub herdr_session: String,
+    /// Usage-aware deferral and pull-forward; `None` when `[usage]` is absent.
+    #[serde(default)]
+    pub usage: Option<crate::usage::UsagePolicy>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -38,6 +41,14 @@ pub struct Task {
     /// Present when the agent may choose when the task runs next.
     #[serde(default)]
     pub reschedule: Option<Reschedule>,
+    /// Whether a usage window below its `defer_below` may delay scheduled
+    /// runs. Only meaningful with `[usage]`.
+    #[serde(default = "usage_defer_default")]
+    pub usage_defer: bool,
+}
+
+fn usage_defer_default() -> bool {
+    true
 }
 
 /// Bounds on the delay an agent may request through `next_run`, counted

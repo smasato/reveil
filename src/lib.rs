@@ -10,4 +10,5 @@ pub mod prompt;
 pub mod schedule;
 pub mod service;
 pub mod store;
+pub mod usage;
 pub mod worktree;

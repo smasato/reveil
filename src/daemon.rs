@@ -5,6 +5,7 @@ use crate::{
     paths::{Paths, private_dir},
     preflight, prompt, schedule,
     store::Store,
+    usage,
     worktree::{self, CommandFiles, Tools},
 };
 use chrono::{DateTime, Duration as TimeDelta, Utc};
@@ -172,6 +173,7 @@ pub async fn run(paths: Paths) -> Result<()> {
     let server = tokio::spawn(serve(listener, requests_tx));
     let (worker_tx, mut worker_rx) = mpsc::channel(64);
     let (events_tx, mut events_rx) = mpsc::channel(1);
+    let (usage_tx, mut usage_rx) = mpsc::channel(1);
     let mut engine = Engine {
         store: Store::open(&paths.database)?,
         config: Arc::new(config),
@@ -190,6 +192,13 @@ pub async fn run(paths: Paths) -> Result<()> {
         startup_failures: 0,
         dispatch_suspended: None,
         last_tick: Utc::now(),
+        usage: None,
+        usage_error: None,
+        usage_fetching: false,
+        usage_attempted: None,
+        usage_tx,
+        pulled: HashSet::new(),
+        pulled_runs: HashSet::new(),
     };
     let result = async {
         engine.recover().await?;
@@ -215,11 +224,18 @@ pub async fn run(paths: Paths) -> Result<()> {
                     engine.observe_all().await?;
                     engine.dispatch().await?;
                 }
+                Some(result) = usage_rx.recv() => {
+                    engine.usage_read(result);
+                    engine.pull_forward(Utc::now())?;
+                    engine.dispatch().await?;
+                }
                 _ = ticks.tick() => {
                     engine.reload(false)?;
                     engine.start_subscriptions()?;
                     engine.observe_all().await?;
                     engine.tick()?;
+                    engine.refresh_usage();
+                    engine.pull_forward(Utc::now())?;
                     engine.dispatch().await?;
                 }
             }
@@ -311,6 +327,18 @@ struct Engine {
     /// Cleared by `reveil daemon resume` or a restart.
     dispatch_suspended: Option<String>,
     last_tick: DateTime<Utc>,
+    /// Latest usage report, when `[usage]` is set and a read succeeded.
+    usage: Option<Arc<usage::Snapshot>>,
+    /// Why the latest usage read failed; runs then follow the schedule.
+    usage_error: Option<String>,
+    usage_fetching: bool,
+    usage_attempted: Option<DateTime<Utc>>,
+    usage_tx: mpsc::Sender<Result<usage::Snapshot, String>>,
+    /// Early runs already queued: (task, window, reset of that window).
+    pulled: HashSet<(String, String, DateTime<Utc>)>,
+    /// Queued runs started early for usage; a low window drops them instead
+    /// of deferring the task.
+    pulled_runs: HashSet<String>,
 }
 
 impl Engine {
@@ -905,6 +933,208 @@ impl Engine {
             .count())
     }
 
+    /// Start reading the usage report when `[usage]` is set and the last
+    /// attempt is older than its refresh interval.
+    fn refresh_usage(&mut self) {
+        let Some(policy) = &self.config.settings.usage else {
+            return;
+        };
+        let now = Utc::now();
+        let refresh = i64::try_from(policy.refresh_secs).unwrap_or(i64::MAX);
+        if self.usage_fetching
+            || self
+                .usage_attempted
+                .is_some_and(|at| (now - at).num_seconds() < refresh)
+        {
+            return;
+        }
+        self.usage_fetching = true;
+        self.usage_attempted = Some(now);
+        let command = policy.command.clone();
+        let sender = self.usage_tx.clone();
+        tokio::spawn(async move {
+            let result = usage::fetch(&command)
+                .await
+                .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(result).await;
+        });
+    }
+
+    fn usage_read(&mut self, result: Result<usage::Snapshot, String>) {
+        self.usage_fetching = false;
+        match result {
+            Ok(snapshot) => {
+                self.usage = Some(Arc::new(snapshot));
+                self.usage_error = None;
+            }
+            Err(error) => {
+                if self.usage_error.as_deref() != Some(error.as_str()) {
+                    tracing::warn!(%error, "usage report unavailable; runs follow the schedule");
+                }
+                self.usage_error = Some(error);
+            }
+        }
+    }
+
+    /// The configuration and a usage report recent enough to act on. A
+    /// report older than three refresh intervals is ignored, so a broken
+    /// usage command lets runs follow the schedule.
+    fn usage_view(&self, now: DateTime<Utc>) -> Option<(Arc<Config>, Arc<usage::Snapshot>)> {
+        let policy = self.config.settings.usage.as_ref()?;
+        let snapshot = self.usage.as_ref()?;
+        let stale = i64::try_from(policy.refresh_secs.saturating_mul(3)).unwrap_or(i64::MAX);
+        ((now - snapshot.fetched_at).num_seconds() <= stale)
+            .then(|| (Arc::clone(&self.config), Arc::clone(snapshot)))
+    }
+
+    /// Why `task`'s scheduled runs should wait now, judged by its model's
+    /// provider.
+    fn usage_block(&self, task: &Task, now: DateTime<Utc>) -> Option<usage::Block> {
+        let (config, snapshot) = self.usage_view(now)?;
+        let policy = config.settings.usage.as_ref()?;
+        let (main, _) = policy.providers(task);
+        policy.block(&snapshot, main?, now)
+    }
+
+    /// Skip the queued `run` and start its task once after `block` ends
+    /// plus the configured margin, replacing any earlier next-run override.
+    fn defer(&mut self, mut run: RunRecord, task: &Task, block: usage::Block) -> Result<()> {
+        let now = Utc::now();
+        let margin = self
+            .config
+            .settings
+            .usage
+            .as_ref()
+            .and_then(|policy| i64::try_from(policy.defer_margin_secs).ok())
+            .and_then(TimeDelta::try_seconds)
+            .unwrap_or_default();
+        let due_at = block
+            .until
+            .checked_add_signed(margin)
+            .unwrap_or(block.until);
+        self.atomically(|engine| {
+            run.status = RunStatus::Skipped;
+            run.released = true;
+            run.finished_at = Some(now);
+            run.summary = Some(format!(
+                "deferred for usage ({}); the task runs next at {due_at}",
+                block.why
+            ));
+            engine.persist(&mut run, "occurrence deferred for usage")?;
+            engine.set_override(Override {
+                task_id: task.id.clone(),
+                due_at,
+                source_run: None,
+                reason: Some(format!("usage: {}", block.why)),
+                created_at: now,
+                schedule: task.schedule_fingerprint(),
+            })
+        })?;
+        tracing::info!(task = %task.id, due = %due_at, why = %block.why, "run deferred for usage");
+        Ok(())
+    }
+
+    /// Queue one early run of each task whose next run is within the pull
+    /// lookahead and whose model or advisor provider has a window that
+    /// resets soon with room left, while execution slots are free. A task
+    /// is pulled at most once per reset of a window; its regular runs stay.
+    fn pull_forward(&mut self, now: DateTime<Utc>) -> Result<()> {
+        self.pulled.retain(|(_, _, resets_at)| *resets_at > now);
+        if self.config_error.is_some()
+            || self.backend_uncertain
+            || self.dispatch_suspended.is_some()
+        {
+            return Ok(());
+        }
+        let Some((config, snapshot)) = self.usage_view(now) else {
+            return Ok(());
+        };
+        let Some(policy) = config.settings.usage.as_ref() else {
+            return Ok(());
+        };
+        let busy = self
+            .store
+            .tracked()?
+            .iter()
+            .filter(|run| {
+                run.status.holds_slot()
+                    || run.awaiting_stop
+                    || (run.status == RunStatus::Queued && !run.released)
+            })
+            .count();
+        let mut available = config.settings.max_concurrent.saturating_sub(busy);
+        if available == 0 {
+            return Ok(());
+        }
+        let horizon = i64::try_from(policy.pull_lookahead_secs)
+            .ok()
+            .and_then(TimeDelta::try_seconds)
+            .and_then(|lookahead| now.checked_add_signed(lookahead))
+            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+        let mut picks = Vec::new();
+        for task in config.tasks.values().filter(|task| task.enabled) {
+            let Some(due) = self.next_due.get(&task.id).copied().flatten() else {
+                continue;
+            };
+            if due <= now || due > horizon {
+                continue;
+            }
+            let (main, advisor) = policy.providers(task);
+            if main.is_some_and(|provider| policy.block(&snapshot, provider, now).is_some()) {
+                continue;
+            }
+            let Some(surplus) = [main, advisor]
+                .into_iter()
+                .flatten()
+                .filter_map(|provider| policy.surplus(&snapshot, provider, now))
+                .min_by_key(|surplus| surplus.resets_at)
+            else {
+                continue;
+            };
+            let mark = (task.id.clone(), surplus.key.clone(), surplus.resets_at);
+            if !self.pulled.contains(&mark) {
+                picks.push((due, task, surplus, mark));
+            }
+        }
+        picks.sort_by_key(|(due, ..)| *due);
+        for (_, task, surplus, mark) in picks {
+            if available == 0 {
+                break;
+            }
+            if self.store.blocking(&task.id, None)?.is_some() {
+                continue;
+            }
+            let mut record = new_record(
+                task,
+                &config.settings.herdr_session,
+                &self.paths,
+                now,
+                false,
+            );
+            let why = format!(
+                "{} has {:.0}% left and resets at {}",
+                surplus.key, surplus.remaining, surplus.resets_at
+            );
+            self.persist(&mut record, &format!("run pulled forward for usage: {why}"))?;
+            tracing::info!(task = %task.id, run = %record.id, %why, "run pulled forward for usage");
+            self.pulled.insert(mark);
+            self.pulled_runs.insert(record.id);
+            available -= 1;
+        }
+        Ok(())
+    }
+
+    fn usage_status(&self) -> Value {
+        if self.config.settings.usage.is_none() {
+            return Value::Null;
+        }
+        json!({
+            "fetched_at": self.usage.as_ref().map(|snapshot| snapshot.fetched_at),
+            "error": self.usage_error,
+            "providers": self.usage.as_ref().map(|snapshot| &snapshot.providers),
+        })
+    }
+
     async fn dispatch(&mut self) -> Result<()> {
         if self.config_error.is_some()
             || self.backend_uncertain
@@ -945,6 +1175,7 @@ impl Engine {
                 self.persist(&mut run, "queued task no longer eligible")?;
                 continue;
             };
+            let pulled = self.pulled_runs.remove(&run.id);
             if let Some(blocker) = self.store.blocking(&run.task_id, Some(&run.id))? {
                 run.status = RunStatus::Skipped;
                 run.released = true;
@@ -958,6 +1189,22 @@ impl Engine {
                     "queued occurrence skipped after native resume acquired task lock",
                 )?;
                 continue;
+            }
+            if !run.manual
+                && let Some(block) = self.usage_block(task, Utc::now())
+            {
+                if pulled {
+                    run.status = RunStatus::Skipped;
+                    run.released = true;
+                    run.finished_at = Some(Utc::now());
+                    run.summary = Some(format!("early run dropped: usage is low ({})", block.why));
+                    self.persist(&mut run, "early run dropped for usage")?;
+                    continue;
+                }
+                if task.usage_defer {
+                    self.defer(run, task, block)?;
+                    continue;
+                }
             }
             run.repo = task.repo.clone();
             run.timeout_secs = task.timeout_secs;
@@ -1943,7 +2190,7 @@ impl Engine {
     async fn command(&mut self, command: Command) -> Result<Value> {
         match command {
             Command::Status => Ok(
-                json!({"pid":std::process::id(),"config":self.paths.config,"state_dir":self.paths.state_dir,"config_error":self.config_error,"max_concurrent":self.config.settings.max_concurrent,"occupied_slots":self.slots()?,"backend_uncertain":self.backend_uncertain,"dispatch_suspended":self.dispatch_suspended,"overrides":self.store.overrides()?,"runs":self.store.tracked()?}),
+                json!({"pid":std::process::id(),"config":self.paths.config,"state_dir":self.paths.state_dir,"config_error":self.config_error,"max_concurrent":self.config.settings.max_concurrent,"occupied_slots":self.slots()?,"backend_uncertain":self.backend_uncertain,"dispatch_suspended":self.dispatch_suspended,"usage":self.usage_status(),"overrides":self.store.overrides()?,"runs":self.store.tracked()?}),
             ),
             Command::History { task_id, limit } => Ok(serde_json::to_value(
                 self.store.history(task_id.as_deref(), limit)?,

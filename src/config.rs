@@ -19,6 +19,18 @@
 //! # for the run (file-only, like preflight)
 //! # reschedule = true lets the agent choose the next run, within
 //! # reschedule_min (default 15m) and reschedule_max (default 7d)
+//! # usage_defer = false keeps scheduled runs from waiting on [usage]
+//!
+//! [usage]               # optional; main file only
+//! command = ["omp", "usage", "--json"]  # default
+//! refresh = "5m"                        # default
+//! defer_margin = "5m"                   # default; wait after a reset
+//! pull_lookahead = "5h"                 # default
+//! advisor_provider = "openai-codex"     # for tasks without advisor_model
+//! [usage.windows."anthropic/5h"]        # <provider>/<window id>
+//! defer_below = 15                      # percent left
+//! pull_within = "2h"                    # with pull_min_remaining
+//! pull_min_remaining = 30
 //!
 //! [tasks.my-task]
 //! description = "display label"
@@ -57,6 +69,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use crate::model::{Reschedule, Settings, Task};
+use crate::usage::{Pull, UsagePolicy, WindowPolicy};
 
 /// Loaded configuration with task defaults already merged in.
 #[derive(Clone, Debug)]
@@ -136,8 +149,29 @@ struct RawFile {
     settings: RawSettings,
     #[serde(default)]
     defaults: RawDefaults,
+    usage: Option<RawUsage>,
     #[serde(default)]
     tasks: BTreeMap<String, RawTask>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawUsage {
+    command: Option<Vec<String>>,
+    refresh: Option<RawDuration>,
+    defer_margin: Option<RawDuration>,
+    pull_lookahead: Option<RawDuration>,
+    advisor_provider: Option<String>,
+    #[serde(default)]
+    windows: BTreeMap<String, RawUsageWindow>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawUsageWindow {
+    defer_below: Option<f64>,
+    pull_within: Option<RawDuration>,
+    pull_min_remaining: Option<f64>,
 }
 
 /// A `tasks/*.toml` file: no `[settings]`, optional shared prompt parts.
@@ -190,6 +224,7 @@ struct RawDefaults {
     reschedule: Option<bool>,
     reschedule_min: Option<RawDuration>,
     reschedule_max: Option<RawDuration>,
+    usage_defer: Option<bool>,
 }
 
 impl RawDefaults {
@@ -227,6 +262,7 @@ impl RawDefaults {
                 .reschedule_max
                 .clone()
                 .or_else(|| base.reschedule_max.clone()),
+            usage_defer: self.usage_defer.or(base.usage_defer),
         }
     }
 }
@@ -252,6 +288,7 @@ struct RawTask {
     reschedule: Option<bool>,
     reschedule_min: Option<RawDuration>,
     reschedule_max: Option<RawDuration>,
+    usage_defer: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -478,7 +515,7 @@ fn build_config(
     files: &[(PathBuf, RawTaskFile)],
     snippets: &mut Snippets,
 ) -> Result<Config> {
-    let settings = build_settings(&raw.settings)?;
+    let settings = build_settings(&raw.settings, raw.usage.as_ref())?;
     check_default_timeout(&raw.defaults)?;
     let mut tasks = BTreeMap::new();
     let mut sources: BTreeMap<String, PathBuf> = BTreeMap::new();
@@ -549,7 +586,7 @@ fn wrap_prompt(shared: &RawPrompt, prompt: &str) -> String {
         .join("\n\n")
 }
 
-fn build_settings(raw: &RawSettings) -> Result<Settings> {
+fn build_settings(raw: &RawSettings, usage: Option<&RawUsage>) -> Result<Settings> {
     let max_concurrent = match raw.max_concurrent {
         None => 2,
         Some(v) if v >= 1 => usize::try_from(v).wrap_err("max_concurrent out of range")?,
@@ -559,10 +596,113 @@ fn build_settings(raw: &RawSettings) -> Result<Settings> {
         None => "default".to_string(),
         Some(s) => check_nonempty("settings.herdr_session", s)?,
     };
+    let usage = usage.map(build_usage).transpose()?;
     Ok(Settings {
         max_concurrent,
         herdr_session,
+        usage,
     })
+}
+
+/// Shortest accepted `usage.refresh`: the report command itself takes seconds.
+const USAGE_REFRESH_MIN_SECS: u64 = 60;
+
+fn build_usage(raw: &RawUsage) -> Result<UsagePolicy> {
+    let secs = |field: &str, value: &Option<RawDuration>, default: u64| {
+        value
+            .as_ref()
+            .map(|value| duration_secs(&format!("usage.{field}"), value))
+            .transpose()
+            .map(|secs| secs.unwrap_or(default))
+    };
+    let command = match &raw.command {
+        None => vec!["omp".into(), "usage".into(), "--json".into()],
+        Some(command) => {
+            if command
+                .first()
+                .is_none_or(|program| program.trim().is_empty())
+            {
+                return Err(eyre!("usage.command must start with a program"));
+            }
+            command.clone()
+        }
+    };
+    let refresh_secs = secs("refresh", &raw.refresh, 5 * 60)?;
+    if refresh_secs < USAGE_REFRESH_MIN_SECS {
+        return Err(eyre!(
+            "usage.refresh must be at least {USAGE_REFRESH_MIN_SECS}s"
+        ));
+    }
+    let advisor_provider = raw
+        .advisor_provider
+        .as_deref()
+        .map(|provider| check_usage_name("usage.advisor_provider", provider))
+        .transpose()?;
+    let mut windows = BTreeMap::new();
+    for (key, window) in &raw.windows {
+        let fail = |msg: &str| eyre!("usage.windows.\"{key}\": {msg}");
+        let valid_key = key.split_once('/').is_some_and(|(provider, id)| {
+            check_usage_name("", provider).is_ok() && check_usage_name("", id).is_ok()
+        });
+        if !valid_key {
+            return Err(fail(
+                "name it <provider>/<window>, such as \"anthropic/5h\"",
+            ));
+        }
+        let percent = |field: &str, value: Option<f64>| match value {
+            Some(value) if !(0.0..=100.0).contains(&value) => Err(fail(&format!(
+                "{field} must be a percent from 0 to 100, got {value}"
+            ))),
+            _ => Ok(value),
+        };
+        let defer_below = percent("defer_below", window.defer_below)?;
+        let pull = match (
+            &window.pull_within,
+            percent("pull_min_remaining", window.pull_min_remaining)?,
+        ) {
+            (None, None) => None,
+            (Some(within), Some(min_remaining)) => Some(Pull {
+                within_secs: duration_secs("pull_within", within)
+                    .map_err(|e| fail(&e.to_string()))?,
+                min_remaining,
+            }),
+            _ => {
+                return Err(fail("set pull_within and pull_min_remaining together"));
+            }
+        };
+        if defer_below.is_none() && pull.is_none() {
+            return Err(fail(
+                "set defer_below, or pull_within with pull_min_remaining",
+            ));
+        }
+        windows.insert(key.clone(), WindowPolicy { defer_below, pull });
+    }
+    if windows.is_empty() {
+        return Err(eyre!("usage.windows must name at least one window"));
+    }
+    Ok(UsagePolicy {
+        command,
+        refresh_secs,
+        defer_margin_secs: secs("defer_margin", &raw.defer_margin, 5 * 60)?,
+        pull_lookahead_secs: secs("pull_lookahead", &raw.pull_lookahead, 5 * 60 * 60)?,
+        advisor_provider,
+        windows,
+    })
+}
+
+/// A provider or window id: non-empty, without `/` or whitespace.
+fn check_usage_name(field: &str, value: &str) -> Result<String> {
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|c| c == '/' || c.is_whitespace() || c.is_control())
+    {
+        Err(eyre!(
+            "{field} '{value}' must be a name without '/' or spaces"
+        ))
+    } else {
+        Ok(value.to_string())
+    }
 }
 
 fn build_task(id: &str, raw: &RawTask, defaults: &RawDefaults) -> Result<Task> {
@@ -697,6 +837,7 @@ fn build_task(id: &str, raw: &RawTask, defaults: &RawDefaults) -> Result<Task> {
         preflight,
         worktree_preflight,
         reschedule,
+        usage_defer: raw.usage_defer.or(defaults.usage_defer).unwrap_or(true),
     })
 }
 
@@ -2164,5 +2305,88 @@ dtstart = "2025-01-01T08:00:00"
             assert!(error.contains(expected), "{name}: {error}");
             assert!(error.contains("task 'b'"), "{name}: {error}");
         }
+    }
+
+    #[test]
+    fn usage_table_fills_defaults_and_rejects_mistakes() {
+        let base = "[defaults]\nrepo = '~/src/example'\nbase_branch = 'main'\nusage_defer = false\n\
+                    [tasks.a]\nprompt = 'p'\nrrule = 'FREQ=DAILY'\ndtstart = '2025-01-01T00:00:00'\n\
+                    [tasks.b]\nprompt = 'p'\nusage_defer = true\nrrule = 'FREQ=DAILY'\ndtstart = '2025-01-01T00:00:00'\n";
+        let config = parse(&format!(
+            "{base}[usage]\nadvisor_provider = 'openai-codex'\n\
+             [usage.windows.\"anthropic/5h\"]\ndefer_below = 15\npull_within = '2h'\npull_min_remaining = 30\n"
+        ))
+        .unwrap();
+        let usage = config.settings.usage.unwrap();
+        assert_eq!(usage.command, ["omp", "usage", "--json"]);
+        assert_eq!(usage.refresh_secs, 300);
+        assert_eq!(usage.defer_margin_secs, 300);
+        assert_eq!(usage.pull_lookahead_secs, 5 * 3600);
+        assert_eq!(usage.advisor_provider.as_deref(), Some("openai-codex"));
+        let window = &usage.windows["anthropic/5h"];
+        assert_eq!(window.defer_below, Some(15.0));
+        assert_eq!(
+            window.pull,
+            Some(Pull {
+                within_secs: 7200,
+                min_remaining: 30.0
+            })
+        );
+        assert!(!config.tasks["a"].usage_defer, "inherited from [defaults]");
+        assert!(
+            config.tasks["b"].usage_defer,
+            "the task overrides [defaults]"
+        );
+        assert!(parse(base).unwrap().settings.usage.is_none());
+
+        let window = "[usage.windows.\"anthropic/5h\"]\ndefer_below = 15\n";
+        for (bad, expected) in [
+            (
+                "[usage.windows.\"anthropic\"]\ndefer_below = 15\n".to_string(),
+                "<provider>/<window>",
+            ),
+            (
+                "[usage.windows.\"anthropic/5h\"]\ndefer_below = 150\n".into(),
+                "percent from 0 to 100",
+            ),
+            (
+                "[usage.windows.\"anthropic/5h\"]\npull_within = '2h'\n".into(),
+                "together",
+            ),
+            (
+                "[usage.windows.\"anthropic/5h\"]\n".into(),
+                "set defer_below",
+            ),
+            ("[usage]\n".into(), "at least one window"),
+            (
+                format!("[usage]\nrefresh = '10s'\n{window}"),
+                "at least 60s",
+            ),
+            (
+                format!("[usage]\ncommand = []\n{window}"),
+                "start with a program",
+            ),
+            (
+                format!("[usage]\nadvisor_provider = 'a/b'\n{window}"),
+                "without '/'",
+            ),
+            (format!("[usage]\nrefesh = '5m'\n{window}"), "unknown field"),
+        ] {
+            let error = format!("{:#}", parse(&format!("{base}{bad}")).unwrap_err());
+            assert!(error.contains(expected), "{bad}: {error}");
+        }
+    }
+
+    #[test]
+    fn usage_belongs_to_the_main_file_only() {
+        let dir = dir();
+        let path = base_file(dir.path());
+        task_file_at(
+            dir.path(),
+            "deps.toml",
+            "[usage.windows.\"anthropic/5h\"]\ndefer_below = 15\n",
+        );
+        let error = format!("{:#}", load(&path).unwrap_err());
+        assert!(error.contains("unknown field `usage`"), "{error}");
     }
 }

@@ -1,0 +1,490 @@
+//! Usage-aware scheduling.
+//!
+//! The daemon reads provider usage limits with a command (by default
+//! `omp usage --json`) and uses them two ways:
+//!
+//! - Defer: when a scheduled run is about to start and every account of
+//!   its model's provider has a window below `defer_below` percent, the run
+//!   waits until the earliest time some account has room again.
+//! - Pull forward: when a window with room left resets soon, tasks whose
+//!   next run is near start one extra run now, so the room is not lost.
+//!
+//! Windows are named `<provider>/<window>`, such as `anthropic/5h`: the
+//! provider of the usage report and the `scope.windowId` of the limit.
+//! Model-specific limits (an id with more than two `:`-separated parts) and
+//! limits without a reset time are ignored.
+
+use chrono::{DateTime, TimeDelta, Utc};
+use eyre::{Result, bail, eyre};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::process::Stdio;
+use std::time::Duration;
+
+use crate::model::Task;
+
+/// Upper bound for one usage command.
+pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Largest usage report read; a longer one is an error.
+const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Error output kept in the failure message.
+const ERROR_TAIL_CHARS: usize = 300;
+
+/// The `[usage]` table of the main config, validated.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UsagePolicy {
+    /// Program and arguments that print the usage report as JSON.
+    pub command: Vec<String>,
+    /// How often the report is read again.
+    pub refresh_secs: u64,
+    /// Delay after a reset before a deferred run starts.
+    pub defer_margin_secs: u64,
+    /// How far ahead a task's next run may be to be pulled forward.
+    pub pull_lookahead_secs: u64,
+    /// Provider of the advisor of tasks without `advisor_model`.
+    pub advisor_provider: Option<String>,
+    /// Rules by window name, such as `anthropic/5h`.
+    pub windows: BTreeMap<String, WindowPolicy>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowPolicy {
+    /// Runs wait while the window has less than this percent left.
+    pub defer_below: Option<f64>,
+    /// When to start extra runs before the window resets.
+    pub pull: Option<Pull>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pull {
+    /// The window resets within this many seconds.
+    pub within_secs: u64,
+    /// The window has at least this percent left.
+    pub min_remaining: f64,
+}
+
+/// One reading of the usage report.
+#[derive(Clone, Debug, Serialize)]
+pub struct Snapshot {
+    pub fetched_at: DateTime<Utc>,
+    /// Accounts by provider; omp switches to an account that has room.
+    pub providers: BTreeMap<String, Vec<Account>>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Account {
+    pub windows: Vec<Window>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Window {
+    /// `<provider>/<window>`.
+    pub key: String,
+    /// Percent left when the report was read.
+    pub remaining: f64,
+    pub resets_at: DateTime<Utc>,
+}
+
+impl Window {
+    /// Percent left at `now`: a window whose reset has passed is full.
+    fn remaining_at(&self, now: DateTime<Utc>) -> f64 {
+        if self.resets_at <= now {
+            100.0
+        } else {
+            self.remaining
+        }
+    }
+}
+
+/// Why runs on a provider wait, and until when.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Block {
+    pub until: DateTime<Utc>,
+    pub why: String,
+}
+
+/// A window with room left that resets soon.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Surplus {
+    pub key: String,
+    pub remaining: f64,
+    pub resets_at: DateTime<Utc>,
+}
+
+/// The provider part of a model reference such as `anthropic/claude-x:high`.
+pub fn provider_of(model: &str) -> Option<&str> {
+    model
+        .split_once('/')
+        .map(|(provider, _)| provider)
+        .filter(|provider| !provider.is_empty())
+}
+
+impl UsagePolicy {
+    /// Providers of the task's model and of its advisor, when known.
+    pub fn providers<'a>(&'a self, task: &'a Task) -> (Option<&'a str>, Option<&'a str>) {
+        let main = task.model.as_deref().and_then(provider_of);
+        let advisor = match task.advisor_model.as_deref() {
+            Some(model) => provider_of(model),
+            None => self.advisor_provider.as_deref(),
+        };
+        (main, advisor)
+    }
+
+    /// The windows of `account` below their `defer_below` at `now`, with
+    /// the threshold each one missed.
+    fn low<'a>(&self, account: &'a Account, now: DateTime<Utc>) -> Vec<(&'a Window, f64)> {
+        account
+            .windows
+            .iter()
+            .filter_map(|window| {
+                let threshold = self.windows.get(&window.key)?.defer_below?;
+                (window.remaining_at(now) < threshold).then_some((window, threshold))
+            })
+            .collect()
+    }
+
+    /// Why runs on `provider` should wait at `now`: every account has a
+    /// window below its threshold. The block lasts until the earliest time
+    /// some account has all its low windows reset. `None` when an account
+    /// has room, or when the report says nothing about the provider.
+    pub fn block(&self, snapshot: &Snapshot, provider: &str, now: DateTime<Utc>) -> Option<Block> {
+        let accounts = snapshot.providers.get(provider)?;
+        let mut best: Option<Block> = None;
+        for account in accounts {
+            let low = self.low(account, now);
+            let until = low.iter().map(|(window, _)| window.resets_at).max()?;
+            if best.as_ref().is_none_or(|block| until < block.until) {
+                let why = low
+                    .iter()
+                    .map(|(window, threshold)| {
+                        format!(
+                            "{} {:.0}% left < {:.0}%",
+                            window.key, window.remaining, threshold
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                best = Some(Block { until, why });
+            }
+        }
+        best
+    }
+
+    /// The earliest-resetting window of `provider` that resets within its
+    /// `pull` time with at least its `pull` share left, on an account that
+    /// is not blocked.
+    pub fn surplus(
+        &self,
+        snapshot: &Snapshot,
+        provider: &str,
+        now: DateTime<Utc>,
+    ) -> Option<Surplus> {
+        snapshot
+            .providers
+            .get(provider)?
+            .iter()
+            .filter(|account| self.low(account, now).is_empty())
+            .flat_map(|account| &account.windows)
+            .filter(|window| {
+                let Some(pull) = self.windows.get(&window.key).and_then(|policy| policy.pull)
+                else {
+                    return false;
+                };
+                let within = i64::try_from(pull.within_secs)
+                    .ok()
+                    .and_then(TimeDelta::try_seconds)
+                    .unwrap_or(TimeDelta::MAX);
+                window.resets_at > now
+                    && window.resets_at - now <= within
+                    && window.remaining >= pull.min_remaining
+            })
+            .min_by_key(|window| window.resets_at)
+            .map(|window| Surplus {
+                key: window.key.clone(),
+                remaining: window.remaining,
+                resets_at: window.resets_at,
+            })
+    }
+}
+
+#[derive(Deserialize)]
+struct RawReport {
+    #[serde(default)]
+    reports: Vec<RawProvider>,
+}
+
+#[derive(Deserialize)]
+struct RawProvider {
+    provider: String,
+    #[serde(default)]
+    limits: Vec<RawLimit>,
+}
+
+#[derive(Deserialize)]
+struct RawLimit {
+    id: String,
+    scope: Option<RawScope>,
+    window: Option<RawWindow>,
+    amount: Option<RawAmount>,
+}
+
+#[derive(Deserialize)]
+struct RawScope {
+    #[serde(rename = "windowId")]
+    window_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawWindow {
+    #[serde(rename = "resetsAt")]
+    resets_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct RawAmount {
+    #[serde(rename = "remainingFraction")]
+    remaining_fraction: Option<f64>,
+}
+
+/// Parse an `omp usage --json` report read at `fetched_at`. Each report is
+/// one account of its provider.
+pub fn parse(text: &str, fetched_at: DateTime<Utc>) -> Result<Snapshot> {
+    let raw: RawReport =
+        serde_json::from_str(text).map_err(|error| eyre!("invalid usage report: {error}"))?;
+    let mut providers: BTreeMap<String, Vec<Account>> = BTreeMap::new();
+    for report in raw.reports {
+        let windows = report
+            .limits
+            .iter()
+            .filter(|limit| limit.id.split(':').count() <= 2)
+            .filter_map(|limit| {
+                let window = limit.scope.as_ref()?.window_id.as_deref()?;
+                let resets_at = DateTime::from_timestamp_millis(limit.window.as_ref()?.resets_at?)?;
+                let fraction = limit.amount.as_ref()?.remaining_fraction?;
+                Some(Window {
+                    key: format!("{}/{window}", report.provider),
+                    remaining: (fraction * 100.0).clamp(0.0, 100.0),
+                    resets_at,
+                })
+            })
+            .collect();
+        providers
+            .entry(report.provider)
+            .or_default()
+            .push(Account { windows });
+    }
+    Ok(Snapshot {
+        fetched_at,
+        providers,
+    })
+}
+
+/// Run `command` and parse its report.
+pub async fn fetch(command: &[String]) -> Result<Snapshot> {
+    let (program, args) = command
+        .split_first()
+        .ok_or_else(|| eyre!("usage command is empty"))?;
+    let child = tokio::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| eyre!("start usage command {program}: {error}"))?;
+    let output = tokio::time::timeout(COMMAND_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| {
+            eyre!(
+                "usage command timed out after {}s",
+                COMMAND_TIMEOUT.as_secs()
+            )
+        })??;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail: String = stderr
+            .trim()
+            .chars()
+            .rev()
+            .take(ERROR_TAIL_CHARS)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        bail!("usage command exited with {}: {tail}", output.status);
+    }
+    if output.stdout.len() > MAX_OUTPUT_BYTES {
+        bail!("usage report exceeds {MAX_OUTPUT_BYTES} bytes");
+    }
+    let text = String::from_utf8(output.stdout).map_err(|_| eyre!("usage report is not UTF-8"))?;
+    parse(&text, Utc::now())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(text: &str) -> DateTime<Utc> {
+        text.parse().unwrap()
+    }
+
+    fn millis(text: &str) -> i64 {
+        at(text).timestamp_millis()
+    }
+
+    /// Two Codex accounts (one out of spend) and one Claude account with a
+    /// model-specific and an unbounded limit.
+    fn report() -> String {
+        serde_json::json!({
+            "reports": [
+                {"provider": "anthropic", "limits": [
+                    {"id": "anthropic:5h", "scope": {"windowId": "5h"},
+                     "window": {"resetsAt": millis("2026-11-26T12:00:00Z")},
+                     "amount": {"remainingFraction": 0.12}},
+                    {"id": "anthropic:7d", "scope": {"windowId": "7d"},
+                     "window": {"resetsAt": millis("2026-11-29T00:00:00Z")},
+                     "amount": {"remainingFraction": 0.6}},
+                    {"id": "anthropic:7d:fable", "scope": {"windowId": "7d"},
+                     "window": {"resetsAt": millis("2026-11-29T00:00:00Z")},
+                     "amount": {"remainingFraction": 0.0}},
+                    {"id": "anthropic:extra", "scope": {"windowId": "extra"},
+                     "window": {"resetsAt": null},
+                     "amount": {"remainingFraction": 0.0}}
+                ]},
+                {"provider": "openai-codex", "limits": [
+                    {"id": "openai-codex:primary", "scope": {"windowId": "5h"},
+                     "window": {"resetsAt": millis("2026-11-26T11:00:00Z")},
+                     "amount": {"remainingFraction": 0.9}},
+                    {"id": "openai-codex:spend-cap", "scope": {"windowId": "spend-cap"},
+                     "window": {"resetsAt": millis("2026-12-01T00:00:00Z")},
+                     "amount": {"remainingFraction": 0.0}}
+                ]},
+                {"provider": "openai-codex", "limits": [
+                    {"id": "openai-codex:primary", "scope": {"windowId": "7d"},
+                     "window": {"resetsAt": millis("2026-11-30T00:00:00Z")},
+                     "amount": {"remainingFraction": 0.05}}
+                ]}
+            ]
+        })
+        .to_string()
+    }
+
+    fn policy() -> UsagePolicy {
+        let window = |defer_below: Option<f64>, pull: Option<(u64, f64)>| WindowPolicy {
+            defer_below,
+            pull: pull.map(|(within_secs, min_remaining)| Pull {
+                within_secs,
+                min_remaining,
+            }),
+        };
+        UsagePolicy {
+            command: vec!["omp".into()],
+            refresh_secs: 300,
+            defer_margin_secs: 300,
+            pull_lookahead_secs: 5 * 3600,
+            advisor_provider: Some("openai-codex".into()),
+            windows: BTreeMap::from([
+                (
+                    "anthropic/5h".into(),
+                    window(Some(15.0), Some((2 * 3600, 30.0))),
+                ),
+                (
+                    "anthropic/7d".into(),
+                    window(Some(10.0), Some((24 * 3600, 30.0))),
+                ),
+                (
+                    "openai-codex/5h".into(),
+                    window(Some(15.0), Some((2 * 3600, 30.0))),
+                ),
+                ("openai-codex/7d".into(), window(Some(10.0), None)),
+                ("openai-codex/spend-cap".into(), window(Some(1.0), None)),
+            ]),
+        }
+    }
+
+    #[test]
+    fn parse_skips_model_specific_and_unbounded_limits() {
+        let snapshot = parse(&report(), at("2026-11-26T10:00:00Z")).unwrap();
+        let claude: Vec<_> = snapshot.providers["anthropic"][0]
+            .windows
+            .iter()
+            .map(|window| window.key.as_str())
+            .collect();
+        assert_eq!(claude, ["anthropic/5h", "anthropic/7d"]);
+        assert_eq!(snapshot.providers["openai-codex"].len(), 2);
+        assert!((snapshot.providers["anthropic"][0].windows[0].remaining - 12.0).abs() < 1e-9);
+        assert!(parse("not json", Utc::now()).is_err());
+    }
+
+    #[test]
+    fn a_provider_blocks_until_some_account_has_room() {
+        let snapshot = parse(&report(), at("2026-11-26T10:00:00Z")).unwrap();
+        let policy = policy();
+        let now = at("2026-11-26T10:00:00Z");
+        let block = policy.block(&snapshot, "anthropic", now).unwrap();
+        assert_eq!(block.until, at("2026-11-26T12:00:00Z"));
+        assert_eq!(block.why, "anthropic/5h 12% left < 15%");
+        // Both Codex accounts are low: the spend cap resets on 12-01, the
+        // other account's 7d window on 11-30, so runs wait until 11-30.
+        let block = policy.block(&snapshot, "openai-codex", now).unwrap();
+        assert_eq!(block.until, at("2026-11-30T00:00:00Z"));
+        assert!(
+            policy.block(&snapshot, "devin", now).is_none(),
+            "unknown provider fails open"
+        );
+        assert!(
+            policy
+                .block(&snapshot, "anthropic", at("2026-11-26T12:00:00Z"))
+                .is_none(),
+            "a window whose reset passed is full"
+        );
+    }
+
+    #[test]
+    fn surplus_needs_a_soon_reset_room_left_and_an_unblocked_account() {
+        let snapshot = parse(&report(), at("2026-11-26T10:00:00Z")).unwrap();
+        let policy = policy();
+        let now = at("2026-11-26T10:00:00Z");
+        assert_eq!(
+            policy.surplus(&snapshot, "anthropic", now),
+            None,
+            "5h has 12% left and 7d resets in three days"
+        );
+        assert_eq!(
+            policy.surplus(&snapshot, "openai-codex", now),
+            None,
+            "the account with a resetting 5h window is out of spend"
+        );
+        let near_7d = at("2026-11-28T02:00:00Z");
+        assert_eq!(
+            policy.surplus(&snapshot, "anthropic", near_7d),
+            Some(Surplus {
+                key: "anthropic/7d".into(),
+                remaining: 60.0,
+                resets_at: at("2026-11-29T00:00:00Z"),
+            })
+        );
+    }
+
+    #[test]
+    fn providers_come_from_the_model_and_the_advisor() {
+        let policy = policy();
+        let mut task: Task = serde_json::from_value(serde_json::json!({
+            "id": "t", "description": "", "enabled": true, "prompt": "p",
+            "repo": "/tmp", "base_remote": "origin", "base_branch": "main",
+            "timezone": "Asia/Tokyo", "timeout_secs": 60,
+            "model": "anthropic/claude-opus-5-5", "thinking": null,
+            "rrule": "FREQ=DAILY", "dtstart": "2026-01-01T00:00:00"
+        }))
+        .unwrap();
+        assert_eq!(
+            policy.providers(&task),
+            (Some("anthropic"), Some("openai-codex"))
+        );
+        task.advisor_model = Some("anthropic/claude-opus-5-5:high".into());
+        task.model = None;
+        assert_eq!(policy.providers(&task), (None, Some("anthropic")));
+    }
+}
