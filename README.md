@@ -15,6 +15,7 @@ macOS 上で、設定したプロンプトを定期的に omp に実行させる
 - [設定](#設定)
 - [起動前チェック](#起動前チェック)
 - [次回実行の変更](#次回実行の変更)
+- [使用量に合わせた先送り・先取り](#使用量に合わせた先送り先取り)
 - [実行のルール](#実行のルール)
 - [名前付きロック](#名前付きロック)
 - [操作コマンド](#操作コマンド)
@@ -163,6 +164,7 @@ reveil task disable dotfiles-smoke
 | `reschedule`         | `false`        | `true` なら、omp が[次回の実行時刻を指定](#次回実行の変更)できる         |
 | `reschedule_min`     | `"15m"`        | omp が指定できる次回実行までの時間の下限                                 |
 | `reschedule_max`     | `"7d"`         | omp が指定できる次回実行までの時間の上限                                 |
+| `usage_defer`        | `true`         | `false` なら、[使用量](#使用量に合わせた先送り先取り)が少なくても先送りしない |
 
 以下は `[tasks.<task-key>]` にのみ指定します。
 
@@ -263,7 +265,7 @@ reveil task add deps-example --file deps --prompt "..." --rrule "FREQ=DAILY" --d
   - `REPO` は repo パスの末尾 2 要素です（ghq の配置なら `owner/repo`）。
 - CLI による編集はコメントを保持し、そのタスクを定義しているファイルを更新します。`task add` は `--file deps` のように指定すると `tasks/deps.toml` に追加し、ファイルがなければ作成します。省略時は設定ファイルに追加します。追加したタスクは無効状態です。
 - 編集後は、すべてのファイルを合わせて検証してから書き込みます。
-- `preflight`、`worktree_preflight`、`advisor_model` は CLI では編集できません。ファイルを直接編集してください。
+- `preflight`、`worktree_preflight`、`advisor_model`、`usage_defer` と `[usage]` は CLI では編集できません。ファイルを直接編集してください。
 - デーモンはタスクファイルとスニペットの追加・削除を含めて変更を再読み込みし、不正な設定では新しい実行を停止します。
 
 chezmoi などで管理する場合は、管理元を編集して適用してください。配布先だけを CLI で編集すると、次の適用で変更が失われることがあります。
@@ -310,7 +312,7 @@ printf '%s\n' "pino 10.4.0>10.4.1~" > "$REVEIL_PREFLIGHT_KEY"
 
 - すべてのチェックが終わった後、reveil はキーを実行に記録し、同じタスクでキーを記録した直前の実行と比べます。直前の実行が `no_changes` で終わり、キーが同じなら、その回は omp を起動せずに `no_changes` にします。summary には、判断した実行の ID とその summary を残します。
 - 直前の実行が `no_changes` 以外で終わった場合や、キーが変わった場合は、通常どおり omp を起動します。日時で判断が変わる場合は、その変化もキーに含めてください（例: 公開から日数が経った版の印）。
-- `reveil run` による手動実行と、[次回実行の変更](#次回実行の変更)で始まった実行は、キーが同じでも omp を起動します。
+- `reveil run` による手動実行と、[次回実行の変更](#次回実行の変更)で始まった実行は、キーが同じでも omp を起動します。[使用量に合わせて先取りした](#使用量に合わせた先送り先取り)実行は、通常の予定の実行と同じにキーと比べます。
 - キーを書くのは終了コード 0 のときだけ意味があります。`worktree_preflight` がある場合は、worktree を作る前ではなく、その後で比べます。最後に書かれた内容がキーです。空のファイルや 64 KiB を超える内容はキーとして扱いません。
 
 ## 次回実行の変更
@@ -360,6 +362,55 @@ reveil task reschedule TASK --clear
 - 変更で始まった実行は、`reveil --json show RUN_ID` の `rescheduled` が `true` になります。
 - タスクのスケジュール（`timezone`・`dtstart`・`rrule`）を変えた場合、タスクを無効にした場合、タスクを削除した場合は、変更を取り消します。omp が指定した変更は、`reschedule` を無効にした場合と、`reschedule_max` を超える場合も取り消します。
 - デーモン停止中に変更後の時刻を過ぎた場合は、`missed` として記録し、追いかけ実行しません。
+
+## 使用量に合わせた先送り・先取り
+
+設定ファイルに `[usage]` を書くと、デーモンが provider の使用量の上限（omp の `omp usage --json`）を定期的に読み、予定の実行を動かします。`[usage]` は設定ファイルにだけ書けます。書かなければ、予定どおりに実行します。
+
+```toml
+[usage]
+command = ["omp", "usage", "--json"]  # 既定値
+refresh = "5m"                        # 既定値。読み直す間隔。1 分以上
+defer_margin = "5m"                   # 既定値。リセットから先送りした実行までの間
+pull_lookahead = "5h"                 # 既定値。先取りの対象にする、次の予定までの時間
+advisor_provider = "openai-codex"     # advisor_model のないタスクの advisor の provider
+
+[usage.windows."anthropic/5h"]
+defer_below = 15          # 残りがこの % 未満なら先送り
+pull_within = "2h"        # リセットまでこの時間以内で、
+pull_min_remaining = 30   # 残りがこの % 以上なら先取り
+
+[usage.windows."anthropic/7d"]
+defer_below = 10
+pull_within = "24h"
+pull_min_remaining = 30
+```
+
+- `usage.windows` のキーは `<provider>/<枠>` です。provider は使用量のレポートの `provider`、枠は各上限の `scope.windowId`（`5h`・`7d`・`spend-cap` など）です。設定にない枠は判断に使いません。
+- 特定のモデルだけの上限（ID の `:` 区切りが 3 つ以上あるもの、例: `anthropic:7d:<モデル>`）と、リセットの時刻がない上限は使いません。
+- タスクの provider は、`model` と `advisor_model` の `/` の前の部分です（`anthropic/claude-opus-5-5` なら `anthropic`）。`advisor_model` がないタスクの advisor は `advisor_provider` とみなします。
+- 同じ provider にアカウントが複数ある場合（omp が使えるアカウントに切り替える場合）は、どれか 1 つのアカウントで、すべての枠が `defer_below` 以上なら使えるとみなします。
+- 使用量を読めない場合や、読んだ結果が `refresh` の 3 倍より古い場合は、先送りも先取りもしません。読めなかった理由は `reveil --json status` の `usage.error` に出ます。
+
+### 先送り
+
+予定の実行を始めるときに、タスクの `model` の provider で、どのアカウントにも残りが `defer_below` 未満の枠があれば、その実行を `skipped` にします。そして、どれかのアカウントの枠がすべてリセットされる最も早い時刻の `defer_margin` 後に、タスクを 1 回起動するよう[次回実行を変更](#次回実行の変更)します。それまでの通常の予定は飛ばします。
+
+- advisor の provider の枠では先送りしません。
+- `reveil run` による手動実行は先送りしません。
+- `usage_defer = false` のタスクは先送りしません。`[defaults]` にも書け、CLI では編集できません。
+- 変更の理由は `usage: <枠> <残り>% left < <閾値>%` です。`reveil task list` の `(rescheduled: …)` で確認でき、`reveil task reschedule TASK --clear` で取り消せます。
+
+### 先取り
+
+リセットまで `pull_within` 以内で、残りが `pull_min_remaining` 以上の枠があれば、その枠の provider を `model` か advisor で使うタスクのうち、次の予定が `pull_lookahead` 以内のものを、予定とは別に 1 回起動します。リセットまでに使い切れない分を使うためです。
+
+- 対象は有効なタスクで、`model` の provider が先送りの条件に当たらないものです。次の予定が近い順に、空いている実行枠（`max_concurrent` から実行中と待機中を引いた数）まで起動します。
+- 同じ枠の同じリセットまでに先取りするのは、1 タスクにつき 1 回です。
+- 通常の予定は変えません。先取りした実行が終わる前に通常の予定が来た場合は、[同じタスクの実行中](#スケジュールと同時実行)として `skipped` になります。
+- 先取りした実行も起動前チェックとキーの比較を行います。やることがなければ omp を起動しません。
+- 先取りした実行が始まる前に、`model` の provider が先送りの条件に当たった場合は、その実行を `skipped` にします（次回実行は変更しません）。
+- 先取りした実行は、`reveil show RUN_ID` のイベントに `run pulled forward for usage: …` と、使った枠・残り・リセットの時刻を残します。
 
 ## 実行のルール
 
@@ -455,7 +506,7 @@ reveil lock list
 
 | コマンド                            | 用途                                                            |
 | ----------------------------------- | --------------------------------------------------------------- |
-| `reveil status`                     | 設定エラー、実行枠、追跡中の処理とそのブランチを確認            |
+| `reveil status`                     | 設定エラー、実行枠、使用量、追跡中の処理とそのブランチを確認    |
 | `reveil history [TASK]`             | 実行履歴とブランチを新しい順に確認。`--limit` の既定は 20 件    |
 | `reveil show RUN_ID`                | 実行詳細・結果・状態遷移を確認                                  |
 | `reveil run TASK`                   | タスクを今すぐ 1 回実行。無効なタスクも実行できる               |
