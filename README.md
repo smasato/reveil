@@ -135,7 +135,7 @@ reveil task disable dotfiles-smoke
 
 ## 設定
 
-既定の設定ファイルは `~/.config/reveil/config.toml` です。同じディレクトリの `tasks/*.toml` もタスクファイルとして読み込みます。リポジトリ内の設定ファイルは自動探索しません。
+既定の設定ファイルは `~/.config/reveil/config.toml` です。同じディレクトリの `tasks/*.toml` もタスクファイルとして読み込み、`snippets/*.md` をプロンプトの[スニペット](#スニペット)として使います。リポジトリ内の設定ファイルは自動探索しません。
 
 ### 設定項目
 
@@ -157,6 +157,7 @@ reveil task disable dotfiles-smoke
 | `timeout`            | `"2h"`         | 1 回の実行区間の制限時間。`"10m"` などの文字列または正の整数秒           |
 | `model`              | 指定なし       | omp のモデル指定。省略時は通常の omp 設定を継承                          |
 | `thinking`           | 指定なし       | `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` / `auto` |
+| `advisor_model`      | 指定なし       | omp の advisor のモデル指定。省略時は通常の omp 設定を継承               |
 | `preflight`          | 指定なし       | worktree を作る前に実行する[起動前チェック](#起動前チェック)の配列       |
 | `worktree_preflight` | 指定なし       | worktree を作った後に実行する[起動前チェック](#起動前チェック)の配列     |
 | `reschedule`         | `false`        | `true` なら、omp が[次回の実行時刻を指定](#次回実行の変更)できる         |
@@ -204,6 +205,37 @@ dtstart = "2026-01-01T09:00:00"
 - `[prompt]` の `header` と `footer` は、そのファイルの各タスクの `prompt` の前後に、空行を 1 つ挟んで付きます。omp に渡すプロンプトと `--json config show` は結合後の内容です。設定ファイルに書いたタスクには付きません。
 - `[settings]` は設定ファイルにだけ書けます。
 - タスクは設定ファイルの `[tasks.*]` にも書けます。タスクキーはすべてのファイルを通して一意です。重複すると設定エラーになり、新しい実行を停止します。
+- `advisor_model` は、その実行の omp に渡す設定（`modelRoles.advisor`）になります。`"openai-codex/gpt-6.2-astra:medium"` のように、モデルの後に `:` で thinking を付けられます。再開した区間にも同じ値を使います。
+
+### スニペット
+
+複数のタスクファイルで使う文章は、設定ファイルと同じディレクトリの `snippets/` に `<名前>.md` として置き、`{{include <名前>}}` だけを書いた行で取り込めます。次の例では、`~/.config/reveil/snippets/review-rules.md` に次の内容を置きます。
+
+```markdown
+## レビューの規則
+- PR 本文に、確認した内容と未確認の内容を分けて書く
+```
+
+```toml
+# ~/.config/reveil/tasks/deps.toml
+[tasks.deps-example]
+prompt = """
+依存を更新してください。
+
+{{include review-rules}}"""
+rrule = "FREQ=DAILY"
+dtstart = "2026-01-01T09:00:00"
+```
+
+- `prompt` と、タスクファイルの `[prompt]` の `header`・`footer` の中で使えます。行の前後の空白は無視し、行全体をスニペットの中身に置き換えます。スニペットの先頭と末尾の改行は除きます。
+- 名前に使えるのは ASCII の英数字・`-`・`_` です。
+- 次の場合は設定エラーになり、新しい実行を停止します。
+  - スニペットのファイルがない
+  - `{{include` を行の途中に書いた、または名前が不正
+  - スニペットの中に `{{include` がある（入れ子は使えません）
+  - スニペットの中身が空
+- omp に渡すプロンプトと `--json config show` は展開後の内容です。`config show` はスニペットのファイルも表示します。
+- デーモンはスニペットの追加・変更・削除も再読み込みします。どのタスクも取り込んでいないスニペットは、壊れたリンクでもエラーになりません。
 
 ### RRULE と時刻
 
@@ -224,15 +256,15 @@ reveil task set dotfiles-smoke timeout 10m
 reveil task add deps-example --file deps --prompt "..." --rrule "FREQ=DAILY" --dtstart "2026-01-01T09:00:00"
 ```
 
-- `config show` は設定ファイルと各タスクファイルの TOML を表示します。`--json config show` は既定値と header・footer を反映した設定と、各タスクの定義元（`source`）を表示します。
+- `config show` は設定ファイル、各タスクファイル、各スニペットの内容を表示します。`--json config show` は既定値・header・footer・スニペットを反映した設定と、各タスクの定義元（`source`）を表示します。
 - `task list` は次回の実行が近い順に並びます。次回の実行がないタスク（無効など）は後ろに並びます。
   - `NEXT RUN` は現地時間を UTC オフセット付きで表示します（例: `2026-10-14T22:30:00+09:00`）。タイムゾーンは環境変数 `TZ` に従い、未設定ならシステム設定（`/etc/localtime`）を使います。[次回実行を変更](#次回実行の変更)している場合は `(rescheduled: 理由)` が付きます。
   - `FILE` は定義元のファイルです。
   - `REPO` は repo パスの末尾 2 要素です（ghq の配置なら `owner/repo`）。
 - CLI による編集はコメントを保持し、そのタスクを定義しているファイルを更新します。`task add` は `--file deps` のように指定すると `tasks/deps.toml` に追加し、ファイルがなければ作成します。省略時は設定ファイルに追加します。追加したタスクは無効状態です。
 - 編集後は、すべてのファイルを合わせて検証してから書き込みます。
-- `preflight` と `worktree_preflight` は CLI では編集できません。ファイルを直接編集してください。
-- デーモンはタスクファイルの追加・削除を含めて変更を再読み込みし、不正な設定では新しい実行を停止します。
+- `preflight`、`worktree_preflight`、`advisor_model` は CLI では編集できません。ファイルを直接編集してください。
+- デーモンはタスクファイルとスニペットの追加・削除を含めて変更を再読み込みし、不正な設定では新しい実行を停止します。
 
 chezmoi などで管理する場合は、管理元を編集して適用してください。配布先だけを CLI で編集すると、次の適用で変更が失われることがあります。
 
