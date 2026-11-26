@@ -900,6 +900,29 @@ impl Store {
         Ok(())
     }
 
+    /// `(task_id, reason)` of the events since `since` whose reason starts
+    /// with `prefix`, oldest first.
+    pub fn event_reasons(
+        &self,
+        prefix: &str,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<(String, String)>> {
+        self.conn
+            .prepare(
+                "SELECT runs.task_id, events.reason FROM events \
+                 JOIN runs ON runs.id = events.run_id \
+                 WHERE events.at >= ?2 AND substr(events.reason, 1, length(?1)) = ?1 \
+                 ORDER BY events.id",
+            )
+            .wrap_err("prepare event reasons query")?
+            .query_map(params![prefix, encode_time(since)], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .wrap_err("run event reasons query")?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .wrap_err("read event reasons")
+    }
+
     /// Every saved next-run override, by task.
     pub fn overrides(&self) -> Result<Vec<Override>> {
         self.conn

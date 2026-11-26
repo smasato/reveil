@@ -631,6 +631,7 @@ impl Engine {
             .collect();
         // The configuration may have changed while the daemon was stopped.
         self.validate_overrides()?;
+        self.restore_pulled(Utc::now())?;
         self.store.release_inactive_locks()?;
         self.cancel_queue("pending queue discarded after scheduler restart")?;
         for mut run in self.store.tracked()? {
@@ -1114,15 +1115,29 @@ impl Engine {
                 now,
                 false,
             );
-            let why = format!(
-                "{} has {:.0}% left and resets at {}",
-                surplus.key, surplus.remaining, surplus.resets_at
-            );
-            self.persist(&mut record, &format!("run pulled forward for usage: {why}"))?;
-            tracing::info!(task = %task.id, run = %record.id, %why, "run pulled forward for usage");
+            let reason = usage::pull_reason(&surplus);
+            // The reason is saved with the run in one transaction, so the
+            // mark survives a restart (see `restore_pulled`).
+            self.persist(&mut record, &reason)?;
+            tracing::info!(task = %task.id, run = %record.id, %reason, "run pulled forward for usage");
             self.pulled.insert(mark);
             self.pulled_runs.insert(record.id);
             available -= 1;
+        }
+        Ok(())
+    }
+
+    /// Rebuild the pull-forward marks from the events of earlier pulls, so a
+    /// restart does not pull a task again before the same reset. Windows
+    /// last at most a week, so older events cannot name a future reset.
+    fn restore_pulled(&mut self, now: DateTime<Utc>) -> Result<()> {
+        let since = now - TimeDelta::days(8);
+        for (task_id, reason) in self.store.event_reasons(usage::PULL_REASON_PREFIX, since)? {
+            if let Some((key, resets_at)) = usage::parse_pull_reason(&reason)
+                && resets_at > now
+            {
+                self.pulled.insert((task_id, key, resets_at));
+            }
         }
         Ok(())
     }

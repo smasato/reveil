@@ -1746,3 +1746,44 @@ async fn a_failed_usage_read_stops_deferral_and_pull_forward_until_a_read_succee
     assert_eq!(early.len(), 1);
     assert_eq!(early[0].task_id, other.id);
 }
+
+#[tokio::test]
+async fn a_restart_does_not_pull_a_task_again_before_the_same_reset() {
+    let (_root, mut engine, mut task) = fixture();
+    task.model = Some("anthropic/claude-opus-5-5".into());
+    let now = Utc::now();
+    let reset = now + TimeDelta::minutes(90);
+    with_usage(&mut engine, &[&task], 60.0, reset);
+    engine.store.set_cursor(&task.id, now).unwrap();
+    engine
+        .next_due
+        .insert(task.id.clone(), Some(now + TimeDelta::hours(3)));
+    engine.pull_forward(now).unwrap();
+    let mut early = queued(&engine).remove(0);
+    early.status = RunStatus::NoChanges;
+    early.released = true;
+    early.finished_at = Some(now);
+    engine.persist(&mut early, "test run finished").unwrap();
+
+    let mut restarted = engine_for(engine.paths.clone(), (*engine.config).clone());
+    restarted.recover().await.unwrap();
+    restarted.usage = engine.usage.clone();
+    restarted
+        .next_due
+        .insert(task.id.clone(), Some(now + TimeDelta::hours(3)));
+    restarted.pull_forward(now).unwrap();
+    assert!(
+        queued(&restarted).is_empty(),
+        "the mark survived the restart"
+    );
+
+    // A later reset of the window is a new chance.
+    with_usage(
+        &mut restarted,
+        &[&task],
+        60.0,
+        reset + TimeDelta::minutes(10),
+    );
+    restarted.pull_forward(now).unwrap();
+    assert_eq!(queued(&restarted).len(), 1);
+}
