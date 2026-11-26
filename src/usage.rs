@@ -203,26 +203,39 @@ impl UsagePolicy {
         best
     }
 
-    /// Whether `account` may take an early run at `now`: no window is below
-    /// its `defer_below` or its `pull_floor`.
-    fn pullable(&self, account: &Account, now: DateTime<Utc>) -> bool {
+    /// `(window, floor)` of the `provider` windows that set `pull_floor`.
+    fn floors<'a>(&'a self, provider: &'a str) -> impl Iterator<Item = (&'a str, f64)> + 'a {
+        self.windows.iter().filter_map(move |(key, policy)| {
+            let floor = policy.pull_floor?;
+            let (owner, _) = key.split_once('/')?;
+            (owner == provider).then_some((key.as_str(), floor))
+        })
+    }
+
+    /// Whether `account` of `provider` may take an early run at `now`: no
+    /// window is below its `defer_below`, and every window with a
+    /// `pull_floor` is reported and at or above it. A missing window counts
+    /// as below its floor, so a partial report cannot start early runs.
+    fn pullable(&self, provider: &str, account: &Account, now: DateTime<Utc>) -> bool {
         self.low(account, now).is_empty()
-            && account.windows.iter().all(|window| {
-                self.windows
-                    .get(&window.key)
-                    .and_then(|policy| policy.pull_floor)
-                    .is_none_or(|floor| window.remaining_at(now) >= floor)
+            && self.floors(provider).all(|(key, floor)| {
+                account
+                    .windows
+                    .iter()
+                    .any(|window| window.key == key && window.remaining_at(now) >= floor)
             })
     }
 
     /// Whether a task using `provider` may get an early run at `now`: some
-    /// account is [pullable](Self::pullable), or the report says nothing
-    /// about the provider.
+    /// account is [pullable](Self::pullable). A provider missing from the
+    /// report passes only when none of its windows sets a `pull_floor`.
     pub fn allows_pull(&self, snapshot: &Snapshot, provider: &str, now: DateTime<Utc>) -> bool {
-        snapshot
-            .providers
-            .get(provider)
-            .is_none_or(|accounts| accounts.iter().any(|account| self.pullable(account, now)))
+        match snapshot.providers.get(provider) {
+            Some(accounts) => accounts
+                .iter()
+                .any(|account| self.pullable(provider, account, now)),
+            None => self.floors(provider).next().is_none(),
+        }
     }
 
     /// The earliest-resetting window of `provider` that resets within its
@@ -238,7 +251,7 @@ impl UsagePolicy {
             .providers
             .get(provider)?
             .iter()
-            .filter(|account| self.pullable(account, now))
+            .filter(|account| self.pullable(provider, account, now))
             .flat_map(|account| &account.windows)
             .filter(|window| {
                 let Some(pull) = self.windows.get(&window.key).and_then(|policy| policy.pull)
@@ -568,7 +581,25 @@ mod tests {
         );
         assert!(
             policy.allows_pull(&tight, "openai-codex", now),
-            "an unknown provider passes"
+            "an unknown provider without floors passes"
+        );
+
+        // 7d has room but the report lacks the 5h window: no early run.
+        let mut partial = roomy.clone();
+        partial.providers.get_mut("anthropic").unwrap()[0]
+            .windows
+            .retain(|window| window.key != "anthropic/5h");
+        assert!(!policy.allows_pull(&partial, "anthropic", now));
+        assert_eq!(policy.surplus(&partial, "anthropic", now), None);
+        assert!(
+            policy.block(&partial, "anthropic", now).is_none(),
+            "deferral is unchanged"
+        );
+        let mut missing = roomy;
+        missing.providers.remove("anthropic");
+        assert!(
+            !policy.allows_pull(&missing, "anthropic", now),
+            "a provider with a floor must be reported"
         );
     }
 

@@ -1863,3 +1863,50 @@ fn a_pull_floor_keeps_early_runs_off_a_busy_window() {
     engine.pull_forward(now).unwrap();
     assert_eq!(queued(&engine).len(), 1);
 }
+
+#[test]
+fn a_report_without_the_floor_window_pulls_nothing_forward() {
+    let (_root, mut engine, mut task) = fixture();
+    task.model = Some("anthropic/claude-opus-5-5".into());
+    let now = Utc::now();
+    with_usage(&mut engine, &[&task], 70.0, now + TimeDelta::hours(3));
+    let config = Arc::make_mut(&mut engine.config);
+    let policy = config.settings.usage.as_mut().unwrap();
+    policy.windows.get_mut("anthropic/5h").unwrap().pull_floor = Some(50.0);
+    policy.windows.insert(
+        "anthropic/7d".into(),
+        usage::WindowPolicy {
+            defer_below: Some(10.0),
+            pull: Some(usage::Pull {
+                within_secs: 24 * 3600,
+                min_remaining: 30.0,
+            }),
+            pull_floor: None,
+        },
+    );
+    engine
+        .next_due
+        .insert(task.id.clone(), Some(now + TimeDelta::hours(1)));
+    let seven_days = usage::Window {
+        key: "anthropic/7d".into(),
+        remaining: 60.0,
+        resets_at: now + TimeDelta::hours(10),
+    };
+    let report = |windows: Vec<usage::Window>| usage::Snapshot {
+        fetched_at: now,
+        providers: BTreeMap::from([("anthropic".into(), vec![usage::Account { windows }])]),
+    };
+
+    engine.usage = Some(Arc::new(report(vec![seven_days.clone()])));
+    engine.pull_forward(now).unwrap();
+    assert!(queued(&engine).is_empty(), "7d has room but 5h is missing");
+
+    let five_hours = usage::Window {
+        key: "anthropic/5h".into(),
+        remaining: 70.0,
+        resets_at: now + TimeDelta::hours(3),
+    };
+    engine.usage = Some(Arc::new(report(vec![five_hours, seven_days])));
+    engine.pull_forward(now).unwrap();
+    assert_eq!(queued(&engine).len(), 1, "with 5h reported above its floor");
+}
