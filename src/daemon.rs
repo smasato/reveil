@@ -980,7 +980,7 @@ impl Engine {
         Ok(())
     }
 
-    fn prepare_files(&self, run: &RunRecord) -> Result<PathBuf> {
+    fn prepare_files(&self, run: &RunRecord, advisor_model: Option<&str>) -> Result<PathBuf> {
         let directory = self.paths.run_dir(&run.id);
         private_dir(&directory)?;
         if let Some(parent) = run.result_path.parent() {
@@ -993,13 +993,17 @@ impl Engine {
             .truncate(true)
             .mode(0o600)
             .open(&overlay)?;
-        std::io::Write::write_all(&mut file, b"autoResume: false\nask:\n  timeout: 0\n")?;
+        std::io::Write::write_all(&mut file, overlay_text(advisor_model).as_bytes())?;
         file.sync_all()?;
         Ok(overlay)
     }
 
     async fn launch(&mut self, run: RunRecord, config: Arc<Config>) -> Result<()> {
-        let overlay = self.prepare_files(&run)?;
+        let advisor_model = config
+            .tasks
+            .get(&run.task_id)
+            .and_then(|task| task.advisor_model.clone());
+        let overlay = self.prepare_files(&run, advisor_model.as_deref())?;
         let directory = self.paths.run_dir(&run.id);
         let backend = self.backend(&run.herdr_session)?;
         let tools = self.tools.clone();
@@ -1173,7 +1177,12 @@ impl Engine {
         run.saw_activity = false;
         begin_segment(&mut run, Utc::now())?;
         self.persist(&mut run, "manual resume reserves a new execution budget")?;
-        let overlay = self.prepare_files(&run)?;
+        let advisor_model = self
+            .config
+            .tasks
+            .get(&run.task_id)
+            .and_then(|task| task.advisor_model.clone());
+        let overlay = self.prepare_files(&run, advisor_model.as_deref())?;
         let text = prompt::resume(
             &run,
             &worktree,
@@ -2404,6 +2413,19 @@ fn read_result(path: &Path) -> Result<(RunResult, Option<Result<NextRun, String>
         }
     }
     Ok((result, next_run))
+}
+
+/// omp config overlay for one run: never auto-resume, never wait on `ask`,
+/// and, when the task sets one, the advisor role's model. The model is
+/// written as a JSON string, which YAML reads as the same scalar.
+fn overlay_text(advisor_model: Option<&str>) -> String {
+    let mut text = String::from("autoResume: false\nask:\n  timeout: 0\n");
+    if let Some(model) = advisor_model {
+        text.push_str("modelRoles:\n  advisor: ");
+        text.push_str(&serde_json::Value::from(model).to_string());
+        text.push('\n');
+    }
+    text
 }
 
 #[cfg(test)]

@@ -1380,6 +1380,7 @@ mod tests {
             timeout_secs: 60,
             model: None,
             thinking: None,
+            advisor_model: None,
             rrule: "FREQ=DAILY".into(),
             dtstart: "2026-01-01T00:00:00".into(),
             preflight: Vec::new(),

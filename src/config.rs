@@ -15,6 +15,8 @@
 //! timezone = "Asia/Tokyo"
 //! timeout = "2h"
 //! # model / "thinking" optional; omission means omp native inheritance
+//! # advisor_model = "anthropic/claude-opus-5-5:high" sets omp's advisor role
+//! # for the run (file-only, like preflight)
 //! # reschedule = true lets the agent choose the next run, within
 //! # reschedule_min (default 15m) and reschedule_max (default 7d)
 //!
@@ -170,6 +172,7 @@ struct RawDefaults {
     timeout: Option<RawDuration>,
     model: Option<String>,
     thinking: Option<String>,
+    advisor_model: Option<String>,
     preflight: Option<Vec<String>>,
     worktree_preflight: Option<Vec<String>>,
     reschedule: Option<bool>,
@@ -194,6 +197,10 @@ impl RawDefaults {
             timeout: self.timeout.clone().or_else(|| base.timeout.clone()),
             model: self.model.clone().or_else(|| base.model.clone()),
             thinking: self.thinking.clone().or_else(|| base.thinking.clone()),
+            advisor_model: self
+                .advisor_model
+                .clone()
+                .or_else(|| base.advisor_model.clone()),
             preflight: self.preflight.clone().or_else(|| base.preflight.clone()),
             worktree_preflight: self
                 .worktree_preflight
@@ -227,6 +234,7 @@ struct RawTask {
     timeout: Option<RawDuration>,
     model: Option<String>,
     thinking: Option<String>,
+    advisor_model: Option<String>,
     preflight: Option<Vec<String>>,
     worktree_preflight: Option<Vec<String>>,
     reschedule: Option<bool>,
@@ -468,6 +476,10 @@ fn build_task(id: &str, raw: &RawTask, defaults: &RawDefaults) -> Result<Task> {
         .map(check_thinking)
         .transpose()
         .map_err(|e| fail(&e.to_string()))?;
+    let advisor_model = pick(&raw.advisor_model, &defaults.advisor_model)
+        .map(check_model_ref)
+        .transpose()
+        .map_err(|e| fail(&e.to_string()))?;
     let checks = |field: &str, own: &Option<Vec<String>>, inherited: &Option<Vec<String>>| {
         let commands = own
             .as_ref()
@@ -553,6 +565,7 @@ fn build_task(id: &str, raw: &RawTask, defaults: &RawDefaults) -> Result<Task> {
         timeout_secs,
         model,
         thinking,
+        advisor_model,
         rrule,
         dtstart,
         preflight,
@@ -587,6 +600,20 @@ fn check_thinking(value: &str) -> Result<String> {
             "thinking '{value}' is not a native omp value; expected one of {}",
             THINKING_VALUES.join("|")
         ))
+    }
+}
+
+/// `advisor_model` is written into the run's omp overlay, so it must be one
+/// non-empty token without whitespace or control characters, like an omp
+/// model reference (`provider/model[:thinking]`).
+fn check_model_ref(value: &str) -> Result<String> {
+    if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        Err(eyre!(
+            "advisor_model '{value}' must be a model reference such as \
+             'anthropic/claude-opus-5-5:high' (no spaces)"
+        ))
+    } else {
+        Ok(value.to_string())
     }
 }
 
@@ -1325,6 +1352,10 @@ dtstart = "2025-01-01T08:00:04"
                 "[tasks.a]\nprompt='p'\nrrule='FREQ=DAILY'\ndtstart='2025-01-01T00:00:00'\nthinking='ultra'\n[defaults]\nrepo='/x'\nbase_branch='m'\n",
             ),
             (
+                "bad advisor_model",
+                "[tasks.a]\nprompt='p'\nrrule='FREQ=DAILY'\ndtstart='2025-01-01T00:00:00'\nadvisor_model='a b'\n[defaults]\nrepo='/x'\nbase_branch='m'\n",
+            ),
+            (
                 "bad timeout",
                 "[tasks.a]\nprompt='p'\nrrule='FREQ=DAILY'\ndtstart='2025-01-01T00:00:00'\ntimeout='xyz'\n[defaults]\nrepo='/x'\nbase_branch='m'\n",
             ),
@@ -1759,6 +1790,7 @@ dtstart = "2025-01-01T10:00:00"
 timeout = "3h"
 base_branch = "staging"
 preflight = ["pnpm exec portless doctor"]
+advisor_model = "anthropic/claude-opus-5-5:high"
 
 [prompt]
 header = """
@@ -1777,6 +1809,7 @@ dtstart = "2025-01-01T08:00:00"
 prompt = "Update c."
 timeout = "10m"
 preflight = []
+advisor_model = "openai-codex/gpt-6.2-astra"
 rrule = "FREQ=DAILY"
 dtstart = "2025-01-01T09:00:00"
 "#,
@@ -1808,6 +1841,16 @@ dtstart = "2025-01-01T09:00:00"
             "a task replaces inherited preflight"
         );
         assert!(config.tasks["a"].preflight.is_empty());
+        assert_eq!(
+            b.advisor_model.as_deref(),
+            Some("anthropic/claude-opus-5-5:high")
+        );
+        assert_eq!(
+            config.tasks["c"].advisor_model.as_deref(),
+            Some("openai-codex/gpt-6.2-astra"),
+            "a task overrides the inherited advisor model"
+        );
+        assert_eq!(config.tasks["a"].advisor_model, None);
         assert_eq!(config.sources["a"], path);
         assert_eq!(config.sources["b"], deps);
     }

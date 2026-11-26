@@ -21,6 +21,10 @@ pub struct Task {
     pub timeout_secs: u64,
     pub model: Option<String>,
     pub thinking: Option<String>,
+    /// omp model for the advisor role of this task's runs; `None` keeps the
+    /// user's omp settings.
+    #[serde(default)]
+    pub advisor_model: Option<String>,
     pub rrule: String,
     pub dtstart: String,
     /// Shell commands that must all succeed in `repo` before a run is

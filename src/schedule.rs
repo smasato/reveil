@@ -406,6 +406,7 @@ mod tests {
             timeout_secs: 7200,
             model: None,
             thinking: None,
+            advisor_model: None,
             rrule: rrule.into(),
             dtstart: dtstart.into(),
             preflight: Vec::new(),

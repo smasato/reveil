@@ -27,6 +27,7 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         timeout_secs: 7200,
         model: None,
         thinking: None,
+        advisor_model: None,
         rrule: "FREQ=DAILY".into(),
         dtstart: "2026-10-01T08:00:04".into(),
         preflight: Vec::new(),
@@ -1473,4 +1474,14 @@ fn an_override_is_not_used_up_without_the_run_it_starts() {
     assert!(history[0].rescheduled);
     assert_eq!(history[0].scheduled_at, due);
     assert!(engine.store.overrides().unwrap().is_empty());
+}
+
+#[test]
+fn overlay_sets_the_advisor_model_only_when_the_task_has_one() {
+    let base = "autoResume: false\nask:\n  timeout: 0\n";
+    assert_eq!(overlay_text(None), base);
+    assert_eq!(
+        overlay_text(Some("anthropic/claude-opus-5-5:high")),
+        format!("{base}modelRoles:\n  advisor: \"anthropic/claude-opus-5-5:high\"\n")
+    );
 }
