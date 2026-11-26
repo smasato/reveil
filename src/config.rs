@@ -349,11 +349,16 @@ fn visible_files(dir: &Path, extension: &str) -> Result<Vec<PathBuf>> {
             continue;
         }
         let file = entry.path();
-        if std::fs::metadata(&file)
-            .wrap_err_with(|| format!("stat {}", file.display()))?
-            .is_file()
-        {
-            files.push(file);
+        // A dangling link, or an entry removed after listing, counts as
+        // absent: failing here would stop the daemon's reload stamp. A
+        // snippet that is still referenced fails `load` as a config error.
+        match std::fs::metadata(&file) {
+            Ok(meta) if meta.is_file() => files.push(file),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).wrap_err_with(|| format!("stat {}", file.display()));
+            }
         }
     }
     files.sort();
@@ -2089,6 +2094,39 @@ dtstart = "2025-01-01T08:00:00"
             "Shared rule 1.\nShared rule 2.\n\nStep 1.\nShared rule 1.\nShared rule 2.\n\
              Step 2. Keep ${{ secrets.X }} as is.\n\nReport."
         );
+    }
+
+    #[test]
+    fn dangling_snippet_link_is_absent_until_referenced_and_reloads_when_restored() {
+        let dir = dir();
+        let path = base_file(dir.path());
+        let target = dir.path().join("shared-rules.md");
+        std::fs::write(&target, "Rules.").unwrap();
+        let snippets = dir.path().join(SNIPPETS_DIR);
+        std::fs::create_dir_all(&snippets).unwrap();
+        std::os::unix::fs::symlink(&target, snippets.join("rules.md")).unwrap();
+        std::fs::remove_file(&target).unwrap();
+
+        stamp(&path).expect("an unreferenced dangling link must not fail the stamp");
+        assert!(snippet_files(&path).unwrap().is_empty());
+        load(&path).expect("an unreferenced dangling link is not a config error");
+
+        task_file_at(
+            dir.path(),
+            "deps.toml",
+            "[tasks.b]\nprompt = '{{include rules}}'\nrrule = 'FREQ=DAILY'\ndtstart = '2025-01-01T08:00:00'\n",
+        );
+        let dangling = stamp(&path).unwrap();
+        let error = format!("{:#}", load(&path).unwrap_err());
+        assert!(error.contains("snippet 'rules'"), "{error}");
+
+        std::fs::write(&target, "Rules.").unwrap();
+        assert_ne!(
+            stamp(&path).unwrap(),
+            dangling,
+            "restoring the target triggers a reload"
+        );
+        assert_eq!(load(&path).unwrap().tasks["b"].prompt, "Rules.");
     }
 
     #[test]
