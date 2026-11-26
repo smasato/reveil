@@ -960,6 +960,8 @@ impl Engine {
         });
     }
 
+    /// Keep the report a read returned. A failed read drops the previous
+    /// report, so runs follow the schedule until a read succeeds again.
     fn usage_read(&mut self, result: Result<usage::Snapshot, String>) {
         self.usage_fetching = false;
         match result {
@@ -971,14 +973,15 @@ impl Engine {
                 if self.usage_error.as_deref() != Some(error.as_str()) {
                     tracing::warn!(%error, "usage report unavailable; runs follow the schedule");
                 }
+                self.usage = None;
                 self.usage_error = Some(error);
             }
         }
     }
 
     /// The configuration and a usage report recent enough to act on. A
-    /// report older than three refresh intervals is ignored, so a broken
-    /// usage command lets runs follow the schedule.
+    /// report older than three refresh intervals is ignored, so a usage
+    /// command that hangs lets runs follow the schedule.
     fn usage_view(&self, now: DateTime<Utc>) -> Option<(Arc<Config>, Arc<usage::Snapshot>)> {
         let policy = self.config.settings.usage.as_ref()?;
         let snapshot = self.usage.as_ref()?;

@@ -1697,3 +1697,52 @@ fn no_pull_forward_without_room_or_when_the_reset_is_far() {
         "a report older than three refreshes"
     );
 }
+
+#[tokio::test]
+async fn a_failed_usage_read_stops_deferral_and_pull_forward_until_a_read_succeeds() {
+    let (_root, mut engine, mut task) = fixture();
+    task.model = Some("anthropic/claude-opus-5-5".into());
+    let mut other = task.clone();
+    other.id = "other".into();
+    let now = Utc::now();
+
+    // A low window, then a failed read: the scheduled run is not deferred.
+    with_usage(
+        &mut engine,
+        &[&task, &other],
+        10.0,
+        now + TimeDelta::hours(1),
+    );
+    engine.usage_read(Err("usage command exited with 1".into()));
+    assert_eq!(
+        engine.usage_status()["error"],
+        json!("usage command exited with 1")
+    );
+    let run = engine.enqueue(&task, fixed_time(), false).unwrap();
+    engine.dispatch().await.unwrap();
+    assert_ne!(engine.record(&run.id).unwrap().status, RunStatus::Skipped);
+    assert!(engine.overrides.is_empty());
+
+    // A window about to reset with room, read after a failure: no early run.
+    with_usage(
+        &mut engine,
+        &[&task, &other],
+        90.0,
+        now + TimeDelta::minutes(30),
+    );
+    let surplus = (**engine.usage.as_ref().unwrap()).clone();
+    engine.usage_read(Err("usage command timed out after 60s".into()));
+    engine
+        .next_due
+        .insert(other.id.clone(), Some(now + TimeDelta::hours(1)));
+    engine.pull_forward(now).unwrap();
+    assert!(queued(&engine).is_empty());
+
+    // The next successful read brings pull-forward back.
+    engine.usage_read(Ok(surplus));
+    assert_eq!(engine.usage_status()["error"], Value::Null);
+    engine.pull_forward(now).unwrap();
+    let early = queued(&engine);
+    assert_eq!(early.len(), 1);
+    assert_eq!(early[0].task_id, other.id);
+}
