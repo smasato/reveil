@@ -34,6 +34,11 @@
 //! wrap every task prompt in that file, and `[tasks.<id>]` tables. Task keys
 //! are unique across all files.
 //!
+//! Prompt text shared across files lives in `snippets/<name>.md` beside the
+//! main file. A prompt, header, or footer line that reads exactly
+//! `{{include <name>}}` (surrounding whitespace allowed) is replaced by that
+//! snippet; snippets cannot include other snippets.
+//!
 //! `Config` merges shared defaults into each task so consumers always see the
 //! effective values. Edits go through `toml_edit` to preserve comments, key
 //! order, and quoting; every mutation locks a stable sibling sidecar (`fs2`),
@@ -64,6 +69,13 @@ pub struct Config {
 
 /// Directory of task files, beside the main config file.
 const TASKS_DIR: &str = "tasks";
+
+/// Directory of prompt snippets, beside the main config file.
+const SNIPPETS_DIR: &str = "snippets";
+
+/// Marker that starts an include line; any line containing it must be a
+/// well-formed include, so a typo fails loudly instead of reaching omp.
+const INCLUDE_MARK: &str = "{{include";
 
 /// Fields accepted in `[settings]`.
 const SETTINGS_FIELDS: &[&str] = &["max_concurrent", "herdr_session"];
@@ -277,13 +289,20 @@ fn load_with(path: &Path, replace: Option<(&Path, &str)>) -> Result<Config> {
             .wrap_err_with(|| format!("invalid task file {}", file.display()))?;
         files.push((file, parsed));
     }
-    build_config(path, &raw, &files)
+    let mut snippets = Snippets::new(Some(snippets_dir(path)));
+    build_config(path, &raw, &files, &mut snippets)
 }
 
 /// Parse main config text alone (no task files) into a validated `Config`.
+/// Without a config path there is no snippet directory, so includes fail.
 pub fn parse(text: &str) -> Result<Config> {
     let raw: RawFile = toml::from_str(text).wrap_err("invalid TOML config")?;
-    build_config(Path::new("config.toml"), &raw, &[])
+    build_config(
+        Path::new("config.toml"),
+        &raw,
+        &[],
+        &mut Snippets::new(None),
+    )
 }
 
 /// The task directory that belongs to the main config at `path`.
@@ -293,29 +312,45 @@ pub fn tasks_dir(path: &Path) -> PathBuf {
         .join(TASKS_DIR)
 }
 
+/// The snippet directory that belongs to the main config at `path`.
+pub fn snippets_dir(path: &Path) -> PathBuf {
+    path.parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(SNIPPETS_DIR)
+}
+
 /// Task files in name order: visible `*.toml` entries of the task
 /// directory that are (or link to) regular files. A missing directory means
 /// no task files.
 pub fn task_files(path: &Path) -> Result<Vec<PathBuf>> {
-    let dir = tasks_dir(path);
-    let entries = match std::fs::read_dir(&dir) {
+    visible_files(&tasks_dir(path), ".toml")
+}
+
+/// Snippet files in name order: visible `*.md` entries of the snippet
+/// directory that are (or link to) regular files.
+pub fn snippet_files(path: &Path) -> Result<Vec<PathBuf>> {
+    visible_files(&snippets_dir(path), ".md")
+}
+
+fn visible_files(dir: &Path, extension: &str) -> Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => {
-            return Err(error).wrap_err_with(|| format!("read task directory {}", dir.display()));
+            return Err(error).wrap_err_with(|| format!("read directory {}", dir.display()));
         }
     };
     let mut files = Vec::new();
     for entry in entries {
-        let entry = entry.wrap_err_with(|| format!("read task directory {}", dir.display()))?;
+        let entry = entry.wrap_err_with(|| format!("read directory {}", dir.display()))?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with('.') || !name.ends_with(".toml") {
+        if name.starts_with('.') || !name.ends_with(extension) {
             continue;
         }
         let file = entry.path();
         if std::fs::metadata(&file)
-            .wrap_err_with(|| format!("stat task file {}", file.display()))?
+            .wrap_err_with(|| format!("stat {}", file.display()))?
             .is_file()
         {
             files.push(file);
@@ -323,6 +358,82 @@ pub fn task_files(path: &Path) -> Result<Vec<PathBuf>> {
     }
     files.sort();
     Ok(files)
+}
+
+/// Lazily read, validated snippets, each read once per load.
+struct Snippets {
+    dir: Option<PathBuf>,
+    loaded: BTreeMap<String, String>,
+}
+
+impl Snippets {
+    fn new(dir: Option<PathBuf>) -> Self {
+        Self {
+            dir,
+            loaded: BTreeMap::new(),
+        }
+    }
+
+    fn get(&mut self, name: &str) -> Result<&str> {
+        if !self.loaded.contains_key(name) {
+            let dir = self
+                .dir
+                .as_ref()
+                .ok_or_else(|| eyre!("snippet '{name}': includes need a config file"))?;
+            let file = dir.join(format!("{name}.md"));
+            let text = std::fs::read_to_string(&file)
+                .wrap_err_with(|| format!("snippet '{name}': read {}", file.display()))?;
+            if text.contains(INCLUDE_MARK) {
+                return Err(eyre!(
+                    "snippet '{name}': snippets cannot include other snippets"
+                ));
+            }
+            let text = text.trim_matches('\n');
+            if text.trim().is_empty() {
+                return Err(eyre!("snippet '{name}': {} is empty", file.display()));
+            }
+            self.loaded.insert(name.to_string(), text.to_string());
+        }
+        Ok(&self.loaded[name])
+    }
+}
+
+/// Replace every `{{include <name>}}` line of `prompt` with that snippet.
+fn expand_includes(prompt: &str, snippets: &mut Snippets) -> Result<String> {
+    if !prompt.contains(INCLUDE_MARK) {
+        return Ok(prompt.to_string());
+    }
+    let mut out = String::with_capacity(prompt.len());
+    for (index, line) in prompt.split('\n').enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        if !line.contains(INCLUDE_MARK) {
+            out.push_str(line);
+            continue;
+        }
+        let name = line
+            .trim()
+            .strip_prefix(INCLUDE_MARK)
+            .and_then(|rest| rest.strip_suffix("}}"))
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .map(str::trim)
+            .filter(|name| {
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            })
+            .ok_or_else(|| {
+                eyre!(
+                    "an include must be a line of its own, `{{{{include NAME}}}}` with NAME \
+                     made of ASCII letters, digits, '-' or '_'; got: {}",
+                    line.trim()
+                )
+            })?;
+        out.push_str(snippets.get(name)?);
+    }
+    Ok(out)
 }
 
 /// Change detector for the main config and the task files, including files
@@ -347,7 +458,7 @@ pub fn stamp(path: &Path) -> Result<Option<String>> {
     let Some(mut out) = describe(path)? else {
         return Ok(None);
     };
-    for file in task_files(path)? {
+    for file in task_files(path)?.into_iter().chain(snippet_files(path)?) {
         if let Some(part) = describe(&file)? {
             out.push('|');
             out.push_str(&part);
@@ -356,14 +467,22 @@ pub fn stamp(path: &Path) -> Result<Option<String>> {
     Ok(Some(out))
 }
 
-fn build_config(path: &Path, raw: &RawFile, files: &[(PathBuf, RawTaskFile)]) -> Result<Config> {
+fn build_config(
+    path: &Path,
+    raw: &RawFile,
+    files: &[(PathBuf, RawTaskFile)],
+    snippets: &mut Snippets,
+) -> Result<Config> {
     let settings = build_settings(&raw.settings)?;
     check_default_timeout(&raw.defaults)?;
     let mut tasks = BTreeMap::new();
     let mut sources: BTreeMap<String, PathBuf> = BTreeMap::new();
     for (id, raw_task) in &raw.tasks {
         check_task_id(id)?;
-        tasks.insert(id.clone(), build_task(id, raw_task, &raw.defaults)?);
+        let mut task = build_task(id, raw_task, &raw.defaults)?;
+        task.prompt =
+            expand_includes(&task.prompt, snippets).wrap_err_with(|| format!("task '{id}'"))?;
+        tasks.insert(id.clone(), task);
         sources.insert(id.clone(), path.to_path_buf());
     }
     for (file, task_file) in files {
@@ -380,7 +499,9 @@ fn build_config(path: &Path, raw: &RawFile, files: &[(PathBuf, RawTaskFile)]) ->
                 ));
             }
             let mut task = build_task(id, raw_task, &defaults).wrap_err_with(context)?;
-            task.prompt = wrap_prompt(&task_file.prompt, &task.prompt);
+            task.prompt = expand_includes(&wrap_prompt(&task_file.prompt, &task.prompt), snippets)
+                .wrap_err_with(|| format!("task '{id}'"))
+                .wrap_err_with(context)?;
             tasks.insert(id.clone(), task);
             sources.insert(id.clone(), file.clone());
         }
@@ -1915,13 +2036,95 @@ dtstart = "2025-01-01T09:00:00"
     }
 
     #[test]
-    fn stamp_changes_when_a_task_file_appears() {
+    fn stamp_changes_when_a_task_or_snippet_file_appears() {
         let dir = dir();
         let path = base_file(dir.path());
         let before = stamp(&path).unwrap();
         assert!(before.is_some());
         task_file_at(dir.path(), "new.toml", "");
-        assert_ne!(stamp(&path).unwrap(), before);
+        let with_task = stamp(&path).unwrap();
+        assert_ne!(with_task, before);
+        snippet_at(dir.path(), "rules.md", "Rules.");
+        assert_ne!(stamp(&path).unwrap(), with_task);
         assert!(stamp(&dir.path().join("missing.toml")).unwrap().is_none());
+    }
+
+    fn snippet_at(dir: &Path, name: &str, text: &str) {
+        let snippets = dir.join(SNIPPETS_DIR);
+        std::fs::create_dir_all(&snippets).unwrap();
+        std::fs::write(snippets.join(name), text).unwrap();
+    }
+
+    #[test]
+    fn include_lines_expand_snippets_in_prompts_headers_and_footers() {
+        let dir = dir();
+        let path = base_file(dir.path());
+        snippet_at(
+            dir.path(),
+            "rules.md",
+            "\nShared rule 1.\nShared rule 2.\n\n",
+        );
+        snippet_at(dir.path(), "report.md", "Report.");
+        task_file_at(
+            dir.path(),
+            "deps.toml",
+            r#"
+[prompt]
+header = """
+{{include rules}}"""
+footer = "  {{include  report }}  "
+
+[tasks.b]
+prompt = """
+Step 1.
+{{include rules}}
+Step 2. Keep ${{ secrets.X }} as is."""
+rrule = "FREQ=DAILY"
+dtstart = "2025-01-01T08:00:00"
+"#,
+        );
+        let config = load(&path).unwrap();
+        assert_eq!(
+            config.tasks["b"].prompt,
+            "Shared rule 1.\nShared rule 2.\n\nStep 1.\nShared rule 1.\nShared rule 2.\n\
+             Step 2. Keep ${{ secrets.X }} as is.\n\nReport."
+        );
+    }
+
+    #[test]
+    fn broken_includes_fail_the_whole_config() {
+        let cases = [
+            ("missing snippet", "{{include absent}}", "snippet 'absent'"),
+            (
+                "inline include",
+                "Read {{include rules}} first.",
+                "line of its own",
+            ),
+            ("bad name", "{{include ../rules}}", "line of its own"),
+            ("no name", "{{include}}", "line of its own"),
+            (
+                "nested include",
+                "{{include nested}}",
+                "cannot include other snippets",
+            ),
+            ("empty snippet", "{{include blank}}", "is empty"),
+        ];
+        for (name, line, expected) in cases {
+            let dir = dir();
+            let path = base_file(dir.path());
+            snippet_at(dir.path(), "rules.md", "Rules.");
+            snippet_at(dir.path(), "nested.md", "{{include rules}}");
+            snippet_at(dir.path(), "blank.md", "\n  \n");
+            task_file_at(
+                dir.path(),
+                "deps.toml",
+                &format!(
+                    "[tasks.b]\nprompt = '{line}'\nrrule = 'FREQ=DAILY'\ndtstart = '2025-01-01T08:00:00'\n"
+                ),
+            );
+            let error = format!("{:#}", load(&path).unwrap_err());
+            assert!(error.contains(expected), "{name}: {error}");
+            assert!(error.contains("task 'b'"), "{name}: {error}");
+        }
     }
 }

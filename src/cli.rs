@@ -615,9 +615,12 @@ async fn config_command(command: ConfigCmd, paths: &Paths, json: bool) -> Result
                 if !text.ends_with('\n') {
                     outln!();
                 }
-                for file in config::task_files(&paths.config)? {
+                for file in config::task_files(&paths.config)?
+                    .into_iter()
+                    .chain(config::snippet_files(&paths.config)?)
+                {
                     let text = std::fs::read_to_string(&file)
-                        .wrap_err_with(|| format!("cannot read task file {}", file.display()))?;
+                        .wrap_err_with(|| format!("cannot read {}", file.display()))?;
                     outln!();
                     outln!("# ==> {} <==", source_label(paths, &file));
                     out!("{text}");
