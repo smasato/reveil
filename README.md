@@ -205,7 +205,7 @@ dtstart = "2026-01-01T09:00:00"
 - `[prompt]` の `header` と `footer` は、そのファイルの各タスクの `prompt` の前後に、空行を 1 つ挟んで付きます。omp に渡すプロンプトと `--json config show` は結合後の内容です。設定ファイルに書いたタスクには付きません。
 - `[settings]` は設定ファイルにだけ書けます。
 - タスクは設定ファイルの `[tasks.*]` にも書けます。タスクキーはすべてのファイルを通して一意です。重複すると設定エラーになり、新しい実行を停止します。
-- `advisor_model` は、その実行の omp に渡す設定（`modelRoles.advisor`）になります。`"openai-codex/gpt-6.2-astra:medium"` のように、モデルの後に `:` で thinking を付けられます。再開した区間にも同じ値を使います。
+- `advisor_model` は、その実行の omp に渡す設定（`modelRoles.advisor`）になります。`"openai-codex/gpt-6.2-astra:medium"` のように、モデルの後に `:` で thinking を付けられます。再開した区間には、再開する時点の設定の値を使います。タスクを消した後に再開した場合は指定なし（通常の omp 設定を継承）になります。
 
 ### スニペット
 
