@@ -517,6 +517,10 @@ impl Tern {
             .await?;
         let deadline = tokio::time::Instant::now() + PROMPT_GATE_TIMEOUT;
         let mut again = tokio::time::Instant::now() + ENTER_INTERVAL;
+        // Set once the pane was checked for a repeated Enter. Checking asks
+        // Tern and can take seconds, so the state and the deadline are read
+        // again before that Enter goes out.
+        let mut checked = false;
         loop {
             let state = launch::state(&target.launch_dir, &target.launch_id)?;
             if state.is_some_and(|state| state.seq > before.seq) {
@@ -526,13 +530,17 @@ impl Tern {
             if now >= deadline {
                 bail!("omp reported no activity within {PROMPT_GATE_TIMEOUT:?} of the submission");
             }
-            if now >= again {
+            if checked {
+                self.mutate(&["send", "--window", &target.window, &block, "keys", "Enter"])
+                    .await?;
+                checked = false;
+                again = tokio::time::Instant::now() + ENTER_INTERVAL;
+            } else if now >= again {
                 if self.live_pane(target, None).await? != pane {
                     bail!("the run's pane changed during the submission");
                 }
-                self.mutate(&["send", "--window", &target.window, &block, "keys", "Enter"])
-                    .await?;
-                again = tokio::time::Instant::now() + ENTER_INTERVAL;
+                checked = true;
+                continue;
             }
             tokio::time::sleep(POLL_INTERVAL).await;
         }

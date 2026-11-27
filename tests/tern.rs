@@ -87,6 +87,14 @@ impl World {
             .collect()
     }
 
+    /// What reveil sent to panes, as `KIND TEXT`, in order.
+    fn sent(&self) -> Vec<String> {
+        self.calls("send")
+            .iter()
+            .map(|call| call.splitn(5, ' ').last().unwrap().to_owned())
+            .collect()
+    }
+
     fn fake(&self, args: &[&str]) -> String {
         let output = Command::new(self.root.path().join("tern.sh"))
             .args(args)
@@ -288,12 +296,28 @@ async fn enter_is_repeated_until_the_composer_can_send() {
     world.tern.prompt(&target, "work").await.unwrap();
 
     assert_eq!(world.status(&target, Some(&native)).await, "working");
-    let sent: Vec<String> = world
-        .calls("send")
-        .iter()
-        .map(|call| call.splitn(5, ' ').last().unwrap().to_owned())
-        .collect();
-    assert_eq!(sent, ["paste work", "keys Enter", "keys Enter"]);
+    assert_eq!(world.sent(), ["paste work", "keys Enter", "keys Enter"]);
+}
+
+#[tokio::test]
+async fn enter_is_not_repeated_once_omp_started_during_the_pane_check() {
+    let world = World::new();
+    let (target, native) = world.start(&run("run-1")).await;
+    std::fs::write(world.state().join("omp-unsendable"), "").unwrap();
+    // After the dropped Enter and before the repeat, arrange for a human to
+    // press Enter while reveil asks Tern about the pane.
+    let hook = world.state().join("inspect-enter");
+    let pane = world.pane(&target);
+    let human = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        std::fs::write(hook, pane).unwrap();
+    });
+
+    world.tern.prompt(&target, "work").await.unwrap();
+
+    human.join().unwrap();
+    assert_eq!(world.status(&target, Some(&native)).await, "working");
+    assert_eq!(world.sent(), ["paste work", "keys Enter"]);
 }
 
 #[tokio::test]

@@ -4,6 +4,8 @@
 #
 #   session            exists once the session was created
 #   down               when present, every command fails as without a daemon
+#   inspect-enter      holds a pane id: the next `inspect` takes a second,
+#                      during which a human presses Enter in that pane
 #   calls.log          one line per command received
 #   panes/ID/argv      the pane's command, one word per line
 #   panes/ID/exited    the command's exit status, once it ended
@@ -110,6 +112,11 @@ esac
 
 case $command in
 inspect)
+	if [ -e "$state/inspect-enter" ]; then
+		echo "keys Enter" >>"$state/panes/$(cat "$state/inspect-enter")/input"
+		rm "$state/inspect-enter"
+		sleep 1
+	fi
 	panes=
 	tabs=
 	for pane in "$state"/panes/*/; do
