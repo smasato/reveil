@@ -270,10 +270,7 @@ async fn a_run_goes_from_a_new_tab_to_a_closed_one() {
         .unwrap();
     assert_eq!(world.status(&target, Some(&native)).await, "working");
     let pane = world.pane(&target);
-    assert_eq!(
-        world.read(&format!("panes/{pane}/input.read")),
-        "paste read the instructions\nkeys Enter\n"
-    );
+    assert_eq!(world.sent(), ["paste read the instructions", "keys Enter"]);
 
     world.steer(&target, "finish");
     world.reaches(&target, Some(&native), "idle").await;

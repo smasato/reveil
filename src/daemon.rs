@@ -196,6 +196,7 @@ pub async fn run(paths: Paths) -> Result<()> {
         worker_tx,
         events_tx,
         backend_uncertain: false,
+        queue_waiting: false,
         startup_failures: 0,
         dispatch_suspended: None,
         last_tick: Utc::now(),
@@ -365,6 +366,9 @@ struct Engine {
     worker_tx: mpsc::Sender<WorkerEvent>,
     events_tx: mpsc::Sender<()>,
     backend_uncertain: bool,
+    /// Whether the queue is waiting for the backend to answer and the
+    /// notification saying so was sent.
+    queue_waiting: bool,
     /// Startup failures since Herdr last acknowledged a prompt.
     startup_failures: u32,
     /// Why automatic dispatch stopped after repeated startup failures.
@@ -1217,20 +1221,29 @@ impl Engine {
             .filter(|run| run.status == RunStatus::Queued && !run.released)
             .collect();
         if queue.is_empty() {
+            self.queue_waiting = false;
             return Ok(());
         }
         // Starting prepares a worktree first. Without the place to run in,
         // that start fails, and a few such failures suspend every schedule:
         // the queue waits instead until the backend answers.
-        let backend = self.backend(
-            self.config.settings.backend,
-            &self.config.settings.herdr_session.clone(),
-        )?;
-        if let Err(error) = backend.reachable().await {
+        let kind = self.config.settings.backend;
+        let session = self.config.settings.herdr_session.clone();
+        if let Err(error) = self.backend(kind, &session)?.reachable().await {
             self.backend_uncertain = true;
-            tracing::debug!(%error, queued = queue.len(), "backend unreachable; the queue waits");
+            if !self.queue_waiting {
+                self.queue_waiting = true;
+                tracing::warn!(%error, queued = queue.len(), "backend unreachable; the queue waits");
+                let message = format!(
+                    "reveil: {} does not answer; {} queued run(s) wait until it does",
+                    kind.title(),
+                    queue.len()
+                );
+                self.send_notification(kind, &session, &message, None).await;
+            }
             return Ok(());
         }
+        self.queue_waiting = false;
         let config = Arc::clone(&self.config);
         for mut run in queue {
             // A failure in this loop may suspend dispatch and cancel the queue.

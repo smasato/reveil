@@ -73,6 +73,7 @@ fn engine_for(paths: Paths, config: Config) -> Engine {
         worker_tx,
         events_tx,
         backend_uncertain: false,
+        queue_waiting: false,
         startup_failures: 0,
         dispatch_suspended: None,
         last_tick: fixed_time(),
@@ -1962,7 +1963,8 @@ async fn a_stopping_daemon_refuses_accepted_requests_instead_of_dropping_them() 
 }
 
 /// Make the engine's Tern backend a stand-in `tern` whose state is the
-/// directory `state` (`tests/tern/fake-tern.sh`).
+/// directory `state` (`tests/tern/fake-tern.sh`). Notifications go to
+/// `state/notify.log`, one line each.
 fn stand_in_tern(engine: &mut Engine, root: &Path, state: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let fakes = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/tern");
@@ -1977,13 +1979,23 @@ fn stand_in_tern(engine: &mut Engine, root: &Path, state: &Path) {
     )
     .unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let osascript = root.join("osascript.sh");
+    std::fs::write(
+        &osascript,
+        format!(
+            "#!/bin/sh\nfor message; do :; done\necho \"$message\" >>'{}/notify.log'\n",
+            state.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&osascript, std::fs::Permissions::from_mode(0o755)).unwrap();
     let tern = Tern::with_programs(
         crate::tern::Programs {
             tern: wrapper,
             reveil: "/usr/bin/false".into(),
             shell: vec!["/bin/sh".into(), "-c".into()],
             omp: "/usr/bin/false".into(),
-            osascript: "/usr/bin/true".into(),
+            osascript,
         },
         "reveil",
         &engine.paths.runs_dir,
@@ -2017,6 +2029,11 @@ async fn the_queue_waits_while_tern_is_down_and_starts_once_it_answers() {
         assert_eq!(engine.startup_failures, 0);
         assert!(engine.backend_uncertain);
     }
+    // The wait is announced once, not every round.
+    assert_eq!(
+        std::fs::read_to_string(state.join("notify.log")).unwrap(),
+        "reveil: Tern does not answer; 1 queued run(s) wait until it does\n"
+    );
 
     std::fs::remove_file(state.join("down")).unwrap();
     engine.observe_all().await.unwrap();
