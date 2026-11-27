@@ -1,3 +1,4 @@
+pub mod backend;
 pub mod cli;
 pub mod config;
 pub mod daemon;
@@ -5,11 +6,13 @@ pub mod herdr;
 pub mod ipc;
 pub mod launch;
 pub mod model;
+pub mod notify;
 pub mod paths;
 pub mod preflight;
 pub mod prompt;
 pub mod schedule;
 pub mod service;
 pub mod store;
+pub mod tern;
 pub mod usage;
 pub mod worktree;

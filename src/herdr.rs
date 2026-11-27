@@ -30,7 +30,9 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
 
-use crate::model::{AgentObservation, NativeSession, Observation, RunRecord, Target, Task};
+use crate::model::{
+    AgentObservation, HerdrTarget as Target, NativeSession, Observation, RunRecord, Task,
+};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1425,6 +1427,7 @@ mod tests {
             interrupt_sent: false,
             manual: false,
             rescheduled: false,
+            backend: crate::model::BackendKind::Herdr,
             preflight_key: None,
         }
     }

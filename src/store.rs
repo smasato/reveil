@@ -12,11 +12,13 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::model::{LockRecord, NativeSession, Override, RunRecord, RunStatus, Target};
+use crate::model::{
+    BackendKind, LockRecord, NativeSession, Override, RunRecord, RunStatus, Target,
+};
 
 /// On-disk schema generation. Bump only with a deliberate migration; opening
 /// a database written by a newer build is a hard error, never a reset.
-const SCHEMA_VERSION: u32 = 6;
+const SCHEMA_VERSION: u32 = 7;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -56,7 +58,8 @@ CREATE TABLE IF NOT EXISTS runs (
     manual INTEGER NOT NULL DEFAULT 0,
     interrupt_sent INTEGER NOT NULL DEFAULT 0,
     preflight_key TEXT,
-    rescheduled INTEGER NOT NULL DEFAULT 0
+    rescheduled INTEGER NOT NULL DEFAULT 0,
+    backend TEXT NOT NULL DEFAULT 'herdr'
 );
 CREATE INDEX IF NOT EXISTS idx_runs_task_created ON runs (task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_task_blocked ON runs (task_id, blocked, released);
@@ -134,6 +137,13 @@ CREATE TABLE IF NOT EXISTS overrides (
 /// Columns added by version 6; a version-5 database lacks exactly these.
 const V6_COLUMNS: &[&str] = &["rescheduled"];
 
+/// Version 7 records which execution backend runs each run. Every earlier
+/// run ran in Herdr.
+const MIGRATE_V6_TO_V7: &str = "ALTER TABLE runs ADD COLUMN backend TEXT NOT NULL DEFAULT 'herdr';";
+
+/// Columns added by version 7; a version-6 database lacks exactly these.
+const V7_COLUMNS: &[&str] = &["backend"];
+
 /// Every RunRecord field persisted, in schema order.
 const RUN_COLUMNS: &[&str] = &[
     "id",
@@ -168,6 +178,7 @@ const RUN_COLUMNS: &[&str] = &[
     "interrupt_sent",
     "preflight_key",
     "rescheduled",
+    "backend",
 ];
 
 fn run_projection() -> &'static str {
@@ -249,6 +260,7 @@ fn migrate_v1(conn: &Connection) -> Result<()> {
                 && !V3_COLUMNS.contains(name)
                 && !V5_COLUMNS.contains(name)
                 && !V6_COLUMNS.contains(name)
+                && !V7_COLUMNS.contains(name)
         })
         .collect();
     check_runs_columns(conn, &v1_columns)?;
@@ -274,7 +286,10 @@ fn migrate_v2(conn: &Connection) -> Result<()> {
         .iter()
         .copied()
         .filter(|name| {
-            !V3_COLUMNS.contains(name) && !V5_COLUMNS.contains(name) && !V6_COLUMNS.contains(name)
+            !V3_COLUMNS.contains(name)
+                && !V5_COLUMNS.contains(name)
+                && !V6_COLUMNS.contains(name)
+                && !V7_COLUMNS.contains(name)
         })
         .collect();
     check_runs_columns(conn, &v2_columns)?;
@@ -369,7 +384,7 @@ fn migrate_v5(conn: &Connection) -> Result<()> {
     let v5_columns: Vec<&str> = RUN_COLUMNS
         .iter()
         .copied()
-        .filter(|name| !V6_COLUMNS.contains(name))
+        .filter(|name| !V6_COLUMNS.contains(name) && !V7_COLUMNS.contains(name))
         .collect();
     check_runs_columns(conn, &v5_columns)?;
     let transaction = conn
@@ -378,6 +393,28 @@ fn migrate_v5(conn: &Connection) -> Result<()> {
     transaction
         .execute_batch(MIGRATE_V5_TO_V6)
         .wrap_err("migrate schema v5 to v6")?;
+    transaction
+        .pragma_update(None, "user_version", 6)
+        .wrap_err("record schema version")?;
+    transaction.commit().wrap_err("commit schema migration")
+}
+
+/// Upgrade a verified version-6 database to version 7. Existing runs all
+/// ran in Herdr, which the column default records.
+fn migrate_v6(conn: &Connection) -> Result<()> {
+    check_tables(conn, 6)?;
+    let v6_columns: Vec<&str> = RUN_COLUMNS
+        .iter()
+        .copied()
+        .filter(|name| !V7_COLUMNS.contains(name))
+        .collect();
+    check_runs_columns(conn, &v6_columns)?;
+    let transaction = conn
+        .unchecked_transaction()
+        .wrap_err("begin schema migration")?;
+    transaction
+        .execute_batch(MIGRATE_V6_TO_V7)
+        .wrap_err("migrate schema v6 to v7")?;
     transaction
         .pragma_update(None, "user_version", SCHEMA_VERSION)
         .wrap_err("record schema version")?;
@@ -389,7 +426,9 @@ fn v4_columns() -> Vec<&'static str> {
     RUN_COLUMNS
         .iter()
         .copied()
-        .filter(|name| !V5_COLUMNS.contains(name) && !V6_COLUMNS.contains(name))
+        .filter(|name| {
+            !V5_COLUMNS.contains(name) && !V6_COLUMNS.contains(name) && !V7_COLUMNS.contains(name)
+        })
         .collect()
 }
 
@@ -504,6 +543,7 @@ fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         interrupt_sent: row.get("interrupt_sent")?,
         preflight_key: row.get("preflight_key")?,
         rescheduled: row.get("rescheduled")?,
+        backend: BackendKind::parse(&row.get::<_, String>("backend")?).map_err(field)?,
     })
 }
 
@@ -553,6 +593,7 @@ impl Store {
                 migrate_v3(&conn)?;
                 migrate_v4(&conn)?;
                 migrate_v5(&conn)?;
+                migrate_v6(&conn)?;
                 check_required_schema(&conn)?;
             }
             2 => {
@@ -560,21 +601,29 @@ impl Store {
                 migrate_v3(&conn)?;
                 migrate_v4(&conn)?;
                 migrate_v5(&conn)?;
+                migrate_v6(&conn)?;
                 check_required_schema(&conn)?;
             }
             3 => {
                 migrate_v3(&conn)?;
                 migrate_v4(&conn)?;
                 migrate_v5(&conn)?;
+                migrate_v6(&conn)?;
                 check_required_schema(&conn)?;
             }
             4 => {
                 migrate_v4(&conn)?;
                 migrate_v5(&conn)?;
+                migrate_v6(&conn)?;
                 check_required_schema(&conn)?;
             }
             5 => {
                 migrate_v5(&conn)?;
+                migrate_v6(&conn)?;
+                check_required_schema(&conn)?;
+            }
+            6 => {
+                migrate_v6(&conn)?;
                 check_required_schema(&conn)?;
             }
             SCHEMA_VERSION => check_required_schema(&conn)?,
@@ -647,8 +696,8 @@ impl Store {
              worktree, cleanup, \
              result_path, target, native_session, deadline, summary, artifacts, released, \
              prompt_submitted, saw_activity, tab_closed, segment, report_stamp, awaiting_stop, manual, interrupt_sent, \
-             first_started_at, preflight_key, rescheduled) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32) \
+             first_started_at, preflight_key, rescheduled, backend) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33) \
              ON CONFLICT (id) DO UPDATE SET \
              task_id=excluded.task_id, scheduled_at=excluded.scheduled_at, \
              created_at=excluded.created_at, updated_at=excluded.updated_at, \
@@ -664,7 +713,7 @@ impl Store {
              segment=excluded.segment, report_stamp=excluded.report_stamp, \
              awaiting_stop=excluded.awaiting_stop, manual=excluded.manual, interrupt_sent=excluded.interrupt_sent, \
              first_started_at=excluded.first_started_at, preflight_key=excluded.preflight_key, \
-             rescheduled=excluded.rescheduled",
+             rescheduled=excluded.rescheduled, backend=excluded.backend",
             params![
                 run.id,
                 run.task_id,
@@ -698,6 +747,7 @@ impl Store {
                 encode_opt_time(run.first_started_at),
                 run.preflight_key,
                 run.rescheduled,
+                run.backend.as_str(),
             ],
         )
         .wrap_err("insert run row")?;
@@ -1072,6 +1122,7 @@ fn override_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Override> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::HerdrTarget;
     use chrono::Duration as ChronoDuration;
 
     const T0: &str = "2026-10-11T00:00:00Z";
@@ -1102,14 +1153,14 @@ mod tests {
             )),
             cleanup: None,
             result_path: PathBuf::from("/Users/smasato/.local/state/reveil/runs/run-1/result.json"),
-            target: Some(Target {
+            target: Some(Target::Herdr(HerdrTarget {
                 server_identity: "dev:1 ino:2 ctime:3".into(),
                 workspace_id: "ws-9".into(),
                 tab_id: "tab-3".into(),
                 pane_id: "pane-4".into(),
                 terminal_id: "42".into(),
                 agent_name: "rv-01arxexampleulid0000000".into(),
-            }),
+            })),
             native_session: Some(NativeSession {
                 source: "omp".into(),
                 agent: "rv-01arxexampleulid0000000".into(),
@@ -1129,6 +1180,7 @@ mod tests {
             interrupt_sent: false,
             manual: false,
             rescheduled: false,
+            backend: BackendKind::Herdr,
             preflight_key: Some("pino 10.4.0>10.4.1~".into()),
         }
     }
@@ -1511,6 +1563,41 @@ PRAGMA user_version = 1;";
         }
         assert!(Store::open(&path2).is_err());
         assert!(Store::open_readonly(&path2).is_err());
+    }
+
+    #[test]
+    fn version_six_history_migrates_as_herdr_runs_and_tern_targets_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        {
+            let mut store = Store::open(&path).unwrap();
+            store.save(&fixture("run-1"), "created").unwrap();
+            // Version 6 is the current layout without the backend column.
+            store
+                .conn
+                .execute_batch("ALTER TABLE runs DROP COLUMN backend; PRAGMA user_version = 6")
+                .unwrap();
+        }
+        assert!(Store::open_readonly(&path).is_err());
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(user_version(&store.conn).unwrap(), SCHEMA_VERSION);
+        let old = store.get("run-1").unwrap().unwrap();
+        assert_eq!(old.backend, BackendKind::Herdr);
+        assert_eq!(old.target, fixture("run-1").target);
+
+        let mut run = fixture("run-2");
+        run.branch = "omp/2-nightly".into();
+        run.backend = BackendKind::Tern;
+        run.target = Some(Target::Tern(crate::model::TernTarget {
+            window: String::new(),
+            session: "reveil".into(),
+            launch_id: "01launch".into(),
+            launch_dir: PathBuf::from("/state/runs/run-2/launches/01launch"),
+        }));
+        store.save(&run, "created").unwrap();
+        let got = store.get("run-2").unwrap().unwrap();
+        assert_eq!(got.backend, BackendKind::Tern);
+        assert_eq!(got.target, run.target);
     }
 
     #[test]

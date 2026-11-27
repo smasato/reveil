@@ -232,12 +232,19 @@ fn append(path: &Path, refusal: &Refusal) -> Result<()> {
     Ok(())
 }
 
+/// Withdraw an unused permit, after a launch that could not be confirmed.
+/// A start that already took the permit is not affected.
+pub fn revoke(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(PERMIT));
+}
+
 /// The process a launch became, or `None` while the permit is unused.
 pub fn started(dir: &Path) -> Result<Option<Started>> {
     read(&dir.join(STARTED))
 }
 
-/// Every start the guard refused for this launch directory.
+/// Every start the guard refused for this launch directory. A record still
+/// being written is left for the next read.
 pub fn refusals(dir: &Path) -> Result<Vec<Refusal>> {
     let path = dir.join(REFUSALS);
     let text = match std::fs::read_to_string(&path) {
@@ -245,7 +252,8 @@ pub fn refusals(dir: &Path) -> Result<Vec<Refusal>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error).wrap_err_with(|| format!("read {}", path.display())),
     };
-    text.lines()
+    text.split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
         .map(|line| {
             serde_json::from_str(line).wrap_err_with(|| format!("parse {}", path.display()))
         })

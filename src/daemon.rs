@@ -1,10 +1,12 @@
 use crate::{
+    backend::Backend,
     config::{self, Config},
     herdr::Herdr,
     model::*,
     paths::{Paths, private_dir},
     preflight, prompt, schedule,
     store::Store,
+    tern::Tern,
     usage,
     worktree::{self, CommandFiles, Tools},
 };
@@ -357,9 +359,9 @@ struct Engine {
     /// One-time next-run overrides by task, mirroring the store.
     overrides: HashMap<String, Override>,
     store: Store,
-    backends: HashMap<String, Herdr>,
+    backends: HashMap<(BackendKind, String), Backend>,
     workers: HashMap<String, JoinHandle<()>>,
-    subscriptions: HashMap<String, JoinHandle<()>>,
+    subscriptions: HashMap<(BackendKind, String), JoinHandle<()>>,
     worker_tx: mpsc::Sender<WorkerEvent>,
     events_tx: mpsc::Sender<()>,
     backend_uncertain: bool,
@@ -381,12 +383,25 @@ struct Engine {
 }
 
 impl Engine {
-    fn backend(&mut self, session: &str) -> Result<Herdr> {
-        if let Some(backend) = self.backends.get(session) {
+    /// Which backend instance serves a run of `kind`: one per Herdr session,
+    /// and one for the configured Tern session.
+    fn backend_key(&self, kind: BackendKind, herdr_session: &str) -> (BackendKind, String) {
+        match kind {
+            BackendKind::Herdr => (kind, herdr_session.to_owned()),
+            BackendKind::Tern => (kind, self.config.settings.tern_session.clone()),
+        }
+    }
+
+    fn backend(&mut self, kind: BackendKind, herdr_session: &str) -> Result<Backend> {
+        let key = self.backend_key(kind, herdr_session);
+        if let Some(backend) = self.backends.get(&key) {
             return Ok(backend.clone());
         }
-        let backend = Herdr::new(session)?;
-        self.backends.insert(session.to_owned(), backend.clone());
+        let backend = match kind {
+            BackendKind::Herdr => Backend::Herdr(Herdr::new(&key.1)?),
+            BackendKind::Tern => Backend::Tern(Tern::new(&key.1, &self.paths.runs_dir)?),
+        };
+        self.backends.insert(key, backend.clone());
         Ok(backend)
     }
 
@@ -686,7 +701,7 @@ impl Engine {
             if run.target.is_none()
                 && matches!(run.status, RunStatus::Starting | RunStatus::Working)
             {
-                let backend = self.backend(&run.herdr_session)?;
+                let backend = self.backend(run.backend, &run.herdr_session)?;
                 match backend.recover_target(&run).await {
                     Ok(Some(target)) => run.target = Some(target),
                     Ok(None) => {
@@ -724,24 +739,22 @@ impl Engine {
     }
 
     fn start_subscriptions(&mut self) -> Result<()> {
-        let mut sessions = HashSet::from([self.config.settings.herdr_session.clone()]);
-        sessions.extend(
-            self.store
-                .tracked()?
-                .into_iter()
-                .map(|run| run.herdr_session),
-        );
-        for session in sessions {
+        let settings = &self.config.settings;
+        let mut keys = HashSet::from([self.backend_key(settings.backend, &settings.herdr_session)]);
+        for run in self.store.tracked()? {
+            keys.insert(self.backend_key(run.backend, &run.herdr_session));
+        }
+        for key in keys {
             if self
                 .subscriptions
-                .get(&session)
+                .get(&key)
                 .is_some_and(|handle| !handle.is_finished())
             {
                 continue;
             }
-            let backend = self.backend(&session)?;
+            let backend = self.backend(key.0, &key.1)?;
             let sender = self.events_tx.clone();
-            self.subscriptions.insert(session, tokio::spawn(async move {
+            self.subscriptions.insert(key, tokio::spawn(async move {
                 if let Err(error) = backend.subscribe(sender).await {
                     tracing::debug!(%error, "Herdr subscription disconnected; authoritative reads will reconcile");
                     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -774,13 +787,7 @@ impl Engine {
         if let Some(first) = schedule::next_after(task, after)?
             && first <= through
         {
-            let mut record = new_record(
-                task,
-                &self.config.settings.herdr_session,
-                &self.paths,
-                first,
-                false,
-            );
+            let mut record = new_record(task, &self.config.settings, &self.paths, first, false);
             record.status = RunStatus::Missed;
             record.released = true;
             record.finished_at = Some(through);
@@ -805,13 +812,7 @@ impl Engine {
         match self.overrides.get(&task.id).map(|value| value.due_at) {
             Some(due) if due <= through => {
                 self.take_override(&task.id)?;
-                let mut record = new_record(
-                    task,
-                    &self.config.settings.herdr_session,
-                    &self.paths,
-                    due,
-                    false,
-                );
+                let mut record = new_record(task, &self.config.settings, &self.paths, due, false);
                 record.rescheduled = true;
                 record.status = RunStatus::Missed;
                 record.released = true;
@@ -907,13 +908,7 @@ impl Engine {
         };
         match skip {
             Some((summary, reason)) => {
-                let mut skipped = new_record(
-                    task,
-                    &self.config.settings.herdr_session,
-                    &self.paths,
-                    due,
-                    false,
-                );
+                let mut skipped = new_record(task, &self.config.settings, &self.paths, due, false);
                 skipped.rescheduled = rescheduled;
                 skipped.status = RunStatus::Skipped;
                 skipped.released = true;
@@ -954,7 +949,7 @@ impl Engine {
         }
         let mut record = new_record(
             task,
-            &self.config.settings.herdr_session,
+            &self.config.settings,
             &self.paths,
             scheduled_at,
             manual,
@@ -1162,13 +1157,7 @@ impl Engine {
             if self.store.blocking(&task.id, None)?.is_some() {
                 continue;
             }
-            let mut record = new_record(
-                task,
-                &config.settings.herdr_session,
-                &self.paths,
-                now,
-                false,
-            );
+            let mut record = new_record(task, &config.settings, &self.paths, now, false);
             let reason = usage::pull_reason(&surplus);
             // The reason is saved with the run in one transaction, so the
             // mark survives a restart (see `restore_pulled`).
@@ -1283,6 +1272,7 @@ impl Engine {
             }
             run.repo = task.repo.clone();
             run.timeout_secs = task.timeout_secs;
+            run.backend = self.config.settings.backend;
             run.herdr_session = self.config.settings.herdr_session.clone();
             begin_segment(&mut run, Utc::now())?;
             self.persist(&mut run, "execution slot reserved before Herdr mutation")?;
@@ -1315,7 +1305,12 @@ impl Engine {
             .truncate(true)
             .mode(0o600)
             .open(&overlay)?;
-        std::io::Write::write_all(&mut file, overlay_text(advisor_model).as_bytes())?;
+        let extension = match run.backend {
+            BackendKind::Herdr => None,
+            BackendKind::Tern => Some(crate::launch::write_extension(&directory)?),
+        };
+        let text = overlay_text(advisor_model, extension.as_deref());
+        std::io::Write::write_all(&mut file, text.as_bytes())?;
         file.sync_all()?;
         Ok(overlay)
     }
@@ -1327,7 +1322,7 @@ impl Engine {
             .and_then(|task| task.advisor_model.clone());
         let overlay = self.prepare_files(&run, advisor_model.as_deref())?;
         let directory = self.paths.run_dir(&run.id);
-        let backend = self.backend(&run.herdr_session)?;
+        let backend = self.backend(run.backend, &run.herdr_session)?;
         let tools = self.tools.clone();
         let sender = self.worker_tx.clone();
         let id = run.id.clone();
@@ -1469,7 +1464,7 @@ impl Engine {
             self.notify(&run).await;
             bail!(summary);
         }
-        let backend = self.backend(&run.herdr_session)?;
+        let backend = self.backend(run.backend, &run.herdr_session)?;
         if let Some(target) = &run.target {
             match backend.observe(target, run.native_session.as_ref()).await? {
                 Observation::Live(observation) if observation.status == "blocked" => bail!(
@@ -1518,18 +1513,7 @@ impl Engine {
             id.clone(),
             tokio::spawn(async move {
                 let outcome = async {
-                    let target = match &worker_run.target {
-                        Some(target) => match backend
-                            .observe(target, worker_run.native_session.as_ref())
-                            .await?
-                        {
-                            Observation::Gone | Observation::IdentityChanged => {
-                                backend.create_tab(&worker_run, &worktree).await?
-                            }
-                            Observation::Live(_) | Observation::Exited => target.clone(),
-                        },
-                        None => backend.create_tab(&worker_run, &worktree).await?,
-                    };
+                    let target = backend.resume_target(&worker_run, &worktree).await?;
                     persist_target(&sender, &id, target.clone()).await?;
                     let observation = backend
                         .resume_agent(&target, &worker_run, &worktree, &overlay)
@@ -1593,6 +1577,7 @@ impl Engine {
                         )?;
                         // The tab is already closed; notify without a stale target.
                         self.send_notification(
+                            run.backend,
                             &run.herdr_session,
                             &format!("reveil {}: worktree cleanup failed: {error}", run.task_id),
                             None,
@@ -1744,7 +1729,7 @@ impl Engine {
                     return Ok(());
                 }
                 let observation = if let Some(target) = &run.target {
-                    self.backend(&run.herdr_session)?
+                    self.backend(run.backend, &run.herdr_session)?
                         .observe(target, run.native_session.as_ref())
                         .await
                         .ok()
@@ -1844,7 +1829,7 @@ impl Engine {
                 continue;
             }
             if let Some(target) = run.target.clone() {
-                let backend = self.backend(&run.herdr_session)?;
+                let backend = self.backend(run.backend, &run.herdr_session)?;
                 observations.spawn(async move {
                     let observation = backend.observe(&target, run.native_session.as_ref()).await;
                     (run.id, observation)
@@ -1887,21 +1872,30 @@ impl Engine {
                         run.summary = Some("omp exited; original terminal and conversation retained for manual resume".into());
                     }
                     self.persist(&mut run, "agent exited without closing the owned terminal")?;
+                    // Herdr shows an exited agent itself; a Tern tab says nothing.
+                    if active && run.backend == BackendKind::Tern {
+                        self.notify(&run).await;
+                    }
                 }
             }
             Observation::Gone | Observation::IdentityChanged => {
                 run.awaiting_stop = false;
                 run.tab_closed = true;
-                if matches!(
+                let active = matches!(
                     run.status,
                     RunStatus::Starting | RunStatus::Working | RunStatus::Attention
-                ) {
+                );
+                if active {
                     run.status = RunStatus::Interrupted;
                     run.summary =
                         Some("owned agent or target disappeared; no automatic restart".into());
                     run.finished_at = Some(Utc::now());
                 }
                 self.persist(&mut run, "owned target no longer available")?;
+                // Herdr shows a closed or replaced agent itself; a Tern tab says nothing.
+                if active && run.backend == BackendKind::Tern {
+                    self.notify(&run).await;
+                }
             }
             Observation::Live(observation) => {
                 let mut changed = false;
@@ -2032,7 +2026,7 @@ impl Engine {
 
     async fn close_success(&mut self, run: &mut RunRecord) -> Result<()> {
         if let Some(target) = &run.target {
-            let backend = self.backend(&run.herdr_session)?;
+            let backend = self.backend(run.backend, &run.herdr_session)?;
             match backend.close_tab(target, run.native_session.as_ref()).await {
                 Ok(()) => {
                     run.tab_closed = true;
@@ -2146,7 +2140,7 @@ impl Engine {
 
     async fn signal_interrupt(&mut self, run: &mut RunRecord) -> Result<()> {
         if let Some(target) = &run.target {
-            let backend = self.backend(&run.herdr_session)?;
+            let backend = self.backend(run.backend, &run.herdr_session)?;
             match backend.interrupt(target, run.native_session.as_ref()).await {
                 Ok(()) => {
                     run.interrupt_sent = true;
@@ -2171,15 +2165,26 @@ impl Engine {
     async fn notify(&mut self, run: &RunRecord) {
         let summary = shorten(run.summary.as_deref().unwrap_or("inspect run history"));
         let message = format!("reveil {}: {:?}: {summary}", run.task_id, run.status);
-        self.send_notification(&run.herdr_session, &message, run.target.as_ref())
-            .await;
+        self.send_notification(
+            run.backend,
+            &run.herdr_session,
+            &message,
+            run.target.as_ref(),
+        )
+        .await;
     }
 
     /// Show a Herdr notification. One that Herdr skipped only because another
     /// toast was up or the previous one was too recent is shown again later in
     /// the background, so a burst of events does not lose any of them.
-    async fn send_notification(&mut self, session: &str, message: &str, target: Option<&Target>) {
-        let backend = match self.backend(session) {
+    async fn send_notification(
+        &mut self,
+        kind: BackendKind,
+        session: &str,
+        message: &str,
+        target: Option<&Target>,
+    ) {
+        let backend = match self.backend(kind, session) {
             Ok(backend) => backend,
             Err(error) => {
                 tracing::warn!(%error, "Herdr notification unavailable");
@@ -2222,6 +2227,7 @@ impl Engine {
         tracing::error!(%reason, "automatic dispatch suspended");
         self.cancel_queue("automatic dispatch suspended after repeated startup failures")?;
         self.send_notification(
+            run.backend,
             &run.herdr_session,
             &format!("reveil: dispatch suspended until `reveil daemon resume`: {reason}"),
             None,
@@ -2240,7 +2246,7 @@ impl Engine {
         let Some(target) = run.target.clone() else {
             return Ok(false);
         };
-        let backend = self.backend(&run.herdr_session)?;
+        let backend = self.backend(run.backend, &run.herdr_session)?;
         if let Err(close_error) = backend
             .close_tab(&target, run.native_session.as_ref())
             .await
@@ -2495,7 +2501,7 @@ fn transcript_has_no_messages(native: Option<&NativeSession>) -> bool {
 
 fn new_record(
     task: &Task,
-    session: &str,
+    settings: &Settings,
     paths: &Paths,
     scheduled_at: DateTime<Utc>,
     manual: bool,
@@ -2519,7 +2525,7 @@ fn new_record(
         status: RunStatus::Queued,
         repo: task.repo.clone(),
         timeout_secs: task.timeout_secs,
-        herdr_session: session.into(),
+        herdr_session: settings.herdr_session.clone(),
         target: None,
         native_session: None,
         deadline: None,
@@ -2535,6 +2541,7 @@ fn new_record(
         interrupt_sent: false,
         manual,
         rescheduled: false,
+        backend: settings.backend,
         preflight_key: None,
     }
 }
@@ -2738,13 +2745,19 @@ fn read_result(path: &Path) -> Result<(RunResult, Option<Result<NextRun, String>
 }
 
 /// omp config overlay for one run: never auto-resume, never wait on `ask`,
-/// and, when the task sets one, the advisor role's model. The model is
-/// written as a JSON string, which YAML reads as the same scalar.
-fn overlay_text(advisor_model: Option<&str>) -> String {
+/// when the task sets one, the advisor role's model, and for a Tern run the
+/// extension that reports the conversation to reveil. Strings are written
+/// as JSON strings, which YAML reads as the same scalars.
+fn overlay_text(advisor_model: Option<&str>, extension: Option<&Path>) -> String {
     let mut text = String::from("autoResume: false\nask:\n  timeout: 0\n");
     if let Some(model) = advisor_model {
         text.push_str("modelRoles:\n  advisor: ");
         text.push_str(&serde_json::Value::from(model).to_string());
+        text.push('\n');
+    }
+    if let Some(extension) = extension {
+        text.push_str("extensions:\n  - ");
+        text.push_str(&serde_json::Value::from(extension.to_string_lossy()).to_string());
         text.push('\n');
     }
     text

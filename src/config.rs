@@ -6,7 +6,9 @@
 //! ```toml
 //! [settings]
 //! max_concurrent = 2
+//! backend = "herdr"       # or "tern"; where new runs execute
 //! herdr_session = "default"
+//! tern_session = "reveil" # the Tern session whose tabs hold the runs
 //!
 //! [defaults]            # inheritable task fields only
 //! repo = "~/src/example"          # absolute or ~/-prefixed
@@ -92,7 +94,7 @@ const SNIPPETS_DIR: &str = "snippets";
 const INCLUDE_MARK: &str = "{{include";
 
 /// Fields accepted in `[settings]`.
-const SETTINGS_FIELDS: &[&str] = &["max_concurrent", "herdr_session"];
+const SETTINGS_FIELDS: &[&str] = &["max_concurrent", "backend", "herdr_session", "tern_session"];
 
 /// Fields accepted in `[defaults]` and also overridable per task.
 const COMMON_FIELDS: &[&str] = &[
@@ -199,7 +201,9 @@ struct RawPrompt {
 #[serde(deny_unknown_fields)]
 struct RawSettings {
     max_concurrent: Option<i64>,
+    backend: Option<String>,
     herdr_session: Option<String>,
+    tern_session: Option<String>,
 }
 
 /// A duration field accepts a duration string ("2h") or bare integer seconds.
@@ -601,7 +605,16 @@ fn build_settings(raw: &RawSettings, usage: Option<&RawUsage>) -> Result<Setting
     let usage = usage.map(build_usage).transpose()?;
     Ok(Settings {
         max_concurrent,
+        backend: match &raw.backend {
+            None => crate::model::BackendKind::Herdr,
+            Some(name) => crate::model::BackendKind::parse(name)
+                .map_err(|error| eyre!("settings.backend: {error}"))?,
+        },
         herdr_session,
+        tern_session: match &raw.tern_session {
+            None => "reveil".to_string(),
+            Some(s) => check_nonempty("settings.tern_session", s)?,
+        },
         usage,
     })
 }
@@ -1181,6 +1194,11 @@ fn scalar_item(scope_label: &str, field: &str, value: &str) -> Result<Option<tom
             };
             Item::Value(Value::from(b))
         }
+        "backend" => {
+            let kind = crate::model::BackendKind::parse(value.trim())
+                .map_err(|error| eyre!("{scope_label}.backend: {error}"))?;
+            Item::Value(Value::from(kind.as_str()))
+        }
         "max_concurrent" => {
             let n: i64 = value.trim().parse().map_err(|_| {
                 eyre!("{scope_label}.max_concurrent must be an integer, got '{value}'")
@@ -1224,7 +1242,8 @@ fn scalar_item(scope_label: &str, field: &str, value: &str) -> Result<Option<tom
             }
             Item::Value(Value::from(value))
         }
-        // herdr_session, base_remote, base_branch, model, description, prompt
+        // herdr_session, tern_session, base_remote, base_branch, model,
+        // description, prompt
         _ => {
             check_nonempty(&format!("{scope_label}.{field}"), value)?;
             Item::Value(Value::from(value))
@@ -1648,6 +1667,20 @@ dtstart = "2025-01-01T08:00:04"
         ] {
             assert!(parse(text).is_err(), "expected error: {name}");
         }
+    }
+
+    #[test]
+    fn backend_defaults_to_herdr_and_accepts_tern() {
+        let settings = parse("[settings]\n").unwrap().settings;
+        assert_eq!(settings.backend, crate::model::BackendKind::Herdr);
+        assert_eq!(settings.tern_session, "reveil");
+        let settings = parse("[settings]\nbackend = \"tern\"\ntern_session = \"jobs\"\n")
+            .unwrap()
+            .settings;
+        assert_eq!(settings.backend, crate::model::BackendKind::Tern);
+        assert_eq!(settings.tern_session, "jobs");
+        assert!(parse("[settings]\nbackend = \"tmux\"\n").is_err());
+        assert!(parse("[settings]\ntern_session = \"\"\n").is_err());
     }
 
     #[test]

@@ -5,7 +5,13 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
     pub max_concurrent: usize,
+    /// Where new runs execute. A run keeps the backend it started in.
+    #[serde(default)]
+    pub backend: BackendKind,
     pub herdr_session: String,
+    /// The Tern session whose tabs hold the runs.
+    #[serde(default = "tern_session_default")]
+    pub tern_session: String,
     /// Usage-aware deferral and pull-forward; `None` when `[usage]` is absent.
     #[serde(default)]
     pub usage: Option<crate::usage::UsagePolicy>,
@@ -161,13 +167,73 @@ pub struct NativeSession {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct Target {
+pub struct HerdrTarget {
     pub server_identity: String,
     pub workspace_id: String,
     pub tab_id: String,
     pub pane_id: String,
     pub terminal_id: String,
     pub agent_name: String,
+}
+
+/// One launch of the run's agent in a Tern tab. The launch directory is the
+/// identity: reveil created it for this launch alone, the launch guard
+/// records in it the pane it ran in, and that pane's command line names it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TernTarget {
+    /// Key of the Tern window whose sessions hold the tab.
+    pub window: String,
+    pub session: String,
+    pub launch_id: String,
+    pub launch_dir: PathBuf,
+}
+
+/// Where a run's agent lives. The two shapes share no field, so stored
+/// targets need no tag and earlier databases read as Herdr targets.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Target {
+    Herdr(HerdrTarget),
+    Tern(TernTarget),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendKind {
+    #[default]
+    Herdr,
+    Tern,
+}
+
+impl BackendKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Herdr => "herdr",
+            Self::Tern => "tern",
+        }
+    }
+
+    /// The name a prompt calls the terminal by.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Herdr => "Herdr",
+            Self::Tern => "Tern",
+        }
+    }
+
+    pub fn parse(name: &str) -> eyre::Result<Self> {
+        match name {
+            "herdr" => Ok(Self::Herdr),
+            "tern" => Ok(Self::Tern),
+            other => Err(eyre::eyre!(
+                "unknown backend {other:?}; expected \"herdr\" or \"tern\""
+            )),
+        }
+    }
+}
+
+fn tern_session_default() -> String {
+    "reveil".into()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -216,6 +282,9 @@ pub struct RunRecord {
     /// `no_changes` run lets the next scheduled run skip omp.
     #[serde(default)]
     pub preflight_key: Option<String>,
+    /// The backend the run started in; resume and cleanup stay there.
+    #[serde(default)]
+    pub backend: BackendKind,
 }
 
 /// The business fields of `result.json`. `next_run` is parsed separately so

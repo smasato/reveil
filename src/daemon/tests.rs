@@ -40,7 +40,9 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
     let config = Config {
         settings: Settings {
             max_concurrent: 2,
+            backend: BackendKind::Herdr,
             herdr_session: session,
+            tern_session: "reveil".into(),
             usage: None,
         },
         tasks: BTreeMap::from([(task.id.clone(), task.clone())]),
@@ -111,14 +113,14 @@ fn active_run(engine: &mut Engine, task: &Task) -> RunRecord {
 async fn an_unobservable_submission_keeps_its_original_deadline_and_slot() {
     let (_root, mut engine, task) = fixture();
     let mut run = active_run(&mut engine, &task);
-    run.target = Some(Target {
+    run.target = Some(Target::Herdr(HerdrTarget {
         server_identity: "unavailable-server".into(),
         workspace_id: "w1".into(),
         tab_id: "w1:t2".into(),
         pane_id: "w1:p2".into(),
         terminal_id: "term_owned".into(),
         agent_name: "rv-owned".into(),
-    });
+    }));
     engine
         .persist(&mut run, "owned target before transport loss")
         .unwrap();
@@ -830,14 +832,14 @@ fn fake_herdr(
     let socket = root.join("herdr.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let (herdr, identity) = Herdr::at_test_socket(socket);
-    let target = Target {
+    let target = Target::Herdr(HerdrTarget {
         server_identity: identity,
         workspace_id: "w1".into(),
         tab_id: "w1:t5".into(),
         pane_id: "w1:p9".into(),
         terminal_id: "term_42".into(),
         agent_name: "rv-run".into(),
-    };
+    });
     let pane = json!({"pane_id": "w1:p9", "terminal_id": "term_42", "workspace_id": "w1", "tab_id": "w1:t5"});
     let mut agent = pane.clone();
     agent["agent"] = json!("omp");
@@ -895,9 +897,16 @@ async fn a_notification_skipped_while_another_toast_is_up_is_shown_later() {
     };
     let (herdr, _target, mut calls) = fake_herdr(root.path(), &native, 1);
     let session = engine.config.settings.herdr_session.clone();
-    engine.backends.insert(session.clone(), herdr);
     engine
-        .send_notification(&session, "reveil review: Failed: setup failed", None)
+        .backends
+        .insert((BackendKind::Herdr, session.clone()), Backend::Herdr(herdr));
+    engine
+        .send_notification(
+            BackendKind::Herdr,
+            &session,
+            "reveil review: Failed: setup failed",
+            None,
+        )
         .await;
     let mut shows = 0;
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -928,9 +937,13 @@ async fn stalled_submission(
         value: path.display().to_string(),
     };
     let (herdr, target, mut calls) = fake_herdr(root, &native, 0);
-    engine
-        .backends
-        .insert(engine.config.settings.herdr_session.clone(), herdr);
+    engine.backends.insert(
+        (
+            BackendKind::Herdr,
+            engine.config.settings.herdr_session.clone(),
+        ),
+        Backend::Herdr(herdr),
+    );
     let mut run = starting_run(engine, task);
     run.target = Some(target);
     run.native_session = Some(native);
@@ -1488,10 +1501,14 @@ fn an_override_is_not_used_up_without_the_run_it_starts() {
 #[test]
 fn overlay_sets_the_advisor_model_only_when_the_task_has_one() {
     let base = "autoResume: false\nask:\n  timeout: 0\n";
-    assert_eq!(overlay_text(None), base);
+    assert_eq!(overlay_text(None, None), base);
     assert_eq!(
-        overlay_text(Some("anthropic/claude-opus-5-5:high")),
+        overlay_text(Some("anthropic/claude-opus-5-5:high"), None),
         format!("{base}modelRoles:\n  advisor: \"anthropic/claude-opus-5-5:high\"\n")
+    );
+    assert_eq!(
+        overlay_text(None, Some(Path::new("/state/runs/r 1/reveil-launch.ts"))),
+        format!("{base}extensions:\n  - \"/state/runs/r 1/reveil-launch.ts\"\n")
     );
 }
 

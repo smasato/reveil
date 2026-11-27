@@ -1,0 +1,461 @@
+//! reveil's Tern backend against a stand-in `tern` (`tests/tern/fake-tern.sh`)
+//! whose panes really run their command: the real launch guard, then a
+//! stand-in omp (`tests/tern/fake-omp.sh`).
+
+use reveil::model::{
+    BackendKind, NativeSession, Observation, RunRecord, RunStatus, Target, Task, TernTarget,
+};
+use reveil::tern::{Programs, Tern};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+const FAKES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/tern");
+
+struct World {
+    root: tempfile::TempDir,
+    tern: Tern,
+}
+
+impl World {
+    fn new() -> World {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("tern");
+        std::fs::create_dir_all(state.join("panes")).unwrap();
+        std::fs::create_dir(root.path().join("work")).unwrap();
+        // `tern` gets its state directory from this wrapper, not from the
+        // test process's environment, which every test shares.
+        let wrapper = root.path().join("tern.sh");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nFAKE_TERN='{}' exec '{FAKES}/fake-tern.sh' \"$@\"\n",
+                state.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let notes = root.path().join("notes.sh");
+        std::fs::write(
+            &notes,
+            format!(
+                "#!/bin/sh\nfor last; do :; done\necho \"$last\" >> '{}'\n",
+                root.path().join("notes.log").display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let programs = Programs {
+            tern: wrapper,
+            reveil: env!("CARGO_BIN_EXE_reveil").into(),
+            shell: vec!["/bin/sh".into(), "-c".into()],
+            omp: format!("{FAKES}/fake-omp.sh"),
+            osascript: notes,
+        };
+        let tern = Tern::with_programs(
+            programs,
+            "reveil",
+            &root.path().join("runs"),
+            Duration::from_secs(2),
+        );
+        World { root, tern }
+    }
+
+    fn state(&self) -> PathBuf {
+        self.root.path().join("tern")
+    }
+
+    fn work(&self) -> PathBuf {
+        self.root.path().join("work")
+    }
+
+    fn overlay(&self) -> PathBuf {
+        self.root.path().join("omp.yml")
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.state().join(name)).unwrap_or_default()
+    }
+
+    /// The commands `tern` received whose name is `command`.
+    fn calls(&self, command: &str) -> Vec<String> {
+        self.read("calls.log")
+            .lines()
+            .filter(|line| line.split(' ').next() == Some(command))
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn fake(&self, args: &[&str]) -> String {
+        let output = Command::new(self.root.path().join("tern.sh"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    /// The pane the launch of `target` runs in.
+    fn pane(&self, target: &TernTarget) -> String {
+        reveil::launch::started(&target.launch_dir)
+            .unwrap()
+            .unwrap()
+            .tern_pane
+            .unwrap()
+    }
+
+    fn steer(&self, target: &TernTarget, file: &str) {
+        std::fs::write(
+            self.state()
+                .join("panes")
+                .join(self.pane(target))
+                .join(file),
+            "",
+        )
+        .unwrap();
+    }
+
+    /// Start a fresh agent for `run` and return its target and conversation.
+    async fn start(&self, run: &RunRecord) -> (TernTarget, NativeSession) {
+        let target = self.tern.create_tab(run).unwrap();
+        let agent = self
+            .tern
+            .start_agent(&target, &task(), &self.work(), &self.overlay())
+            .await
+            .unwrap();
+        (target, agent.native_session.unwrap())
+    }
+
+    async fn status(&self, target: &TernTarget, expected: Option<&NativeSession>) -> String {
+        match self.tern.observe(target, expected).await.unwrap() {
+            Observation::Live(agent) => agent.status,
+            Observation::Exited => "exited".into(),
+            Observation::Gone => "gone".into(),
+            Observation::IdentityChanged => "identity changed".into(),
+        }
+    }
+
+    /// Poll until the agent of `target` has `status`: the stand-in omp
+    /// reacts to input and steering within a few polls.
+    async fn reaches(&self, target: &TernTarget, expected: Option<&NativeSession>, status: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let seen = self.status(target, expected).await;
+            if seen == status {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "agent is {seen}, never {status}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        // Stand-in omps run until told otherwise.
+        for dir in ["panes", "closed"] {
+            let Ok(panes) = std::fs::read_dir(self.state().join(dir)) else {
+                continue;
+            };
+            for pane in panes.flatten() {
+                if let Ok(pid) = std::fs::read_to_string(pane.path().join("pid")) {
+                    // Most have already exited with their pane.
+                    let _ = Command::new("kill")
+                        .arg(pid.trim())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            }
+        }
+    }
+}
+
+fn task() -> Task {
+    Task {
+        id: "nightly".into(),
+        description: String::new(),
+        enabled: true,
+        prompt: "p".into(),
+        repo: "/repo".into(),
+        base_remote: "origin".into(),
+        base_branch: "main".into(),
+        timezone: "UTC".into(),
+        timeout_secs: 60,
+        model: Some("provider/model:high".into()),
+        thinking: None,
+        advisor_model: None,
+        rrule: "FREQ=DAILY".into(),
+        dtstart: "2026-01-01T00:00:00".into(),
+        preflight: Vec::new(),
+        worktree_preflight: Vec::new(),
+        reschedule: None,
+        usage_defer: true,
+    }
+}
+
+fn run(id: &str) -> RunRecord {
+    let now = chrono::Utc::now();
+    RunRecord {
+        id: id.into(),
+        task_id: "nightly".into(),
+        scheduled_at: now,
+        created_at: now,
+        updated_at: now,
+        started_at: None,
+        first_started_at: None,
+        finished_at: None,
+        status: RunStatus::Starting,
+        repo: "/repo".into(),
+        timeout_secs: 60,
+        herdr_session: "default".into(),
+        branch: String::new(),
+        worktree: None,
+        cleanup: None,
+        result_path: "/tmp/result.json".into(),
+        target: None,
+        native_session: None,
+        deadline: None,
+        summary: None,
+        artifacts: Vec::new(),
+        released: false,
+        prompt_submitted: false,
+        saw_activity: false,
+        tab_closed: false,
+        segment: 0,
+        report_stamp: None,
+        awaiting_stop: false,
+        interrupt_sent: false,
+        manual: false,
+        rescheduled: false,
+        preflight_key: None,
+        backend: BackendKind::Tern,
+    }
+}
+
+#[tokio::test]
+async fn a_run_goes_from_a_new_tab_to_a_closed_one() {
+    let world = World::new();
+    let (target, native) = world.start(&run("run-1")).await;
+    // The first run creates the session; its conversation is the run's own.
+    assert_eq!(world.calls("new").len(), 1);
+    assert!(world.calls("new")[0].starts_with("new session reveil --window  --cwd "));
+    assert_eq!(
+        (native.agent.as_str(), native.kind.as_str()),
+        ("omp", "path")
+    );
+    assert!(Path::new(&native.value).starts_with(world.root.path().join("runs/run-1/sessions")));
+    assert!(
+        world
+            .read("omp-starts.log")
+            .contains("--model provider/model:high")
+    );
+    assert_eq!(world.status(&target, Some(&native)).await, "idle");
+
+    world
+        .tern
+        .prompt(&target, "read the instructions")
+        .await
+        .unwrap();
+    assert_eq!(world.status(&target, Some(&native)).await, "working");
+    let pane = world.pane(&target);
+    assert_eq!(
+        world.read(&format!("panes/{pane}/input.read")),
+        "paste read the instructions\nkeys Enter\n"
+    );
+
+    world.steer(&target, "finish");
+    world.reaches(&target, Some(&native), "idle").await;
+    world.tern.close_tab(&target, Some(&native)).await.unwrap();
+    assert_eq!(world.status(&target, Some(&native)).await, "gone");
+    assert!(world.state().join("closed").join(&pane).exists());
+
+    // A second run joins the existing session as a tab.
+    world.start(&run("run-2")).await;
+    assert!(world.calls("new")[1].starts_with("new tab reveil "));
+}
+
+#[tokio::test]
+async fn a_tern_restart_leaves_the_run_exited_until_reveil_resumes_it() {
+    let world = World::new();
+    let mut record = run("run-1");
+    let (target, native) = world.start(&record).await;
+    world.tern.prompt(&target, "work").await.unwrap();
+    let old_pane = world.pane(&target);
+
+    world.fake(&["fake-restart"]);
+    // Tern ran the pane's command again; the guard refused it, so omp
+    // started once and nothing resumed the conversation.
+    assert_eq!(world.status(&target, Some(&native)).await, "exited");
+    assert_eq!(world.read("omp-starts.log").lines().count(), 1);
+    assert!(world.tern.prompt(&target, "again").await.is_err());
+    assert!(world.tern.interrupt(&target, Some(&native)).await.is_err());
+
+    record.target = Some(Target::Tern(target.clone()));
+    record.native_session = Some(native.clone());
+    let resumed = world.tern.resume_target(&record).await.unwrap();
+    assert_ne!(resumed.launch_id, target.launch_id);
+    // The exited tab is closed; the conversation continues in a new one.
+    assert!(world.state().join("closed").join(&old_pane).exists());
+    let agent = world
+        .tern
+        .resume_agent(&resumed, &record, &world.work(), &world.overlay())
+        .await
+        .unwrap();
+    assert_eq!(agent.native_session.as_ref(), Some(&native));
+    let starts = world.read("omp-starts.log");
+    assert!(
+        starts
+            .lines()
+            .nth(1)
+            .unwrap()
+            .ends_with(&format!("--resume {}", native.value)),
+        "{starts}"
+    );
+    assert_eq!(world.status(&resumed, Some(&native)).await, "idle");
+}
+
+#[tokio::test]
+async fn a_live_agent_is_resumed_in_place() {
+    let world = World::new();
+    let mut record = run("run-1");
+    let (target, native) = world.start(&record).await;
+    record.target = Some(Target::Tern(target.clone()));
+    record.native_session = Some(native.clone());
+
+    let resumed = world.tern.resume_target(&record).await.unwrap();
+    assert_eq!(resumed, target);
+    let agent = world
+        .tern
+        .resume_agent(&resumed, &record, &world.work(), &world.overlay())
+        .await
+        .unwrap();
+    assert_eq!(agent.native_session, Some(native));
+    assert_eq!(world.calls("new").len(), 1);
+}
+
+#[tokio::test]
+async fn omp_without_the_extension_never_receives_the_prompt() {
+    let world = World::new();
+    std::fs::write(world.state().join("omp-silent"), "").unwrap();
+    let target = world.tern.create_tab(&run("run-1")).unwrap();
+    let error = world
+        .tern
+        .start_agent(&target, &task(), &world.work(), &world.overlay())
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("did not report its conversation"),
+        "{error:#}"
+    );
+    assert!(world.tern.prompt(&target, "work").await.is_err());
+    assert!(world.calls("send").is_empty());
+    // The tab is still the run's and can be closed.
+    world.tern.close_tab(&target, None).await.unwrap();
+    assert_eq!(world.status(&target, None).await, "gone");
+}
+
+#[tokio::test]
+async fn a_second_conversation_in_the_run_changes_its_identity() {
+    let world = World::new();
+    let (target, native) = world.start(&run("run-1")).await;
+    // What `/new` leaves behind when the extension did not cancel it.
+    std::fs::write(Path::new(&native.value).with_file_name("other.jsonl"), "").unwrap();
+
+    assert_eq!(
+        world.status(&target, Some(&native)).await,
+        "identity changed"
+    );
+    assert!(world.tern.interrupt(&target, Some(&native)).await.is_err());
+    assert!(world.tern.prompt(&target, "work").await.is_err());
+    assert!(world.tern.close_tab(&target, Some(&native)).await.is_err());
+    assert!(world.calls("send").is_empty());
+    assert!(world.calls("close").is_empty());
+
+    // So does a conversation other than the one the run saved.
+    let other = NativeSession {
+        value: "/elsewhere/conversation.jsonl".into(),
+        ..native
+    };
+    let (second, _) = world.start(&run("run-2")).await;
+    assert_eq!(
+        world.status(&second, Some(&other)).await,
+        "identity changed"
+    );
+}
+
+#[tokio::test]
+async fn an_approval_wait_is_blocked_and_escape_ends_the_loop() {
+    let world = World::new();
+    std::fs::write(world.state().join("omp-approval"), "").unwrap();
+    let (target, native) = world.start(&run("run-1")).await;
+    world.tern.prompt(&target, "work").await.unwrap();
+    world.reaches(&target, Some(&native), "blocked").await;
+    // No prompt goes into an open approval.
+    assert!(world.tern.prompt(&target, "more").await.is_err());
+    assert_eq!(world.calls("send").len(), 2);
+
+    world.tern.interrupt(&target, Some(&native)).await.unwrap();
+    world.reaches(&target, Some(&native), "idle").await;
+    assert!(world.calls("send")[2].ends_with("keys Escape"));
+}
+
+#[tokio::test]
+async fn an_unreachable_tern_is_an_error_not_a_lost_run() {
+    let world = World::new();
+    let (target, native) = world.start(&run("run-1")).await;
+    std::fs::write(world.state().join("down"), "").unwrap();
+    // Let the cached inspection expire.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let error = world
+        .tern
+        .observe(&target, Some(&native))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("no Tern is running"),
+        "{error:#}"
+    );
+    assert!(world.tern.interrupt(&target, Some(&native)).await.is_err());
+
+    // A start that cannot reach Tern leaves no permit for a later start.
+    let late = world.tern.create_tab(&run("run-2")).unwrap();
+    assert!(
+        world
+            .tern
+            .start_agent(&late, &task(), &world.work(), &world.overlay())
+            .await
+            .is_err()
+    );
+    assert!(!late.launch_dir.join("permit.json").exists());
+}
+
+#[tokio::test]
+async fn closing_a_run_takes_its_refused_fork_and_leaves_other_panes() {
+    let world = World::new();
+    let (target, native) = world.start(&run("run-1")).await;
+    let (other, other_native) = world.start(&run("run-2")).await;
+    let own = world.pane(&target);
+    let forked = world.fake(&["fake-fork", &own]);
+    assert_eq!(world.read(&format!("panes/{forked}/exited")).trim(), "75");
+
+    world.tern.close_tab(&target, Some(&native)).await.unwrap();
+    assert!(world.state().join("closed").join(&own).exists());
+    assert!(world.state().join("closed").join(&forked).exists());
+    assert_eq!(world.status(&other, Some(&other_native)).await, "idle");
+}
+
+#[tokio::test]
+async fn a_notification_carries_the_message_as_an_argument() {
+    let world = World::new();
+    world
+        .tern
+        .notify("reveil nightly: Failed: \"quoted\" & more")
+        .await
+        .unwrap();
+    let notes = std::fs::read_to_string(world.root.path().join("notes.log")).unwrap();
+    assert_eq!(notes, "reveil nightly: Failed: \"quoted\" & more\n");
+}

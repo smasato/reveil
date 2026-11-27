@@ -143,8 +143,9 @@ enum ConfigSub {
     Show,
     /// Set one field in the settings or defaults table.
     ///
-    /// FIELD is the TOML key: settings accepts max_concurrent and
-    /// herdr_session; defaults accepts repo, base_remote, base_branch,
+    /// FIELD is the TOML key: settings accepts max_concurrent, backend,
+    /// herdr_session and tern_session; defaults accepts repo, base_remote,
+    /// base_branch,
     /// timezone, timeout, model, thinking, reschedule, reschedule_min and
     /// reschedule_max. Durations take humantime ("2h") or seconds ("7200");
     /// an empty VALUE removes optional fields like model or thinking.
@@ -1273,6 +1274,7 @@ fn print_run_detail(run: &Value) {
         "branch",
         "worktree",
         "cleanup",
+        "backend",
         "herdr_session",
         "released",
         "awaiting_stop",
