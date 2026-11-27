@@ -1960,3 +1960,135 @@ async fn a_stopping_daemon_refuses_accepted_requests_instead_of_dropping_them() 
     let refused = UnixStream::connect(&socket).await.unwrap_err();
     assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
 }
+
+/// A finished Tern run whose tab holds `panes` besides the agent's own:
+/// reveil's records as the launch guard and the extension leave them, and
+/// a stand-in `tern` that lists the panes. Returns the run and the log of
+/// the commands `tern` receives.
+fn finished_tern_run(
+    engine: &mut Engine,
+    task: &Task,
+    root: &Path,
+    extra_panes: &[&str],
+) -> (RunRecord, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let fakes = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/tern");
+    let state = root.join("tern");
+    let mut run = active_run(engine, task);
+    let launch_dir = engine.paths.run_dir(&run.id).join("launches/l1");
+    std::fs::create_dir_all(&launch_dir).unwrap();
+    std::fs::write(
+        launch_dir.join("started.json"),
+        json!({"launch_id": "l1", "pid": 1, "tern_pane": "101", "at": fixed_time()}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        launch_dir.join("state.json"),
+        json!({
+            "launch_id": "l1", "pid": 1, "seq": 9, "updated_at": fixed_time(),
+            "phase": "idle", "session_file": run.native_session.as_ref().unwrap().value,
+            "session_id": "s", "turns": 1, "stop_reason": "stop", "approvals": [],
+            "blocked": 0, "moved": [],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(state.join("panes/101")).unwrap();
+    std::fs::write(state.join("session"), "").unwrap();
+    std::fs::write(
+        state.join("panes/101/argv"),
+        format!("reveil\nlaunch\n{}\n", launch_dir.display()),
+    )
+    .unwrap();
+    for pane in extra_panes {
+        std::fs::create_dir_all(state.join("panes").join(pane)).unwrap();
+        std::fs::write(state.join("panes").join(pane).join("argv"), "zsh\n").unwrap();
+        std::fs::write(state.join("panes").join(pane).join("tab"), "101\n").unwrap();
+    }
+    let wrapper = root.join("tern.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nFAKE_TERN='{}' exec '{fakes}/fake-tern.sh' \"$@\"\n",
+            state.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let tern = Tern::with_programs(
+        crate::tern::Programs {
+            tern: wrapper,
+            reveil: "/usr/bin/false".into(),
+            shell: vec!["/bin/sh".into(), "-c".into()],
+            omp: "/usr/bin/false".into(),
+            osascript: "/usr/bin/true".into(),
+        },
+        "reveil",
+        &engine.paths.runs_dir,
+        Duration::from_secs(1),
+    );
+    engine
+        .backends
+        .insert((BackendKind::Tern, "reveil".into()), Backend::Tern(tern));
+    let worktree = root.join("worktree");
+    std::fs::create_dir(&worktree).unwrap();
+    std::fs::write(worktree.join("human-work.txt"), "unsaved").unwrap();
+    run.backend = BackendKind::Tern;
+    run.worktree = Some(worktree);
+    run.branch = format!("omp/{}", run.id);
+    run.target = Some(Target::Tern(TernTarget {
+        window: String::new(),
+        session: "reveil".into(),
+        launch_id: "l1".into(),
+        launch_dir,
+    }));
+    engine
+        .persist(&mut run, "tern run awaiting its report")
+        .unwrap();
+    std::fs::write(
+        &run.result_path,
+        r#"{"outcome":"success","summary":"done","artifacts":[]}"#,
+    )
+    .unwrap();
+    (run, state.join("calls.log"))
+}
+
+#[tokio::test]
+async fn a_successful_tern_run_keeps_its_worktree_while_a_human_pane_shares_the_tab() {
+    let (root, mut engine, task) = fixture();
+    let (run, calls) = finished_tern_run(&mut engine, &task, root.path(), &["102"]);
+
+    engine.observe_all().await.unwrap();
+
+    let saved = engine.record(&run.id).unwrap();
+    assert_eq!(saved.status, RunStatus::Success);
+    assert!(!saved.tab_closed);
+    assert!(
+        saved.cleanup.as_deref().unwrap().starts_with("skipped"),
+        "{:?}",
+        saved.cleanup
+    );
+    let worktree = saved.worktree.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("human-work.txt")).unwrap(),
+        "unsaved"
+    );
+    let calls = std::fs::read_to_string(calls).unwrap();
+    assert!(!calls.contains("close"), "{calls}");
+    assert!(!engine.workers.contains_key(&run.id));
+}
+
+#[tokio::test]
+async fn a_successful_tern_run_alone_in_its_tab_is_closed_and_cleaned_up() {
+    let (root, mut engine, task) = fixture();
+    let (run, calls) = finished_tern_run(&mut engine, &task, root.path(), &[]);
+
+    engine.observe_all().await.unwrap();
+
+    let saved = engine.record(&run.id).unwrap();
+    assert_eq!(saved.status, RunStatus::Success);
+    assert!(saved.tab_closed);
+    assert_eq!(saved.cleanup.as_deref(), Some("pending"));
+    let calls = std::fs::read_to_string(calls).unwrap();
+    assert!(calls.contains("close --window  101"), "{calls}");
+}

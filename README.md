@@ -641,7 +641,7 @@ reveil config set settings backend tern
 - 拡張は、会話を置き換える `/new`・`/resume`・`/branch` を取り消します。`/tree` は同じ会話ファイルの中の移動なので取り消しません。subagent の会話は状態に含めません。
 - 実行の会話は `~/.local/state/reveil/runs/RUN_ID/sessions/` に保存します。ここに会話が 2 つあるか、拡張が別の会話への切り替えを記録した場合、reveil はその実行に入力を送らず、タブも閉じません。実行は `interrupted` になり、通知します。
 - 中断は `Esc` を 1 回送ります。承認待ちの画面では、`Esc` は拒否として扱われます。
-- 成功した実行のタブは閉じます。`/fork` でガードが拒否した pane も一緒に閉じます。人が足した pane は閉じません。
+- 成功した実行のタブは閉じ、worktree を削除します。`/fork` でガードが拒否した pane も一緒に閉じます。タブに人が足した pane があるときは、何も閉じず、worktree も残します（`cleanup` に `skipped` と記録します）。実行の pane だけが先に閉じられていた場合も、残りを確かめられないので worktree を残します。
 
 Tern のデーモンが止まると、中で動いていた omp も終了します。Tern は起動し直したあと、各 pane のコマンドラインに `--restore` を足して実行し直します。ガードはこれを拒否するので、reveil が決めていない再開は起きません。このとき実行は `interrupted` になり、通知します。続きは `reveil resume <RUN>` で再開してください。reveil は、止まったタブを閉じ、新しいタブで同じ会話を `--resume` 付きで開き、続きの指示を送ります。
 

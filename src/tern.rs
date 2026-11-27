@@ -103,6 +103,18 @@ struct Inspect {
 #[derive(Debug, Deserialize)]
 struct Session {
     name: String,
+    #[serde(default)]
+    tabs: Vec<Tab>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Tab {
+    blocks: Vec<Block>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Block {
+    id: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -522,40 +534,59 @@ impl Tern {
     }
 
     /// Close the run's tab, and the panes in which the guard refused a copy
-    /// of the launch (`/fork`). Only panes whose command line names the
-    /// launch are closed; a pane a human added to the tab stays.
+    /// of the launch (`/fork`). Closes nothing and fails when the tab holds
+    /// a pane reveil did not start, or when the run's own pane is gone and
+    /// its tab can no longer be told: a human who split the tab may be
+    /// working in the run's worktree, which the caller removes after a
+    /// successful close.
     pub async fn close_tab(
         &self,
         target: &TernTarget,
         expected: Option<&NativeSession>,
     ) -> Result<()> {
+        // Decide on what Tern holds now, not on a cached inspection.
+        *self.inner.inspected.lock().await = None;
         let own = match self.located(target).await? {
-            None | Some((_, Seat::Gone)) => None,
+            None | Some((_, Seat::Gone)) => {
+                bail!("the run's pane is gone; what remains of its tab cannot be checked")
+            }
             Some((_, Seat::Foreign)) => bail!("the run tab's pane runs another command"),
-            Some((pane, Seat::Exited(_))) => Some(pane),
+            Some((pane, Seat::Exited(_))) => pane,
             Some((pane, Seat::Alive)) => match observation(target, expected)? {
                 Observation::IdentityChanged => {
                     bail!("omp runs another conversation than the run's")
                 }
-                _ => Some(pane),
+                _ => pane,
             },
         };
-        if let Some(pane) = own {
-            self.mutate(&["close", "--window", &target.window, &pane.to_string()])
-                .await?;
-        }
+        let mut ours = vec![own];
         for refusal in launch::refusals(&target.launch_dir)? {
             let Some(pane) = refusal.tern_pane.and_then(|pane| pane.parse::<u64>().ok()) else {
                 continue;
             };
-            if Some(pane) == own {
-                continue;
+            if !ours.contains(&pane)
+                && matches!(self.seat(pane, target).await?, Seat::Exited(status) if status == i64::from(launch::REFUSED))
+            {
+                ours.push(pane);
             }
-            if let Seat::Exited(status) = self.seat(pane, target).await?
-                && status == i64::from(launch::REFUSED)
-                && let Err(error) = self
-                    .mutate(&["close", "--window", &target.window, &pane.to_string()])
-                    .await
+        }
+        let inspect = self.inspect().await?;
+        let shared = inspect
+            .sessions
+            .iter()
+            .flat_map(|session| &session.tabs)
+            .filter(|tab| tab.blocks.iter().any(|block| ours.contains(&block.id)))
+            .flat_map(|tab| &tab.blocks)
+            .any(|block| !ours.contains(&block.id));
+        if shared {
+            bail!("the run tab holds a pane reveil did not start; nothing was closed");
+        }
+        self.mutate(&["close", "--window", &target.window, &own.to_string()])
+            .await?;
+        for pane in &ours[1..] {
+            if let Err(error) = self
+                .mutate(&["close", "--window", &target.window, &pane.to_string()])
+                .await
             {
                 tracing::warn!(pane, %error, "refused launch pane retained");
             }

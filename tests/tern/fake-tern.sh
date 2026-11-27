@@ -9,14 +9,17 @@
 #   panes/ID/exited    the command's exit status, once it ended
 #   panes/ID/pid       written by fake-omp.sh
 #   panes/ID/input     what `send` delivered, one line per call
+#   panes/ID/tab       the tab the pane is in, when not a tab of its own
 #
 # A pane's command really runs, in the background, with TERN_PANE set.
-# Two extra commands play events a real Tern causes on its own:
+# Three extra commands play what Tern or a human does on their own:
 #
 #   fake-restart       the daemon restarted: every pane's program is killed
 #                      and its command runs again with `--restore x` added
 #   fake-fork ID       omp's /fork: a new pane runs pane ID's command with
 #                      `--fork x` added
+#   fake-split ID      a human splits pane ID's tab: a new pane there runs
+#                      a shell
 set -u
 state=${FAKE_TERN:?}
 command=$1
@@ -90,22 +93,41 @@ fake-fork)
 	echo "$id"
 	exit 0
 	;;
+fake-split)
+	next_id
+	mkdir -p "$state/panes/$id"
+	cp "$state/panes/$1/cwd" "$state/panes/$id/cwd"
+	echo "$1" >"$state/panes/$id/tab"
+	# shellcheck disable=SC2016 # expanded by the pane's shell
+	start "$id" /bin/sh -c 'echo $$ >"$FAKE_TERN/panes/$TERN_PANE/pid"; exec sleep 300'
+	await "$state/panes/$id/pid"
+	echo "$id"
+	exit 0
+	;;
 esac
 
 [ -e "$state/down" ] && fail "no Tern is running"
 
 case $command in
 inspect)
-	sessions=
-	[ -e "$state/session" ] && sessions='{"name":"reveil"}'
 	panes=
+	tabs=
 	for pane in "$state"/panes/*/; do
 		[ -e "$pane/argv" ] || continue
+		id=$(basename "$pane")
 		line=$(tr '\n' ' ' <"$pane/argv" | sed 's/\\/\\\\/g; s/"/\\"/g')
 		exited=null
 		[ -e "$pane/exited" ] && exited=$(cat "$pane/exited")
-		panes="$panes${panes:+,}{\"pane\":$(basename "$pane"),\"args\":[\"-c\",\"$line\"],\"exited\":$exited}"
+		panes="$panes${panes:+,}{\"pane\":$id,\"args\":[\"-c\",\"$line\"],\"exited\":$exited}"
+		[ -e "$pane/tab" ] && continue
+		blocks="{\"id\":$id}"
+		for other in "$state"/panes/*/; do
+			[ "$(cat "$other/tab" 2>/dev/null)" = "$id" ] && blocks="$blocks,{\"id\":$(basename "$other")}"
+		done
+		tabs="$tabs${tabs:+,}{\"id\":$id,\"blocks\":[$blocks]}"
 	done
+	sessions=
+	[ -e "$state/session" ] && sessions="{\"name\":\"reveil\",\"tabs\":[$tabs]}"
 	echo "{\"sessions\":[$sessions],\"panes\":[$panes]}"
 	;;
 new)

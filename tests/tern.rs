@@ -459,3 +459,28 @@ async fn a_notification_carries_the_message_as_an_argument() {
     let notes = std::fs::read_to_string(world.root.path().join("notes.log")).unwrap();
     assert_eq!(notes, "reveil nightly: Failed: \"quoted\" & more\n");
 }
+
+#[tokio::test]
+async fn a_tab_a_human_split_is_not_closed() {
+    let world = World::new();
+    let (target, native) = world.start(&run("run-1")).await;
+    let own = world.pane(&target);
+    world.fake(&["fake-fork", &own]);
+    let human = world.fake(&["fake-split", &own]);
+
+    let error = world
+        .tern
+        .close_tab(&target, Some(&native))
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("did not start"), "{error:#}");
+    assert!(world.calls("close").is_empty());
+    assert_eq!(world.status(&target, Some(&native)).await, "idle");
+    assert!(world.state().join("panes").join(&human).exists());
+
+    // Once the run's own pane is gone, what is left of its tab cannot be
+    // checked, so closing still fails.
+    world.fake(&["close", "--window", "", &own]);
+    assert!(world.tern.close_tab(&target, Some(&native)).await.is_err());
+    assert_eq!(world.calls("close").len(), 1);
+}
