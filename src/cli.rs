@@ -414,6 +414,15 @@ enum ServiceSub {
 
 /// Parse argv and dispatch the selected command.
 pub async fn run() -> Result<()> {
+    // The launch guard refuses every command line but the permitted one, so
+    // it reads its arguments itself: a parser's own rejection would end the
+    // start without the guard's exit code and record.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "launch")
+    {
+        crate::launch::guard(std::env::args_os().skip(1).collect());
+    }
     let cli = Cli::parse();
     let json = cli.json;
     let paths = Paths::new(cli.config, cli.state_dir).wrap_err("resolve configuration paths")?;

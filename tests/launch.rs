@@ -1,0 +1,306 @@
+use reveil::launch::{self, Phase, REFUSED};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+const REVEIL: &str = env!("CARGO_BIN_EXE_reveil");
+
+/// A permitted launch of a command that appends one line to `ran` per run.
+struct Permitted {
+    _root: tempfile::TempDir,
+    dir: PathBuf,
+    ran: PathBuf,
+    line: Vec<String>,
+}
+
+fn permitted() -> Permitted {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("launch");
+    let ran = root.path().join("ran");
+    let command = [
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        format!(
+            "echo \"$REVEIL_LAUNCH_ID $REVEIL_LAUNCH_DIR $$ $*\" >> {}",
+            ran.display()
+        ),
+        "agent".to_string(),
+    ];
+    let line = launch::permit(Path::new(REVEIL), &dir, "launch-1", &command).unwrap();
+    Permitted {
+        _root: root,
+        dir,
+        ran,
+        line,
+    }
+}
+
+fn start(line: &[String], pane: &str) -> Output {
+    Command::new(&line[0])
+        .args(&line[1..])
+        .env("TERN_PANE", pane)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn runs(permitted: &Permitted) -> Vec<String> {
+    std::fs::read_to_string(&permitted.ran)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn a_permitted_command_line_runs_once_as_the_recorded_process() {
+    let permitted = permitted();
+    assert_eq!(launch::started(&permitted.dir).unwrap(), None);
+
+    let first = start(&permitted.line, "pane-1");
+    assert!(first.status.success(), "{first:?}");
+    let started = launch::started(&permitted.dir).unwrap().unwrap();
+    assert_eq!(started.launch_id, "launch-1");
+    assert_eq!(started.tern_pane.as_deref(), Some("pane-1"));
+    // The guard became the command: same process, launch identity in its environment.
+    assert_eq!(
+        runs(&permitted),
+        [format!(
+            "launch-1 {} {} ",
+            permitted.dir.display(),
+            started.pid
+        )]
+    );
+    assert!(launch::refusals(&permitted.dir).unwrap().is_empty());
+
+    // The same command line again, as a multiplexer restoring the pane runs it.
+    let second = start(&permitted.line, "pane-2");
+    assert_eq!(second.status.code(), Some(REFUSED), "{second:?}");
+    assert_eq!(runs(&permitted).len(), 1);
+    let refusals = launch::refusals(&permitted.dir).unwrap();
+    assert_eq!(refusals.len(), 1);
+    assert_eq!(refusals[0].tern_pane.as_deref(), Some("pane-2"));
+    assert_eq!(refusals[0].argv, permitted.line[1..]);
+    assert_eq!(launch::started(&permitted.dir).unwrap(), Some(started));
+}
+
+#[test]
+fn a_command_line_with_added_arguments_is_refused_and_spends_the_permit() {
+    let permitted = permitted();
+    let mut restored = permitted.line.clone();
+    restored.extend(["--restore".to_string(), "/tmp/session.jsonl".to_string()]);
+
+    let output = start(&restored, "pane-1");
+    assert_eq!(output.status.code(), Some(REFUSED), "{output:?}");
+    let refusals = launch::refusals(&permitted.dir).unwrap();
+    assert_eq!(refusals.len(), 1);
+    assert_eq!(refusals[0].argv, restored[1..]);
+
+    // The permit does not survive the refused start.
+    let output = start(&permitted.line, "pane-1");
+    assert_eq!(output.status.code(), Some(REFUSED), "{output:?}");
+    assert!(runs(&permitted).is_empty());
+    assert_eq!(launch::started(&permitted.dir).unwrap(), None);
+}
+
+#[test]
+fn of_concurrent_starts_exactly_one_runs() {
+    let permitted = permitted();
+    let children: Vec<_> = (0..8)
+        .map(|_| {
+            Command::new(&permitted.line[0])
+                .args(&permitted.line[1..])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let codes: Vec<_> = children
+        .into_iter()
+        .map(|mut child| child.wait().unwrap().code())
+        .collect();
+    assert_eq!(codes.iter().filter(|code| **code == Some(0)).count(), 1);
+    assert_eq!(
+        codes.iter().filter(|code| **code == Some(REFUSED)).count(),
+        7
+    );
+    assert_eq!(runs(&permitted).len(), 1);
+    assert_eq!(launch::refusals(&permitted.dir).unwrap().len(), 7);
+}
+
+#[test]
+fn starts_without_a_permit_are_refused_whatever_their_shape() {
+    let root = tempfile::tempdir().unwrap();
+    let plain = root.path().join("not-a-launch");
+    std::fs::create_dir(&plain).unwrap();
+    let cases: [Vec<&str>; 5] = [
+        vec!["launch"],
+        vec!["launch", "--help"],
+        vec!["launch", "relative", "--", "/usr/bin/true"],
+        vec!["launch", plain.to_str().unwrap(), "--", "/usr/bin/true"],
+        vec!["launch", "--config", "x", "--", "/usr/bin/true"],
+    ];
+    for case in cases {
+        let output = Command::new(REVEIL).args(&case).output().unwrap();
+        assert_eq!(output.status.code(), Some(REFUSED), "{case:?}: {output:?}");
+    }
+    // A directory that never held a permit gets no record.
+    assert_eq!(std::fs::read_dir(&plain).unwrap().count(), 0);
+}
+
+#[test]
+fn a_launch_directory_is_never_reused() {
+    let permitted = permitted();
+    let error = launch::permit(
+        Path::new(REVEIL),
+        &permitted.dir,
+        "launch-2",
+        &["/usr/bin/true".to_string()],
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("create launch directory"));
+}
+
+/// Deliver `steps` to the extension as omp would, with the environment the
+/// guard gives the agent. Returns the harness output.
+fn deliver(dir: &Path, launch_id: &str, steps: Value) -> Value {
+    let source = tempfile::tempdir().unwrap();
+    let extension = launch::write_extension(source.path()).unwrap();
+    let output = Command::new("bun")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/launch/harness.ts"
+        ))
+        .arg(&extension)
+        .arg(steps.to_string())
+        .env("REVEIL_LAUNCH_DIR", dir)
+        .env("REVEIL_LAUNCH_ID", launch_id)
+        .output()
+        .expect("bun runs the extension harness");
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn the_extension_reports_a_turn_and_its_approval_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(launch::state(dir.path(), "launch-1").unwrap(), None);
+    let steps = |last: Value| {
+        let mut steps = vec![
+            json!({"event": "session_start", "session_file": "/s/a.jsonl"}),
+            json!({"event": "agent_start"}),
+            json!({"event": "tool_approval_requested", "payload": {"toolCallId": "call-1"}}),
+        ];
+        steps.extend(last.as_array().unwrap().iter().cloned());
+        Value::from(steps)
+    };
+
+    deliver(dir.path(), "launch-1", steps(json!([])));
+    let waiting = launch::state(dir.path(), "launch-1").unwrap().unwrap();
+    assert_eq!(waiting.phase, Phase::Working);
+    assert_eq!(waiting.approvals, ["call-1"]);
+    assert_eq!(
+        waiting.session_file.as_deref(),
+        Some(Path::new("/s/a.jsonl"))
+    );
+    assert_eq!(waiting.session_id.as_deref(), Some("session-id"));
+    assert_eq!((waiting.seq, waiting.turns), (3, 0));
+
+    deliver(
+        dir.path(),
+        "launch-1",
+        steps(json!([
+            {"event": "tool_approval_resolved", "payload": {"toolCallId": "call-1", "approved": false}},
+            {"event": "agent_end", "payload": {"messages": [
+                {"role": "user"},
+                {"role": "assistant", "stopReason": "aborted"},
+                {"role": "toolResult"},
+            ]}},
+        ])),
+    );
+    let ended = launch::state(dir.path(), "launch-1").unwrap().unwrap();
+    assert_eq!(ended.phase, Phase::Idle);
+    assert_eq!(ended.stop_reason.as_deref(), Some("aborted"));
+    assert!(ended.approvals.is_empty());
+    assert_eq!((ended.turns, ended.blocked), (1, 0));
+    assert!(ended.moved.is_empty());
+
+    // Another launch's report is never taken for this launch's state.
+    assert!(launch::state(dir.path(), "launch-2").is_err());
+}
+
+#[test]
+fn the_extension_cancels_replacing_the_conversation_and_reports_one_it_missed() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = deliver(
+        dir.path(),
+        "launch-1",
+        json!([
+            {"event": "session_start", "session_file": "/s/a.jsonl"},
+            {"event": "session_before_switch", "payload": {"reason": "new"}},
+            {"event": "session_before_branch", "payload": {"entryId": "e"}},
+            {"event": "session_switch", "session_file": "/s/b.jsonl", "payload": {"reason": "resume"}},
+            {"event": "agent_start"},
+        ]),
+    );
+    assert_eq!(output["results"][1], json!({"cancel": true}));
+    assert_eq!(output["results"][2], json!({"cancel": true}));
+    let state = launch::state(dir.path(), "launch-1").unwrap().unwrap();
+    assert_eq!(state.blocked, 2);
+    // The launch's own conversation stays the reference; the other is reported once.
+    assert_eq!(state.session_file.as_deref(), Some(Path::new("/s/a.jsonl")));
+    assert_eq!(state.moved.len(), 1);
+    assert_eq!(state.moved[0].event, "session_switch");
+    assert_eq!(
+        state.moved[0].session_file.as_deref(),
+        Some(Path::new("/s/b.jsonl"))
+    );
+}
+
+#[test]
+fn the_extension_keeps_a_subagent_session_out_of_the_launch_state() {
+    let dir = tempfile::tempdir().unwrap();
+    deliver(
+        dir.path(),
+        "launch-1",
+        json!([
+            {"event": "session_start", "session_file": "/s/a.jsonl"},
+            {"event": "agent_start"},
+            {"instance": 1, "event": "session_start", "session_file": "/s/a/Sub.jsonl"},
+            {"instance": 1, "event": "agent_start"},
+            {"event": "agent_end", "payload": {"messages": [], "willContinue": true}},
+            {"instance": 1, "event": "agent_end", "payload": {"messages": [{"role": "assistant", "stopReason": "stop"}]}},
+        ]),
+    );
+    let state = launch::state(dir.path(), "launch-1").unwrap().unwrap();
+    assert_eq!(state.session_file.as_deref(), Some(Path::new("/s/a.jsonl")));
+    // The launch's loop ended waiting for the subagent: still working.
+    assert_eq!(
+        (state.phase, state.turns, state.seq),
+        (Phase::Working, 1, 3)
+    );
+    assert_eq!(state.stop_reason, None);
+    assert!(state.moved.is_empty());
+}
+
+#[test]
+fn the_extension_still_cancels_when_it_cannot_write_its_state() {
+    let dir = tempfile::tempdir().unwrap();
+    // A directory where the state file belongs makes every report fail.
+    std::fs::create_dir_all(dir.path().join("state.json/blocker")).unwrap();
+    let output = deliver(
+        dir.path(),
+        "launch-1",
+        json!([
+            {"event": "session_start", "session_file": "/s/a.jsonl"},
+            {"event": "session_before_switch", "payload": {"reason": "new"}},
+        ]),
+    );
+    assert_eq!(output["results"][1], json!({"cancel": true}));
+    let notes = output["notes"].as_array().unwrap();
+    assert!(
+        notes[0].as_str().unwrap().contains("cannot write"),
+        "{notes:?}"
+    );
+}

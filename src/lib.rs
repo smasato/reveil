@@ -3,6 +3,7 @@ pub mod config;
 pub mod daemon;
 pub mod herdr;
 pub mod ipc;
+pub mod launch;
 pub mod model;
 pub mod paths;
 pub mod preflight;
