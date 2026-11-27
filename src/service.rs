@@ -1,4 +1,4 @@
-//! Own the current user's reveil LaunchAgent, never its task data or Herdr agents.
+//! Own the current user's reveil LaunchAgent, never its task data or running agents.
 
 use crate::paths::Paths;
 use eyre::Result;
@@ -461,7 +461,7 @@ mod launchd {
                 || job.pid.is_none()
             {
                 bail!(
-                    "service ownership conflict: IPC identity does not match the managed launchd PID/config/state; a foreground daemon may own {}; stop that scheduler explicitly, not its Herdr agents",
+                    "service ownership conflict: IPC identity does not match the managed launchd PID/config/state; a foreground daemon may own {}; stop that scheduler explicitly, not its agents",
                     self.paths.socket.display()
                 );
             }
@@ -520,7 +520,7 @@ mod launchd {
         async fn preflight_start(&self, snapshot: &Snapshot) -> Result<()> {
             if snapshot.job.is_none() && snapshot.daemon.is_some() {
                 bail!(
-                    "a foreground daemon already owns {}; stop that scheduler explicitly before installing/restarting the service; Herdr agents need not be stopped",
+                    "a foreground daemon already owns {}; stop that scheduler explicitly before installing/restarting the service; running agents need not be stopped",
                     self.paths.socket.display()
                 );
             }

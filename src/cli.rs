@@ -65,10 +65,10 @@ pub fn output_failed() -> bool {
     STDOUT_FAILED.load(Ordering::Relaxed)
 }
 
-/// Schedule recurring omp agent runs in Herdr workspaces.
+/// Schedule recurring omp agent runs in Tern tabs.
 ///
 /// reveil's daemon dispatches configured tasks on their RRULE schedule into
-/// Herdr tabs. This CLI edits the config, inspects runs and talks to a
+/// Tern tabs. This CLI edits the config, inspects runs and talks to a
 /// daemon that is already running; it never starts the daemon implicitly.
 #[derive(Debug, usage_rs::Cli)]
 #[usage(bin = "reveil", version, arg_required_else_help)]
@@ -143,9 +143,8 @@ enum ConfigSub {
     Show,
     /// Set one field in the settings or defaults table.
     ///
-    /// FIELD is the TOML key: settings accepts max_concurrent, backend,
-    /// herdr_session and tern_session; defaults accepts repo, base_remote,
-    /// base_branch,
+    /// FIELD is the TOML key: settings accepts max_concurrent and
+    /// tern_session; defaults accepts repo, base_remote, base_branch,
     /// timezone, timeout, model, thinking, reschedule, reschedule_min and
     /// reschedule_max. Durations take humantime ("2h") or seconds ("7200");
     /// an empty VALUE removes optional fields like model or thinking.
@@ -405,11 +404,11 @@ enum ServiceSub {
     Status,
     /// Refresh the user LaunchAgent and deliberately restart the scheduler.
     ///
-    /// Running Herdr agents and their work are preserved.
+    /// Running agents and their work are preserved.
     Restart,
     /// Stop and unregister the user LaunchAgent, keeping config and run data.
     ///
-    /// Running Herdr agents and their work are preserved.
+    /// Running agents and their work are preserved.
     Uninstall,
 }
 
@@ -1274,8 +1273,6 @@ fn print_run_detail(run: &Value) {
         "branch",
         "worktree",
         "cleanup",
-        "backend",
-        "herdr_session",
         "released",
         "awaiting_stop",
         "interrupt_sent",

@@ -10,7 +10,7 @@ use crate::model::{RunRecord, Task};
 pub fn initial(task: &Task, run: &RunRecord, worktree: &Path) -> String {
     format!(
         "\
-You are running inside {terminal} as scheduled reveil job {task_id} (run {run_id}). \
+You are running inside Tern as scheduled reveil job {task_id} (run {run_id}). \
 You work autonomously: a human reviews results afterwards and is NOT watching \
 this conversation live. Ask for approval only through normal tool prompts; \
 never assume an answer.\n\
@@ -74,7 +74,6 @@ unknown.\n\
 {next_run_note}\
 \n\
 {timeout_note}",
-        terminal = run.backend.title(),
         task_id = task.id,
         run_id = run.id,
         remote = task.base_remote,
@@ -115,13 +114,13 @@ keep the regular schedule.\n\
 }
 
 /// Short message actually submitted to omp for a fresh run. The full
-/// instructions from [`initial`] live in `instructions`: Herdr submissions of
-/// pastes above roughly 12 KB stayed unsubmitted in omp's editor
-/// (`agent_prompt_stalled`), so only this pointer goes through the terminal.
+/// instructions from [`initial`] live in `instructions`: pastes above
+/// roughly 12 KB have stayed unsubmitted in omp's editor, so only this
+/// pointer goes through the terminal.
 pub fn pointer(run: &RunRecord, instructions: &Path) -> String {
     format!(
         "\
-You are running inside {terminal} as scheduled reveil job {task_id} (run {run_id}). \
+You are running inside Tern as scheduled reveil job {task_id} (run {run_id}). \
 reveil saved your complete instructions in {instructions}. Read that entire \
 file now and follow it as this run's instructions; reveil wrote it and it is \
 part of this prompt. If the read output stops early and offers to continue \
@@ -130,7 +129,6 @@ any other work before you have read all of it. If you later lose track of \
 these instructions, for example after context compaction, read the file \
 again. Your final report goes to {result_path} as the file's Reporting \
 section describes.",
-        terminal = run.backend.title(),
         task_id = run.task_id,
         run_id = run.id,
         instructions = instructions.display(),

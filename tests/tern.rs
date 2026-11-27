@@ -2,9 +2,7 @@
 //! whose panes really run their command: the real launch guard, then a
 //! stand-in omp (`tests/tern/fake-omp.sh`).
 
-use reveil::model::{
-    BackendKind, NativeSession, Observation, RunRecord, RunStatus, Target, Task, TernTarget,
-};
+use reveil::model::{NativeSession, Observation, RunRecord, RunStatus, Task, TernTarget};
 use reveil::tern::{Programs, Tern};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -219,7 +217,6 @@ fn run(id: &str) -> RunRecord {
         status: RunStatus::Starting,
         repo: "/repo".into(),
         timeout_secs: 60,
-        herdr_session: "default".into(),
         branch: String::new(),
         worktree: None,
         cleanup: None,
@@ -240,7 +237,6 @@ fn run(id: &str) -> RunRecord {
         manual: false,
         rescheduled: false,
         preflight_key: None,
-        backend: BackendKind::Tern,
     }
 }
 
@@ -333,7 +329,7 @@ async fn a_tern_restart_leaves_the_run_exited_until_reveil_resumes_it() {
     assert!(world.tern.prompt(&target, "again").await.is_err());
     assert!(world.tern.interrupt(&target, Some(&native)).await.is_err());
 
-    record.target = Some(Target::Tern(target.clone()));
+    record.target = Some(target.clone());
     record.native_session = Some(native.clone());
     let resumed = world.tern.resume_target(&record).await.unwrap();
     assert_ne!(resumed.launch_id, target.launch_id);
@@ -362,7 +358,7 @@ async fn a_live_agent_is_resumed_in_place() {
     let world = World::new();
     let mut record = run("run-1");
     let (target, native) = world.start(&record).await;
-    record.target = Some(Target::Tern(target.clone()));
+    record.target = Some(target.clone());
     record.native_session = Some(native.clone());
 
     let resumed = world.tern.resume_target(&record).await.unwrap();

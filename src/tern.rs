@@ -642,7 +642,7 @@ impl Tern {
     /// alive, otherwise a new launch. A tab whose agent exited is closed
     /// first; its conversation is in the transcript, not in the pane.
     pub async fn resume_target(&self, run: &RunRecord) -> Result<TernTarget> {
-        if let Some(crate::model::Target::Tern(old)) = &run.target {
+        if let Some(old) = &run.target {
             match self.observe(old, run.native_session.as_ref()).await? {
                 Observation::Live(_) => return Ok(old.clone()),
                 Observation::Exited => {

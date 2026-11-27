@@ -12,13 +12,11 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::model::{
-    BackendKind, LockRecord, NativeSession, Override, RunRecord, RunStatus, Target,
-};
+use crate::model::{LockRecord, NativeSession, Override, RunRecord, RunStatus, TernTarget};
 
 /// On-disk schema generation. Bump only with a deliberate migration; opening
 /// a database written by a newer build is a hard error, never a reset.
-const SCHEMA_VERSION: u32 = 7;
+const SCHEMA_VERSION: u32 = 8;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -38,7 +36,6 @@ CREATE TABLE IF NOT EXISTS runs (
     ) VIRTUAL,
     repo TEXT NOT NULL,
     timeout_secs INTEGER NOT NULL,
-    herdr_session TEXT NOT NULL,
     branch TEXT NOT NULL,
     worktree TEXT,
     cleanup TEXT,
@@ -58,8 +55,7 @@ CREATE TABLE IF NOT EXISTS runs (
     manual INTEGER NOT NULL DEFAULT 0,
     interrupt_sent INTEGER NOT NULL DEFAULT 0,
     preflight_key TEXT,
-    rescheduled INTEGER NOT NULL DEFAULT 0,
-    backend TEXT NOT NULL DEFAULT 'herdr'
+    rescheduled INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_runs_task_created ON runs (task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_task_blocked ON runs (task_id, blocked, released);
@@ -137,12 +133,34 @@ CREATE TABLE IF NOT EXISTS overrides (
 /// Columns added by version 6; a version-5 database lacks exactly these.
 const V6_COLUMNS: &[&str] = &["rescheduled"];
 
-/// Version 7 records which execution backend runs each run. Every earlier
-/// run ran in Herdr.
+/// Version 7 recorded which execution backend ran each run. The default is
+/// the one backend every earlier run used.
 const MIGRATE_V6_TO_V7: &str = "ALTER TABLE runs ADD COLUMN backend TEXT NOT NULL DEFAULT 'herdr';";
 
 /// Columns added by version 7; a version-6 database lacks exactly these.
 const V7_COLUMNS: &[&str] = &["backend"];
+
+/// Version 8 runs every task in Tern and drops the two columns that said
+/// where a run ran. The stored target of a Herdr run has a shape this build
+/// no longer reads, so it is cleared; the run's status, summary and events
+/// stay as history.
+const MIGRATE_V7_TO_V8: &str = "\
+UPDATE runs SET target = NULL WHERE backend = 'herdr';
+ALTER TABLE runs DROP COLUMN backend;
+ALTER TABLE runs DROP COLUMN herdr_session;";
+
+/// Columns dropped by version 8: `herdr_session` from every earlier version
+/// and `backend` from version 7.
+const V8_DROPPED_COLUMNS: &[&str] = &["herdr_session", "backend"];
+
+/// The Herdr runs a version-7 database still tracks, by the condition
+/// [`Store::tracked`] had in that version.
+const V7_TRACKED_HERDR_RUNS: &str = "\
+SELECT id FROM runs WHERE backend = 'herdr' AND (
+    (blocked = 1 AND released = 0)
+    OR awaiting_stop = 1
+    OR (target IS NOT NULL AND tab_closed = 0)
+) ORDER BY scheduled_at ASC, rowid ASC";
 
 /// Every RunRecord field persisted, in schema order.
 const RUN_COLUMNS: &[&str] = &[
@@ -157,7 +175,6 @@ const RUN_COLUMNS: &[&str] = &[
     "status",
     "repo",
     "timeout_secs",
-    "herdr_session",
     "branch",
     "worktree",
     "cleanup",
@@ -178,7 +195,6 @@ const RUN_COLUMNS: &[&str] = &[
     "interrupt_sent",
     "preflight_key",
     "rescheduled",
-    "backend",
 ];
 
 fn run_projection() -> &'static str {
@@ -252,9 +268,8 @@ fn apply_schema(conn: &Connection) -> Result<()> {
 /// are unique ULID names, so the unique index cannot reject them.
 fn migrate_v1(conn: &Connection) -> Result<()> {
     check_tables(conn, 1)?;
-    let v1_columns: Vec<&str> = RUN_COLUMNS
-        .iter()
-        .copied()
+    let v1_columns: Vec<&str> = v7_columns()
+        .into_iter()
         .filter(|name| {
             !V2_COLUMNS.contains(name)
                 && !V3_COLUMNS.contains(name)
@@ -282,9 +297,8 @@ fn migrate_v1(conn: &Connection) -> Result<()> {
 /// their current `started_at`.
 fn migrate_v2(conn: &Connection) -> Result<()> {
     check_tables(conn, 2)?;
-    let v2_columns: Vec<&str> = RUN_COLUMNS
-        .iter()
-        .copied()
+    let v2_columns: Vec<&str> = v7_columns()
+        .into_iter()
         .filter(|name| {
             !V3_COLUMNS.contains(name)
                 && !V5_COLUMNS.contains(name)
@@ -381,9 +395,8 @@ fn migrate_v4(conn: &Connection) -> Result<()> {
 /// all started by the regular schedule or by hand, and no override exists.
 fn migrate_v5(conn: &Connection) -> Result<()> {
     check_tables(conn, 5)?;
-    let v5_columns: Vec<&str> = RUN_COLUMNS
-        .iter()
-        .copied()
+    let v5_columns: Vec<&str> = v7_columns()
+        .into_iter()
         .filter(|name| !V6_COLUMNS.contains(name) && !V7_COLUMNS.contains(name))
         .collect();
     check_runs_columns(conn, &v5_columns)?;
@@ -399,13 +412,12 @@ fn migrate_v5(conn: &Connection) -> Result<()> {
     transaction.commit().wrap_err("commit schema migration")
 }
 
-/// Upgrade a verified version-6 database to version 7. Existing runs all
-/// ran in Herdr, which the column default records.
+/// Upgrade a verified version-6 database to version 7. The column default
+/// records where every existing run ran.
 fn migrate_v6(conn: &Connection) -> Result<()> {
     check_tables(conn, 6)?;
-    let v6_columns: Vec<&str> = RUN_COLUMNS
-        .iter()
-        .copied()
+    let v6_columns: Vec<&str> = v7_columns()
+        .into_iter()
         .filter(|name| !V7_COLUMNS.contains(name))
         .collect();
     check_runs_columns(conn, &v6_columns)?;
@@ -416,6 +428,38 @@ fn migrate_v6(conn: &Connection) -> Result<()> {
         .execute_batch(MIGRATE_V6_TO_V7)
         .wrap_err("migrate schema v6 to v7")?;
     transaction
+        .pragma_update(None, "user_version", 7)
+        .wrap_err("record schema version")?;
+    transaction.commit().wrap_err("commit schema migration")
+}
+
+/// Upgrade a verified version-7 database to version 8. Refuses, changing
+/// nothing, while a Herdr run is still tracked: this build could neither
+/// observe nor stop it.
+fn migrate_v7(conn: &Connection) -> Result<()> {
+    check_tables(conn, 7)?;
+    check_runs_columns(conn, &v7_columns())?;
+    let transaction = conn
+        .unchecked_transaction()
+        .wrap_err("begin schema migration")?;
+    let tracked = transaction
+        .prepare(V7_TRACKED_HERDR_RUNS)
+        .wrap_err("inspect tracked Herdr runs")?
+        .query_map([], |row| row.get(0))
+        .wrap_err("read tracked Herdr runs")?
+        .collect::<rusqlite::Result<Vec<String>>>()
+        .wrap_err("collect tracked Herdr runs")?;
+    if !tracked.is_empty() {
+        return Err(eyre!(
+            "cannot upgrade the database to schema v{SCHEMA_VERSION}: Herdr run(s) {} are still tracked, and this build runs only Tern. \
+             Finish or clear them and close their tabs with the previous reveil version, then start this one again",
+            tracked.join(", ")
+        ));
+    }
+    transaction
+        .execute_batch(MIGRATE_V7_TO_V8)
+        .wrap_err("migrate schema v7 to v8")?;
+    transaction
         .pragma_update(None, "user_version", SCHEMA_VERSION)
         .wrap_err("record schema version")?;
     transaction.commit().wrap_err("commit schema migration")
@@ -423,12 +467,21 @@ fn migrate_v6(conn: &Connection) -> Result<()> {
 
 /// Run columns of versions 3 and 4, which share the runs layout.
 fn v4_columns() -> Vec<&'static str> {
-    RUN_COLUMNS
-        .iter()
-        .copied()
+    v7_columns()
+        .into_iter()
         .filter(|name| {
             !V5_COLUMNS.contains(name) && !V6_COLUMNS.contains(name) && !V7_COLUMNS.contains(name)
         })
+        .collect()
+}
+
+/// Run columns of version 7: the current ones and those version 8 dropped.
+/// Earlier layouts are this one without the columns added since.
+fn v7_columns() -> Vec<&'static str> {
+    RUN_COLUMNS
+        .iter()
+        .chain(V8_DROPPED_COLUMNS)
+        .copied()
         .collect()
 }
 
@@ -514,14 +567,13 @@ fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         status: decode_status(&row.get::<_, String>("status")?).map_err(field)?,
         repo: PathBuf::from(row.get::<_, String>("repo")?),
         timeout_secs: row.get::<_, i64>("timeout_secs")? as u64,
-        herdr_session: row.get("herdr_session")?,
         branch: row.get("branch")?,
         worktree: row.get::<_, Option<String>>("worktree")?.map(PathBuf::from),
         cleanup: row.get("cleanup")?,
         result_path: PathBuf::from(row.get::<_, String>("result_path")?),
         target: row
             .get::<_, Option<String>>("target")?
-            .map(|raw| decode_json::<Target>(&raw, "target"))
+            .map(|raw| decode_json::<TernTarget>(&raw, "target"))
             .transpose()
             .map_err(field)?,
         native_session: row
@@ -543,7 +595,6 @@ fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         interrupt_sent: row.get("interrupt_sent")?,
         preflight_key: row.get("preflight_key")?,
         rescheduled: row.get("rescheduled")?,
-        backend: BackendKind::parse(&row.get::<_, String>("backend")?).map_err(field)?,
     })
 }
 
@@ -594,6 +645,7 @@ impl Store {
                 migrate_v4(&conn)?;
                 migrate_v5(&conn)?;
                 migrate_v6(&conn)?;
+                migrate_v7(&conn)?;
                 check_required_schema(&conn)?;
             }
             2 => {
@@ -602,6 +654,7 @@ impl Store {
                 migrate_v4(&conn)?;
                 migrate_v5(&conn)?;
                 migrate_v6(&conn)?;
+                migrate_v7(&conn)?;
                 check_required_schema(&conn)?;
             }
             3 => {
@@ -609,21 +662,29 @@ impl Store {
                 migrate_v4(&conn)?;
                 migrate_v5(&conn)?;
                 migrate_v6(&conn)?;
+                migrate_v7(&conn)?;
                 check_required_schema(&conn)?;
             }
             4 => {
                 migrate_v4(&conn)?;
                 migrate_v5(&conn)?;
                 migrate_v6(&conn)?;
+                migrate_v7(&conn)?;
                 check_required_schema(&conn)?;
             }
             5 => {
                 migrate_v5(&conn)?;
                 migrate_v6(&conn)?;
+                migrate_v7(&conn)?;
                 check_required_schema(&conn)?;
             }
             6 => {
                 migrate_v6(&conn)?;
+                migrate_v7(&conn)?;
+                check_required_schema(&conn)?;
+            }
+            7 => {
+                migrate_v7(&conn)?;
                 check_required_schema(&conn)?;
             }
             SCHEMA_VERSION => check_required_schema(&conn)?,
@@ -692,18 +753,18 @@ impl Store {
         let tx = self.conn.savepoint().wrap_err("begin save transaction")?;
         tx.execute(
             "INSERT INTO runs (id, task_id, scheduled_at, created_at, updated_at, \
-             started_at, finished_at, status, repo, timeout_secs, herdr_session, branch, \
+             started_at, finished_at, status, repo, timeout_secs, branch, \
              worktree, cleanup, \
              result_path, target, native_session, deadline, summary, artifacts, released, \
              prompt_submitted, saw_activity, tab_closed, segment, report_stamp, awaiting_stop, manual, interrupt_sent, \
-             first_started_at, preflight_key, rescheduled, backend) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33) \
+             first_started_at, preflight_key, rescheduled) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31) \
              ON CONFLICT (id) DO UPDATE SET \
              task_id=excluded.task_id, scheduled_at=excluded.scheduled_at, \
              created_at=excluded.created_at, updated_at=excluded.updated_at, \
              started_at=excluded.started_at, finished_at=excluded.finished_at, \
              status=excluded.status, repo=excluded.repo, timeout_secs=excluded.timeout_secs, \
-             herdr_session=excluded.herdr_session, branch=excluded.branch, \
+             branch=excluded.branch, \
              worktree=excluded.worktree, cleanup=excluded.cleanup, \
              result_path=excluded.result_path, target=excluded.target, \
              native_session=excluded.native_session, deadline=excluded.deadline, \
@@ -713,7 +774,7 @@ impl Store {
              segment=excluded.segment, report_stamp=excluded.report_stamp, \
              awaiting_stop=excluded.awaiting_stop, manual=excluded.manual, interrupt_sent=excluded.interrupt_sent, \
              first_started_at=excluded.first_started_at, preflight_key=excluded.preflight_key, \
-             rescheduled=excluded.rescheduled, backend=excluded.backend",
+             rescheduled=excluded.rescheduled",
             params![
                 run.id,
                 run.task_id,
@@ -725,7 +786,6 @@ impl Store {
                 encode_status(run.status)?,
                 encode_path(&run.repo),
                 i64::try_from(run.timeout_secs).wrap_err("timeout exceeds SQLite integer range")?,
-                run.herdr_session,
                 run.branch,
                 run.worktree.as_deref().map(encode_path),
                 run.cleanup,
@@ -747,7 +807,6 @@ impl Store {
                 encode_opt_time(run.first_started_at),
                 run.preflight_key,
                 run.rescheduled,
-                run.backend.as_str(),
             ],
         )
         .wrap_err("insert run row")?;
@@ -1122,7 +1181,6 @@ fn override_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Override> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::HerdrTarget;
     use chrono::Duration as ChronoDuration;
 
     const T0: &str = "2026-10-11T00:00:00Z";
@@ -1146,21 +1204,20 @@ mod tests {
             status: RunStatus::Working,
             repo: PathBuf::from("/Users/smasato/dev/repo"),
             timeout_secs: 7200,
-            herdr_session: "default".into(),
             branch: "omp/1791000004-nightly".into(),
             worktree: Some(PathBuf::from(
                 "/Users/smasato/dev/repo.omp-1791000004-nightly",
             )),
             cleanup: None,
             result_path: PathBuf::from("/Users/smasato/.local/state/reveil/runs/run-1/result.json"),
-            target: Some(Target::Herdr(HerdrTarget {
-                server_identity: "dev:1 ino:2 ctime:3".into(),
-                workspace_id: "ws-9".into(),
-                tab_id: "tab-3".into(),
-                pane_id: "pane-4".into(),
-                terminal_id: "42".into(),
-                agent_name: "rv-01arxexampleulid0000000".into(),
-            })),
+            target: Some(TernTarget {
+                window: String::new(),
+                session: "reveil".into(),
+                launch_id: "01launch".into(),
+                launch_dir: PathBuf::from(
+                    "/Users/smasato/.local/state/reveil/runs/run-1/launches/01launch",
+                ),
+            }),
             native_session: Some(NativeSession {
                 source: "omp".into(),
                 agent: "rv-01arxexampleulid0000000".into(),
@@ -1180,7 +1237,6 @@ mod tests {
             interrupt_sent: false,
             manual: false,
             rescheduled: false,
-            backend: BackendKind::Herdr,
             preflight_key: Some("pino 10.4.0>10.4.1~".into()),
         }
     }
@@ -1204,7 +1260,6 @@ mod tests {
                 status,
                 repo: PathBuf::from("/repo"),
                 timeout_secs: 120,
-                herdr_session: "default".into(),
                 branch: String::new(),
                 result_path: PathBuf::from("/tmp/r.json"),
                 released: false,
@@ -1499,11 +1554,13 @@ PRAGMA user_version = 1;";
             migrate_v1(&conn).unwrap();
             assert_eq!(user_version(&conn).unwrap(), 2);
             conn.execute(
+                // The failed run was cleared: one that still blocked its task
+                // would stop the upgrade at version 7.
                 "INSERT INTO runs (id, task_id, scheduled_at, created_at, updated_at, started_at, \
-                 status, repo, timeout_secs, herdr_session, branch, result_path, artifacts) \
-                 VALUES ('resumed', 'nightly', 0, 0, 0, ?1, 'success', '/repo', 60, 'default', \
+                 status, released, repo, timeout_secs, herdr_session, branch, result_path, artifacts) \
+                 VALUES ('resumed', 'nightly', 0, 0, 0, ?1, 'success', 0, '/repo', 60, 'default', \
                  'omp/1-nightly', '/tmp/r.json', '[]'), \
-                 ('no-events', 'nightly', 0, 0, 0, ?2, 'failed', '/repo', 60, 'default', \
+                 ('no-events', 'nightly', 0, 0, 0, ?2, 'failed', 1, '/repo', 60, 'default', \
                  'omp/2-nightly', '/tmp/r.json', '[]')",
                 params![encode_time(resumed), encode_time(first)],
             )
@@ -1565,39 +1622,426 @@ PRAGMA user_version = 1;";
         assert!(Store::open_readonly(&path2).is_err());
     }
 
+    /// The schema a version-7 build created, with the two columns version 8
+    /// drops.
+    const V7_SCHEMA: &str = "\
+CREATE TABLE runs (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    scheduled_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    started_at INTEGER,
+    first_started_at INTEGER,
+    finished_at INTEGER,
+    status TEXT NOT NULL,
+    blocked INTEGER NOT NULL GENERATED ALWAYS AS (
+        status IN ('queued','starting','working','attention','failed','timed_out','interrupted','unknown')
+    ) VIRTUAL,
+    repo TEXT NOT NULL,
+    timeout_secs INTEGER NOT NULL,
+    herdr_session TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    worktree TEXT,
+    cleanup TEXT,
+    result_path TEXT NOT NULL,
+    target TEXT,
+    native_session TEXT,
+    deadline INTEGER,
+    summary TEXT,
+    artifacts TEXT NOT NULL,
+    released INTEGER NOT NULL DEFAULT 0,
+    prompt_submitted INTEGER NOT NULL DEFAULT 0,
+    saw_activity INTEGER NOT NULL DEFAULT 0,
+    tab_closed INTEGER NOT NULL DEFAULT 0,
+    segment INTEGER NOT NULL DEFAULT 1,
+    report_stamp TEXT,
+    awaiting_stop INTEGER NOT NULL DEFAULT 0,
+    manual INTEGER NOT NULL DEFAULT 0,
+    interrupt_sent INTEGER NOT NULL DEFAULT 0,
+    preflight_key TEXT,
+    rescheduled INTEGER NOT NULL DEFAULT 0,
+    backend TEXT NOT NULL DEFAULT 'herdr'
+);
+CREATE INDEX idx_runs_task_created ON runs (task_id, created_at DESC);
+CREATE INDEX idx_runs_task_blocked ON runs (task_id, blocked, released);
+CREATE INDEX idx_runs_tracked ON runs (released, tab_closed, awaiting_stop);
+CREATE UNIQUE INDEX idx_runs_branch ON runs (branch) WHERE branch != '';
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES runs (id),
+    at INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX idx_events_run ON events (run_id, id);
+CREATE TABLE cursors (task_id TEXT PRIMARY KEY, value INTEGER NOT NULL);
+CREATE TABLE locks (
+    name TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs (id),
+    acquired_at INTEGER NOT NULL
+);
+CREATE TABLE overrides (
+    task_id TEXT PRIMARY KEY,
+    due_at INTEGER NOT NULL,
+    source_run TEXT REFERENCES runs (id),
+    reason TEXT,
+    created_at INTEGER NOT NULL,
+    schedule TEXT NOT NULL
+);
+PRAGMA user_version = 7;";
+
+    const HERDR_TARGET: &str = r#"{"server_identity":"dev:1 ino:2 ctime:3","workspace_id":"ws-9","tab_id":"tab-3","pane_id":"pane-4","terminal_id":"42","agent_name":"rv-01arx"}"#;
+    const TERN_TARGET: &str = r#"{"window":"","session":"reveil","launch_id":"01launch","launch_dir":"/state/runs/tern-working/launches/01launch"}"#;
+    const NATIVE_SESSION: &str =
+        r#"{"source":"herdr:omp","agent":"omp","kind":"path","value":"/sessions/run.jsonl"}"#;
+
+    /// A run row of a version-7 database.
+    struct V7Run {
+        id: &'static str,
+        backend: &'static str,
+        status: &'static str,
+        released: bool,
+        tab_closed: bool,
+        awaiting_stop: bool,
+        target: Option<&'static str>,
+    }
+
+    /// Insert `run` as a version-7 build saved it and return the event of
+    /// that save, which snapshots the record with its backend and target.
+    fn insert_v7(conn: &Connection, run: &V7Run) -> serde_json::Value {
+        conn.execute(
+            "INSERT INTO runs (id, task_id, scheduled_at, created_at, updated_at, status, repo, \
+             timeout_secs, herdr_session, branch, result_path, target, native_session, summary, \
+             artifacts, released, tab_closed, awaiting_stop, backend) \
+             VALUES (?1, 'nightly', 0, 0, 0, ?2, '/repo', 60, 'default', ?3, '/tmp/r.json', ?4, \
+             ?5, ?6, '[]', ?7, ?8, ?9, ?10)",
+            params![
+                run.id,
+                run.status,
+                format!("omp/{}", run.id),
+                run.target,
+                NATIVE_SESSION,
+                format!("{} summary", run.id),
+                run.released,
+                run.tab_closed,
+                run.awaiting_stop,
+                run.backend,
+            ],
+        )
+        .unwrap();
+        let target: Option<serde_json::Value> =
+            run.target.map(|raw| serde_json::from_str(raw).unwrap());
+        let event = serde_json::json!({
+            "at": T0,
+            "reason": "saved",
+            "status": run.status,
+            "run": {
+                "id": run.id,
+                "backend": run.backend,
+                "herdr_session": "default",
+                "target": target,
+            },
+        });
+        conn.execute(
+            "INSERT INTO events (run_id, at, reason, data) VALUES (?1, 0, 'saved', ?2)",
+            params![run.id, event.to_string()],
+        )
+        .unwrap();
+        event
+    }
+
+    fn runs_columns(conn: &Connection) -> Vec<String> {
+        conn.prepare("SELECT name FROM pragma_table_info('runs')")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// The schema version, the schema and every run and event row.
+    fn dump(path: &Path) -> Vec<String> {
+        let conn = Connection::open(path).unwrap();
+        let mut lines = vec![format!("user_version = {}", user_version(&conn).unwrap())];
+        for query in [
+            "SELECT name, sql FROM sqlite_master ORDER BY name",
+            "SELECT * FROM runs ORDER BY id",
+            "SELECT * FROM events ORDER BY id",
+        ] {
+            let mut statement = conn.prepare(query).unwrap();
+            let width = statement.column_count();
+            let mut rows = statement.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                let cells: Vec<String> = (0..width)
+                    .map(|index| {
+                        format!("{:?}", row.get::<_, rusqlite::types::Value>(index).unwrap())
+                    })
+                    .collect();
+                lines.push(cells.join(" | "));
+            }
+        }
+        lines
+    }
+
     #[test]
-    fn version_six_history_migrates_as_herdr_runs_and_tern_targets_survive() {
+    fn version_seven_history_migrates_and_herdr_runs_lose_only_their_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        let herdr = [
+            // Finished normally: never released, and reveil closed its tab.
+            V7Run {
+                id: "herdr-done",
+                backend: "herdr",
+                status: "success",
+                released: false,
+                tab_closed: true,
+                awaiting_stop: false,
+                target: Some(HERDR_TARGET),
+            },
+            // Failed, then cleared, and a human closed its tab.
+            V7Run {
+                id: "herdr-cleared",
+                backend: "herdr",
+                status: "failed",
+                released: true,
+                tab_closed: true,
+                awaiting_stop: false,
+                target: Some(HERDR_TARGET),
+            },
+            // Never started, so it never had a target.
+            V7Run {
+                id: "herdr-missed",
+                backend: "herdr",
+                status: "missed",
+                released: true,
+                tab_closed: false,
+                awaiting_stop: false,
+                target: None,
+            },
+        ];
+        let saved: Vec<serde_json::Value> = {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(V7_SCHEMA).unwrap();
+            insert_v7(
+                &conn,
+                &V7Run {
+                    id: "tern-working",
+                    backend: "tern",
+                    status: "working",
+                    released: false,
+                    tab_closed: false,
+                    awaiting_stop: false,
+                    target: Some(TERN_TARGET),
+                },
+            );
+            herdr.iter().map(|run| insert_v7(&conn, run)).collect()
+        };
+        assert!(
+            Store::open_readonly(&path).is_err(),
+            "readers never migrate"
+        );
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(user_version(&store.conn).unwrap(), 8);
+        let columns = runs_columns(&store.conn);
+        assert!(
+            !columns
+                .iter()
+                .any(|name| name == "backend" || name == "herdr_session"),
+            "{columns:?}"
+        );
+        for (run, event) in herdr.iter().zip(&saved) {
+            let migrated = store.get(run.id).unwrap().unwrap();
+            assert_eq!(encode_status(migrated.status).unwrap(), run.status);
+            assert_eq!(migrated.summary, Some(format!("{} summary", run.id)));
+            assert_eq!(migrated.released, run.released, "{}", run.id);
+            assert_eq!(migrated.tab_closed, run.tab_closed, "{}", run.id);
+            assert!(migrated.native_session.is_some(), "{}", run.id);
+            assert_eq!(migrated.target, None, "{}", run.id);
+            // The event still shows the record as version 7 saved it.
+            assert_eq!(
+                store.events(run.id).unwrap(),
+                std::slice::from_ref(event),
+                "{}",
+                run.id
+            );
+        }
+        let tern = store.get("tern-working").unwrap().unwrap();
+        assert_eq!(tern.status, RunStatus::Working);
+        assert_eq!(
+            tern.target,
+            Some(TernTarget {
+                window: String::new(),
+                session: "reveil".into(),
+                launch_id: "01launch".into(),
+                launch_dir: PathBuf::from("/state/runs/tern-working/launches/01launch"),
+            })
+        );
+        let ids = |runs: Vec<RunRecord>| runs.into_iter().map(|run| run.id).collect::<Vec<_>>();
+        assert_eq!(ids(store.tracked().unwrap()), ["tern-working"]);
+        assert_eq!(store.history(None, 10).unwrap().len(), 4);
+        drop(store);
+        let reader = Store::open_readonly(&path).unwrap();
+        assert_eq!(reader.history(Some("nightly"), 10).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn version_seven_with_a_tracked_herdr_run_is_refused_and_left_unchanged() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.sqlite3");
         {
-            let mut store = Store::open(&path).unwrap();
-            store.save(&fixture("run-1"), "created").unwrap();
-            // Version 6 is the current layout without the backend column.
-            store
-                .conn
-                .execute_batch("ALTER TABLE runs DROP COLUMN backend; PRAGMA user_version = 6")
-                .unwrap();
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(V7_SCHEMA).unwrap();
+            for run in [
+                V7Run {
+                    id: "herdr-done",
+                    backend: "herdr",
+                    status: "success",
+                    released: false,
+                    tab_closed: true,
+                    awaiting_stop: false,
+                    target: Some(HERDR_TARGET),
+                },
+                // Cleared, but its tab is still open.
+                V7Run {
+                    id: "herdr-tab",
+                    backend: "herdr",
+                    status: "interrupted",
+                    released: true,
+                    tab_closed: false,
+                    awaiting_stop: false,
+                    target: Some(HERDR_TARGET),
+                },
+                // Still blocks its task.
+                V7Run {
+                    id: "herdr-blocking",
+                    backend: "herdr",
+                    status: "failed",
+                    released: false,
+                    tab_closed: true,
+                    awaiting_stop: false,
+                    target: None,
+                },
+                // Its agent has not stopped yet.
+                V7Run {
+                    id: "herdr-stopping",
+                    backend: "herdr",
+                    status: "timed_out",
+                    released: true,
+                    tab_closed: true,
+                    awaiting_stop: true,
+                    target: Some(HERDR_TARGET),
+                },
+                // A tracked Tern run is no obstacle.
+                V7Run {
+                    id: "tern-working",
+                    backend: "tern",
+                    status: "working",
+                    released: false,
+                    tab_closed: false,
+                    awaiting_stop: false,
+                    target: Some(TERN_TARGET),
+                },
+            ] {
+                insert_v7(&conn, &run);
+            }
         }
-        assert!(Store::open_readonly(&path).is_err());
-        let mut store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&store.conn).unwrap(), SCHEMA_VERSION);
-        let old = store.get("run-1").unwrap().unwrap();
-        assert_eq!(old.backend, BackendKind::Herdr);
-        assert_eq!(old.target, fixture("run-1").target);
+        let before = dump(&path);
+        assert_eq!(before[0], "user_version = 7");
 
-        let mut run = fixture("run-2");
-        run.branch = "omp/2-nightly".into();
-        run.backend = BackendKind::Tern;
-        run.target = Some(Target::Tern(crate::model::TernTarget {
-            window: String::new(),
-            session: "reveil".into(),
-            launch_id: "01launch".into(),
-            launch_dir: PathBuf::from("/state/runs/run-2/launches/01launch"),
-        }));
+        let Err(error) = Store::open(&path) else {
+            panic!("a tracked Herdr run must stop the migration");
+        };
+        let message = format!("{error:#}");
+        for id in ["herdr-tab", "herdr-blocking", "herdr-stopping"] {
+            assert!(message.contains(id), "{message}");
+        }
+        assert!(
+            !message.contains("herdr-done") && !message.contains("tern-working"),
+            "{message}"
+        );
+        assert!(message.contains("previous reveil version"), "{message}");
+        assert_eq!(dump(&path), before);
+
+        // What the previous version records once the runs ended and their
+        // tabs closed.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "UPDATE runs SET released = 1, tab_closed = 1, awaiting_stop = 0 \
+                 WHERE backend = 'herdr'",
+            )
+            .unwrap();
+        let store = Store::open(&path).unwrap();
+        assert_eq!(user_version(&store.conn).unwrap(), 8);
+    }
+
+    /// A version-6 database: the version-1 layout taken through every
+    /// migration up to it.
+    fn version_six(path: &Path) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(V1_SCHEMA).unwrap();
+        for migrate in [migrate_v1, migrate_v2, migrate_v3, migrate_v4, migrate_v5] {
+            migrate(&conn).unwrap();
+        }
+        assert_eq!(user_version(&conn).unwrap(), 6);
+        conn
+    }
+
+    #[test]
+    fn version_six_history_migrates_through_seven_to_eight() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        // A finished run of the one backend version 6 had.
+        version_six(&path)
+            .execute(
+                "INSERT INTO runs (id, task_id, scheduled_at, created_at, updated_at, status, repo, \
+                 timeout_secs, herdr_session, branch, result_path, target, summary, artifacts, \
+                 tab_closed) \
+                 VALUES ('done', 'nightly', 0, 0, 0, 'success', '/repo', 60, 'default', \
+                 'omp/1-nightly', '/tmp/r.json', ?1, 'merged', '[]', 1)",
+                [HERDR_TARGET],
+            )
+            .unwrap();
+        assert!(
+            Store::open_readonly(&path).is_err(),
+            "readers never migrate"
+        );
+
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(user_version(&store.conn).unwrap(), 8);
+        let done = store.get("done").unwrap().unwrap();
+        assert_eq!(done.status, RunStatus::Success);
+        assert_eq!(done.summary.as_deref(), Some("merged"));
+        assert_eq!(done.target, None);
+        assert!(store.get("old").unwrap().is_some());
+
+        // The migrated layout takes new runs.
+        let run = fixture("run-2");
         store.save(&run, "created").unwrap();
-        let got = store.get("run-2").unwrap().unwrap();
-        assert_eq!(got.backend, BackendKind::Tern);
-        assert_eq!(got.target, run.target);
+        assert_eq!(store.get("run-2").unwrap().unwrap().target, run.target);
+    }
+
+    #[test]
+    fn an_older_database_with_a_tracked_run_stops_at_version_seven() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        version_six(&path)
+            .execute_batch("UPDATE runs SET status = 'failed' WHERE id = 'old'")
+            .unwrap();
+
+        let Err(error) = Store::open(&path) else {
+            panic!("a tracked run of the removed backend must stop the migration");
+        };
+        assert!(format!("{error:#}").contains("run(s) old "), "{error:#}");
+        // Version 7 is what the previous build opens to settle the run.
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 7);
+        assert!(
+            runs_columns(&conn).iter().any(|name| name == "backend"),
+            "the layout is version 7's"
+        );
     }
 
     #[test]

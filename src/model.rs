@@ -5,10 +5,6 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
     pub max_concurrent: usize,
-    /// Where new runs execute. A run keeps the backend it started in.
-    #[serde(default)]
-    pub backend: BackendKind,
-    pub herdr_session: String,
     /// The Tern session whose tabs hold the runs.
     #[serde(default = "tern_session_default")]
     pub tern_session: String,
@@ -41,7 +37,7 @@ pub struct Task {
     #[serde(default)]
     pub preflight: Vec<String>,
     /// Shell commands with the same contract, run in the fresh worktree
-    /// after setup and before the Herdr tab exists.
+    /// after setup and before the run's tab exists.
     #[serde(default)]
     pub worktree_preflight: Vec<String>,
     /// Present when the agent may choose when the task runs next.
@@ -166,16 +162,6 @@ pub struct NativeSession {
     pub value: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct HerdrTarget {
-    pub server_identity: String,
-    pub workspace_id: String,
-    pub tab_id: String,
-    pub pane_id: String,
-    pub terminal_id: String,
-    pub agent_name: String,
-}
-
 /// One launch of the run's agent in a Tern tab. The launch directory is the
 /// identity: reveil created it for this launch alone, the launch guard
 /// records in it the pane it ran in, and that pane's command line names it.
@@ -186,50 +172,6 @@ pub struct TernTarget {
     pub session: String,
     pub launch_id: String,
     pub launch_dir: PathBuf,
-}
-
-/// Where a run's agent lives. The two shapes share no field, so stored
-/// targets need no tag and earlier databases read as Herdr targets.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum Target {
-    Herdr(HerdrTarget),
-    Tern(TernTarget),
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BackendKind {
-    #[default]
-    Herdr,
-    Tern,
-}
-
-impl BackendKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Herdr => "herdr",
-            Self::Tern => "tern",
-        }
-    }
-
-    /// The name a prompt calls the terminal by.
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Herdr => "Herdr",
-            Self::Tern => "Tern",
-        }
-    }
-
-    pub fn parse(name: &str) -> eyre::Result<Self> {
-        match name {
-            "herdr" => Ok(Self::Herdr),
-            "tern" => Ok(Self::Tern),
-            other => Err(eyre::eyre!(
-                "unknown backend {other:?}; expected \"herdr\" or \"tern\""
-            )),
-        }
-    }
 }
 
 fn tern_session_default() -> String {
@@ -252,7 +194,6 @@ pub struct RunRecord {
     pub status: RunStatus,
     pub repo: PathBuf,
     pub timeout_secs: u64,
-    pub herdr_session: String,
     /// Run-unique work branch, allocated when the daemon prepares the
     /// worktree. Empty until then and for runs that never started.
     pub branch: String,
@@ -261,7 +202,7 @@ pub struct RunRecord {
     /// Outcome of the post-success worktree cleanup, for inspection.
     pub cleanup: Option<String>,
     pub result_path: PathBuf,
-    pub target: Option<Target>,
+    pub target: Option<TernTarget>,
     pub native_session: Option<NativeSession>,
     pub deadline: Option<DateTime<Utc>>,
     pub summary: Option<String>,
@@ -282,9 +223,6 @@ pub struct RunRecord {
     /// `no_changes` run lets the next scheduled run skip omp.
     #[serde(default)]
     pub preflight_key: Option<String>,
-    /// The backend the run started in; resume and cleanup stay there.
-    #[serde(default)]
-    pub backend: BackendKind,
 }
 
 /// The business fields of `result.json`. `next_run` is parsed separately so

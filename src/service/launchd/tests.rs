@@ -274,7 +274,7 @@ impl Fixture {
         let native = paths.state_dir.join("native-session.json");
         let worktree = root.join("worktree-content");
         std::fs::write(&result, "existing result").unwrap();
-        std::fs::write(&native, "existing Herdr session/tab refs").unwrap();
+        std::fs::write(&native, "existing session/tab refs").unwrap();
         std::fs::write(&worktree, "uncommitted agent work").unwrap();
         let preserved = [&paths.config, &paths.database, &result, &native, &worktree]
             .into_iter()

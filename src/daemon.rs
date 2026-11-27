@@ -1,7 +1,5 @@
 use crate::{
-    backend::Backend,
     config::{self, Config},
-    herdr::Herdr,
     model::*,
     paths::{Paths, private_dir},
     preflight, prompt, schedule,
@@ -35,22 +33,13 @@ const STOPPING: &str = "daemon is stopping";
 /// How long a stopping daemon waits for those answers to be written.
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const CLOCK_GAP_SECONDS: i64 = 5;
-/// Herdr shows notifications as short toasts; the full summary stays in
+/// A notification shows a short text; the full summary stays in
 /// `reveil show`.
 const NOTIFICATION_SUMMARY_CHARS: usize = 200;
 /// Consecutive startup failures that suspend automatic dispatch. Failures in
-/// a row usually share a cause (Herdr, omp, network) that later runs would
+/// a row usually share a cause (Tern, omp, network) that later runs would
 /// hit too.
 const STARTUP_FAILURE_LIMIT: u32 = 3;
-/// Delays before showing a notification again that Herdr did not show
-/// because another toast was up or the last one was under a second ago.
-const NOTIFICATION_RETRY_DELAYS: [Duration; 5] = [
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-    Duration::from_secs(4),
-    Duration::from_secs(8),
-    Duration::from_secs(16),
-];
 type Reply = oneshot::Sender<Result<Value, String>>;
 
 struct Incoming {
@@ -71,7 +60,7 @@ enum WorkerEvent {
     },
     Target {
         run_id: String,
-        target: Target,
+        target: TernTarget,
         ack: oneshot::Sender<Result<(), String>>,
     },
     Ready {
@@ -179,7 +168,6 @@ pub async fn run(paths: Paths) -> Result<()> {
     let (stop_tx, stop_rx) = oneshot::channel();
     let server = tokio::spawn(serve(listener, requests_tx, stop_rx));
     let (worker_tx, mut worker_rx) = mpsc::channel(64);
-    let (events_tx, mut events_rx) = mpsc::channel(1);
     let (usage_tx, mut usage_rx) = mpsc::channel(1);
     let mut engine = Engine {
         store: Store::open(&paths.database)?,
@@ -190,11 +178,9 @@ pub async fn run(paths: Paths) -> Result<()> {
         config_stamp: None,
         next_due: HashMap::new(),
         overrides: HashMap::new(),
-        backends: HashMap::new(),
+        terns: HashMap::new(),
         workers: HashMap::new(),
-        subscriptions: HashMap::new(),
         worker_tx,
-        events_tx,
         backend_uncertain: false,
         queue_waiting: false,
         startup_failures: 0,
@@ -209,9 +195,6 @@ pub async fn run(paths: Paths) -> Result<()> {
     };
     let result = async {
         engine.recover().await?;
-        engine.start_subscriptions()?;
-        // Subscriptions invalidate state; reconcile again after establishing them.
-        engine.observe_all().await?;
         let mut ticks = tokio::time::interval(Duration::from_secs(1));
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -227,10 +210,6 @@ pub async fn run(paths: Paths) -> Result<()> {
                     if stop { break; }
                 }
                 Some(event) = worker_rx.recv() => engine.worker_event(event).await?,
-                Some(()) = events_rx.recv() => {
-                    engine.observe_all().await?;
-                    engine.dispatch().await?;
-                }
                 Some(result) = usage_rx.recv() => {
                     engine.usage_read(result);
                     engine.pull_forward(Utc::now())?;
@@ -238,7 +217,6 @@ pub async fn run(paths: Paths) -> Result<()> {
                 }
                 _ = ticks.tick() => {
                     engine.reload(false)?;
-                    engine.start_subscriptions()?;
                     engine.observe_all().await?;
                     engine.tick()?;
                     engine.refresh_usage();
@@ -253,11 +231,8 @@ pub async fn run(paths: Paths) -> Result<()> {
     for worker in engine.workers.values() {
         worker.abort();
     }
-    for subscription in engine.subscriptions.values() {
-        subscription.abort();
-    }
     stop_serving(server, stop_tx, requests_rx).await;
-    // Do not interrupt Herdr agents when stopping their scheduler.
+    // Stopping the scheduler does not interrupt its agents.
     result
 }
 
@@ -360,16 +335,15 @@ struct Engine {
     /// One-time next-run overrides by task, mirroring the store.
     overrides: HashMap<String, Override>,
     store: Store,
-    backends: HashMap<(BackendKind, String), Backend>,
+    /// Tern clients by session name; runs use the configured session's.
+    terns: HashMap<String, Tern>,
     workers: HashMap<String, JoinHandle<()>>,
-    subscriptions: HashMap<(BackendKind, String), JoinHandle<()>>,
     worker_tx: mpsc::Sender<WorkerEvent>,
-    events_tx: mpsc::Sender<()>,
     backend_uncertain: bool,
-    /// Whether the queue is waiting for the backend to answer and the
+    /// Whether the queue is waiting for Tern to answer and the
     /// notification saying so was sent.
     queue_waiting: bool,
-    /// Startup failures since Herdr last acknowledged a prompt.
+    /// Startup failures since a prompt was last acknowledged.
     startup_failures: u32,
     /// Why automatic dispatch stopped after repeated startup failures.
     /// Cleared by `reveil daemon resume` or a restart.
@@ -387,26 +361,15 @@ struct Engine {
 }
 
 impl Engine {
-    /// Which backend instance serves a run of `kind`: one per Herdr session,
-    /// and one for the configured Tern session.
-    fn backend_key(&self, kind: BackendKind, herdr_session: &str) -> (BackendKind, String) {
-        match kind {
-            BackendKind::Herdr => (kind, herdr_session.to_owned()),
-            BackendKind::Tern => (kind, self.config.settings.tern_session.clone()),
+    /// The client for the configured Tern session.
+    fn tern(&mut self) -> Result<Tern> {
+        let session = &self.config.settings.tern_session;
+        if let Some(tern) = self.terns.get(session) {
+            return Ok(tern.clone());
         }
-    }
-
-    fn backend(&mut self, kind: BackendKind, herdr_session: &str) -> Result<Backend> {
-        let key = self.backend_key(kind, herdr_session);
-        if let Some(backend) = self.backends.get(&key) {
-            return Ok(backend.clone());
-        }
-        let backend = match kind {
-            BackendKind::Herdr => Backend::Herdr(Herdr::new(&key.1)?),
-            BackendKind::Tern => Backend::Tern(Tern::new(&key.1, &self.paths.runs_dir)?),
-        };
-        self.backends.insert(key, backend.clone());
-        Ok(backend)
+        let tern = Tern::new(session, &self.paths.runs_dir)?;
+        self.terns.insert(session.clone(), tern.clone());
+        Ok(tern)
     }
 
     fn persist(&mut self, run: &mut RunRecord, reason: &str) -> Result<()> {
@@ -705,20 +668,11 @@ impl Engine {
             if run.target.is_none()
                 && matches!(run.status, RunStatus::Starting | RunStatus::Working)
             {
-                let backend = self.backend(run.backend, &run.herdr_session)?;
-                match backend.recover_target(&run).await {
-                    Ok(Some(target)) => run.target = Some(target),
-                    Ok(None) => {
-                        run.status = RunStatus::Interrupted;
-                        run.summary = Some(
-                            "scheduler restarted during startup; no owned tab was found".into(),
-                        );
-                    }
-                    Err(error) => {
-                        run.status = RunStatus::Unknown;
-                        run.summary = Some(format!("startup recovery unavailable: {error:#}"));
-                    }
-                }
+                // A target is saved before its tab exists, so a run without
+                // one never had a tab.
+                run.status = RunStatus::Interrupted;
+                run.summary =
+                    Some("scheduler restarted during startup; no owned tab was found".into());
                 self.persist(&mut run, "recover startup without repeating any mutation")?;
             }
         }
@@ -739,32 +693,6 @@ impl Engine {
             })?;
         }
         self.last_tick = now;
-        Ok(())
-    }
-
-    fn start_subscriptions(&mut self) -> Result<()> {
-        let settings = &self.config.settings;
-        let mut keys = HashSet::from([self.backend_key(settings.backend, &settings.herdr_session)]);
-        for run in self.store.tracked()? {
-            keys.insert(self.backend_key(run.backend, &run.herdr_session));
-        }
-        for key in keys {
-            if self
-                .subscriptions
-                .get(&key)
-                .is_some_and(|handle| !handle.is_finished())
-            {
-                continue;
-            }
-            let backend = self.backend(key.0, &key.1)?;
-            let sender = self.events_tx.clone();
-            self.subscriptions.insert(key, tokio::spawn(async move {
-                if let Err(error) = backend.subscribe(sender).await {
-                    tracing::debug!(%error, "Herdr subscription disconnected; authoritative reads will reconcile");
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                }
-            }));
-        }
         Ok(())
     }
 
@@ -791,7 +719,7 @@ impl Engine {
         if let Some(first) = schedule::next_after(task, after)?
             && first <= through
         {
-            let mut record = new_record(task, &self.config.settings, &self.paths, first, false);
+            let mut record = new_record(task, &self.paths, first, false);
             record.status = RunStatus::Missed;
             record.released = true;
             record.finished_at = Some(through);
@@ -816,7 +744,7 @@ impl Engine {
         match self.overrides.get(&task.id).map(|value| value.due_at) {
             Some(due) if due <= through => {
                 self.take_override(&task.id)?;
-                let mut record = new_record(task, &self.config.settings, &self.paths, due, false);
+                let mut record = new_record(task, &self.paths, due, false);
                 record.rescheduled = true;
                 record.status = RunStatus::Missed;
                 record.released = true;
@@ -912,7 +840,7 @@ impl Engine {
         };
         match skip {
             Some((summary, reason)) => {
-                let mut skipped = new_record(task, &self.config.settings, &self.paths, due, false);
+                let mut skipped = new_record(task, &self.paths, due, false);
                 skipped.rescheduled = rescheduled;
                 skipped.status = RunStatus::Skipped;
                 skipped.released = true;
@@ -951,13 +879,7 @@ impl Engine {
                 blocker.status
             );
         }
-        let mut record = new_record(
-            task,
-            &self.config.settings,
-            &self.paths,
-            scheduled_at,
-            manual,
-        );
+        let mut record = new_record(task, &self.paths, scheduled_at, manual);
         record.rescheduled = rescheduled;
         self.persist(
             &mut record,
@@ -1161,7 +1083,7 @@ impl Engine {
             if self.store.blocking(&task.id, None)?.is_some() {
                 continue;
             }
-            let mut record = new_record(task, &config.settings, &self.paths, now, false);
+            let mut record = new_record(task, &self.paths, now, false);
             let reason = usage::pull_reason(&surplus);
             // The reason is saved with the run in one transaction, so the
             // mark survives a restart (see `restore_pulled`).
@@ -1199,20 +1121,16 @@ impl Engine {
         })
     }
 
-    /// Say once that the queue waits because the backend does not answer.
+    /// Say once that the queue waits because Tern does not answer.
     async fn announce_wait(&mut self, queued: usize) {
         if self.queue_waiting {
             return;
         }
         self.queue_waiting = true;
-        let kind = self.config.settings.backend;
-        let session = self.config.settings.herdr_session.clone();
-        tracing::warn!(queued, "backend unreachable; the queue waits");
-        let message = format!(
-            "reveil: {} does not answer; {queued} queued run(s) wait until it does",
-            kind.title()
-        );
-        self.send_notification(kind, &session, &message, None).await;
+        tracing::warn!(queued, "Tern unreachable; the queue waits");
+        let message =
+            format!("reveil: Tern does not answer; {queued} queued run(s) wait until it does");
+        self.send_notification(&message).await;
     }
 
     async fn dispatch(&mut self) -> Result<()> {
@@ -1244,11 +1162,9 @@ impl Engine {
         }
         // Starting prepares a worktree first. Without the place to run in,
         // that start fails, and a few such failures suspend every schedule:
-        // the queue waits instead until the backend answers.
-        let kind = self.config.settings.backend;
-        let session = self.config.settings.herdr_session.clone();
-        if let Err(error) = self.backend(kind, &session)?.reachable().await {
-            tracing::debug!(%error, "backend probe failed");
+        // the queue waits instead until Tern answers.
+        if let Err(error) = self.tern()?.reachable().await {
+            tracing::debug!(%error, "Tern probe failed");
             self.backend_uncertain = true;
             self.announce_wait(queue.len()).await;
             return Ok(());
@@ -1310,10 +1226,8 @@ impl Engine {
             }
             run.repo = task.repo.clone();
             run.timeout_secs = task.timeout_secs;
-            run.backend = self.config.settings.backend;
-            run.herdr_session = self.config.settings.herdr_session.clone();
             begin_segment(&mut run, Utc::now())?;
-            self.persist(&mut run, "execution slot reserved before Herdr mutation")?;
+            self.persist(&mut run, "execution slot reserved before the tab exists")?;
             available -= 1;
             if let Err(error) = self.launch(run.clone(), Arc::clone(&config)).await {
                 run.status = RunStatus::Failed;
@@ -1343,11 +1257,8 @@ impl Engine {
             .truncate(true)
             .mode(0o600)
             .open(&overlay)?;
-        let extension = match run.backend {
-            BackendKind::Herdr => None,
-            BackendKind::Tern => Some(crate::launch::write_extension(&directory)?),
-        };
-        let text = overlay_text(advisor_model, extension.as_deref());
+        let extension = crate::launch::write_extension(&directory)?;
+        let text = overlay_text(advisor_model, &extension);
         std::io::Write::write_all(&mut file, text.as_bytes())?;
         file.sync_all()?;
         Ok(overlay)
@@ -1360,7 +1271,7 @@ impl Engine {
             .and_then(|task| task.advisor_model.clone());
         let overlay = self.prepare_files(&run, advisor_model.as_deref())?;
         let directory = self.paths.run_dir(&run.id);
-        let backend = self.backend(run.backend, &run.herdr_session)?;
+        let tern = self.tern()?;
         let tools = self.tools.clone();
         let sender = self.worker_tx.clone();
         let id = run.id.clone();
@@ -1445,15 +1356,14 @@ impl Engine {
                         .open(&instructions)?;
                     std::io::Write::write_all(&mut payload, text.as_bytes())?;
                     payload.sync_all()?;
-                    let target = backend.create_tab(&run, &prepared.path).await?;
+                    let target = tern.create_tab(&run)?;
                     persist_target(&sender, &id, target.clone()).await?;
-                    let observation = backend
+                    let observation = tern
                         .start_agent(&target, task, &prepared.path, &overlay)
                         .await?;
                     persist_ready(&sender, &id, observation).await?;
                     persist_fence(&sender, &id).await?;
-                    backend
-                        .prompt(&target, &prompt::pointer(&run, &instructions))
+                    tern.prompt(&target, &prompt::pointer(&run, &instructions))
                         .await?;
                     Ok(None)
                 }
@@ -1476,7 +1386,7 @@ impl Engine {
             bail!("run has no saved native omp conversation; cannot resume it as a new session");
         }
         if run.status.holds_slot() || run.awaiting_stop {
-            bail!("run is active or still stopping; inspect Herdr first");
+            bail!("run is active or still stopping; inspect its Tern tab first");
         }
         if let Some(blocker) = self.store.blocking(&run.task_id, Some(&run.id))? {
             bail!("another run of this task holds its lock: {}", blocker.id);
@@ -1502,11 +1412,11 @@ impl Engine {
             self.notify(&run).await;
             bail!(summary);
         }
-        let backend = self.backend(run.backend, &run.herdr_session)?;
+        let tern = self.tern()?;
         if let Some(target) = &run.target {
-            match backend.observe(target, run.native_session.as_ref()).await? {
+            match tern.observe(target, run.native_session.as_ref()).await? {
                 Observation::Live(observation) if observation.status == "blocked" => bail!(
-                    "agent is waiting for human input; answer it in Herdr, not through resume"
+                    "agent is waiting for human input; answer it in its Tern tab, not through resume"
                 ),
                 Observation::Live(observation) if observation.status == "working" => {
                     bail!("agent is already working")
@@ -1551,14 +1461,14 @@ impl Engine {
             id.clone(),
             tokio::spawn(async move {
                 let outcome = async {
-                    let target = backend.resume_target(&worker_run, &worktree).await?;
+                    let target = tern.resume_target(&worker_run).await?;
                     persist_target(&sender, &id, target.clone()).await?;
-                    let observation = backend
+                    let observation = tern
                         .resume_agent(&target, &worker_run, &worktree, &overlay)
                         .await?;
                     persist_ready(&sender, &id, observation).await?;
                     persist_fence(&sender, &id).await?;
-                    backend.prompt(&target, &text).await
+                    tern.prompt(&target, &text).await
                 }
                 .await;
                 report_worker(&sender, id, outcome).await;
@@ -1613,13 +1523,10 @@ impl Engine {
                             &mut run,
                             "worktree cleanup failed; worktree retained without blocking the task",
                         )?;
-                        // The tab is already closed; notify without a stale target.
-                        self.send_notification(
-                            run.backend,
-                            &run.herdr_session,
-                            &format!("reveil {}: worktree cleanup failed: {error}", run.task_id),
-                            None,
-                        )
+                        self.send_notification(&format!(
+                            "reveil {}: worktree cleanup failed: {error}",
+                            run.task_id
+                        ))
                         .await;
                     }
                 }
@@ -1632,7 +1539,7 @@ impl Engine {
                 let result = (|| {
                     let mut run = self.record(&run_id)?;
                     run.target = Some(target);
-                    self.persist(&mut run, "Herdr target identity saved")?;
+                    self.persist(&mut run, "run target identity saved")?;
                     if run.status != RunStatus::Starting {
                         bail!("run no longer permits startup");
                     }
@@ -1767,7 +1674,7 @@ impl Engine {
                     return Ok(());
                 }
                 let observation = if let Some(target) = &run.target {
-                    self.backend(run.backend, &run.herdr_session)?
+                    self.tern()?
                         .observe(target, run.native_session.as_ref())
                         .await
                         .ok()
@@ -1808,7 +1715,7 @@ impl Engine {
                         )?;
                         return Ok(());
                     } else if run.prompt_submitted
-                        && matches!(observation.status.as_str(), "idle" | "done")
+                        && observation.status == "idle"
                         && transcript_has_no_messages(run.native_session.as_ref())
                         && self.close_unstarted(&mut run, &error).await?
                     {
@@ -1867,9 +1774,9 @@ impl Engine {
                 continue;
             }
             if let Some(target) = run.target.clone() {
-                let backend = self.backend(run.backend, &run.herdr_session)?;
+                let tern = self.tern()?;
                 observations.spawn(async move {
-                    let observation = backend.observe(&target, run.native_session.as_ref()).await;
+                    let observation = tern.observe(&target, run.native_session.as_ref()).await;
                     (run.id, observation)
                 });
             }
@@ -1881,7 +1788,7 @@ impl Engine {
                 Ok(observation) => self.apply_observation(&id, observation).await?,
                 Err(error) => {
                     self.backend_uncertain = true;
-                    tracing::debug!(run = %id, %error, "Herdr state unavailable; preserve identity and deadline, suspend dispatch");
+                    tracing::debug!(run = %id, %error, "Tern state unavailable; preserve identity and deadline, suspend dispatch");
                 }
             }
         }
@@ -1910,8 +1817,8 @@ impl Engine {
                         run.summary = Some("omp exited; original terminal and conversation retained for manual resume".into());
                     }
                     self.persist(&mut run, "agent exited without closing the owned terminal")?;
-                    // Herdr shows an exited agent itself; a Tern tab says nothing.
-                    if active && run.backend == BackendKind::Tern {
+                    // A Tern tab says nothing when its agent exits.
+                    if active {
                         self.notify(&run).await;
                     }
                 }
@@ -1930,8 +1837,8 @@ impl Engine {
                     run.finished_at = Some(Utc::now());
                 }
                 self.persist(&mut run, "owned target no longer available")?;
-                // Herdr shows a closed or replaced agent itself; a Tern tab says nothing.
-                if active && run.backend == BackendKind::Tern {
+                // A Tern tab that closed or was replaced says nothing.
+                if active {
                     self.notify(&run).await;
                 }
             }
@@ -1978,9 +1885,12 @@ impl Engine {
                 } else if observation.status == "blocked" && run.status.holds_slot() {
                     run.status = RunStatus::Attention;
                     run.deadline = None;
-                    run.summary = Some("human input required in Herdr".into());
-                    changed = true;
-                } else if matches!(observation.status.as_str(), "idle" | "done")
+                    run.summary = Some("human input required in the run's Tern tab".into());
+                    self.persist(&mut run, "native lifecycle reconciled")?;
+                    // Nothing in Tern says that a tab waits for an answer.
+                    self.notify(&run).await;
+                    return Ok(());
+                } else if observation.status == "idle"
                     && run.status.holds_slot()
                     && !self.workers.contains_key(id)
                 {
@@ -2020,8 +1930,8 @@ impl Engine {
                                     run.status,
                                     RunStatus::Attention | RunStatus::Failed
                                 ) {
-                                    // The agent is done and waits for a human; Herdr's own
-                                    // idle notice does not say that.
+                                    // The agent is done and waits for a human;
+                                    // nothing in Tern says that.
                                     self.notify(&run).await;
                                 }
                                 return Ok(());
@@ -2040,7 +1950,7 @@ impl Engine {
                             .started_at
                             .is_some_and(|start| Utc::now() - start > TimeDelta::seconds(10))
                     {
-                        self.unknown_report(&mut run, "agent settled without a new valid result.json; idle/done does not establish success").await?;
+                        self.unknown_report(&mut run, "agent settled without a new valid result.json; idle does not establish success").await?;
                         return Ok(());
                     }
                 }
@@ -2064,8 +1974,8 @@ impl Engine {
 
     async fn close_success(&mut self, run: &mut RunRecord) -> Result<()> {
         if let Some(target) = &run.target {
-            let backend = self.backend(run.backend, &run.herdr_session)?;
-            match backend.close_tab(target, run.native_session.as_ref()).await {
+            let tern = self.tern()?;
+            match tern.close_tab(target, run.native_session.as_ref()).await {
                 Ok(()) => {
                     run.tab_closed = true;
                     self.persist(run, "only the owned successful run tab was closed")?;
@@ -2158,7 +2068,7 @@ impl Engine {
         );
         // A setup worker owns only git and wt subprocesses until it records
         // the worktree; stopping it kills wt. Later phases must finish their
-        // Herdr mutation so the target identity is always recorded.
+        // Tern command, so what they leave in Tern is known.
         if run.target.is_none()
             && run.worktree.is_none()
             && let Some(worker) = self.workers.remove(&run.id)
@@ -2178,8 +2088,8 @@ impl Engine {
 
     async fn signal_interrupt(&mut self, run: &mut RunRecord) -> Result<()> {
         if let Some(target) = &run.target {
-            let backend = self.backend(run.backend, &run.herdr_session)?;
-            match backend.interrupt(target, run.native_session.as_ref()).await {
+            let tern = self.tern()?;
+            match tern.interrupt(target, run.native_session.as_ref()).await {
                 Ok(()) => {
                     run.interrupt_sent = true;
                     self.persist(run, "owned agent acknowledged interruption input")?;
@@ -2187,7 +2097,7 @@ impl Engine {
                 Err(error) => {
                     run.interrupt_sent = false;
                     run.summary = Some(format!(
-                        "{:?}; interrupt delivery failed or is uncertain: {error:#}. Inspect Herdr; execution slot remains reserved",
+                        "{:?}; interrupt delivery failed or is uncertain: {error:#}. Inspect the run's Tern tab; execution slot remains reserved",
                         run.status
                     ));
                     self.persist(
@@ -2203,48 +2113,17 @@ impl Engine {
     async fn notify(&mut self, run: &RunRecord) {
         let summary = shorten(run.summary.as_deref().unwrap_or("inspect run history"));
         let message = format!("reveil {}: {:?}: {summary}", run.task_id, run.status);
-        self.send_notification(
-            run.backend,
-            &run.herdr_session,
-            &message,
-            run.target.as_ref(),
-        )
-        .await;
+        self.send_notification(&message).await;
     }
 
-    /// Show a Herdr notification. One that Herdr skipped only because another
-    /// toast was up or the previous one was too recent is shown again later in
-    /// the background, so a burst of events does not lose any of them.
-    async fn send_notification(
-        &mut self,
-        kind: BackendKind,
-        session: &str,
-        message: &str,
-        target: Option<&Target>,
-    ) {
-        let backend = match self.backend(kind, session) {
-            Ok(backend) => backend,
-            Err(error) => {
-                tracing::warn!(%error, "Herdr notification unavailable");
-                return;
-            }
+    /// Show a macOS notification. A failure is logged and changes nothing.
+    async fn send_notification(&mut self, message: &str) {
+        let shown = match self.tern() {
+            Ok(tern) => tern.notify(message).await,
+            Err(error) => Err(error),
         };
-        match backend.notify(message, target).await {
-            Ok(Some(reason)) if retryable_notification(&reason) => {
-                let message = message.to_owned();
-                let target = target.cloned();
-                tokio::spawn(async move {
-                    for delay in NOTIFICATION_RETRY_DELAYS {
-                        tokio::time::sleep(delay).await;
-                        match backend.notify(&message, target.as_ref()).await {
-                            Ok(Some(reason)) if retryable_notification(&reason) => {}
-                            outcome => return log_notification(outcome),
-                        }
-                    }
-                    tracing::warn!(%message, "herdr notification not shown after retries");
-                });
-            }
-            outcome => log_notification(outcome),
+        if let Err(error) = shown {
+            tracing::warn!(%error, "notification unavailable");
         }
     }
 
@@ -2264,12 +2143,9 @@ impl Engine {
         );
         tracing::error!(%reason, "automatic dispatch suspended");
         self.cancel_queue("automatic dispatch suspended after repeated startup failures")?;
-        self.send_notification(
-            run.backend,
-            &run.herdr_session,
-            &format!("reveil: dispatch suspended until `reveil daemon resume`: {reason}"),
-            None,
-        )
+        self.send_notification(&format!(
+            "reveil: dispatch suspended until `reveil daemon resume`: {reason}"
+        ))
         .await;
         self.dispatch_suspended = Some(reason);
         Ok(())
@@ -2284,11 +2160,8 @@ impl Engine {
         let Some(target) = run.target.clone() else {
             return Ok(false);
         };
-        let backend = self.backend(run.backend, &run.herdr_session)?;
-        if let Err(close_error) = backend
-            .close_tab(&target, run.native_session.as_ref())
-            .await
-        {
+        let tern = self.tern()?;
+        if let Err(close_error) = tern.close_tab(&target, run.native_session.as_ref()).await {
             tracing::warn!(run = %run.id, error = %close_error, "unstarted run tab retained");
             return Ok(false);
         }
@@ -2351,7 +2224,7 @@ impl Engine {
             Command::Resume { run_id } => {
                 self.observe_all().await?;
                 if self.backend_uncertain {
-                    bail!("Herdr state cannot be verified; resume is suspended");
+                    bail!("Tern state cannot be verified; resume is suspended");
                 }
                 let run = self.record(&run_id)?;
                 Ok(serde_json::to_value(self.launch_resume(run).await?)?)
@@ -2366,7 +2239,7 @@ impl Engine {
             Command::Clear { run_id } => {
                 self.observe_all().await?;
                 if self.backend_uncertain {
-                    bail!("cannot clear while Herdr state is unverifiable");
+                    bail!("cannot clear while Tern state is unverifiable");
                 }
                 let mut run = self.record(&run_id)?;
                 if run.status.holds_slot() || run.awaiting_stop || run.status == RunStatus::Queued {
@@ -2479,7 +2352,7 @@ fn check_lock_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Summary text cut to fit a Herdr toast.
+/// Summary text cut to fit a notification.
 fn shorten(summary: &str) -> String {
     if summary.chars().count() > NOTIFICATION_SUMMARY_CHARS {
         let cut: String = summary
@@ -2489,20 +2362,6 @@ fn shorten(summary: &str) -> String {
         format!("{cut}…")
     } else {
         summary.to_string()
-    }
-}
-
-/// Herdr skips a notification while another toast is up (`busy`) or within a
-/// second of the previous one (`rate_limited`); both pass on their own.
-fn retryable_notification(reason: &str) -> bool {
-    matches!(reason, "busy" | "rate_limited")
-}
-
-fn log_notification(outcome: Result<Option<String>>) {
-    match outcome {
-        Ok(None) => {}
-        Ok(Some(reason)) => tracing::warn!(%reason, "herdr notification not shown"),
-        Err(error) => tracing::warn!(%error, "Herdr notification unavailable"),
     }
 }
 
@@ -2537,13 +2396,7 @@ fn transcript_has_no_messages(native: Option<&NativeSession>) -> bool {
     entries > 0
 }
 
-fn new_record(
-    task: &Task,
-    settings: &Settings,
-    paths: &Paths,
-    scheduled_at: DateTime<Utc>,
-    manual: bool,
-) -> RunRecord {
+fn new_record(task: &Task, paths: &Paths, scheduled_at: DateTime<Utc>, manual: bool) -> RunRecord {
     let id = ulid::Ulid::new().to_string().to_lowercase();
     let now = Utc::now();
     RunRecord {
@@ -2563,7 +2416,6 @@ fn new_record(
         status: RunStatus::Queued,
         repo: task.repo.clone(),
         timeout_secs: task.timeout_secs,
-        herdr_session: settings.herdr_session.clone(),
         target: None,
         native_session: None,
         deadline: None,
@@ -2579,7 +2431,6 @@ fn new_record(
         interrupt_sent: false,
         manual,
         rescheduled: false,
-        backend: settings.backend,
         preflight_key: None,
     }
 }
@@ -2638,7 +2489,7 @@ async fn persist_worktree(
 async fn persist_target(
     sender: &mpsc::Sender<WorkerEvent>,
     id: &str,
-    target: Target,
+    target: TernTarget,
 ) -> Result<()> {
     let (ack, response) = oneshot::channel();
     sender
@@ -2783,21 +2634,19 @@ fn read_result(path: &Path) -> Result<(RunResult, Option<Result<NextRun, String>
 }
 
 /// omp config overlay for one run: never auto-resume, never wait on `ask`,
-/// when the task sets one, the advisor role's model, and for a Tern run the
-/// extension that reports the conversation to reveil. Strings are written
-/// as JSON strings, which YAML reads as the same scalars.
-fn overlay_text(advisor_model: Option<&str>, extension: Option<&Path>) -> String {
+/// when the task sets one, the advisor role's model, and the extension that
+/// reports the conversation to reveil. Strings are written as JSON strings,
+/// which YAML reads as the same scalars.
+fn overlay_text(advisor_model: Option<&str>, extension: &Path) -> String {
     let mut text = String::from("autoResume: false\nask:\n  timeout: 0\n");
     if let Some(model) = advisor_model {
         text.push_str("modelRoles:\n  advisor: ");
         text.push_str(&serde_json::Value::from(model).to_string());
         text.push('\n');
     }
-    if let Some(extension) = extension {
-        text.push_str("extensions:\n  - ");
-        text.push_str(&serde_json::Value::from(extension.to_string_lossy()).to_string());
-        text.push('\n');
-    }
+    text.push_str("extensions:\n  - ");
+    text.push_str(&serde_json::Value::from(extension.to_string_lossy()).to_string());
+    text.push('\n');
     text
 }
 

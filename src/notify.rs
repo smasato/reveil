@@ -1,5 +1,5 @@
-//! macOS notifications, for runs outside Herdr: Tern has no notification
-//! command a scheduler can call.
+//! macOS notifications: Tern has no notification command a scheduler can
+//! call.
 
 use eyre::{Context, Result, bail};
 use std::path::Path;

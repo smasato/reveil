@@ -1,8 +1,6 @@
-pub mod backend;
 pub mod cli;
 pub mod config;
 pub mod daemon;
-pub mod herdr;
 pub mod ipc;
 pub mod launch;
 pub mod model;

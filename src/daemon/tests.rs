@@ -35,13 +35,9 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         reschedule: None,
         usage_defer: true,
     };
-    // A unique nonexistent Herdr namespace keeps failure notifications away from live sessions.
-    let session = format!("rv-{}", ulid::Ulid::new().to_string().to_lowercase());
     let config = Config {
         settings: Settings {
             max_concurrent: 2,
-            backend: BackendKind::Herdr,
-            herdr_session: session,
             tern_session: "reveil".into(),
             usage: None,
         },
@@ -54,24 +50,28 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
 }
 
 /// An engine over the state at `paths`, as a restarted daemon would open it.
+/// Its Tern is the stand-in and its git and wt fail at once, so no test
+/// starts a real program.
 fn engine_for(paths: Paths, config: Config) -> Engine {
     let (worker_tx, _) = mpsc::channel(8);
-    let (events_tx, _) = mpsc::channel(8);
     let (usage_tx, _) = mpsc::channel(8);
-    Engine {
+    let root = paths.config.parent().unwrap().to_path_buf();
+    let mut engine = Engine {
         store: Store::open(&paths.database).unwrap(),
         paths,
         config: Arc::new(config),
-        tools: Tools::default(),
+        tools: Tools {
+            git: "/usr/bin/false".into(),
+            wt: "/usr/bin/false".into(),
+            ..Tools::default()
+        },
         config_error: None,
         config_stamp: None,
         next_due: HashMap::new(),
         overrides: HashMap::new(),
-        backends: HashMap::new(),
+        terns: HashMap::new(),
         workers: HashMap::new(),
-        subscriptions: HashMap::new(),
         worker_tx,
-        events_tx,
         backend_uncertain: false,
         queue_waiting: false,
         startup_failures: 0,
@@ -83,7 +83,57 @@ fn engine_for(paths: Paths, config: Config) -> Engine {
         usage_attempted: None,
         usage_tx,
         pulled: HashSet::new(),
-    }
+    };
+    stand_in_tern(&mut engine, &root, &tern_state(&root));
+    engine
+}
+
+/// Where the stand-in Tern of the engine under `root` keeps its state.
+fn tern_state(root: &Path) -> PathBuf {
+    root.join("tern")
+}
+
+/// Make the engine's Tern a stand-in `tern` whose state is the directory
+/// `state` (`tests/tern/fake-tern.sh`). Notifications go to
+/// `state/notify.log`, one line each.
+fn stand_in_tern(engine: &mut Engine, root: &Path, state: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let fakes = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/tern");
+    std::fs::create_dir_all(state).unwrap();
+    let wrapper = root.join("tern.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nFAKE_TERN='{}' exec '{fakes}/fake-tern.sh' \"$@\"\n",
+            state.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let osascript = root.join("osascript.sh");
+    std::fs::write(
+        &osascript,
+        format!(
+            "#!/bin/sh\nfor message; do :; done\necho \"$message\" >>'{}/notify.log'\n",
+            state.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&osascript, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let session = engine.config.settings.tern_session.clone();
+    let tern = Tern::with_programs(
+        crate::tern::Programs {
+            tern: wrapper,
+            reveil: "/usr/bin/false".into(),
+            shell: vec!["/bin/sh".into(), "-c".into()],
+            omp: "/usr/bin/false".into(),
+            osascript,
+        },
+        &session,
+        &engine.paths.runs_dir,
+        Duration::from_secs(1),
+    );
+    engine.terns.insert(session, tern);
 }
 
 fn active_run(engine: &mut Engine, task: &Task) -> RunRecord {
@@ -110,21 +160,68 @@ fn active_run(engine: &mut Engine, task: &Task) -> RunRecord {
     engine.record(&run.id).unwrap()
 }
 
+/// Give `run` a tab in the stand-in Tern, as a launch that started leaves
+/// it: reveil's records as the launch guard and the extension write them,
+/// and pane 101, whose command names the launch. The agent is idle in the
+/// run's saved conversation after `turns` loops. `extra_panes` share the
+/// tab.
+fn tern_tab(
+    engine: &Engine,
+    root: &Path,
+    run: &RunRecord,
+    turns: u64,
+    extra_panes: &[&str],
+) -> TernTarget {
+    let state = tern_state(root);
+    let launch_dir = engine.paths.run_dir(&run.id).join("launches/l1");
+    std::fs::create_dir_all(&launch_dir).unwrap();
+    std::fs::write(
+        launch_dir.join("started.json"),
+        json!({"launch_id": "l1", "pid": 1, "tern_pane": "101", "at": fixed_time()}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        launch_dir.join("state.json"),
+        json!({
+            "launch_id": "l1", "pid": 1, "seq": 9, "updated_at": fixed_time(),
+            "phase": "idle", "session_file": run.native_session.as_ref().unwrap().value,
+            "session_id": "s", "turns": turns,
+            "stop_reason": (turns > 0).then_some("stop"), "approvals": [],
+            "blocked": 0, "moved": [],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(state.join("panes/101")).unwrap();
+    std::fs::write(state.join("session"), "").unwrap();
+    std::fs::write(
+        state.join("panes/101/argv"),
+        format!("reveil\nlaunch\n{}\n", launch_dir.display()),
+    )
+    .unwrap();
+    for pane in extra_panes {
+        std::fs::create_dir_all(state.join("panes").join(pane)).unwrap();
+        std::fs::write(state.join("panes").join(pane).join("argv"), "zsh\n").unwrap();
+        std::fs::write(state.join("panes").join(pane).join("tab"), "101\n").unwrap();
+    }
+    TernTarget {
+        window: String::new(),
+        session: "reveil".into(),
+        launch_id: "l1".into(),
+        launch_dir,
+    }
+}
+
 #[tokio::test]
 async fn an_unobservable_submission_keeps_its_original_deadline_and_slot() {
-    let (_root, mut engine, task) = fixture();
+    let (root, mut engine, task) = fixture();
     let mut run = active_run(&mut engine, &task);
-    run.target = Some(Target::Herdr(HerdrTarget {
-        server_identity: "unavailable-server".into(),
-        workspace_id: "w1".into(),
-        tab_id: "w1:t2".into(),
-        pane_id: "w1:p2".into(),
-        terminal_id: "term_owned".into(),
-        agent_name: "rv-owned".into(),
-    }));
+    run.target = Some(tern_tab(&engine, root.path(), &run, 0, &[]));
     engine
-        .persist(&mut run, "owned target before transport loss")
+        .persist(&mut run, "owned target before Tern stops answering")
         .unwrap();
+    // The launch started, so only Tern can say what its pane holds.
+    std::fs::write(tern_state(root.path()).join("down"), "").unwrap();
     engine
         .worker_event(WorkerEvent::Failed {
             run_id: run.id.clone(),
@@ -216,6 +313,28 @@ fn restart_discards_queued_work_but_preserves_running_deadline() {
 }
 
 #[tokio::test]
+async fn a_restart_interrupts_a_start_that_had_no_tab_yet() {
+    let (_root, mut engine, task) = fixture();
+    let run = starting_run(&mut engine, &task);
+    let mut restarted = engine_for(engine.paths.clone(), (*engine.config).clone());
+    restarted.recover().await.unwrap();
+    let recovered = restarted.record(&run.id).unwrap();
+    assert_eq!(recovered.status, RunStatus::Interrupted);
+    assert_eq!(recovered.target, None);
+    assert_eq!(restarted.slots().unwrap(), 0);
+    // A human decides what becomes of it: it still blocks its task.
+    assert_eq!(
+        restarted
+            .store
+            .blocking(&task.id, None)
+            .unwrap()
+            .unwrap()
+            .id,
+        run.id
+    );
+}
+
+#[tokio::test]
 async fn idle_is_not_success_without_a_fresh_report() {
     let (_root, mut engine, task) = fixture();
     let run = active_run(&mut engine, &task);
@@ -248,7 +367,7 @@ async fn a_stale_success_report_cannot_complete_a_resumed_segment() {
         .persist(&mut run, "previous report fenced before native resume")
         .unwrap();
     engine
-        .apply_observation(&run.id, native("done"))
+        .apply_observation(&run.id, native("idle"))
         .await
         .unwrap();
     assert_eq!(engine.record(&run.id).unwrap().status, RunStatus::Unknown);
@@ -264,7 +383,7 @@ async fn business_report_releases_only_success_and_requires_native_identity() {
     )
     .unwrap();
     engine
-        .apply_observation(&run.id, native("done"))
+        .apply_observation(&run.id, native("idle"))
         .await
         .unwrap();
     assert_eq!(engine.record(&run.id).unwrap().status, RunStatus::NoChanges);
@@ -288,6 +407,25 @@ async fn business_report_releases_only_success_and_requires_native_identity() {
     assert_eq!(
         engine.store.blocking(&task.id, None).unwrap().unwrap().id,
         next.id
+    );
+}
+
+#[tokio::test]
+async fn a_run_that_starts_waiting_for_an_answer_is_announced_once() {
+    let (root, mut engine, task) = fixture();
+    let run = active_run(&mut engine, &task);
+
+    for _ in 0..2 {
+        engine
+            .apply_observation(&run.id, native("blocked"))
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(engine.record(&run.id).unwrap().status, RunStatus::Attention);
+    assert_eq!(
+        std::fs::read_to_string(tern_state(root.path()).join("notify.log")).unwrap(),
+        "reveil review: Attention: human input required in the run's Tern tab\n"
     );
 }
 
@@ -399,7 +537,7 @@ async fn expired_startup_fence_never_authorizes_prompt_submission() {
 
 #[tokio::test]
 async fn exited_process_retains_terminal_while_lost_target_is_not_reused() {
-    let (_root, mut engine, task) = fixture();
+    let (root, mut engine, task) = fixture();
     let run = active_run(&mut engine, &task);
     engine
         .apply_observation(&run.id, Observation::Exited)
@@ -415,6 +553,12 @@ async fn exited_process_retains_terminal_while_lost_target_is_not_reused() {
         .unwrap();
     assert!(engine.record(&run.id).unwrap().tab_closed);
     assert!(engine.store.blocking(&task.id, None).unwrap().is_some());
+    // A Tern tab says nothing itself: the exit is announced once, and the
+    // later loss of the already interrupted run is not.
+    assert_eq!(
+        std::fs::read_to_string(tern_state(root.path()).join("notify.log")).unwrap(),
+        "reveil review: Interrupted: omp exited; original terminal and conversation retained for manual resume\n"
+    );
 }
 
 #[test]
@@ -665,7 +809,6 @@ async fn an_unchanged_key_after_no_changes_skips_omp_until_something_else_ran() 
 #[tokio::test]
 async fn a_worktree_preflight_stop_removes_the_unused_worktree() {
     let (_root, mut engine, task) = fixture();
-    engine.tools.wt = "/usr/bin/false".into();
     let mut run = scheduled_start(&mut engine, &task);
     run.branch = "omp/1791000000-review".into();
     run.worktree = Some(engine.paths.state_dir.join("worktree"));
@@ -811,7 +954,7 @@ async fn setup_failure_after_the_worktree_exists_keeps_the_task_locked() {
     engine
         .worker_event(WorkerEvent::Failed {
             run_id: run.id.clone(),
-            error: "Herdr tab creation failed".into(),
+            error: "tab creation failed".into(),
         })
         .await
         .unwrap();
@@ -822,132 +965,25 @@ async fn setup_failure_after_the_worktree_exists_keeps_the_task_locked() {
     );
 }
 
-/// Fake Herdr server for one idle run agent whose tab can be closed. The
-/// first `busy` notifications are not shown because another toast is up.
-/// Returns the client, the run target and the methods the server receives.
-fn fake_herdr(
-    root: &Path,
-    native: &NativeSession,
-    mut busy: usize,
-) -> (Herdr, Target, mpsc::UnboundedReceiver<String>) {
-    let socket = root.join("herdr.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    let (herdr, identity) = Herdr::at_test_socket(socket);
-    let target = Target::Herdr(HerdrTarget {
-        server_identity: identity,
-        workspace_id: "w1".into(),
-        tab_id: "w1:t5".into(),
-        pane_id: "w1:p9".into(),
-        terminal_id: "term_42".into(),
-        agent_name: "rv-run".into(),
-    });
-    let pane = json!({"pane_id": "w1:p9", "terminal_id": "term_42", "workspace_id": "w1", "tab_id": "w1:t5"});
-    let mut agent = pane.clone();
-    agent["agent"] = json!("omp");
-    agent["name"] = json!("rv-run");
-    agent["agent_status"] = json!("idle");
-    agent["agent_session"] = serde_json::to_value(native).unwrap();
-    let (seen, calls) = mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let (read, mut write) = stream.into_split();
-            let mut lines = BufReader::new(read).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let request: Value = serde_json::from_str(&line).unwrap();
-                let method = request["method"].as_str().unwrap_or_default().to_string();
-                let result = match method.as_str() {
-                    "agent.get" => json!({"result": {"agent": agent}}),
-                    "tab.get" => json!({"result": {"tab": {"workspace_id": "w1", "label": "run"}}}),
-                    "pane.list" => json!({"result": {"panes": [pane]}}),
-                    "tab.close" => json!({"result": {"type": "ok"}}),
-                    "notification.show" if busy > 0 => {
-                        busy -= 1;
-                        json!({"result": {"type": "notification_show", "shown": false, "reason": "busy"}})
-                    }
-                    "notification.show" => {
-                        json!({"result": {"type": "notification_show", "shown": true}})
-                    }
-                    _ => json!({"error": {"code": "unexpected", "message": method}}),
-                };
-                let _ = seen.send(method);
-                let mut response = result;
-                response["id"] = request["id"].clone();
-                write
-                    .write_all(format!("{response}\n").as_bytes())
-                    .await
-                    .unwrap();
-            }
-        }
-    });
-    (herdr, target, calls)
-}
-
-/// Methods the fake Herdr server has received so far.
-fn received(calls: &mut mpsc::UnboundedReceiver<String>) -> Vec<String> {
-    std::iter::from_fn(|| calls.try_recv().ok()).collect()
-}
-
-#[tokio::test]
-async fn a_notification_skipped_while_another_toast_is_up_is_shown_later() {
-    let (root, mut engine, _task) = fixture();
-    let native = NativeSession {
-        source: "herdr:omp".into(),
-        agent: "omp".into(),
-        kind: "path".into(),
-        value: root.path().join("native.jsonl").display().to_string(),
-    };
-    let (herdr, _target, mut calls) = fake_herdr(root.path(), &native, 1);
-    let session = engine.config.settings.herdr_session.clone();
-    engine
-        .backends
-        .insert((BackendKind::Herdr, session.clone()), Backend::Herdr(herdr));
-    engine
-        .send_notification(
-            BackendKind::Herdr,
-            &session,
-            "reveil review: Failed: setup failed",
-            None,
-        )
-        .await;
-    let mut shows = 0;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while shows < 2 {
-            if calls.recv().await.as_deref() == Some("notification.show") {
-                shows += 1;
-            }
-        }
-    })
-    .await
-    .expect("the skipped notification was not shown again");
-}
-
 /// A starting run whose prompt submission failed against an idle agent with
-/// the given omp transcript.
+/// the given omp transcript. Returns the run and the commands `tern`
+/// received.
 async fn stalled_submission(
     root: &Path,
     engine: &mut Engine,
     task: &Task,
     transcript: &str,
-) -> (RunRecord, Vec<String>) {
+) -> (RunRecord, String) {
     let path = root.join("native.jsonl");
     std::fs::write(&path, transcript).unwrap();
-    let native = NativeSession {
-        source: "herdr:omp".into(),
+    let mut run = starting_run(engine, task);
+    run.native_session = Some(NativeSession {
+        source: "reveil:omp".into(),
         agent: "omp".into(),
         kind: "path".into(),
         value: path.display().to_string(),
-    };
-    let (herdr, target, mut calls) = fake_herdr(root, &native, 0);
-    engine.backends.insert(
-        (
-            BackendKind::Herdr,
-            engine.config.settings.herdr_session.clone(),
-        ),
-        Backend::Herdr(herdr),
-    );
-    let mut run = starting_run(engine, task);
-    run.target = Some(target);
-    run.native_session = Some(native);
+    });
+    run.target = Some(tern_tab(engine, root, &run, 0, &[]));
     run.prompt_submitted = true;
     engine
         .persist(&mut run, "test prompt submission intent")
@@ -955,11 +991,12 @@ async fn stalled_submission(
     engine
         .worker_event(WorkerEvent::Failed {
             run_id: run.id.clone(),
-            error: "herdr request failed: agent_prompt_stalled: current status is idle".into(),
+            error: "omp reported no activity within 30s of the submission".into(),
         })
         .await
         .unwrap();
-    (engine.record(&run.id).unwrap(), received(&mut calls))
+    let calls = std::fs::read_to_string(tern_state(root).join("calls.log")).unwrap();
+    (engine.record(&run.id).unwrap(), calls)
 }
 
 const HEADER_ONLY: &str = "{\"type\":\"session\",\"version\":3}\n{\"type\":\"model_change\"}\n";
@@ -971,7 +1008,7 @@ async fn a_prompt_that_never_reached_omp_closes_the_run_without_locking_the_task
     assert_eq!(run.status, RunStatus::Failed);
     assert!(run.tab_closed);
     assert!(run.summary.unwrap().contains("prompt never reached omp"));
-    assert!(calls.iter().any(|method| method == "tab.close"));
+    assert!(calls.contains("close --window  101"), "{calls}");
     assert_eq!(engine.slots().unwrap(), 0);
     assert!(engine.store.blocking(&task.id, None).unwrap().is_none());
 }
@@ -985,7 +1022,7 @@ async fn a_stalled_submission_with_a_recorded_prompt_is_kept_for_recovery() {
     let (run, calls) = stalled_submission(root.path(), &mut engine, &task, &transcript).await;
     assert_eq!(run.status, RunStatus::Unknown);
     assert!(!run.tab_closed);
-    assert!(!calls.iter().any(|method| method == "tab.close"));
+    assert!(!calls.contains("close"), "{calls}");
     assert_eq!(
         engine.store.blocking(&task.id, None).unwrap().unwrap().id,
         run.id
@@ -1008,7 +1045,7 @@ async fn consecutive_startup_failures_suspend_dispatch_until_resumed() {
     let (_root, mut engine, task) = fixture();
     fail_startup(&mut engine, &task).await;
     fail_startup(&mut engine, &task).await;
-    // A prompt Herdr acknowledged proves startup works again.
+    // An acknowledged prompt proves startup works again.
     let started = starting_run(&mut engine, &task);
     engine
         .worker_event(WorkerEvent::Finished {
@@ -1122,7 +1159,7 @@ fn opt_in(engine: &mut Engine, task: &Task) -> Task {
 async fn report(engine: &mut Engine, run: &RunRecord, body: &str) -> RunRecord {
     std::fs::write(&run.result_path, body).unwrap();
     engine
-        .apply_observation(&run.id, native("done"))
+        .apply_observation(&run.id, native("idle"))
         .await
         .unwrap();
     engine.record(&run.id).unwrap()
@@ -1371,8 +1408,8 @@ async fn reschedule_command_sets_and_clears_a_human_override() {
     std::fs::write(
         &engine.paths.config,
         format!(
-            "[settings]\nherdr_session = \"{}\"\n\n[tasks.{}]\nprompt = \"x\"\nrepo = \"{}\"\nbase_branch = \"main\"\nenabled = true\nrrule = \"{}\"\ndtstart = \"{}\"\n",
-            engine.config.settings.herdr_session,
+            "[settings]\ntern_session = \"{}\"\n\n[tasks.{}]\nprompt = \"x\"\nrepo = \"{}\"\nbase_branch = \"main\"\nenabled = true\nrrule = \"{}\"\ndtstart = \"{}\"\n",
+            engine.config.settings.tern_session,
             task.id,
             task.repo.display(),
             task.rrule,
@@ -1448,7 +1485,7 @@ async fn a_report_is_not_kept_without_the_next_run_it_requests() {
     fail_inserts(&engine, "overrides");
     assert!(
         engine
-            .apply_observation(&run.id, native("done"))
+            .apply_observation(&run.id, native("idle"))
             .await
             .is_err()
     );
@@ -1465,7 +1502,7 @@ async fn a_report_is_not_kept_without_the_next_run_it_requests() {
     allow_inserts(&engine, "overrides");
     let mut restarted = engine_for(engine.paths.clone(), (*engine.config).clone());
     restarted
-        .apply_observation(&run.id, native("done"))
+        .apply_observation(&run.id, native("idle"))
         .await
         .unwrap();
     assert_eq!(
@@ -1501,15 +1538,13 @@ fn an_override_is_not_used_up_without_the_run_it_starts() {
 
 #[test]
 fn overlay_sets_the_advisor_model_only_when_the_task_has_one() {
+    let extension = Path::new("/state/runs/r 1/reveil-launch.ts");
     let base = "autoResume: false\nask:\n  timeout: 0\n";
-    assert_eq!(overlay_text(None, None), base);
+    let extensions = "extensions:\n  - \"/state/runs/r 1/reveil-launch.ts\"\n";
+    assert_eq!(overlay_text(None, extension), format!("{base}{extensions}"));
     assert_eq!(
-        overlay_text(Some("anthropic/claude-opus-5-5:high"), None),
-        format!("{base}modelRoles:\n  advisor: \"anthropic/claude-opus-5-5:high\"\n")
-    );
-    assert_eq!(
-        overlay_text(None, Some(Path::new("/state/runs/r 1/reveil-launch.ts"))),
-        format!("{base}extensions:\n  - \"/state/runs/r 1/reveil-launch.ts\"\n")
+        overlay_text(Some("anthropic/claude-opus-5-5:high"), extension),
+        format!("{base}modelRoles:\n  advisor: \"anthropic/claude-opus-5-5:high\"\n{extensions}")
     );
 }
 
@@ -1962,59 +1997,10 @@ async fn a_stopping_daemon_refuses_accepted_requests_instead_of_dropping_them() 
     assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
 }
 
-/// Make the engine's Tern backend a stand-in `tern` whose state is the
-/// directory `state` (`tests/tern/fake-tern.sh`). Notifications go to
-/// `state/notify.log`, one line each.
-fn stand_in_tern(engine: &mut Engine, root: &Path, state: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let fakes = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/tern");
-    std::fs::create_dir_all(state).unwrap();
-    let wrapper = root.join("tern.sh");
-    std::fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\nFAKE_TERN='{}' exec '{fakes}/fake-tern.sh' \"$@\"\n",
-            state.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let osascript = root.join("osascript.sh");
-    std::fs::write(
-        &osascript,
-        format!(
-            "#!/bin/sh\nfor message; do :; done\necho \"$message\" >>'{}/notify.log'\n",
-            state.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&osascript, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let tern = Tern::with_programs(
-        crate::tern::Programs {
-            tern: wrapper,
-            reveil: "/usr/bin/false".into(),
-            shell: vec!["/bin/sh".into(), "-c".into()],
-            omp: "/usr/bin/false".into(),
-            osascript,
-        },
-        "reveil",
-        &engine.paths.runs_dir,
-        Duration::from_secs(1),
-    );
-    engine
-        .backends
-        .insert((BackendKind::Tern, "reveil".into()), Backend::Tern(tern));
-}
-
 #[tokio::test]
 async fn the_queue_waits_while_tern_is_down_and_starts_once_it_answers() {
     let (root, mut engine, task) = fixture();
-    Arc::get_mut(&mut engine.config).unwrap().settings.backend = BackendKind::Tern;
-    // The start itself is not under test: its worker fails at once.
-    engine.tools.git = "/usr/bin/false".into();
-    engine.tools.wt = "/usr/bin/false".into();
-    let state = root.path().join("tern");
-    stand_in_tern(&mut engine, root.path(), &state);
+    let state = tern_state(root.path());
     std::fs::write(state.join("down"), "").unwrap();
     let run = engine.enqueue(&task, fixed_time(), true).unwrap();
 
@@ -2047,9 +2033,8 @@ async fn the_queue_waits_while_tern_is_down_and_starts_once_it_answers() {
 #[tokio::test]
 async fn the_wait_is_announced_once_when_a_tracked_run_loses_tern() {
     let (root, mut engine, task) = fixture();
-    Arc::get_mut(&mut engine.config).unwrap().settings.backend = BackendKind::Tern;
     let (tracked, _calls) = finished_tern_run(&mut engine, &task, root.path(), &[]);
-    let state = root.path().join("tern");
+    let state = tern_state(root.path());
     std::fs::write(state.join("down"), "").unwrap();
     let mut other = task.clone();
     other.id = "queued".into();
@@ -2073,61 +2058,21 @@ async fn the_wait_is_announced_once_when_a_tracked_run_loses_tern() {
     );
 }
 
-/// A finished Tern run whose tab holds `panes` besides the agent's own:
-/// reveil's records as the launch guard and the extension leave them, and
-/// a stand-in `tern` that lists the panes. Returns the run and the log of
-/// the commands `tern` receives.
+/// A finished run whose tab holds `extra_panes` besides the agent's own.
+/// Returns the run and the log of the commands `tern` receives.
 fn finished_tern_run(
     engine: &mut Engine,
     task: &Task,
     root: &Path,
     extra_panes: &[&str],
 ) -> (RunRecord, PathBuf) {
-    let state = root.join("tern");
     let mut run = active_run(engine, task);
-    let launch_dir = engine.paths.run_dir(&run.id).join("launches/l1");
-    std::fs::create_dir_all(&launch_dir).unwrap();
-    std::fs::write(
-        launch_dir.join("started.json"),
-        json!({"launch_id": "l1", "pid": 1, "tern_pane": "101", "at": fixed_time()}).to_string(),
-    )
-    .unwrap();
-    std::fs::write(
-        launch_dir.join("state.json"),
-        json!({
-            "launch_id": "l1", "pid": 1, "seq": 9, "updated_at": fixed_time(),
-            "phase": "idle", "session_file": run.native_session.as_ref().unwrap().value,
-            "session_id": "s", "turns": 1, "stop_reason": "stop", "approvals": [],
-            "blocked": 0, "moved": [],
-        })
-        .to_string(),
-    )
-    .unwrap();
-    std::fs::create_dir_all(state.join("panes/101")).unwrap();
-    std::fs::write(state.join("session"), "").unwrap();
-    std::fs::write(
-        state.join("panes/101/argv"),
-        format!("reveil\nlaunch\n{}\n", launch_dir.display()),
-    )
-    .unwrap();
-    for pane in extra_panes {
-        std::fs::create_dir_all(state.join("panes").join(pane)).unwrap();
-        std::fs::write(state.join("panes").join(pane).join("argv"), "zsh\n").unwrap();
-        std::fs::write(state.join("panes").join(pane).join("tab"), "101\n").unwrap();
-    }
-    stand_in_tern(engine, root, &state);
+    run.target = Some(tern_tab(engine, root, &run, 1, extra_panes));
     let worktree = root.join("worktree");
     std::fs::create_dir(&worktree).unwrap();
     std::fs::write(worktree.join("human-work.txt"), "unsaved").unwrap();
-    run.backend = BackendKind::Tern;
     run.worktree = Some(worktree);
     run.branch = format!("omp/{}", run.id);
-    run.target = Some(Target::Tern(TernTarget {
-        window: String::new(),
-        session: "reveil".into(),
-        launch_id: "l1".into(),
-        launch_dir,
-    }));
     engine
         .persist(&mut run, "tern run awaiting its report")
         .unwrap();
@@ -2136,7 +2081,7 @@ fn finished_tern_run(
         r#"{"outcome":"success","summary":"done","artifacts":[]}"#,
     )
     .unwrap();
-    (run, state.join("calls.log"))
+    (run, tern_state(root).join("calls.log"))
 }
 
 #[tokio::test]
