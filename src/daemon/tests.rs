@@ -2044,6 +2044,35 @@ async fn the_queue_waits_while_tern_is_down_and_starts_once_it_answers() {
     assert!(engine.workers.contains_key(&run.id));
 }
 
+#[tokio::test]
+async fn the_wait_is_announced_once_when_a_tracked_run_loses_tern() {
+    let (root, mut engine, task) = fixture();
+    Arc::get_mut(&mut engine.config).unwrap().settings.backend = BackendKind::Tern;
+    let (tracked, _calls) = finished_tern_run(&mut engine, &task, root.path(), &[]);
+    let state = root.path().join("tern");
+    std::fs::write(state.join("down"), "").unwrap();
+    let mut other = task.clone();
+    other.id = "queued".into();
+    let queued = engine.enqueue(&other, fixed_time(), true).unwrap();
+
+    // The tracked run's observation fails first and stops the dispatch.
+    for _ in 0..3 {
+        engine.observe_all().await.unwrap();
+        engine.dispatch().await.unwrap();
+        assert!(engine.backend_uncertain);
+        assert_eq!(engine.record(&queued.id).unwrap().status, RunStatus::Queued);
+        assert_eq!(
+            engine.record(&tracked.id).unwrap().status,
+            RunStatus::Working
+        );
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(state.join("notify.log")).unwrap(),
+        "reveil: Tern does not answer; 1 queued run(s) wait until it does\n"
+    );
+}
+
 /// A finished Tern run whose tab holds `panes` besides the agent's own:
 /// reveil's records as the launch guard and the extension leave them, and
 /// a stand-in `tern` that lists the panes. Returns the run and the log of

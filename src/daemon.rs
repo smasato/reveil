@@ -1199,19 +1199,24 @@ impl Engine {
         })
     }
 
-    async fn dispatch(&mut self) -> Result<()> {
-        if self.config_error.is_some()
-            || self.backend_uncertain
-            || self.dispatch_suspended.is_some()
-        {
-            return Ok(());
+    /// Say once that the queue waits because the backend does not answer.
+    async fn announce_wait(&mut self, queued: usize) {
+        if self.queue_waiting {
+            return;
         }
-        let mut available = self
-            .config
-            .settings
-            .max_concurrent
-            .saturating_sub(self.slots()?);
-        if available == 0 {
+        self.queue_waiting = true;
+        let kind = self.config.settings.backend;
+        let session = self.config.settings.herdr_session.clone();
+        tracing::warn!(queued, "backend unreachable; the queue waits");
+        let message = format!(
+            "reveil: {} does not answer; {queued} queued run(s) wait until it does",
+            kind.title()
+        );
+        self.send_notification(kind, &session, &message, None).await;
+    }
+
+    async fn dispatch(&mut self) -> Result<()> {
+        if self.config_error.is_some() || self.dispatch_suspended.is_some() {
             return Ok(());
         }
         let queue: Vec<_> = self
@@ -1224,23 +1229,28 @@ impl Engine {
             self.queue_waiting = false;
             return Ok(());
         }
+        // A tracked run could not be observed: nothing new starts.
+        if self.backend_uncertain {
+            self.announce_wait(queue.len()).await;
+            return Ok(());
+        }
+        let mut available = self
+            .config
+            .settings
+            .max_concurrent
+            .saturating_sub(self.slots()?);
+        if available == 0 {
+            return Ok(());
+        }
         // Starting prepares a worktree first. Without the place to run in,
         // that start fails, and a few such failures suspend every schedule:
         // the queue waits instead until the backend answers.
         let kind = self.config.settings.backend;
         let session = self.config.settings.herdr_session.clone();
         if let Err(error) = self.backend(kind, &session)?.reachable().await {
+            tracing::debug!(%error, "backend probe failed");
             self.backend_uncertain = true;
-            if !self.queue_waiting {
-                self.queue_waiting = true;
-                tracing::warn!(%error, queued = queue.len(), "backend unreachable; the queue waits");
-                let message = format!(
-                    "reveil: {} does not answer; {} queued run(s) wait until it does",
-                    kind.title(),
-                    queue.len()
-                );
-                self.send_notification(kind, &session, &message, None).await;
-            }
+            self.announce_wait(queue.len()).await;
             return Ok(());
         }
         self.queue_waiting = false;
