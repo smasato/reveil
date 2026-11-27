@@ -365,6 +365,11 @@ pub async fn remove(
     Ok(format!("worktree removed; branch {outcome}{note}"))
 }
 
+/// Environment variable set to `1` on every command run here, so a wt hook
+/// can tell a run's worktree from one a person made and skip what only a
+/// person needs, such as opening it in a terminal workspace.
+const RUN_ENV: &str = "REVEIL_RUN";
+
 /// Run one command non-interactively in `cwd`, appending its command line,
 /// output and status to `log`. Output goes to files rather than pipes, so
 /// background hook processes that inherit them cannot stall the daemon.
@@ -400,6 +405,7 @@ async fn run(
         .args(arguments)
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env(RUN_ENV, "1")
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(sink.try_clone()?)

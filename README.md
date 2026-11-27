@@ -29,7 +29,7 @@ macOS 上で、設定したプロンプトを定期的に omp に実行させる
 - macOS の同じユーザー環境で Herdr・omp・wt が利用できること。
 - 対象の Herdr セッションが起動済みで、対象 repo の既存の親 workspace が一意に見つかること。linked worktree の workspace は親として扱いません。
 - omp が通常の認証・設定で動作し、対象 remote の fetch が可能なこと。
-- wt のパス設定とフックが構成済みであること。linked workspace の作成やレイアウトは既存のフックに任せます。
+- wt のパス設定とフックが構成済みであること。reveil は wt を環境変数 `REVEIL_RUN=1` を付けて実行します。人のための画面を開くフックなど、run の worktree に不要なフックは、この変数を見て省けます。
 - 対象 repo の wt プロジェクトフックが承認済みであること。デーモンはターミナルなしで wt を実行し、`--yes` を渡さないため、未承認のフックがあると準備に失敗します。
 - ビルドには Rust と macOS の開発ツールが必要です。開発用の Rust・hk・pkl は `mise.toml` で固定しています。
 
