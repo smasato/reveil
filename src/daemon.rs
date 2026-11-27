@@ -28,6 +28,10 @@ use tokio::{
 };
 
 const MAX_FRAME: u64 = 1024 * 1024;
+/// What a stopping daemon answers to requests it accepted but will not handle.
+const STOPPING: &str = "daemon is stopping";
+/// How long a stopping daemon waits for those answers to be written.
+const STOP_GRACE: Duration = Duration::from_secs(2);
 const CLOCK_GAP_SECONDS: i64 = 5;
 /// Herdr shows notifications as short toasts; the full summary stays in
 /// `reveil show`.
@@ -170,7 +174,8 @@ pub async fn run(paths: Paths) -> Result<()> {
         device: metadata.dev(),
     };
     let (requests_tx, mut requests_rx) = mpsc::channel::<Incoming>(64);
-    let server = tokio::spawn(serve(listener, requests_tx));
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let server = tokio::spawn(serve(listener, requests_tx, stop_rx));
     let (worker_tx, mut worker_rx) = mpsc::channel(64);
     let (events_tx, mut events_rx) = mpsc::channel(1);
     let (usage_tx, mut usage_rx) = mpsc::channel(1);
@@ -248,21 +253,56 @@ pub async fn run(paths: Paths) -> Result<()> {
     for subscription in engine.subscriptions.values() {
         subscription.abort();
     }
-    server.abort();
-    let _ = server.await;
+    stop_serving(server, stop_tx, requests_rx).await;
     // Do not interrupt Herdr agents when stopping their scheduler.
     result
 }
 
-async fn serve(listener: UnixListener, requests: mpsc::Sender<Incoming>) -> Result<()> {
+/// Accept RPC connections until `stop` fires, then close the listener and
+/// return once every accepted connection has been answered.
+async fn serve(
+    listener: UnixListener,
+    requests: mpsc::Sender<Incoming>,
+    mut stop: oneshot::Receiver<()>,
+) -> Result<()> {
+    let mut connections = JoinSet::new();
     loop {
-        let (stream, _) = listener.accept().await?;
-        let sender = requests.clone();
-        tokio::spawn(async move {
-            if let Err(error) = serve_connection(stream, sender).await {
-                tracing::debug!(%error, "RPC connection closed");
+        tokio::select! {
+            _ = &mut stop => break,
+            accepted = listener.accept() => {
+                let (stream, _) = accepted?;
+                let sender = requests.clone();
+                connections.spawn(async move {
+                    if let Err(error) = serve_connection(stream, sender).await {
+                        tracing::debug!(%error, "RPC connection closed");
+                    }
+                });
             }
-        });
+            Some(_) = connections.join_next() => {}
+        }
+    }
+    drop(listener);
+    drop(requests);
+    while connections.join_next().await.is_some() {}
+    Ok(())
+}
+
+/// Stop the RPC server without leaving a caller unanswered: stop accepting,
+/// refuse what was accepted but not handled, and give those replies a
+/// bounded time to be written. A caller that waits for the daemon to go
+/// away must see a refusal or an absent listener, never a silent close.
+async fn stop_serving(
+    mut server: JoinHandle<Result<()>>,
+    stop: oneshot::Sender<()>,
+    mut requests: mpsc::Receiver<Incoming>,
+) {
+    let _ = stop.send(());
+    requests.close();
+    while let Some(incoming) = requests.recv().await {
+        let _ = incoming.reply.send(Err(STOPPING.into()));
+    }
+    if tokio::time::timeout(STOP_GRACE, &mut server).await.is_err() {
+        server.abort();
     }
 }
 
@@ -279,13 +319,16 @@ async fn serve_connection(stream: UnixStream, sender: mpsc::Sender<Incoming>) ->
         bail!("RPC id is too long");
     }
     let (reply, response) = oneshot::channel();
-    sender
-        .send(Incoming {
-            command: request.command,
-            reply,
-        })
-        .await?;
-    let response = match response.await? {
+    let incoming = Incoming {
+        command: request.command,
+        reply,
+    };
+    // A closed queue or a dropped reply means the daemon is stopping.
+    let outcome = match sender.send(incoming).await {
+        Ok(()) => response.await.unwrap_or_else(|_| Err(STOPPING.into())),
+        Err(_) => Err(STOPPING.into()),
+    };
+    let response = match outcome {
         Ok(value) => RpcResponse {
             id: request.id,
             result: Some(value),

@@ -852,23 +852,44 @@ mod launchd {
         }
 
         async fn wait_stopped(&self, previous_pid: Option<u32>) -> Result<()> {
-            tokio::time::timeout(self.readiness_timeout, async {
+            // A stopping daemon can still accept a probe and then exit, or
+            // refuse it, before answering. That is neither absence nor a
+            // failure: keep polling, and report the last probe error only if
+            // absence is never confirmed.
+            let mut probe_error = None;
+            let stopped: Result<Result<()>, _> = tokio::time::timeout(self.readiness_timeout, async {
                 loop {
                     self.validate_paths()?;
-                    let (job, daemon) = self.observe().await?;
-                    if job.is_none() {
-                        match &daemon {
-                            None => return Ok(()),
-                            Some(daemon) if previous_pid.is_some()
-                                && daemon["pid"].as_u64() == previous_pid.map(u64::from)
-                                && daemon["config"].as_str() == Some(path_text(&self.paths.config)?)
-                                && daemon["state_dir"].as_str() == Some(path_text(&self.paths.state_dir)?) => {}
-                            Some(_) => bail!("a foreground daemon owns the socket after bootout; it has not been stopped"),
+                    let job = self.live_job().await?;
+                    match self.daemon_status().await {
+                        Ok(daemon) => {
+                            probe_error = None;
+                            if let (Some(job), Some(daemon)) = (&job, &daemon) {
+                                self.match_daemon(job, daemon)?;
+                            }
+                            if job.is_none() {
+                                match &daemon {
+                                    None => return Ok(()),
+                                    Some(daemon) if previous_pid.is_some()
+                                        && daemon["pid"].as_u64() == previous_pid.map(u64::from)
+                                        && daemon["config"].as_str() == Some(path_text(&self.paths.config)?)
+                                        && daemon["state_dir"].as_str() == Some(path_text(&self.paths.state_dir)?) => {}
+                                    Some(_) => bail!("a foreground daemon owns the socket after bootout; it has not been stopped"),
+                                }
+                            }
                         }
+                        Err(error) => probe_error = Some(error),
                     }
                     tokio::time::sleep(POLL_INTERVAL).await;
                 }
-            }).await.map_err(|_| eyre!("timed out confirming managed service absence"))?
+            }).await;
+            match stopped {
+                Ok(result) => result,
+                Err(_) => Err(match probe_error {
+                    Some(error) => error.wrap_err("timed out confirming managed service absence"),
+                    None => eyre!("timed out confirming managed service absence"),
+                }),
+            }
         }
     }
 

@@ -23,6 +23,9 @@ struct FakeState {
     foreground: Option<Value>,
     serve_ipc: bool,
     ipc_error: Option<&'static str>,
+    /// IPC probes that fail after the next bootout, as a stopping daemon's do.
+    ipc_failures_after_bootout: u32,
+    ipc_failures: u32,
     failure: Option<NativeFailure>,
     uid: u32,
 }
@@ -37,6 +40,8 @@ impl FakeHost {
             foreground: None,
             serve_ipc: true,
             ipc_error: None,
+            ipc_failures_after_bootout: 0,
+            ipc_failures: 0,
             failure: None,
             uid,
         }))
@@ -185,6 +190,7 @@ impl Host for FakeHost {
             }
             "bootout" => {
                 let mut state = self.0.borrow_mut();
+                state.ipc_failures = std::mem::take(&mut state.ipc_failures_after_bootout);
                 if state.job.take().is_none() {
                     return Ok(absent(state.uid));
                 }
@@ -195,7 +201,11 @@ impl Host for FakeHost {
     }
 
     async fn daemon_status(&self, _paths: &Paths) -> Result<Option<Value>> {
-        let state = self.0.borrow();
+        let mut state = self.0.borrow_mut();
+        if state.ipc_failures > 0 {
+            state.ipc_failures -= 1;
+            bail!("daemon closed the socket without replying");
+        }
         if let Some(error) = state.ipc_error {
             bail!("{error}");
         }
@@ -711,6 +721,34 @@ async fn readiness_is_bounded_and_missing_ipc_is_not_success() {
     assert_eq!(status["installed"], true);
     assert_eq!(status["loaded"], true);
     assert_eq!(status["running"], false);
+    fixture.assert_preserved();
+}
+
+#[tokio::test]
+async fn restart_waits_out_a_stopping_daemon_that_drops_its_probes() {
+    let fixture = Fixture::new();
+    let host = FakeHost::new(fixture.uid);
+    let service = fixture.service(&host);
+    let first = service.perform(Operation::Install).await.unwrap();
+    host.0.borrow_mut().ipc_failures_after_bootout = 3;
+    let restarted = service.perform(Operation::Restart).await.unwrap();
+    assert_eq!(restarted["running"], true);
+    assert_ne!(restarted["pid"], first["pid"]);
+    fixture.assert_preserved();
+}
+
+#[tokio::test]
+async fn restart_reports_the_probe_error_when_the_old_daemon_never_answers_again() {
+    let fixture = Fixture::new();
+    let host = FakeHost::new(fixture.uid);
+    let mut service = fixture.service(&host);
+    service.readiness_timeout = Duration::from_millis(250);
+    service.perform(Operation::Install).await.unwrap();
+    host.0.borrow_mut().ipc_failures_after_bootout = u32::MAX;
+    let error = service.perform(Operation::Restart).await.unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("timed out confirming"), "{message}");
+    assert!(message.contains("without replying"), "{message}");
     fixture.assert_preserved();
 }
 

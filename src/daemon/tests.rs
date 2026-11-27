@@ -1910,3 +1910,36 @@ fn a_report_without_the_floor_window_pulls_nothing_forward() {
     engine.pull_forward(now).unwrap();
     assert_eq!(queued(&engine).len(), 1, "with 5h reported above its floor");
 }
+
+#[tokio::test]
+async fn a_stopping_daemon_refuses_accepted_requests_instead_of_dropping_them() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("daemon.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (requests_tx, requests_rx) = mpsc::channel::<Incoming>(64);
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let server = tokio::spawn(serve(listener, requests_tx, stop_rx));
+
+    // A request the main loop accepted into its queue but never handled.
+    let mut client = UnixStream::connect(&socket).await.unwrap();
+    let request = RpcRequest {
+        id: "probe".into(),
+        command: Command::Status,
+    };
+    let mut frame = serde_json::to_vec(&request).unwrap();
+    frame.push(b'\n');
+    client.write_all(&frame).await.unwrap();
+    while requests_rx.is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    stop_serving(server, stop_tx, requests_rx).await;
+
+    let mut reply = String::new();
+    BufReader::new(client).read_line(&mut reply).await.unwrap();
+    let response: RpcResponse = serde_json::from_str(&reply).expect("a reply, not a silent close");
+    assert_eq!(response.id, "probe");
+    assert_eq!(response.error.as_deref(), Some(STOPPING));
+    let refused = UnixStream::connect(&socket).await.unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+}
