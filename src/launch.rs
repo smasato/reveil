@@ -199,12 +199,18 @@ fn admit(dir: &Path, argv: &[String]) -> Result<std::process::Command> {
         tern_pane: std::env::var("TERN_PANE").ok(),
         at: Utc::now(),
     };
+    // Written beside its final name and renamed into place: reveil reads
+    // this file while the launch starts and must never see part of it. Only
+    // the start that took the permit gets here, so the name is its own.
+    let partial = dir.join(format!("{STARTED}.tmp"));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(dir.join(STARTED))?;
+        .open(&partial)?;
     file.write_all(&serde_json::to_vec(&started)?)?;
+    drop(file);
+    std::fs::rename(&partial, dir.join(STARTED))?;
     let mut command = std::process::Command::new(&argv[3]);
     command
         .args(&argv[4..])

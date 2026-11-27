@@ -304,3 +304,24 @@ fn the_extension_still_cancels_when_it_cannot_write_its_state() {
         "{notes:?}"
     );
 }
+
+/// reveil watches a launch start; what it reads must be absent or whole.
+#[test]
+fn the_started_record_is_never_read_half_written() {
+    for _ in 0..40 {
+        let permitted = permitted();
+        let mut child = Command::new(&permitted.line[0])
+            .args(&permitted.line[1..])
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut seen = None;
+        while seen.is_none() {
+            let exited = child.try_wait().unwrap().is_some();
+            seen = launch::started(&permitted.dir).unwrap();
+            assert!(seen.is_some() || !exited, "the launch ended unrecorded");
+        }
+        child.wait().unwrap();
+        assert_eq!(seen.unwrap().launch_id, "launch-1");
+    }
+}
