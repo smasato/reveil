@@ -1995,22 +1995,36 @@ fn stand_in_tern(engine: &mut Engine, root: &Path, state: &Path) {
 }
 
 #[tokio::test]
-async fn the_queue_waits_while_tern_is_down() {
+async fn the_queue_waits_while_tern_is_down_and_starts_once_it_answers() {
     let (root, mut engine, task) = fixture();
     Arc::get_mut(&mut engine.config).unwrap().settings.backend = BackendKind::Tern;
+    // The start itself is not under test: its worker fails at once.
+    engine.tools.git = "/usr/bin/false".into();
+    engine.tools.wt = "/usr/bin/false".into();
     let state = root.path().join("tern");
     stand_in_tern(&mut engine, root.path(), &state);
     std::fs::write(state.join("down"), "").unwrap();
     let run = engine.enqueue(&task, fixed_time(), true).unwrap();
 
+    // Several rounds of the daemon's loop while Tern is down.
+    for _ in 0..3 {
+        engine.observe_all().await.unwrap();
+        engine.dispatch().await.unwrap();
+        // Nothing was prepared and nothing counts as a failed start.
+        let saved = engine.record(&run.id).unwrap();
+        assert_eq!(saved.status, RunStatus::Queued);
+        assert_eq!(saved.worktree, None);
+        assert_eq!(engine.startup_failures, 0);
+        assert!(engine.backend_uncertain);
+    }
+
+    std::fs::remove_file(state.join("down")).unwrap();
+    engine.observe_all().await.unwrap();
     engine.dispatch().await.unwrap();
 
-    // Nothing was prepared and nothing counts as a failed start.
-    let saved = engine.record(&run.id).unwrap();
-    assert_eq!(saved.status, RunStatus::Queued);
-    assert_eq!(saved.worktree, None);
-    assert_eq!(engine.startup_failures, 0);
-    assert!(engine.backend_uncertain);
+    assert!(!engine.backend_uncertain);
+    assert_eq!(engine.record(&run.id).unwrap().status, RunStatus::Starting);
+    assert!(engine.workers.contains_key(&run.id));
 }
 
 /// A finished Tern run whose tab holds `panes` besides the agent's own:
