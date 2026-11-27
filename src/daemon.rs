@@ -1216,6 +1216,21 @@ impl Engine {
             .into_iter()
             .filter(|run| run.status == RunStatus::Queued && !run.released)
             .collect();
+        if queue.is_empty() {
+            return Ok(());
+        }
+        // Starting prepares a worktree first. Without the place to run in,
+        // that start fails, and a few such failures suspend every schedule:
+        // the queue waits instead until the backend answers.
+        let backend = self.backend(
+            self.config.settings.backend,
+            &self.config.settings.herdr_session.clone(),
+        )?;
+        if let Err(error) = backend.reachable().await {
+            self.backend_uncertain = true;
+            tracing::debug!(%error, queued = queue.len(), "backend unreachable; the queue waits");
+            return Ok(());
+        }
         let config = Arc::clone(&self.config);
         for mut run in queue {
             // A failure in this loop may suspend dispatch and cancel the queue.

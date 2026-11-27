@@ -1961,6 +1961,58 @@ async fn a_stopping_daemon_refuses_accepted_requests_instead_of_dropping_them() 
     assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
 }
 
+/// Make the engine's Tern backend a stand-in `tern` whose state is the
+/// directory `state` (`tests/tern/fake-tern.sh`).
+fn stand_in_tern(engine: &mut Engine, root: &Path, state: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let fakes = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/tern");
+    std::fs::create_dir_all(state).unwrap();
+    let wrapper = root.join("tern.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nFAKE_TERN='{}' exec '{fakes}/fake-tern.sh' \"$@\"\n",
+            state.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let tern = Tern::with_programs(
+        crate::tern::Programs {
+            tern: wrapper,
+            reveil: "/usr/bin/false".into(),
+            shell: vec!["/bin/sh".into(), "-c".into()],
+            omp: "/usr/bin/false".into(),
+            osascript: "/usr/bin/true".into(),
+        },
+        "reveil",
+        &engine.paths.runs_dir,
+        Duration::from_secs(1),
+    );
+    engine
+        .backends
+        .insert((BackendKind::Tern, "reveil".into()), Backend::Tern(tern));
+}
+
+#[tokio::test]
+async fn the_queue_waits_while_tern_is_down() {
+    let (root, mut engine, task) = fixture();
+    Arc::get_mut(&mut engine.config).unwrap().settings.backend = BackendKind::Tern;
+    let state = root.path().join("tern");
+    stand_in_tern(&mut engine, root.path(), &state);
+    std::fs::write(state.join("down"), "").unwrap();
+    let run = engine.enqueue(&task, fixed_time(), true).unwrap();
+
+    engine.dispatch().await.unwrap();
+
+    // Nothing was prepared and nothing counts as a failed start.
+    let saved = engine.record(&run.id).unwrap();
+    assert_eq!(saved.status, RunStatus::Queued);
+    assert_eq!(saved.worktree, None);
+    assert_eq!(engine.startup_failures, 0);
+    assert!(engine.backend_uncertain);
+}
+
 /// A finished Tern run whose tab holds `panes` besides the agent's own:
 /// reveil's records as the launch guard and the extension leave them, and
 /// a stand-in `tern` that lists the panes. Returns the run and the log of
@@ -1971,8 +2023,6 @@ fn finished_tern_run(
     root: &Path,
     extra_panes: &[&str],
 ) -> (RunRecord, PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
-    let fakes = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/tern");
     let state = root.join("tern");
     let mut run = active_run(engine, task);
     let launch_dir = engine.paths.run_dir(&run.id).join("launches/l1");
@@ -2005,31 +2055,7 @@ fn finished_tern_run(
         std::fs::write(state.join("panes").join(pane).join("argv"), "zsh\n").unwrap();
         std::fs::write(state.join("panes").join(pane).join("tab"), "101\n").unwrap();
     }
-    let wrapper = root.join("tern.sh");
-    std::fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\nFAKE_TERN='{}' exec '{fakes}/fake-tern.sh' \"$@\"\n",
-            state.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let tern = Tern::with_programs(
-        crate::tern::Programs {
-            tern: wrapper,
-            reveil: "/usr/bin/false".into(),
-            shell: vec!["/bin/sh".into(), "-c".into()],
-            omp: "/usr/bin/false".into(),
-            osascript: "/usr/bin/true".into(),
-        },
-        "reveil",
-        &engine.paths.runs_dir,
-        Duration::from_secs(1),
-    );
-    engine
-        .backends
-        .insert((BackendKind::Tern, "reveil".into()), Backend::Tern(tern));
+    stand_in_tern(engine, root, &state);
     let worktree = root.join("worktree");
     std::fs::create_dir(&worktree).unwrap();
     std::fs::write(worktree.join("human-work.txt"), "unsaved").unwrap();

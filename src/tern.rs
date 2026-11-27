@@ -178,6 +178,11 @@ impl Tern {
         crate::notify::show(&self.inner.programs.osascript, message).await
     }
 
+    /// Whether Tern answers: nothing can start in it otherwise.
+    pub async fn reachable(&self) -> Result<()> {
+        self.inspect().await.map(drop)
+    }
+
     /// Run one `tern` command and return its standard output.
     async fn run(&self, args: &[&str]) -> Result<String> {
         let output = tokio::process::Command::new(&self.inner.programs.tern)

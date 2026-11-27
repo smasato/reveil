@@ -81,6 +81,15 @@ impl Backend {
         }
     }
 
+    /// Whether a run can start now. Herdr is not asked: its absence shows
+    /// when the run's tab is created.
+    pub async fn reachable(&self) -> Result<()> {
+        match self {
+            Self::Herdr(_) => Ok(()),
+            Self::Tern(tern) => tern.reachable().await,
+        }
+    }
+
     /// The target a resume of `run` continues in: the saved one while it
     /// can still host the agent, otherwise a new one.
     pub async fn resume_target(&self, run: &RunRecord, cwd: &Path) -> Result<Target> {
