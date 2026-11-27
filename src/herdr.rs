@@ -707,16 +707,17 @@ impl Herdr {
         self.start_in_shell(target, args, Some(expected)).await
     }
 
-    /// Interrupt the run agent with one `ctrl+c`, after identity checks.
-    /// Never answers dialogs: if the agent is blocked, delivery of ctrl+c is
-    /// still the agreed interrupt; the daemon does not pick dialog options.
+    /// Interrupt the run agent with one `esc`, after identity checks. Omp
+    /// aborts the active turn on Escape; `ctrl+c` only clears its editor.
+    /// Never picks a dialog option: on an open dialog Escape dismisses it,
+    /// which omp treats as a refusal, and does not abort the turn itself.
     pub async fn interrupt(&self, target: &Target, expected: Option<&NativeSession>) -> Result<()> {
         self.verify_server(&target.server_identity)?;
         self.require_live(target, expected).await?;
         self.call(
             &target.server_identity,
             "agent.send_keys",
-            json!({ "target": target.agent_name, "keys": ["ctrl+c"] }),
+            json!({ "target": target.agent_name, "keys": ["esc"] }),
         )
         .await?;
         Ok(())
