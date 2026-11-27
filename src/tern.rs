@@ -34,7 +34,9 @@ use crate::paths::private_dir;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
-const PROMPT_GATE_TIMEOUT: Duration = Duration::from_secs(10);
+const PROMPT_GATE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long omp gets to report activity before Enter is sent again.
+const ENTER_INTERVAL: Duration = Duration::from_secs(3);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// How long one `tern inspect` answers every run's observation.
 const INSPECT_TTL: Duration = Duration::from_millis(500);
@@ -494,27 +496,43 @@ impl Tern {
     }
 
     /// Submit a prompt to the run agent and wait until omp reports activity
-    /// for it. Sent once: when the activity does not show, the submission
-    /// is uncertain and is reported, never repeated.
+    /// for it. The text is pasted once. Enter is repeated while omp reports
+    /// nothing: in a Tern window omp's composer takes a paste as soon as it
+    /// can be edited but drops Enter until it can send, which is some time
+    /// after omp starts. A repeated Enter cannot submit twice, since the
+    /// first one that works empties the composer and Enter on an empty
+    /// composer sends nothing. When no activity shows in time, the
+    /// submission is uncertain and is reported.
     pub async fn prompt(&self, target: &TernTarget, prompt: &str) -> Result<()> {
-        let pane = self.live_pane(target, None).await?.to_string();
+        let pane = self.live_pane(target, None).await?;
         let before = launch::state(&target.launch_dir, &target.launch_id)?
             .ok_or_else(|| eyre!("omp has not reported its state"))?;
         if !before.approvals.is_empty() {
             bail!("omp is waiting for an approval and is not ready for prompts");
         }
-        self.mutate(&["send", "--window", &target.window, &pane, "paste", prompt])
+        let block = pane.to_string();
+        self.mutate(&["send", "--window", &target.window, &block, "paste", prompt])
             .await?;
-        self.mutate(&["send", "--window", &target.window, &pane, "keys", "Enter"])
+        self.mutate(&["send", "--window", &target.window, &block, "keys", "Enter"])
             .await?;
         let deadline = tokio::time::Instant::now() + PROMPT_GATE_TIMEOUT;
+        let mut again = tokio::time::Instant::now() + ENTER_INTERVAL;
         loop {
             let state = launch::state(&target.launch_dir, &target.launch_id)?;
             if state.is_some_and(|state| state.seq > before.seq) {
                 return Ok(());
             }
-            if tokio::time::Instant::now() >= deadline {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
                 bail!("omp reported no activity within {PROMPT_GATE_TIMEOUT:?} of the submission");
+            }
+            if now >= again {
+                if self.live_pane(target, None).await? != pane {
+                    bail!("the run's pane changed during the submission");
+                }
+                self.mutate(&["send", "--window", &target.window, &block, "keys", "Enter"])
+                    .await?;
+                again = tokio::time::Instant::now() + ENTER_INTERVAL;
             }
             tokio::time::sleep(POLL_INTERVAL).await;
         }

@@ -57,8 +57,12 @@ while :; do
 		while IFS= read -r line; do
 			case $line in
 			"keys Enter")
-				report working null '[]'
-				[ -e "$FAKE_TERN/omp-approval" ] && report working null '["call-1"]'
+				if [ -e "$FAKE_TERN/omp-unsendable" ]; then
+					rm "$FAKE_TERN/omp-unsendable"
+				else
+					report working null '[]'
+					[ -e "$FAKE_TERN/omp-approval" ] && report working null '["call-1"]'
+				fi
 				;;
 			"keys Escape")
 				turns=$((turns + 1))

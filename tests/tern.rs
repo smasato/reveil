@@ -279,6 +279,24 @@ async fn a_run_goes_from_a_new_tab_to_a_closed_one() {
 }
 
 #[tokio::test]
+async fn enter_is_repeated_until_the_composer_can_send() {
+    let world = World::new();
+    let (target, native) = world.start(&run("run-1")).await;
+    // The composer takes the paste but drops the first Enter.
+    std::fs::write(world.state().join("omp-unsendable"), "").unwrap();
+
+    world.tern.prompt(&target, "work").await.unwrap();
+
+    assert_eq!(world.status(&target, Some(&native)).await, "working");
+    let sent: Vec<String> = world
+        .calls("send")
+        .iter()
+        .map(|call| call.splitn(5, ' ').last().unwrap().to_owned())
+        .collect();
+    assert_eq!(sent, ["paste work", "keys Enter", "keys Enter"]);
+}
+
+#[tokio::test]
 async fn a_tern_restart_leaves_the_run_exited_until_reveil_resumes_it() {
     let world = World::new();
     let mut record = run("run-1");
