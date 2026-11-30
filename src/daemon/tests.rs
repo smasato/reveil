@@ -1715,6 +1715,34 @@ fn a_window_about_to_reset_pulls_near_tasks_forward_once() {
 }
 
 #[test]
+fn a_reset_read_with_jitter_still_pulls_the_task_once() {
+    let (_root, mut engine, mut task) = fixture();
+    task.model = Some("anthropic/claude-opus-5-5".into());
+    let now = Utc::now();
+    let reset = now + TimeDelta::minutes(90);
+    with_usage(&mut engine, &[&task], 60.0, reset);
+    engine
+        .next_due
+        .insert(task.id.clone(), Some(now + TimeDelta::hours(3)));
+    engine.pull_forward(now).unwrap();
+    let mut early = queued(&engine).remove(0);
+    early.status = RunStatus::NoChanges;
+    early.released = true;
+    early.finished_at = Some(now);
+    engine.persist(&mut early, "test run finished").unwrap();
+
+    // Reads of `omp usage` moved one reset by milliseconds or a second.
+    for jitter in [TimeDelta::milliseconds(-85), TimeDelta::seconds(1)] {
+        with_usage(&mut engine, &[&task], 60.0, reset + jitter);
+        engine.pull_forward(now).unwrap();
+        assert!(
+            queued(&engine).is_empty(),
+            "a reset read {jitter} off is the same reset"
+        );
+    }
+}
+
+#[test]
 fn no_pull_forward_without_room_or_when_the_reset_is_far() {
     let (_root, mut engine, mut task) = fixture();
     task.model = Some("anthropic/claude-opus-5-5".into());
@@ -1828,6 +1856,17 @@ async fn a_restart_does_not_pull_a_task_again_before_the_same_reset() {
     assert!(
         queued(&restarted).is_empty(),
         "the mark survived the restart"
+    );
+    with_usage(
+        &mut restarted,
+        &[&task],
+        60.0,
+        reset + TimeDelta::seconds(1),
+    );
+    restarted.pull_forward(now).unwrap();
+    assert!(
+        queued(&restarted).is_empty(),
+        "the restored mark covers a jittered read of the same reset"
     );
 
     // A later reset of the window is a new chance.

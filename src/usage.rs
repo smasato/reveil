@@ -117,6 +117,17 @@ pub struct Surplus {
     pub resets_at: DateTime<Utc>,
 }
 
+/// How far apart two reported resets of one window may be and still name
+/// the same reset. `omp usage` reports a reset with up to a second of
+/// jitter between reads, while a window's next reset is hours away.
+pub const RESET_JITTER: TimeDelta = TimeDelta::minutes(5);
+
+/// Whether `a` and `b` are the same reset of a window, read at different
+/// times.
+pub fn same_reset(a: DateTime<Utc>, b: DateTime<Utc>) -> bool {
+    (a - b).abs() <= RESET_JITTER
+}
+
 /// The provider part of a model reference such as `anthropic/claude-x:high`.
 pub fn provider_of(model: &str) -> Option<&str> {
     model

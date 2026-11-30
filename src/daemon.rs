@@ -1010,9 +1010,11 @@ impl Engine {
     /// Queue one early run of each task whose next run is within the pull
     /// lookahead and whose model or advisor provider has a window that
     /// resets soon with room left, while execution slots are free. A task
-    /// is pulled at most once per reset of a window; its regular runs stay.
+    /// is pulled at most once per reset of a window, even when reads report
+    /// that reset with jitter; its regular runs stay.
     fn pull_forward(&mut self, now: DateTime<Utc>) -> Result<()> {
-        self.pulled.retain(|(_, _, resets_at)| *resets_at > now);
+        self.pulled
+            .retain(|(_, _, resets_at)| *resets_at + usage::RESET_JITTER > now);
         if self.config_error.is_some()
             || self.backend_uncertain
             || self.dispatch_suspended.is_some()
@@ -1070,8 +1072,13 @@ impl Engine {
             else {
                 continue;
             };
-            let mark = (task.id.clone(), surplus.key.clone(), surplus.resets_at);
-            if !self.pulled.contains(&mark) {
+            let already = self.pulled.iter().any(|(id, key, resets_at)| {
+                *id == task.id
+                    && *key == surplus.key
+                    && usage::same_reset(*resets_at, surplus.resets_at)
+            });
+            if !already {
+                let mark = (task.id.clone(), surplus.key.clone(), surplus.resets_at);
                 picks.push((due, task, surplus, mark));
             }
         }
@@ -1102,7 +1109,7 @@ impl Engine {
         let since = now - TimeDelta::days(8);
         for (task_id, reason) in self.store.event_reasons(usage::PULL_REASON_PREFIX, since)? {
             if let Some((key, resets_at)) = usage::parse_pull_reason(&reason)
-                && resets_at > now
+                && resets_at + usage::RESET_JITTER > now
             {
                 self.pulled.insert((task_id, key, resets_at));
             }
