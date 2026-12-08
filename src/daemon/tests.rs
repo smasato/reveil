@@ -34,6 +34,7 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         worktree_preflight: Vec::new(),
         reschedule: None,
         usage_defer: true,
+        pull: true,
     };
     let config = Config {
         settings: Settings {
@@ -2001,6 +2002,177 @@ fn a_report_without_the_floor_window_pulls_nothing_forward() {
     engine.usage = Some(Arc::new(report(vec![five_hours, seven_days])));
     engine.pull_forward(now).unwrap();
     assert_eq!(queued(&engine).len(), 1, "with 5h reported above its floor");
+}
+
+#[test]
+fn a_task_with_pull_off_is_never_pulled_forward() {
+    let (_root, mut engine, mut task) = fixture();
+    task.model = Some("anthropic/claude-opus-5-5".into());
+    let mut kept = task.clone();
+    kept.id = "kept".into();
+    kept.pull = false;
+    let now = Utc::now();
+    with_usage(
+        &mut engine,
+        &[&task, &kept],
+        60.0,
+        now + TimeDelta::minutes(90),
+    );
+    for id in [&task.id, &kept.id] {
+        engine
+            .next_due
+            .insert(id.clone(), Some(now + TimeDelta::hours(3)));
+    }
+
+    engine.pull_forward(now).unwrap();
+    let early = queued(&engine);
+    assert_eq!(early.len(), 1, "two slots are free, one task may be pulled");
+    assert_eq!(early[0].task_id, task.id);
+}
+
+/// Make `task` recur by `rrule` from `first` on, to the second, and return
+/// that first occurrence.
+fn recurring_from(task: &mut Task, first: DateTime<Utc>, rrule: &str) -> DateTime<Utc> {
+    let first = chrono::SubsecRound::trunc_subsecs(first, 0);
+    task.timezone = "UTC".into();
+    task.dtstart = first.format("%Y-%m-%dT%H:%M:%S").to_string();
+    task.rrule = rrule.into();
+    first
+}
+
+/// An early run of `task`, pulled forward now while its next run is due at
+/// `next`. It reserved its slot and has not started omp.
+fn early_start(engine: &mut Engine, task: &Task, next: DateTime<Utc>) -> RunRecord {
+    let now = Utc::now();
+    with_usage(engine, &[task], 60.0, now + TimeDelta::minutes(90));
+    engine.next_due.insert(task.id.clone(), Some(next));
+    engine.pull_forward(now).unwrap();
+    let mut early = queued(engine).remove(0);
+    begin_segment(&mut early, now).unwrap();
+    engine.persist(&mut early, "test setup started").unwrap();
+    early
+}
+
+/// Commit the prompt submission of `run`, as a start that reached omp does.
+async fn submit_prompt(engine: &mut Engine, run: &RunRecord) {
+    let (ack, response) = oneshot::channel();
+    engine
+        .worker_event(WorkerEvent::Fence {
+            run_id: run.id.clone(),
+            ack,
+        })
+        .await
+        .unwrap();
+    response.await.unwrap().unwrap();
+}
+
+/// Let the scheduler reach `task`'s regular occurrence at `due` and return
+/// the run it recorded for it.
+fn occurrence(engine: &mut Engine, task: &Task, due: DateTime<Utc>) -> RunRecord {
+    let before = due - TimeDelta::seconds(1);
+    engine.store.set_cursor(&task.id, before).unwrap();
+    engine.next_due.insert(task.id.clone(), Some(due));
+    engine.last_tick = before;
+    engine.tick_at(due).unwrap();
+    engine
+        .store
+        .history(Some(&task.id), 10)
+        .unwrap()
+        .into_iter()
+        .find(|run| run.scheduled_at == due)
+        .expect("the occurrence is recorded")
+}
+
+#[tokio::test]
+async fn an_early_run_that_started_omp_covers_the_next_regular_occurrence() {
+    let (_root, mut engine, mut task) = fixture();
+    task.model = Some("anthropic/claude-opus-5-5".into());
+    let due = recurring_from(&mut task, Utc::now() + TimeDelta::hours(3), "FREQ=DAILY");
+    let early = early_start(&mut engine, &task, due);
+    submit_prompt(&mut engine, &early).await;
+
+    // The early run still holds the task, so the overlap skip applies too.
+    let skipped = occurrence(&mut engine, &task, due);
+    assert_eq!(skipped.status, RunStatus::Skipped);
+    assert_eq!(
+        skipped.summary,
+        Some(format!(
+            "occurrence covered by early run {}, which already started omp",
+            early.id
+        ))
+    );
+    assert_eq!(
+        event_reasons(&engine, &skipped),
+        ["occurrence covered by an early run"]
+    );
+    assert_eq!(
+        engine.next_due[&task.id],
+        Some(due + TimeDelta::days(1)),
+        "the schedule goes on"
+    );
+}
+
+#[tokio::test]
+async fn an_early_run_stopped_by_preflight_leaves_the_regular_occurrence_queued() {
+    let (_root, mut engine, mut task) = fixture();
+    task.model = Some("anthropic/claude-opus-5-5".into());
+    let due = recurring_from(&mut task, Utc::now() + TimeDelta::hours(3), "FREQ=DAILY");
+    let early = early_start(&mut engine, &task, due);
+    engine
+        .worker_event(WorkerEvent::Preflight {
+            run_id: early.id.clone(),
+            stop: crate::preflight::Stop::NothingToDo("nothing to update".into()),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        occurrence(&mut engine, &task, due).status,
+        RunStatus::Queued
+    );
+}
+
+#[tokio::test]
+async fn an_early_run_covers_only_the_first_occurrence_after_it() {
+    let (_root, mut engine, mut task) = fixture();
+    task.model = Some("anthropic/claude-opus-5-5".into());
+    let first = recurring_from(
+        &mut task,
+        Utc::now() + TimeDelta::minutes(30),
+        "FREQ=HOURLY",
+    );
+    let early = early_start(&mut engine, &task, first);
+    submit_prompt(&mut engine, &early).await;
+    finish(&mut engine, &early, RunStatus::Success, "done");
+
+    assert_eq!(
+        occurrence(&mut engine, &task, first).status,
+        RunStatus::Skipped
+    );
+    // The second occurrence is within the lookahead of the early run too,
+    // but the first one lies between them.
+    assert_eq!(
+        occurrence(&mut engine, &task, first + TimeDelta::hours(1)).status,
+        RunStatus::Queued
+    );
+}
+
+#[tokio::test]
+async fn an_early_run_older_than_the_lookahead_covers_nothing() {
+    let (_root, mut engine, mut task) = fixture();
+    task.model = Some("anthropic/claude-opus-5-5".into());
+    let now = Utc::now();
+    let due = recurring_from(&mut task, now + TimeDelta::hours(8), "FREQ=DAILY");
+    // Pulled ahead of a rescheduled run three hours away, not of `due`.
+    let early = early_start(&mut engine, &task, now + TimeDelta::hours(3));
+    submit_prompt(&mut engine, &early).await;
+    finish(&mut engine, &early, RunStatus::Success, "done");
+
+    assert_eq!(
+        occurrence(&mut engine, &task, due).status,
+        RunStatus::Queued,
+        "eight hours is beyond the 5h lookahead"
+    );
 }
 
 #[tokio::test]

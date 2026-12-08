@@ -413,6 +413,7 @@ mod tests {
             worktree_preflight: Vec::new(),
             reschedule: None,
             usage_defer: true,
+            pull: true,
         }
     }
 

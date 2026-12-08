@@ -945,6 +945,33 @@ impl Store {
             .wrap_err("read last keyed run")
     }
 
+    /// The newest run of `task_id` created at or after `since` that has,
+    /// for each of `prefixes`, an event whose reason starts with it.
+    pub fn last_with_events(
+        &self,
+        task_id: &str,
+        since: DateTime<Utc>,
+        prefixes: [&str; 2],
+    ) -> Result<Option<RunRecord>> {
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT {} FROM runs \
+                     WHERE task_id = ?1 AND created_at >= ?2 \
+                     AND EXISTS (SELECT 1 FROM events WHERE run_id = runs.id \
+                     AND substr(reason, 1, length(?3)) = ?3) \
+                     AND EXISTS (SELECT 1 FROM events WHERE run_id = runs.id \
+                     AND substr(reason, 1, length(?4)) = ?4) \
+                     ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    run_projection()
+                ),
+                params![task_id, encode_time(since), prefixes[0], prefixes[1]],
+                run_from_row,
+            )
+            .optional()
+            .wrap_err("read last run with events")
+    }
+
     pub fn cursor(&self, task_id: &str) -> Result<Option<DateTime<Utc>>> {
         let raw: Option<i64> = self
             .conn

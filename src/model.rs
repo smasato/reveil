@@ -47,9 +47,17 @@ pub struct Task {
     /// runs. Only meaningful with `[usage]`.
     #[serde(default = "usage_defer_default")]
     pub usage_defer: bool,
+    /// Whether a usage window that resets soon with room left may start
+    /// the task early. Only meaningful with `[usage]`.
+    #[serde(default = "pull_default")]
+    pub pull: bool,
 }
 
 fn usage_defer_default() -> bool {
+    true
+}
+
+fn pull_default() -> bool {
     true
 }
 

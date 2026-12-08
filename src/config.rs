@@ -20,6 +20,7 @@
 //! # reschedule = true lets the agent choose the next run, within
 //! # reschedule_min (default 15m) and reschedule_max (default 7d)
 //! # usage_defer = false keeps scheduled runs from waiting on [usage]
+//! # pull = false keeps [usage] from starting the task early
 //!
 //! [usage]               # optional; main file only
 //! command = ["omp", "usage", "--json"]  # default
@@ -227,6 +228,7 @@ struct RawDefaults {
     reschedule_min: Option<RawDuration>,
     reschedule_max: Option<RawDuration>,
     usage_defer: Option<bool>,
+    pull: Option<bool>,
 }
 
 impl RawDefaults {
@@ -265,6 +267,7 @@ impl RawDefaults {
                 .clone()
                 .or_else(|| base.reschedule_max.clone()),
             usage_defer: self.usage_defer.or(base.usage_defer),
+            pull: self.pull.or(base.pull),
         }
     }
 }
@@ -291,6 +294,7 @@ struct RawTask {
     reschedule_min: Option<RawDuration>,
     reschedule_max: Option<RawDuration>,
     usage_defer: Option<bool>,
+    pull: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -847,6 +851,7 @@ fn build_task(id: &str, raw: &RawTask, defaults: &RawDefaults) -> Result<Task> {
         worktree_preflight,
         reschedule,
         usage_defer: raw.usage_defer.or(defaults.usage_defer).unwrap_or(true),
+        pull: raw.pull.or(defaults.pull).unwrap_or(true),
     })
 }
 
@@ -2401,6 +2406,53 @@ dtstart = "2025-01-01T08:00:00"
             let error = format!("{:#}", parse(&format!("{base}{bad}")).unwrap_err());
             assert!(error.contains(expected), "{bad}: {error}");
         }
+    }
+
+    #[test]
+    fn pull_is_on_unless_the_task_or_its_defaults_turn_it_off() {
+        let task = |id: &str, pull: &str| {
+            format!(
+                "[tasks.{id}]\nprompt = 'p'\n{pull}rrule = 'FREQ=DAILY'\ndtstart = '2025-01-01T00:00:00'\n"
+            )
+        };
+        let defaults = "[defaults]\nrepo = '~/src/example'\nbase_branch = 'main'\n";
+        let config = parse(&format!(
+            "{defaults}{}{}",
+            task("a", ""),
+            task("b", "pull = false\n")
+        ))
+        .unwrap();
+        assert!(config.tasks["a"].pull, "omitted means on");
+        assert!(!config.tasks["b"].pull);
+
+        let dir = dir();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "{defaults}pull = false\n{}{}",
+                task("a", ""),
+                task("b", "pull = true\n")
+            ),
+        )
+        .unwrap();
+        task_file_at(
+            dir.path(),
+            "deps.toml",
+            &format!(
+                "[defaults]\npull = true\n{}{}",
+                task("c", ""),
+                task("d", "pull = false\n")
+            ),
+        );
+        let config = load(&path).unwrap();
+        assert!(!config.tasks["a"].pull, "inherited from [defaults]");
+        assert!(config.tasks["b"].pull, "the task overrides [defaults]");
+        assert!(config.tasks["c"].pull, "file defaults beat main defaults");
+        assert!(
+            !config.tasks["d"].pull,
+            "the task overrides its file's defaults"
+        );
     }
 
     #[test]

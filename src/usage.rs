@@ -7,7 +7,9 @@
 //!   its model's provider has a window below `defer_below` percent, the run
 //!   waits until the earliest time some account has room again.
 //! - Pull forward: when a window with room left resets soon, tasks whose
-//!   next run is near start one extra run now, so the room is not lost.
+//!   next run is near start one run early, so the room is not lost. An
+//!   early run that starts omp takes the place of the task's next regular
+//!   occurrence.
 //!
 //! Windows are named `<provider>/<window>`, such as `anthropic/5h`: the
 //! provider of the usage report and the `scope.windowId` of the limit.

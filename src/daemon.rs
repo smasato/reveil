@@ -40,6 +40,9 @@ const NOTIFICATION_SUMMARY_CHARS: usize = 200;
 /// a row usually share a cause (Tern, omp, network) that later runs would
 /// hit too.
 const STARTUP_FAILURE_LIMIT: u32 = 3;
+/// Event reason saved before a run's prompt is sent; a run that has it
+/// started omp.
+const PROMPT_SUBMITTED: &str = "prompt submission intent committed";
 type Reply = oneshot::Sender<Result<Value, String>>;
 
 struct Incoming {
@@ -515,7 +518,7 @@ impl Engine {
         let at = run.finished_at.unwrap_or_else(Utc::now);
         let config = Arc::clone(&self.config);
         let task = config.tasks.get(&run.task_id);
-        // An early run is extra; it must not move the task's regular runs.
+        // An early run must not move the task's schedule.
         let pulled = self
             .store
             .run_has_event(&run.id, usage::PULL_REASON_PREFIX)?;
@@ -814,8 +817,10 @@ impl Engine {
         Ok(())
     }
 
-    /// Queue the occurrence due at `due`, or record it as skipped when the
-    /// task or dispatch cannot take it.
+    /// Queue the occurrence due at `due`, or record it as skipped when
+    /// dispatch or the task cannot take it, or an early run already did its
+    /// work. An override asks for a run at its own time, so a rescheduled
+    /// occurrence is never covered that way.
     fn fire(
         &mut self,
         task: &Task,
@@ -829,6 +834,14 @@ impl Engine {
                     "automatic dispatch suspended ({reason}); fix the cause, then run `reveil daemon resume`"
                 ),
                 "occurrence skipped while dispatch is suspended",
+            ))
+        } else if !rescheduled && let Some(early) = self.covering_early_run(task, due)? {
+            Some((
+                format!(
+                    "occurrence covered by early run {}, which already started omp",
+                    early.id
+                ),
+                "occurrence covered by an early run",
             ))
         } else if self.store.blocking(&task.id, None)?.is_some() {
             Some((
@@ -853,6 +866,32 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// The early run that did the work of the regular occurrence due at
+    /// `due`: it started omp, and `due` is the first occurrence after it,
+    /// within the pull lookahead. An early run that preflight stopped
+    /// covers nothing.
+    fn covering_early_run(&self, task: &Task, due: DateTime<Utc>) -> Result<Option<RunRecord>> {
+        let Some(policy) = &self.config.settings.usage else {
+            return Ok(None);
+        };
+        let since = i64::try_from(policy.pull_lookahead_secs)
+            .ok()
+            .and_then(TimeDelta::try_seconds)
+            .and_then(|lookahead| due.checked_sub_signed(lookahead))
+            .unwrap_or(DateTime::<Utc>::MIN_UTC);
+        let Some(early) = self.store.last_with_events(
+            &task.id,
+            since,
+            [usage::PULL_REASON_PREFIX, PROMPT_SUBMITTED],
+        )?
+        else {
+            return Ok(None);
+        };
+        // The newest such run decides: an older one is further from `due`.
+        let covers = schedule::next_after(task, early.created_at)? == Some(due);
+        Ok(covers.then_some(early))
     }
 
     fn enqueue(
@@ -1011,7 +1050,9 @@ impl Engine {
     /// lookahead and whose model or advisor provider has a window that
     /// resets soon with room left, while execution slots are free. A task
     /// is pulled at most once per reset of a window, even when reads report
-    /// that reset with jitter; its regular runs stay.
+    /// that reset with jitter, and never with `pull = false`. The schedule
+    /// stays: `fire` skips the next occurrence once the early run started
+    /// omp.
     fn pull_forward(&mut self, now: DateTime<Utc>) -> Result<()> {
         self.pulled
             .retain(|(_, _, resets_at)| *resets_at + usage::RESET_JITTER > now);
@@ -1047,7 +1088,11 @@ impl Engine {
             .and_then(|lookahead| now.checked_add_signed(lookahead))
             .unwrap_or(DateTime::<Utc>::MAX_UTC);
         let mut picks = Vec::new();
-        for task in config.tasks.values().filter(|task| task.enabled) {
+        for task in config
+            .tasks
+            .values()
+            .filter(|task| task.enabled && task.pull)
+        {
             let Some(due) = self.next_due.get(&task.id).copied().flatten() else {
                 continue;
             };
@@ -1196,8 +1241,8 @@ impl Engine {
                 self.persist(&mut run, "queued task no longer eligible")?;
                 continue;
             };
-            // An early run is extra: a low window drops it instead of
-            // deferring the task.
+            // A low window drops an early run instead of deferring the
+            // task.
             let pulled = self
                 .store
                 .run_has_event(&run.id, usage::PULL_REASON_PREFIX)?;
@@ -1585,7 +1630,7 @@ impl Engine {
                     }
                     // Persist intent before sending. A crash here must never cause automatic re-submission.
                     run.prompt_submitted = true;
-                    self.persist(&mut run, "prompt submission intent committed")
+                    self.persist(&mut run, PROMPT_SUBMITTED)
                 })();
                 let _ = ack.send(result.map_err(|error: eyre::Report| format!("{error:#}")));
             }
