@@ -71,7 +71,7 @@ pub fn output_failed() -> bool {
 /// Tern tabs. This CLI edits the config, inspects runs and talks to a
 /// daemon that is already running; it never starts the daemon implicitly.
 #[derive(Debug, usage_rs::Cli)]
-#[usage(bin = "reveil", version, arg_required_else_help)]
+#[usage(bin = "reveil", version, arg_required_else_help, completion)]
 struct Cli {
     /// Path to the TOML config file.
     #[usage(long, global, env = "REVEIL_CONFIG", value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath)]
@@ -122,6 +122,8 @@ enum Commands {
     /// holding an execution slot (finished, waiting for a human, interrupted,
     /// timed out) or the daemon restarts without it.
     Lock(LockCmd),
+    /// Print a shell completion script.
+    Completion(CompletionCmd),
 }
 
 #[derive(Debug, Args)]
@@ -199,7 +201,7 @@ enum TaskSub {
 #[derive(Debug, Args)]
 struct TaskReschedule {
     /// Task key.
-    #[usage(value_name = "TASK")]
+    #[usage(value_name = "TASK", complete = complete_tasks)]
     task: String,
     /// Run next after this long from now, like "30m" or "2d".
     #[usage(long, value_name = "DURATION")]
@@ -265,7 +267,7 @@ struct TaskAdd {
 #[derive(Debug, Args)]
 struct TaskSet {
     /// Task key to change.
-    #[usage(value_name = "TASK")]
+    #[usage(value_name = "TASK", complete = complete_tasks)]
     task: String,
     /// Field name on the task.
     field: String,
@@ -276,7 +278,7 @@ struct TaskSet {
 #[derive(Debug, Args)]
 struct TaskRemove {
     /// Task key to remove.
-    #[usage(value_name = "TASK")]
+    #[usage(value_name = "TASK", complete = complete_tasks)]
     task: String,
     /// Do not ask for confirmation.
     #[usage(short = 'y', long)]
@@ -286,14 +288,14 @@ struct TaskRemove {
 #[derive(Debug, Args)]
 struct TaskRef {
     /// Task key.
-    #[usage(value_name = "TASK")]
+    #[usage(value_name = "TASK", complete = complete_tasks)]
     task: String,
 }
 
 #[derive(Debug, Args)]
 struct RunCmd {
     /// Task key to run.
-    #[usage(value_name = "TASK")]
+    #[usage(value_name = "TASK", complete = complete_tasks)]
     task: String,
 }
 
@@ -307,7 +309,7 @@ struct RunRef {
 #[derive(Debug, Args)]
 struct HistoryCmd {
     /// Restrict history to one task.
-    #[usage(value_name = "TASK")]
+    #[usage(value_name = "TASK", complete = complete_tasks)]
     task: Option<String>,
     /// Most runs to list.
     #[usage(long, default = "20")]
@@ -412,6 +414,13 @@ enum ServiceSub {
     Uninstall,
 }
 
+#[derive(Debug, Args)]
+struct CompletionCmd {
+    /// Shell to generate completions for.
+    #[usage(choices("bash", "elvish", "fish", "nu", "powershell", "zsh"))]
+    shell: String,
+}
+
 /// Parse argv and dispatch the selected command.
 pub async fn run() -> Result<()> {
     // The launch guard refuses every command line but the permitted one, so
@@ -477,6 +486,16 @@ pub async fn run() -> Result<()> {
         Some(Commands::Daemon(command)) => daemon_command(command, paths, json).await,
         Some(Commands::Service(command)) => service_command(command, &paths, json).await,
         Some(Commands::Lock(command)) => lock_command(command, &paths, json).await,
+        Some(Commands::Completion(command)) => {
+            let shell = usage_rs::complete::Shell::from_name(&command.shell)
+                .ok_or_else(|| eyre!("unsupported shell {}", command.shell))?;
+            let script = Cli::completion_script(shell);
+            emit(
+                json,
+                &json!({"shell": shell.as_str(), "script": &script}),
+                || out!("{script}"),
+            )
+        }
     }
 }
 
@@ -1373,5 +1392,57 @@ fn truncate(text: &str, max: usize) -> String {
     text.chars()
         .take(max - 1)
         .chain(std::iter::once('…'))
+        .collect()
+}
+
+fn config_arg_from_words(words: &[String], cword: usize) -> Option<PathBuf> {
+    let before = words.get(1..cword.min(words.len()))?;
+    let mut config = None;
+    let mut iter = before.iter();
+    while let Some(word) = iter.next() {
+        if word == "--" {
+            break;
+        }
+        if word == "--config" {
+            if let Some(value) = iter.next()
+                && !value.is_empty()
+            {
+                config = Some(PathBuf::from(value));
+            }
+        } else if let Some(value) = word.strip_prefix("--config=")
+            && !value.is_empty()
+        {
+            config = Some(PathBuf::from(value));
+        }
+    }
+    config
+}
+
+fn complete_tasks<P>(
+    _partial: &P,
+    ctx: &usage_rs::complete::CompleteCtx<'_>,
+) -> Vec<usage_rs::complete::Candidate<'static>> {
+    let config_path = config_arg_from_words(ctx.words, ctx.cword).or_else(|| {
+        std::env::var_os("REVEIL_CONFIG")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    let Ok(paths) = Paths::new(config_path, None) else {
+        return Vec::new();
+    };
+    let Ok(config) = config::load(&paths.config) else {
+        return Vec::new();
+    };
+    config
+        .tasks
+        .into_iter()
+        .map(|(id, task)| {
+            let description = task.description.trim();
+            if description.is_empty() {
+                usage_rs::complete::Candidate::new(id)
+            } else {
+                usage_rs::complete::Candidate::described(id, description)
+            }
+        })
         .collect()
 }
