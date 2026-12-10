@@ -2686,11 +2686,13 @@ fn read_result(path: &Path) -> Result<(RunResult, Option<Result<NextRun, String>
 }
 
 /// omp config overlay for one run: never auto-resume, never wait on `ask`,
-/// when the task sets one, the advisor role's model, and the extension that
-/// reports the conversation to reveil. Strings are written as JSON strings,
-/// which YAML reads as the same scalars.
+/// run the advisor on the standard service tier (a faster tier spends the
+/// advisor's usage limit several times faster), when the task sets one, the
+/// advisor role's model, and the extension that reports the conversation to
+/// reveil. Strings are written as JSON strings, which YAML reads as the same
+/// scalars.
 fn overlay_text(advisor_model: Option<&str>, extension: &Path) -> String {
-    let mut text = String::from("autoResume: false\nask:\n  timeout: 0\n");
+    let mut text = String::from("autoResume: false\nask:\n  timeout: 0\ntier:\n  advisor: none\n");
     if let Some(model) = advisor_model {
         text.push_str("modelRoles:\n  advisor: ");
         text.push_str(&serde_json::Value::from(model).to_string());

@@ -1540,7 +1540,7 @@ fn an_override_is_not_used_up_without_the_run_it_starts() {
 #[test]
 fn overlay_sets_the_advisor_model_only_when_the_task_has_one() {
     let extension = Path::new("/state/runs/r 1/reveil-launch.ts");
-    let base = "autoResume: false\nask:\n  timeout: 0\n";
+    let base = "autoResume: false\nask:\n  timeout: 0\ntier:\n  advisor: none\n";
     let extensions = "extensions:\n  - \"/state/runs/r 1/reveil-launch.ts\"\n";
     assert_eq!(overlay_text(None, extension), format!("{base}{extensions}"));
     assert_eq!(
