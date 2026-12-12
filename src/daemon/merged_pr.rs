@@ -1,0 +1,128 @@
+use super::*;
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PullRequest {
+    url: String,
+    state: String,
+    merged_at: Option<DateTime<Utc>>,
+    head_ref_name: String,
+    base_ref_name: String,
+    is_cross_repository: bool,
+}
+
+impl PullRequest {
+    async fn fetch(repo: &Path, number: u64) -> Result<Self> {
+        // Resolve the repository from the checkout, never from the agent's URL.
+        let mut gh = tokio::process::Command::new("gh");
+        gh.current_dir(repo)
+            .env_remove("GH_REPO")
+            .env("GH_PROMPT_DISABLED", "1")
+            .args([
+                "pr",
+                "view",
+                &number.to_string(),
+                "--json",
+                "url,state,mergedAt,headRefName,baseRefName,isCrossRepository",
+            ])
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(20), gh.output()).await??;
+        if !output.status.success() {
+            bail!("gh pr view exited with {}", output.status);
+        }
+        Ok(serde_json::from_slice(&output.stdout)?)
+    }
+}
+
+type Check = (String, DateTime<Utc>, Result<PullRequest>);
+
+impl Engine {
+    fn pending_pr<'a>(&self, run: &'a RunRecord) -> Option<(&'a str, u64)> {
+        let task = self.config.tasks.get(&run.task_id)?;
+        if !task.auto_clear_merged_pr
+            || task.repo != run.repo
+            || run.status != RunStatus::Attention
+            || run.released
+            || run.awaiting_stop
+            || run.tab_closed
+            || run.finished_at.is_none()
+            || run.report_stamp.is_none()
+            || run.branch.is_empty()
+        {
+            return None;
+        }
+        // Other artifacts could represent outstanding work unrelated to the merge.
+        let [url] = run.artifacts.as_slice() else {
+            return None;
+        };
+        let (_, number) = url
+            .strip_prefix("https://github.com/")?
+            .rsplit_once("/pull/")?;
+        Some((url, number.parse().ok()?))
+    }
+
+    pub(super) fn check_pending_prs(&self, checks: &mut JoinSet<Check>) -> Result<()> {
+        if self.config_error.is_some() || self.backend_uncertain || !checks.is_empty() {
+            return Ok(());
+        }
+        for run in self.store.tracked()? {
+            if let Some((_, number)) = self.pending_pr(&run) {
+                checks.spawn(async move {
+                    (
+                        run.id,
+                        run.updated_at,
+                        PullRequest::fetch(&run.repo, number).await,
+                    )
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn reconcile_pr(
+        &mut self,
+        id: &str,
+        updated_at: DateTime<Utc>,
+        result: Result<PullRequest>,
+    ) -> Result<()> {
+        let pr = result?;
+        let Some(merged_at) = pr.merged_at else {
+            return Ok(());
+        };
+        if self.config_error.is_some()
+            || self.backend_uncertain
+            || pr.state != "MERGED"
+            || pr.is_cross_repository
+        {
+            return Ok(());
+        }
+        let mut run = self.record(id)?;
+        let Some((url, _)) = self.pending_pr(&run) else {
+            return Ok(());
+        };
+        // A PR already merged when the agent requested help cannot resolve that request.
+        if run.updated_at != updated_at
+            || run.finished_at.is_none_or(|at| at > merged_at)
+            || pr.url != url
+            || pr.head_ref_name != run.branch
+            || pr.base_ref_name != self.config.tasks[&run.task_id].base_branch
+        {
+            return Ok(());
+        }
+        // A human can resume directly in Tern while gh is waiting on the network.
+        let (Some(target), Some(session)) = (&run.target, &run.native_session) else {
+            return Ok(());
+        };
+        let observation = self.tern()?.observe(target, Some(session)).await?;
+        if matches!(observation, Observation::Live(agent) if agent.status == "idle")
+            && file_stamp(&run.result_path)? == run.report_stamp
+        {
+            run.released = true;
+            self.persist(
+                &mut run,
+                &format!("task lock released after verified merge: {}", pr.url),
+            )?;
+        }
+        Ok(())
+    }
+}

@@ -414,6 +414,8 @@ mod tests {
             reschedule: None,
             usage_defer: true,
             pull: true,
+            resources: Vec::new(),
+            auto_clear_merged_pr: false,
         }
     }
 

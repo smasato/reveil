@@ -35,12 +35,15 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         reschedule: None,
         usage_defer: true,
         pull: true,
+        resources: Vec::new(),
+        auto_clear_merged_pr: false,
     };
     let config = Config {
         settings: Settings {
             max_concurrent: 2,
             tern_session: "reveil".into(),
             usage: None,
+            resource_limits: BTreeMap::new(),
         },
         tasks: BTreeMap::from([(task.id.clone(), task.clone())]),
         sources: BTreeMap::new(),
@@ -2377,6 +2380,86 @@ fn finished_tern_run(
 }
 
 #[tokio::test]
+async fn only_a_verified_merge_can_release_an_unchanged_pr_wait() {
+    let (root, mut engine, task) = fixture();
+    let (run, _) = finished_tern_run(&mut engine, &task, root.path(), &[]);
+    let url = "https://github.com/example/project/pull/42";
+    std::fs::write(
+        &run.result_path,
+        json!({"outcome":"needs_attention","summary":"review","artifacts":[url]}).to_string(),
+    )
+    .unwrap();
+    engine.observe_all().await.unwrap();
+    let pending = engine.record(&run.id).unwrap();
+    assert_eq!(pending.status, RunStatus::Attention);
+    let mut checks = JoinSet::new();
+    engine.check_pending_prs(&mut checks).unwrap();
+    assert!(checks.is_empty());
+    Arc::make_mut(&mut engine.config)
+        .tasks
+        .get_mut(&task.id)
+        .unwrap()
+        .auto_clear_merged_pr = true;
+
+    let reported = pending.finished_at.unwrap();
+    let merged = json!({
+        "state": "MERGED", "mergedAt": reported + TimeDelta::seconds(1), "url": url,
+        "headRefName": run.branch, "baseRefName": task.base_branch, "isCrossRepository": false
+    });
+    let check = |value| Ok(serde_json::from_value(value).unwrap());
+    for (key, value) in [
+        ("state", json!("OPEN")),
+        ("state", json!("CLOSED")),
+        ("mergedAt", Value::Null),
+        ("mergedAt", json!(reported - TimeDelta::seconds(1))),
+        ("url", json!("https://github.com/other/project/pull/42")),
+        ("headRefName", json!("unrelated")),
+        ("baseRefName", json!("other")),
+        ("isCrossRepository", json!(true)),
+    ] {
+        let mut mismatch = merged.clone();
+        mismatch[key] = value;
+        engine
+            .reconcile_pr(&run.id, pending.updated_at, check(mismatch))
+            .await
+            .unwrap();
+        assert!(!engine.record(&run.id).unwrap().released, "{key}");
+    }
+    engine
+        .reconcile_pr(
+            &run.id,
+            pending.updated_at - TimeDelta::seconds(1),
+            check(merged.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(engine.store.blocking(&task.id, None).unwrap().is_some());
+
+    let mut changed = pending.clone();
+    changed
+        .artifacts
+        .push("https://github.com/example/project/issues/9".into());
+    engine
+        .persist(&mut changed, "another outstanding artifact")
+        .unwrap();
+    engine.check_pending_prs(&mut checks).unwrap();
+    assert!(checks.is_empty());
+
+    changed.artifacts.pop();
+    engine.persist(&mut changed, "only the PR remains").unwrap();
+    let updated_at = engine.record(&run.id).unwrap().updated_at;
+    engine
+        .reconcile_pr(&run.id, updated_at, check(merged))
+        .await
+        .unwrap();
+    assert!(engine.store.blocking(&task.id, None).unwrap().is_none());
+    let saved = engine.record(&run.id).unwrap();
+    assert_eq!(saved.status, RunStatus::Attention);
+    assert!(saved.released && !saved.tab_closed);
+    assert_eq!(saved.summary, pending.summary);
+}
+
+#[tokio::test]
 async fn a_successful_tern_run_keeps_its_worktree_while_a_human_pane_shares_the_tab() {
     let (root, mut engine, task) = fixture();
     let (run, calls) = finished_tern_run(&mut engine, &task, root.path(), &["102"]);
@@ -2414,4 +2497,230 @@ async fn a_successful_tern_run_alone_in_its_tab_is_closed_and_cleaned_up() {
     assert_eq!(saved.cleanup.as_deref(), Some("pending"));
     let calls = std::fs::read_to_string(calls).unwrap();
     assert!(calls.contains("close --window  101"), "{calls}");
+}
+
+/// A task `id` of the engine whose runs hold `resources`.
+fn holding(engine: &mut Engine, task: &Task, id: &str, resources: &[&str]) -> Task {
+    let mut other = task.clone();
+    other.id = id.into();
+    other.resources = resources.iter().map(|name| (*name).into()).collect();
+    Arc::make_mut(&mut engine.config)
+        .tasks
+        .insert(other.id.clone(), other.clone());
+    other
+}
+
+/// Give the engine `slots` execution slots and the resource `limits`.
+fn limit_resources(engine: &mut Engine, slots: usize, limits: &[(&str, usize)]) {
+    let settings = &mut Arc::make_mut(&mut engine.config).settings;
+    settings.max_concurrent = slots;
+    settings.resource_limits = limits
+        .iter()
+        .map(|(name, limit)| ((*name).into(), *limit))
+        .collect();
+}
+
+fn status(engine: &Engine, run: &RunRecord) -> RunStatus {
+    engine.record(&run.id).unwrap().status
+}
+
+/// The tasks that have a queued run, in queue order.
+fn queued_tasks(engine: &Engine) -> Vec<String> {
+    let runs = queued(engine);
+    runs.into_iter().map(|run| run.task_id).collect()
+}
+
+#[tokio::test]
+async fn a_full_resource_keeps_its_run_queued_while_later_runs_start() {
+    let (_root, mut engine, task) = fixture();
+    limit_resources(&mut engine, 4, &[("browser", 1)]);
+    let first = holding(&mut engine, &task, "first", &["browser"]);
+    let second = holding(&mut engine, &task, "second", &["browser"]);
+    let mut holder = active_run(&mut engine, &first);
+    let waiting = engine.enqueue(&second, fixed_time(), false).unwrap();
+    let later = engine
+        .enqueue(&task, fixed_time() + TimeDelta::seconds(1), false)
+        .unwrap();
+
+    // Several rounds of the daemon's loop while the resource is held.
+    for _ in 0..2 {
+        engine.dispatch().await.unwrap();
+        let saved = engine.record(&waiting.id).unwrap();
+        assert_eq!(saved.status, RunStatus::Queued);
+        assert_eq!(
+            saved.summary.as_deref(),
+            Some("waiting for resource 'browser' (limit 1 reached)")
+        );
+    }
+    assert_eq!(status(&engine, &later), RunStatus::Starting);
+    assert_eq!(
+        event_reasons(&engine, &waiting),
+        ["scheduled run queued", "queued run waits for a resource"],
+        "the wait is recorded once, not every round"
+    );
+
+    // An interrupted holder keeps the resource until its stop settles.
+    holder.status = RunStatus::Interrupted;
+    holder.awaiting_stop = true;
+    engine.persist(&mut holder, "test stop sent").unwrap();
+    engine.dispatch().await.unwrap();
+    assert_eq!(status(&engine, &waiting), RunStatus::Queued);
+
+    holder.awaiting_stop = false;
+    engine.persist(&mut holder, "test stopped").unwrap();
+    engine.dispatch().await.unwrap();
+    let started = engine.record(&waiting.id).unwrap();
+    assert_eq!(started.status, RunStatus::Starting);
+    assert_eq!(started.summary, None);
+}
+
+#[tokio::test]
+async fn a_resource_admits_runs_up_to_its_limit_manual_ones_included() {
+    let (_root, mut engine, task) = fixture();
+    limit_resources(&mut engine, 4, &[("db", 2)]);
+    let first = holding(&mut engine, &task, "first", &["db"]);
+    let second = holding(&mut engine, &task, "second", &["db"]);
+    let third = holding(&mut engine, &task, "third", &["db"]);
+    active_run(&mut engine, &first);
+    let admitted = engine.enqueue(&second, fixed_time(), false).unwrap();
+    let manual = engine.enqueue(&third, fixed_time(), true).unwrap();
+
+    // One holder below the limit admits a run. At the limit the next run
+    // waits, although two of the four execution slots are free.
+    engine.dispatch().await.unwrap();
+    assert_eq!(status(&engine, &admitted), RunStatus::Starting);
+    assert_eq!(status(&engine, &manual), RunStatus::Queued);
+    assert_eq!(engine.slots().unwrap(), 2);
+
+    finish(&mut engine, &admitted, RunStatus::Success, "done");
+    engine.dispatch().await.unwrap();
+    assert_eq!(status(&engine, &manual), RunStatus::Starting);
+}
+
+#[tokio::test]
+async fn a_run_needs_room_in_each_resource_and_takes_none_while_it_waits() {
+    let (_root, mut engine, task) = fixture();
+    limit_resources(&mut engine, 4, &[("tests", 2), ("measurement", 1)]);
+    let both = ["tests", "measurement"];
+    let measuring = holding(&mut engine, &task, "measuring", &both);
+    let benchmark = holding(&mut engine, &task, "benchmark", &both);
+    let unit = holding(&mut engine, &task, "unit", &["tests"]);
+    let lint = holding(&mut engine, &task, "lint", &["tests"]);
+    active_run(&mut engine, &measuring);
+    let benchmark = engine.enqueue(&benchmark, fixed_time(), false).unwrap();
+    let unit = engine.enqueue(&unit, fixed_time(), false).unwrap();
+    let lint = engine.enqueue(&lint, fixed_time(), false).unwrap();
+
+    engine.dispatch().await.unwrap();
+    let summary = |run: &RunRecord| engine.record(&run.id).unwrap().summary;
+    assert_eq!(
+        summary(&benchmark).as_deref(),
+        Some("waiting for resource 'measurement' (limit 1 reached)")
+    );
+    // The waiting benchmark took none of `tests`, so one more run fits.
+    assert_eq!(status(&engine, &unit), RunStatus::Starting);
+    assert_eq!(
+        summary(&lint).as_deref(),
+        Some("waiting for resource 'tests' (limit 2 reached)")
+    );
+}
+
+#[tokio::test]
+async fn work_resumed_in_its_tab_counts_against_the_resource() {
+    let (_root, mut engine, task) = fixture();
+    limit_resources(&mut engine, 4, &[("browser", 1)]);
+    let first = holding(&mut engine, &task, "first", &["browser"]);
+    let second = holding(&mut engine, &task, "second", &["browser"]);
+    let third = holding(&mut engine, &task, "third", &["browser"]);
+    let asking = active_run(&mut engine, &first);
+    engine
+        .apply_observation(&asking.id, native("blocked"))
+        .await
+        .unwrap();
+    // A run that waits for a human holds no resource.
+    let admitted = engine.enqueue(&second, fixed_time(), false).unwrap();
+    engine.dispatch().await.unwrap();
+    assert_eq!(status(&engine, &admitted), RunStatus::Starting);
+
+    // The human continues in the tab: two runs hold a resource for one.
+    engine
+        .apply_observation(&asking.id, native("working"))
+        .await
+        .unwrap();
+    let waiting = engine.enqueue(&third, fixed_time(), false).unwrap();
+    finish(&mut engine, &admitted, RunStatus::Success, "done");
+    engine.dispatch().await.unwrap();
+    assert_eq!(status(&engine, &waiting), RunStatus::Queued);
+
+    finish(&mut engine, &asking, RunStatus::Success, "done");
+    engine.dispatch().await.unwrap();
+    assert_eq!(status(&engine, &waiting), RunStatus::Starting);
+}
+
+#[tokio::test]
+async fn resume_waits_for_room_in_the_resources_of_its_task() {
+    let (_root, mut engine, task) = fixture();
+    limit_resources(&mut engine, 4, &[("browser", 1)]);
+    let first = holding(&mut engine, &task, "first", &["browser"]);
+    let second = holding(&mut engine, &task, "second", &["browser"]);
+    let mut run = active_run(&mut engine, &first);
+    run.status = RunStatus::Interrupted;
+    run.deadline = None;
+    engine.persist(&mut run, "test interrupted").unwrap();
+    let holder = active_run(&mut engine, &second);
+
+    let error = engine.launch_resume(run.clone()).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("resource 'browser' is at its limit of 1"),
+        "{error:#}"
+    );
+    assert_eq!(status(&engine, &run), RunStatus::Interrupted);
+    assert!(engine.workers.is_empty());
+
+    // With room the resume goes on to its next check.
+    finish(&mut engine, &holder, RunStatus::Success, "done");
+    let error = engine.launch_resume(run.clone()).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("no daemon-created worktree"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn pull_forward_leaves_a_task_without_resource_room_for_a_later_pass() {
+    let (_root, mut engine, mut task) = fixture();
+    task.model = Some("anthropic/claude-opus-5-5".into());
+    limit_resources(&mut engine, 4, &[("browser", 1)]);
+    let held = holding(&mut engine, &task, "held", &["browser"]);
+    let near = holding(&mut engine, &task, "near", &["browser"]);
+    let next = holding(&mut engine, &task, "next", &["browser"]);
+    let now = Utc::now();
+    let reset = now + TimeDelta::minutes(90);
+    with_usage(&mut engine, &[&task], 60.0, reset);
+    for (pulled, hours) in [(&near, 1), (&next, 2), (&task, 3)] {
+        engine
+            .next_due
+            .insert(pulled.id.clone(), Some(now + TimeDelta::hours(hours)));
+    }
+
+    // While a run holds the resource, only the task that needs none is early.
+    let holder = active_run(&mut engine, &held);
+    engine.pull_forward(now).unwrap();
+    assert_eq!(queued_tasks(&engine), ["review"]);
+
+    // The nearer task takes the freed resource in the same pass.
+    finish(&mut engine, &holder, RunStatus::Success, "done");
+    engine.pull_forward(now).unwrap();
+    assert_eq!(queued_tasks(&engine), ["review", "near"]);
+    // Its queued run counts as holding the resource.
+    engine.pull_forward(now).unwrap();
+    assert_eq!(queued_tasks(&engine), ["review", "near"]);
+
+    let mut early = queued(&engine).remove(1);
+    early.status = RunStatus::NoChanges;
+    early.released = true;
+    early.finished_at = Some(now);
+    engine.persist(&mut early, "test run finished").unwrap();
+    engine.pull_forward(now).unwrap();
+    assert_eq!(queued_tasks(&engine), ["review", "next"]);
 }

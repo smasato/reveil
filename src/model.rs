@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -11,6 +12,10 @@ pub struct Settings {
     /// Usage-aware deferral and pull-forward; `None` when `[usage]` is absent.
     #[serde(default)]
     pub usage: Option<crate::usage::UsagePolicy>,
+    /// How many runs may hold each named resource at once. Tasks name the
+    /// resources their runs hold in `resources`.
+    #[serde(default)]
+    pub resource_limits: BTreeMap<String, usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -51,6 +56,15 @@ pub struct Task {
     /// the task early. Only meaningful with `[usage]`.
     #[serde(default = "pull_default")]
     pub pull: bool,
+    /// Entries of `settings.resource_limits` that a run of this task holds
+    /// while it occupies an execution slot.
+    #[serde(default)]
+    pub resources: Vec<String>,
+    /// Whether the daemon releases the task lock of a run that asked for
+    /// attention with one GitHub pull request as its only artifact, once it
+    /// verifies that the pull request was merged.
+    #[serde(default)]
+    pub auto_clear_merged_pr: bool,
 }
 
 fn usage_defer_default() -> bool {

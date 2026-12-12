@@ -8,6 +8,9 @@
 //! max_concurrent = 2
 //! tern_session = "reveil" # the Tern session whose tabs hold the runs
 //!
+//! [settings.resource_limits]  # optional; file-only
+//! browser = 1           # runs that may hold the resource at once, >= 1
+//!
 //! [defaults]            # inheritable task fields only
 //! repo = "~/src/example"          # absolute or ~/-prefixed
 //! base_branch = "main"            # required effective (task or defaults)
@@ -21,6 +24,10 @@
 //! # reschedule_min (default 15m) and reschedule_max (default 7d)
 //! # usage_defer = false keeps scheduled runs from waiting on [usage]
 //! # pull = false keeps [usage] from starting the task early
+//! # resources = ["browser"] names the [settings.resource_limits] entries a
+//! # run holds while it runs; a full resource keeps the run queued (file-only)
+//! # auto_clear_merged_pr = true releases a run that waits for a human once
+//! # the one pull request it reported is merged (file-only)
 //!
 //! [usage]               # optional; main file only
 //! command = ["omp", "usage", "--json"]  # default
@@ -201,6 +208,8 @@ struct RawPrompt {
 struct RawSettings {
     max_concurrent: Option<i64>,
     tern_session: Option<String>,
+    #[serde(default)]
+    resource_limits: BTreeMap<String, i64>,
 }
 
 /// A duration field accepts a duration string ("2h") or bare integer seconds.
@@ -229,6 +238,8 @@ struct RawDefaults {
     reschedule_max: Option<RawDuration>,
     usage_defer: Option<bool>,
     pull: Option<bool>,
+    resources: Option<Vec<String>>,
+    auto_clear_merged_pr: Option<bool>,
 }
 
 impl RawDefaults {
@@ -268,6 +279,8 @@ impl RawDefaults {
                 .or_else(|| base.reschedule_max.clone()),
             usage_defer: self.usage_defer.or(base.usage_defer),
             pull: self.pull.or(base.pull),
+            resources: self.resources.clone().or_else(|| base.resources.clone()),
+            auto_clear_merged_pr: self.auto_clear_merged_pr.or(base.auto_clear_merged_pr),
         }
     }
 }
@@ -295,6 +308,8 @@ struct RawTask {
     reschedule_max: Option<RawDuration>,
     usage_defer: Option<bool>,
     pull: Option<bool>,
+    resources: Option<Vec<String>>,
+    auto_clear_merged_pr: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -522,12 +537,13 @@ fn build_config(
     snippets: &mut Snippets,
 ) -> Result<Config> {
     let settings = build_settings(&raw.settings, raw.usage.as_ref())?;
-    check_default_timeout(&raw.defaults)?;
+    let limits = &settings.resource_limits;
+    check_defaults(&raw.defaults, limits)?;
     let mut tasks = BTreeMap::new();
     let mut sources: BTreeMap<String, PathBuf> = BTreeMap::new();
     for (id, raw_task) in &raw.tasks {
         check_task_id(id)?;
-        let mut task = build_task(id, raw_task, &raw.defaults)?;
+        let mut task = build_task(id, raw_task, &raw.defaults, limits)?;
         task.prompt =
             expand_includes(&task.prompt, snippets).wrap_err_with(|| format!("task '{id}'"))?;
         tasks.insert(id.clone(), task);
@@ -535,7 +551,7 @@ fn build_config(
     }
     for (file, task_file) in files {
         let context = || format!("invalid task file {}", file.display());
-        check_default_timeout(&task_file.defaults).wrap_err_with(context)?;
+        check_defaults(&task_file.defaults, limits).wrap_err_with(context)?;
         let defaults = task_file.defaults.over(&raw.defaults);
         for (id, raw_task) in &task_file.tasks {
             check_task_id(id).wrap_err_with(context)?;
@@ -546,7 +562,7 @@ fn build_config(
                     file.display()
                 ));
             }
-            let mut task = build_task(id, raw_task, &defaults).wrap_err_with(context)?;
+            let mut task = build_task(id, raw_task, &defaults, limits).wrap_err_with(context)?;
             task.prompt = expand_includes(&wrap_prompt(&task_file.prompt, &task.prompt), snippets)
                 .wrap_err_with(|| format!("task '{id}'"))
                 .wrap_err_with(context)?;
@@ -561,7 +577,9 @@ fn build_config(
     })
 }
 
-fn check_default_timeout(defaults: &RawDefaults) -> Result<()> {
+/// Check the `[defaults]` values that are validated on their own, so a
+/// mistake fails even when no task inherits it.
+fn check_defaults(defaults: &RawDefaults, limits: &BTreeMap<String, usize>) -> Result<()> {
     for (field, value) in [
         ("timeout", &defaults.timeout),
         ("reschedule_min", &defaults.reschedule_min),
@@ -570,6 +588,9 @@ fn check_default_timeout(defaults: &RawDefaults) -> Result<()> {
         if let Some(value) = value {
             duration_secs(field, value)?;
         }
+    }
+    if let Some(resources) = &defaults.resources {
+        check_resources(resources, limits).map_err(|e| eyre!("defaults: {e}"))?;
     }
     Ok(())
 }
@@ -598,6 +619,19 @@ fn build_settings(raw: &RawSettings, usage: Option<&RawUsage>) -> Result<Setting
         Some(v) if v >= 1 => usize::try_from(v).wrap_err("max_concurrent out of range")?,
         Some(v) => return Err(eyre!("settings.max_concurrent must be >= 1, got {v}")),
     };
+    let mut resource_limits = BTreeMap::new();
+    for (name, &limit) in &raw.resource_limits {
+        check_resource_name(name)?;
+        let limit = match usize::try_from(limit) {
+            Ok(limit) if limit >= 1 => limit,
+            _ => {
+                return Err(eyre!(
+                    "settings.resource_limits.{name} must be >= 1, got {limit}"
+                ));
+            }
+        };
+        resource_limits.insert(name.clone(), limit);
+    }
     let usage = usage.map(build_usage).transpose()?;
     Ok(Settings {
         max_concurrent,
@@ -606,7 +640,39 @@ fn build_settings(raw: &RawSettings, usage: Option<&RawUsage>) -> Result<Setting
             Some(s) => check_nonempty("settings.tern_session", s)?,
         },
         usage,
+        resource_limits,
     })
+}
+
+/// Resource names share the task key alphabet.
+fn check_resource_name(name: &str) -> Result<()> {
+    let valid = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if valid {
+        Ok(())
+    } else {
+        Err(eyre!(
+            "settings.resource_limits name '{name}' is invalid; use letters, digits and ._- only"
+        ))
+    }
+}
+
+/// Each listed resource has a limit in `[settings.resource_limits]` and is
+/// listed once.
+fn check_resources(resources: &[String], limits: &BTreeMap<String, usize>) -> Result<()> {
+    for (index, name) in resources.iter().enumerate() {
+        if !limits.contains_key(name) {
+            return Err(eyre!(
+                "resource '{name}' is not defined in [settings.resource_limits]"
+            ));
+        }
+        if resources[..index].contains(name) {
+            return Err(eyre!("resource '{name}' is listed more than once"));
+        }
+    }
+    Ok(())
 }
 
 /// Shortest accepted `usage.refresh`: the report command itself takes seconds.
@@ -718,7 +784,12 @@ fn check_usage_name(field: &str, value: &str) -> Result<String> {
     }
 }
 
-fn build_task(id: &str, raw: &RawTask, defaults: &RawDefaults) -> Result<Task> {
+fn build_task(
+    id: &str,
+    raw: &RawTask,
+    defaults: &RawDefaults,
+    limits: &BTreeMap<String, usize>,
+) -> Result<Task> {
     let fail = |msg: &str| eyre!("task '{id}': {msg}");
 
     fn pick<'a>(
@@ -776,6 +847,14 @@ fn build_task(id: &str, raw: &RawTask, defaults: &RawDefaults) -> Result<Task> {
         &raw.worktree_preflight,
         &defaults.worktree_preflight,
     )?;
+    let resources = match &raw.resources {
+        Some(own) => {
+            check_resources(own, limits).map_err(|e| fail(&e.to_string()))?;
+            own.clone()
+        }
+        // An inherited list was checked with its `[defaults]`.
+        None => defaults.resources.clone().unwrap_or_default(),
+    };
     let reschedule = if raw.reschedule.or(defaults.reschedule).unwrap_or(false) {
         let bound = |field: &str, own: &Option<RawDuration>, inherited: &Option<RawDuration>| {
             own.as_ref()
@@ -852,6 +931,11 @@ fn build_task(id: &str, raw: &RawTask, defaults: &RawDefaults) -> Result<Task> {
         reschedule,
         usage_defer: raw.usage_defer.or(defaults.usage_defer).unwrap_or(true),
         pull: raw.pull.or(defaults.pull).unwrap_or(true),
+        resources,
+        auto_clear_merged_pr: raw
+            .auto_clear_merged_pr
+            .or(defaults.auto_clear_merged_pr)
+            .unwrap_or(false),
     })
 }
 
@@ -2466,5 +2550,134 @@ dtstart = "2025-01-01T08:00:00"
         );
         let error = format!("{:#}", load(&path).unwrap_err());
         assert!(error.contains("unknown field `usage`"), "{error}");
+    }
+
+    const RESOURCE_LIMITS: &str = "[settings.resource_limits]\nbrowser = 1\ndb = 2\n";
+    const TASK_DEFAULTS: &str = "[defaults]\nrepo = '~/src/example'\nbase_branch = 'main'\n";
+
+    /// A `[tasks.<id>]` table with the required fields and the `extra` lines.
+    fn task_text(id: &str, extra: &str) -> String {
+        format!(
+            "[tasks.{id}]\nprompt = 'p'\n{extra}rrule = 'FREQ=DAILY'\ndtstart = '2025-01-01T00:00:00'\n"
+        )
+    }
+
+    #[test]
+    fn resource_limits_take_task_key_names_and_positive_integers() {
+        let valid = "[settings.resource_limits]\nbrowser = 1\n'db.main_2' = 30\n";
+        let limits = parse(valid).unwrap().settings.resource_limits;
+        assert_eq!(limits["browser"], 1);
+        assert_eq!(limits["db.main_2"], 30);
+
+        for (bad, expected) in [
+            ("browser = 0", "browser must be >= 1, got 0"),
+            ("browser = -1", "browser must be >= 1, got -1"),
+            ("browser = 1.5", "invalid type"),
+            ("browser = '1'", "invalid type"),
+            ("'' = 1", "name '' is invalid"),
+            ("'two words' = 1", "name 'two words' is invalid"),
+            ("browser = 1\nbrowser = 2", "duplicate key"),
+        ] {
+            let text = format!("[settings.resource_limits]\n{bad}\n");
+            let error = format!("{:#}", parse(&text).unwrap_err());
+            assert!(error.contains(expected), "{bad}: {error}");
+        }
+    }
+
+    #[test]
+    fn task_resources_need_a_limit_and_are_listed_once() {
+        let base = format!("{RESOURCE_LIMITS}{TASK_DEFAULTS}");
+        let config = parse(&format!(
+            "{base}{}{}",
+            task_text("a", ""),
+            task_text("b", "resources = ['db', 'browser']\n")
+        ))
+        .unwrap();
+        assert!(config.tasks["a"].resources.is_empty(), "none unless set");
+        assert!(!config.tasks["a"].auto_clear_merged_pr, "off unless set");
+        assert_eq!(config.tasks["b"].resources, ["db", "browser"]);
+
+        for (bad, expected) in [
+            (
+                "resources = ['gpu']\n",
+                "task 'a': resource 'gpu' is not defined",
+            ),
+            (
+                "resources = ['db', 'browser', 'db']\n",
+                "task 'a': resource 'db' is listed more than once",
+            ),
+            ("resources = ['']\n", "resource '' is not defined"),
+            ("resources = 'db'\n", "invalid type"),
+        ] {
+            let text = format!("{base}{}", task_text("a", bad));
+            let error = format!("{:#}", parse(&text).unwrap_err());
+            assert!(error.contains(expected), "{bad}: {error}");
+        }
+        // Only a limit defines a name.
+        let unlimited = task_text("a", "resources = ['db']\n");
+        assert!(parse(&format!("{TASK_DEFAULTS}{unlimited}")).is_err());
+    }
+
+    #[test]
+    fn resources_and_auto_clear_layer_like_other_defaults() {
+        let dir = dir();
+        let path = dir.path().join("config.toml");
+        let defaults = "resources = ['db']\nauto_clear_merged_pr = true\n";
+        std::fs::write(
+            &path,
+            format!(
+                "{RESOURCE_LIMITS}{TASK_DEFAULTS}{defaults}{}{}",
+                task_text("a", ""),
+                task_text("b", "resources = []\nauto_clear_merged_pr = false\n")
+            ),
+        )
+        .unwrap();
+        let deps = task_file_at(
+            dir.path(),
+            "deps.toml",
+            &format!(
+                "[defaults]\nresources = ['browser']\n{}{}",
+                task_text("c", ""),
+                task_text("d", "resources = ['browser', 'db']\n")
+            ),
+        );
+        let tasks = load(&path).unwrap().tasks;
+        assert_eq!(tasks["a"].resources, ["db"], "inherited");
+        assert!(tasks["a"].auto_clear_merged_pr, "inherited");
+        assert!(tasks["b"].resources.is_empty(), "[] opts out");
+        assert!(!tasks["b"].auto_clear_merged_pr, "the task wins");
+        assert_eq!(tasks["c"].resources, ["browser"], "its file's list");
+        assert!(tasks["c"].auto_clear_merged_pr, "main defaults remain");
+        assert_eq!(tasks["d"].resources, ["browser", "db"]);
+
+        // A list in [defaults] is checked even when no task inherits it.
+        std::fs::write(&deps, "[defaults]\nresources = ['gpu']\n").unwrap();
+        let error = format!("{:#}", load(&path).unwrap_err());
+        assert!(error.contains("deps.toml"), "{error}");
+        assert!(error.contains("defaults: resource 'gpu'"), "{error}");
+    }
+
+    #[test]
+    fn resource_settings_are_file_only_and_survive_cli_edits() {
+        let dir = dir();
+        let path = dir.path().join("config.toml");
+        let text = format!(
+            "[settings]\nmax_concurrent = 2\n\n{RESOURCE_LIMITS}{TASK_DEFAULTS}{}",
+            task_text("a", "resources = ['browser'] # one profile\n")
+        );
+        std::fs::write(&path, &text).unwrap();
+        assert!(set_value(&path, "settings", None, "resource_limits", "2").is_err());
+        assert!(set_value(&path, "task", Some("a"), "resources", "db").is_err());
+        assert!(set_value(&path, "defaults", None, "auto_clear_merged_pr", "true").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        set_value(&path, "settings", None, "max_concurrent", "4").unwrap();
+        set_value(&path, "task", Some("a"), "enabled", "true").unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("resources = ['browser'] # one profile"));
+        let config = load(&path).unwrap();
+        assert_eq!(config.settings.max_concurrent, 4);
+        assert_eq!(config.settings.resource_limits["db"], 2);
+        assert_eq!(config.tasks["a"].resources, ["browser"]);
     }
 }

@@ -13,7 +13,7 @@ use eyre::{Context, Result, bail, eyre};
 use fs2::FileExt;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{File, OpenOptions},
     os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -26,6 +26,8 @@ use tokio::{
     sync::{mpsc, oneshot},
     task::{JoinHandle, JoinSet},
 };
+
+mod merged_pr;
 
 const MAX_FRAME: u64 = 1024 * 1024;
 /// What a stopping daemon answers to requests it accepted but will not handle.
@@ -198,6 +200,9 @@ pub async fn run(paths: Paths) -> Result<()> {
     };
     let result = async {
         engine.recover().await?;
+        let mut pr_checks = JoinSet::new();
+        let mut pr_interval = tokio::time::interval(Duration::from_secs(300));
+        pr_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut ticks = tokio::time::interval(Duration::from_secs(1));
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -213,6 +218,17 @@ pub async fn run(paths: Paths) -> Result<()> {
                     if stop { break; }
                 }
                 Some(event) = worker_rx.recv() => engine.worker_event(event).await?,
+                _ = pr_interval.tick() => engine.check_pending_prs(&mut pr_checks)?,
+                Some(check) = pr_checks.join_next(), if !pr_checks.is_empty() => {
+                    match check {
+                        Ok((id, updated_at, result)) => {
+                            if let Err(error) = engine.reconcile_pr(&id, updated_at, result).await {
+                                tracing::warn!(run = %id, %error, "cannot reconcile merged PR; keeping task lock");
+                            }
+                        }
+                        Err(error) => tracing::warn!(%error, "PR check worker failed"),
+                    }
+                }
                 Some(result) = usage_rx.recv() => {
                     engine.usage_read(result);
                     engine.pull_forward(Utc::now())?;
@@ -938,7 +954,7 @@ impl Engine {
             .store
             .tracked()?
             .iter()
-            .filter(|run| run.status.holds_slot() || run.awaiting_stop)
+            .filter(|run| occupies_slot(run))
             .count())
     }
 
@@ -1068,17 +1084,17 @@ impl Engine {
         let Some(policy) = config.settings.usage.as_ref() else {
             return Ok(());
         };
-        let busy = self
-            .store
-            .tracked()?
-            .iter()
-            .filter(|run| {
-                run.status.holds_slot()
-                    || run.awaiting_stop
-                    || (run.status == RunStatus::Queued && !run.released)
+        let tracked = self.store.tracked()?;
+        // The runs that hold an execution slot or wait in the queue for one.
+        let busy = || {
+            tracked.iter().filter(|run| {
+                occupies_slot(run) || (run.status == RunStatus::Queued && !run.released)
             })
-            .count();
-        let mut available = config.settings.max_concurrent.saturating_sub(busy);
+        };
+        let mut available = config
+            .settings
+            .max_concurrent
+            .saturating_sub(busy().count());
         if available == 0 {
             return Ok(());
         }
@@ -1128,11 +1144,15 @@ impl Engine {
             }
         }
         picks.sort_by_key(|(due, ..)| *due);
+        // A queued run takes its resources once it starts, so an early run
+        // leaves room for it too. A task without room stays unmarked and is
+        // pulled once its resources are free.
+        let mut resources = ResourceUse::new(&config, busy());
         for (_, task, surplus, mark) in picks {
             if available == 0 {
                 break;
             }
-            if self.store.blocking(&task.id, None)?.is_some() {
+            if self.store.blocking(&task.id, None)?.is_some() || resources.full(task).is_some() {
                 continue;
             }
             let mut record = new_record(task, &self.paths, now, false);
@@ -1143,6 +1163,7 @@ impl Engine {
             tracing::info!(task = %task.id, run = %record.id, %reason, "run pulled forward for usage");
             self.pulled.insert(mark);
             available -= 1;
+            resources.hold(task);
         }
         Ok(())
     }
@@ -1189,12 +1210,11 @@ impl Engine {
         if self.config_error.is_some() || self.dispatch_suspended.is_some() {
             return Ok(());
         }
-        let queue: Vec<_> = self
+        let (queue, others): (Vec<_>, Vec<_>) = self
             .store
             .tracked()?
             .into_iter()
-            .filter(|run| run.status == RunStatus::Queued && !run.released)
-            .collect();
+            .partition(|run| run.status == RunStatus::Queued && !run.released);
         if queue.is_empty() {
             self.queue_waiting = false;
             return Ok(());
@@ -1223,6 +1243,8 @@ impl Engine {
         }
         self.queue_waiting = false;
         let config = Arc::clone(&self.config);
+        let holders = others.iter().filter(|run| occupies_slot(run));
+        let mut resources = ResourceUse::new(&config, holders);
         for mut run in queue {
             // A failure in this loop may suspend dispatch and cancel the queue.
             if available == 0 || self.dispatch_suspended.is_some() {
@@ -1241,11 +1263,6 @@ impl Engine {
                 self.persist(&mut run, "queued task no longer eligible")?;
                 continue;
             };
-            // A low window drops an early run instead of deferring the
-            // task.
-            let pulled = self
-                .store
-                .run_has_event(&run.id, usage::PULL_REASON_PREFIX)?;
             if let Some(blocker) = self.store.blocking(&run.task_id, Some(&run.id))? {
                 run.status = RunStatus::Skipped;
                 run.released = true;
@@ -1260,6 +1277,21 @@ impl Engine {
                 )?;
                 continue;
             }
+            // A resource without room keeps the run queued; the runs behind
+            // it that do not need the resource may start first.
+            if let Some((name, limit)) = resources.full(task) {
+                let waiting = format!("waiting for resource '{name}' (limit {limit} reached)");
+                if run.summary.as_deref() != Some(waiting.as_str()) {
+                    run.summary = Some(waiting);
+                    self.persist(&mut run, "queued run waits for a resource")?;
+                }
+                continue;
+            }
+            // A low window drops an early run instead of deferring the
+            // task.
+            let pulled = self
+                .store
+                .run_has_event(&run.id, usage::PULL_REASON_PREFIX)?;
             if !run.manual
                 && let Some(block) = self.usage_block(task, Utc::now())
             {
@@ -1278,9 +1310,12 @@ impl Engine {
             }
             run.repo = task.repo.clone();
             run.timeout_secs = task.timeout_secs;
+            // Whatever the run waited for in the queue is over.
+            run.summary = None;
             begin_segment(&mut run, Utc::now())?;
             self.persist(&mut run, "execution slot reserved before the tab exists")?;
             available -= 1;
+            resources.hold(task);
             if let Err(error) = self.launch(run.clone(), Arc::clone(&config)).await {
                 run.status = RunStatus::Failed;
                 run.summary = Some(format!("unable to prepare run: {error:#}"));
@@ -1445,6 +1480,14 @@ impl Engine {
         }
         if self.slots()? >= self.config.settings.max_concurrent {
             bail!("global execution limit reached; resume later");
+        }
+        // The run holds no slot now, so it is not among the holders.
+        if let Some(task) = self.config.tasks.get(&run.task_id) {
+            let tracked = self.store.tracked()?;
+            let holders = tracked.iter().filter(|other| occupies_slot(other));
+            if let Some((name, limit)) = ResourceUse::new(&self.config, holders).full(task) {
+                bail!("resource '{name}' is at its limit of {limit}; resume later");
+            }
         }
         let Some(worktree) = run.worktree.clone() else {
             bail!("run has no daemon-created worktree; it cannot be resumed");
@@ -2537,6 +2580,54 @@ fn advisor_followup(session: &NativeSession, since: DateTime<Utc>) -> bool {
         }
     }
     advisor
+}
+
+/// Whether `run` occupies an execution slot: it is starting or working, or
+/// its interruption has not settled.
+fn occupies_slot(run: &RunRecord) -> bool {
+    run.status.holds_slot() || run.awaiting_stop
+}
+
+/// How many runs hold each resource of `[settings.resource_limits]`. A run
+/// holds the resources its task names in the current configuration, so a
+/// run whose task was removed holds none. The named locks of `reveil lock`
+/// are separate: a run takes and returns those itself.
+struct ResourceUse<'a> {
+    limits: &'a BTreeMap<String, usize>,
+    held: HashMap<&'a str, usize>,
+}
+
+impl<'a> ResourceUse<'a> {
+    /// The use by `holders`, the runs counted as holding their resources.
+    fn new<'r>(config: &'a Config, holders: impl IntoIterator<Item = &'r RunRecord>) -> Self {
+        let mut resources = Self {
+            limits: &config.settings.resource_limits,
+            held: HashMap::new(),
+        };
+        for run in holders {
+            if let Some(task) = config.tasks.get(&run.task_id) {
+                resources.hold(task);
+            }
+        }
+        resources
+    }
+
+    /// Count one more run of `task` as holding its resources.
+    fn hold(&mut self, task: &'a Task) {
+        for name in &task.resources {
+            *self.held.entry(name.as_str()).or_default() += 1;
+        }
+    }
+
+    /// The first of `task`'s resources without room for another run, with
+    /// its limit.
+    fn full(&self, task: &'a Task) -> Option<(&'a str, usize)> {
+        task.resources.iter().find_map(|name| {
+            let limit = *self.limits.get(name)?;
+            let held = self.held.get(name.as_str()).copied().unwrap_or(0);
+            (held >= limit).then_some((name.as_str(), limit))
+        })
+    }
 }
 
 fn new_record(task: &Task, paths: &Paths, scheduled_at: DateTime<Utc>, manual: bool) -> RunRecord {
