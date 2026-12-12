@@ -1,6 +1,9 @@
+use super::{local_time, model_label, model_name, scheduler_notice};
 use crate::cli::TaskRow;
 use std::collections::BTreeSet;
-use tern_sdk::ui::{self, BadgeSpec, Column, SelectOption, Sort, StatItem, TableRow, Tone};
+use tern_sdk::ui::{
+    self, BadgeSpec, Column, SelectOption, Sort, StatItem, TableRow, TextCell, Tone,
+};
 use tern_sdk::{Key, View};
 
 impl TaskRow {
@@ -17,14 +20,10 @@ impl TaskRow {
 
 fn stats(rows: &[TaskRow]) -> ui::Stats<()> {
     let enabled = rows.iter().filter(|r| r.enabled).count();
-    let next = rows.first().and_then(|r| r.next).map_or_else(
-        || "None".into(),
-        |at| {
-            at.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string()
-        },
-    );
+    let next = rows
+        .first()
+        .and_then(|r| r.next)
+        .map_or_else(|| "None".into(), local_time);
     ui::stats([
         StatItem::new("Tasks", rows.len().to_string()),
         StatItem::new("Enabled", enabled.to_string()).tone(Tone::Success),
@@ -35,22 +34,41 @@ fn stats(rows: &[TaskRow]) -> ui::Stats<()> {
 
 fn table<'a>(rows: impl Iterator<Item = &'a TaskRow>, interactive: bool) -> ui::Table<()> {
     let columns = [
-        ("task", "Task", 6.),
-        ("status", "Status", 4.),
-        ("next", "Next run", 3.),
-        ("description", "Description", 5.),
+        ("task", "Task", 8.),
+        ("status", "Status", 6.),
+        ("next", "Next run", if interactive { 7. } else { 3. }),
+        ("model", "Model · effort", 5.),
+        ("advisor", "Advisor · effort", 4.),
+        (
+            "description",
+            "Description",
+            if interactive { 3. } else { 7. },
+        ),
         ("repo", "Repo", 2.),
         ("timeout", "Timeout", 1.),
     ];
     let rows = rows.map(|r| {
         let (status, tone) = r.status();
-        TableRow::new(&r.id)
+        let row = TableRow::new(&r.id)
             .cell("task", r.id.as_str())
             .cell("status", BadgeSpec::new(status).tone(tone))
-            .cell("next", r.label.as_str())
             .cell("description", r.description.as_str())
             .cell("repo", r.repo.as_str())
-            .cell("timeout", r.timeout.as_str())
+            .cell("timeout", r.timeout.as_str());
+        if interactive {
+            let next = match r.next {
+                Some(at) => TextCell::new(local_time(at)).title(&r.label),
+                None => TextCell::new(r.label.as_str()),
+            };
+            row.cell("next", next)
+                .cell(
+                    "model",
+                    model_label(r.model.as_deref(), r.thinking.as_deref()),
+                )
+                .cell("advisor", model_name(r.advisor.as_deref()))
+        } else {
+            row.cell("next", r.label.as_str())
+        }
     });
     ui::table()
         .key("tasks")
@@ -58,6 +76,7 @@ fn table<'a>(rows: impl Iterator<Item = &'a TaskRow>, interactive: bool) -> ui::
         .cols(
             columns
                 .into_iter()
+                .filter(|(id, _, _)| interactive || !matches!(*id, "model" | "advisor"))
                 .map(|(id, name, priority)| {
                     let col = Column::new(id, name)
                         .priority(priority)
@@ -105,9 +124,17 @@ impl Tasks {
                         _ => true,
                     }
                     && (query.is_empty()
-                        || [&r.id, &r.description, &r.repo]
-                            .iter()
-                            .any(|s| s.to_lowercase().contains(&query)))
+                        || [
+                            Some(&r.id),
+                            Some(&r.description),
+                            Some(&r.repo),
+                            r.model.as_ref(),
+                            r.thinking.as_ref(),
+                            r.advisor.as_ref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .any(|s| s.to_lowercase().contains(&query)))
             })
             .collect();
         if self.descending || !matches!(self.column.as_str(), "" | "next") {
@@ -115,6 +142,12 @@ impl Tasks {
                 let order = match self.column.as_str() {
                     "task" => a.id.cmp(&b.id),
                     "description" => a.description.cmp(&b.description),
+                    "model" => model_name(a.model.as_deref())
+                        .cmp(model_name(b.model.as_deref()))
+                        .then_with(|| a.thinking.cmp(&b.thinking)),
+                    "advisor" => {
+                        model_name(a.advisor.as_deref()).cmp(model_name(b.advisor.as_deref()))
+                    }
                     "repo" => a.repo.cmp(&b.repo),
                     "timeout" => a.timeout_secs.cmp(&b.timeout_secs),
                     "status" => a.status().0.cmp(b.status().0),
@@ -138,7 +171,7 @@ impl Tasks {
         let repos: BTreeSet<_> = self.rows.iter().map(|r| r.repo.as_str()).collect();
         let search = ui::input()
             .key("search")
-            .placeholder("Search tasks, descriptions, repos")
+            .placeholder("Search tasks, descriptions, repos, models")
             .clear(true)
             .text(&self.query)
             .cursor(self.query[..self.cursor].encode_utf16().count())
@@ -177,9 +210,7 @@ impl Tasks {
         };
         let mut page = ui::col();
         if status.is_null() {
-            page = page
-                .child(stats(&self.rows))
-                .child(ui::text("Daemon offline").tone(Tone::Muted));
+            page = page.child(stats(&self.rows));
         } else {
             let runs = super::items(&status["runs"]);
             let count = |state: &str| {
@@ -206,12 +237,9 @@ impl Tasks {
                     },
                 ),
             ]));
-            if !status["dispatch_suspended"].is_null()
-                || !status["config_error"].is_null()
-                || status["backend_uncertain"] == true
-            {
-                page = page.child(ui::text("Check scheduler health in Runs").tone(Tone::Warning));
-            }
+        }
+        if let Some(notice) = scheduler_notice(status) {
+            page = page.child(notice);
         }
         View::new().main(
             page.child(filters)

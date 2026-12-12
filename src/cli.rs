@@ -90,7 +90,7 @@ struct Cli {
 
 #[derive(Debug, Subcommands)]
 enum Commands {
-    /// Browse tasks, runs, history and locks in a live Tern dashboard.
+    /// Browse tasks, upcoming schedules, runs, history and locks in a live Tern dashboard.
     Ui,
     /// Inspect and edit the TOML config.
     Config(ConfigCmd),
@@ -955,6 +955,9 @@ struct TaskRow {
     next: Option<chrono::DateTime<chrono::Utc>>,
     label: String,
     rescheduled: bool,
+    model: Option<String>,
+    thinking: Option<String>,
+    advisor: Option<String>,
     repo: String,
     timeout: String,
 }
@@ -993,7 +996,7 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
         outln!("no tasks configured; add one with `reveil task add`");
         return Ok(());
     }
-    let rows = task_rows(&config, &overrides);
+    let rows = task_rows(config.tasks, &overrides);
     if let Some(session) = tern::connect()? {
         return tern::render(session, tern::tasks::tasks_view(&rows));
     }
@@ -1033,32 +1036,50 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
 }
 
 fn task_rows(
-    config: &config::Config,
+    tasks: BTreeMap<String, crate::model::Task>,
     overrides: &BTreeMap<String, crate::model::Override>,
 ) -> Vec<TaskRow> {
     let now = chrono::Utc::now();
-    let mut rows = config
-        .tasks
-        .values()
-        .map(|task| task_row(task, overrides.get(&task.id), now))
+    let mut rows = tasks
+        .into_values()
+        .map(|task| {
+            let scheduled = overrides.get(&task.id);
+            let (next, label) = task_next(&task, scheduled, now);
+            TaskRow {
+                id: task.id,
+                description: task.description,
+                enabled: task.enabled,
+                timeout_secs: task.timeout_secs,
+                next,
+                label,
+                rescheduled: scheduled.is_some(),
+                model: task.model,
+                thinking: task.thinking,
+                advisor: task.advisor_model,
+                repo: repo_label(&task.repo),
+                timeout: humantime::format_duration(std::time::Duration::from_secs(
+                    task.timeout_secs,
+                ))
+                .to_string(),
+            }
+        })
         .collect::<Vec<_>>();
     rows.sort_by_key(|row| (row.next.is_none(), row.next));
     rows
 }
 
-fn task_row(
+fn task_next(
     task: &crate::model::Task,
     scheduled: Option<&crate::model::Override>,
     now: chrono::DateTime<chrono::Utc>,
-) -> TaskRow {
+) -> (Option<chrono::DateTime<chrono::Utc>>, String) {
     // `Local` follows `TZ`, falling back to /etc/localtime.
     let local = |instant: chrono::DateTime<chrono::Utc>| {
         instant
             .with_timezone(&chrono::Local)
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
     };
-    let scheduled = scheduled.filter(|_| task.enabled);
-    let (next, label) = if !task.enabled {
+    if !task.enabled {
         (None, "disabled".to_string())
     } else if let Some(value) = scheduled {
         let reason = value
@@ -1076,18 +1097,6 @@ fn task_row(
             Ok(None) => (None, "never".to_string()),
             Err(_) => (None, "invalid schedule".to_string()),
         }
-    };
-    TaskRow {
-        id: task.id.clone(),
-        description: task.description.clone(),
-        enabled: task.enabled,
-        timeout_secs: task.timeout_secs,
-        next,
-        label,
-        rescheduled: scheduled.is_some(),
-        repo: repo_label(&task.repo),
-        timeout: humantime::format_duration(std::time::Duration::from_secs(task.timeout_secs))
-            .to_string(),
     }
 }
 

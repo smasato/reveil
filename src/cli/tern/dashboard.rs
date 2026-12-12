@@ -2,6 +2,7 @@ use super::{
     actions::{self, Action},
     detail, field, items, run_table, show, status_view,
     tasks::Tasks,
+    upcoming::Upcoming,
 };
 use crate::{
     cli::{self, HistoryCmd},
@@ -19,17 +20,36 @@ use tern_sdk::{
 
 const REFRESH: Duration = Duration::from_secs(5);
 const SEARCH: &str = "main.filters.search";
-const TABS: [&str; 4] = ["Tasks", "Runs", "History", "Locks"];
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    Tasks,
+    Schedule,
+    Runs,
+    History,
+    Locks,
+}
+
+const TABS: [(Tab, &str); 5] = [
+    (Tab::Tasks, "Tasks"),
+    (Tab::Schedule, "Schedule"),
+    (Tab::Runs, "Runs"),
+    (Tab::History, "History"),
+    (Tab::Locks, "Locks"),
+];
 
 #[derive(Default)]
 struct Dashboard {
-    tab: usize,
+    tab: Tab,
     tasks: Tasks,
+    upcoming: Upcoming,
     status: Value,
     history: Value,
     history_filter: Option<HistoryCmd>,
     locks: Value,
     selected: String,
+    task_selection: String,
     task: Option<Value>,
     run: Option<Value>,
     pending: Option<Action>,
@@ -39,15 +59,19 @@ struct Dashboard {
 
 impl Dashboard {
     fn browsing_tasks(&self) -> bool {
-        self.tab == 0 && self.task.is_none() && self.run.is_none()
+        self.tab == Tab::Tasks && self.task.is_none() && self.run.is_none()
+    }
+
+    fn browsing_schedule(&self) -> bool {
+        self.tab == Tab::Schedule && self.task.is_none() && self.run.is_none()
     }
 
     fn runs(&self) -> &[Value] {
         if let Some(task) = &self.task {
             items(&task["history"])
-        } else if self.tab == 1 {
+        } else if self.tab == Tab::Runs {
             items(&self.status["runs"])
-        } else if self.tab == 2 {
+        } else if self.tab == Tab::History {
             items(&self.history)
         } else {
             &[]
@@ -61,6 +85,8 @@ impl Dashboard {
                 .into_iter()
                 .map(|r| r.id.as_str())
                 .collect()
+        } else if self.browsing_schedule() {
+            self.upcoming.rows.iter().map(|r| r.id.as_str()).collect()
         } else {
             self.runs()
                 .iter()
@@ -81,26 +107,30 @@ impl Dashboard {
             self.task = Some(detail::load(paths, &field(&task["task"], "id")).await?);
         } else {
             match self.tab {
-                0 => {
+                Tab::Tasks | Tab::Schedule => {
                     let (config, overrides) = cli::task_data(paths)?;
-                    self.tasks.rows = cli::task_rows(&config, &overrides);
+                    if self.browsing_schedule() {
+                        self.upcoming = Upcoming::new(&config, &overrides, chrono::Utc::now());
+                    } else {
+                        self.tasks.rows = cli::task_rows(config.tasks, &overrides);
+                        if !self.tasks.rows.iter().any(|r| r.repo == self.tasks.repo) {
+                            self.tasks.repo.clear();
+                        }
+                    }
                     self.status = Value::Null;
                     self.status = ipc::call_opt(paths, Command::Status)
                         .await?
                         .unwrap_or_default();
-                    if !self.tasks.rows.iter().any(|r| r.repo == self.tasks.repo) {
-                        self.tasks.repo.clear();
-                    }
                 }
-                1 => self.status = ipc::call(paths, Command::Status).await?,
-                2 => {
+                Tab::Runs => self.status = ipc::call(paths, Command::Status).await?,
+                Tab::History => {
                     let (task, limit) = self
                         .history_filter
                         .as_ref()
                         .map_or((None, 20), |cmd| (cmd.task.as_deref(), cmd.limit));
                     self.history = cli::load_history(paths, task, limit).await?;
                 }
-                _ => self.locks = ipc::call(paths, Command::LockList).await?,
+                Tab::Locks => self.locks = ipc::call(paths, Command::LockList).await?,
             }
         }
         self.move_by(0);
@@ -119,11 +149,25 @@ impl Dashboard {
         if self.run.is_some() || id.is_empty() {
             return Ok(());
         }
-        if self.browsing_tasks() {
-            if !self.tasks.rows.iter().any(|r| r.id == id) {
+        if self.browsing_tasks() || self.browsing_schedule() {
+            let task_id = if self.browsing_schedule() {
+                self.upcoming
+                    .rows
+                    .iter()
+                    .find(|r| r.id == id)
+                    .map(|r| r.task.as_str())
+            } else {
+                self.tasks
+                    .rows
+                    .iter()
+                    .find(|r| r.id == id)
+                    .map(|r| r.id.as_str())
+            };
+            let Some(task_id) = task_id else {
                 return Ok(());
-            }
-            self.task = Some(detail::load(paths, id).await?);
+            };
+            self.task = Some(detail::load(paths, task_id).await?);
+            self.task_selection = id.to_owned();
             self.move_by(0);
         } else if self.runs().iter().any(|r| r["id"] == id) {
             self.run = Some(cli::load_run(id, paths).await?);
@@ -144,9 +188,12 @@ impl Dashboard {
             detail::view(value, Some(&self.selected))
         } else {
             match self.tab {
-                0 => self.tasks.view(&self.selected, &self.status),
-                1 if !self.status.is_null() => status_view(&self.status, Some(&self.selected)),
-                2 => {
+                Tab::Tasks => self.tasks.view(&self.selected, &self.status),
+                Tab::Schedule => self.upcoming.view(&self.selected, &self.status),
+                Tab::Runs if !self.status.is_null() => {
+                    status_view(&self.status, Some(&self.selected))
+                }
+                Tab::History => {
                     let mut page = ui::col();
                     if let Some(task) = self
                         .history_filter
@@ -164,7 +211,7 @@ impl Dashboard {
                         ),
                     )
                 }
-                3 if !self.locks.is_null() => {
+                Tab::Locks if !self.locks.is_null() => {
                     let rows = items(&self.locks["locks"]).iter().map(|lock| {
                         TableRow::new(field(lock, "name"))
                             .cell("name", field(lock, "name"))
@@ -207,9 +254,12 @@ impl Dashboard {
         if self.task.is_some() || self.run.is_some() {
             nav = nav.child(button("Back", "back").keys(["esc"]));
         } else {
-            let mut tabs = ui::tabs().key("tabs").active(TABS[self.tab]);
-            for label in TABS {
+            let mut tabs = ui::tabs().key("tabs");
+            for (tab, label) in TABS {
                 tabs = tabs.tab(label, label);
+                if self.tab == tab {
+                    tabs = tabs.active(label);
+                }
             }
             nav = nav.child(tabs);
         }
@@ -221,6 +271,8 @@ impl Dashboard {
             "Enter · Finish search   Ctrl+U · Clear"
         } else if self.browsing_tasks() {
             "/ Search   ↑↓ Select   Enter Details   Tab Switch   q Quit"
+        } else if self.browsing_schedule() {
+            "↑↓ Select   Enter Details   Tab Switch   q Quit"
         } else if self.run.is_some() {
             "Esc Back   q Quit"
         } else if self.task.is_some() {
@@ -278,17 +330,24 @@ impl Dashboard {
             Input::Key(k) if k.is("escape") => back = true,
             Input::Key(k) if k.is("/") && self.browsing_tasks() => self.tasks.searching = true,
             Input::Key(k) if k.is("tab") || k.is("shift+tab") => {
-                tab = Some((self.tab + if k.shift { 3 } else { 1 }) % TABS.len())
+                let current = TABS.iter().position(|(tab, _)| *tab == self.tab).unwrap();
+                let step = if k.shift { TABS.len() - 1 } else { 1 };
+                tab = Some(TABS[(current + step) % TABS.len()].0)
             }
             Input::Key(k) if k.is("down") || k.is("up") => {
                 self.move_by(if k.is("down") { 1 } else { -1 })
             }
             Input::Key(k) if k.is("enter") => self.open_row(paths, &self.selected.clone()).await?,
             Input::Event(Event::Select(e)) if e.id.ends_with(".tabs") => {
-                tab = TABS.iter().position(|t| *t == e.item)
+                tab = TABS
+                    .iter()
+                    .find(|(_, label)| *label == e.item)
+                    .map(|(tab, _)| *tab)
             }
             Input::Event(Event::Select(e))
-                if e.id.ends_with(".tasks") || e.id.ends_with(".runs") =>
+                if e.id.ends_with(".tasks")
+                    || e.id.ends_with(".runs")
+                    || e.id.ends_with(".upcoming") =>
             {
                 self.open_row(paths, &e.item).await?
             }
@@ -340,10 +399,10 @@ impl Dashboard {
             self.reload(paths).await;
         } else if back {
             if self.run.take().is_none() {
-                let Some(task) = self.task.take() else {
+                if self.task.take().is_none() {
                     return Ok(false);
-                };
-                self.selected = field(&task["task"], "id");
+                }
+                self.selected = std::mem::take(&mut self.task_selection);
             }
             self.notice = None;
             self.reload(paths).await;
@@ -367,7 +426,11 @@ pub(crate) async fn open(paths: &Paths, history_filter: Option<HistoryCmd>) -> R
     .ok_or_else(|| eyre!("interactive mode requires a Tern terminal"))?;
     let surface = session.open(SurfaceOptions::screen().title("reveil").font(Font::Sans))?;
     let mut app = Dashboard {
-        tab: if history_filter.is_some() { 2 } else { 0 },
+        tab: if history_filter.is_some() {
+            Tab::History
+        } else {
+            Tab::Tasks
+        },
         history_filter,
         ..Default::default()
     };

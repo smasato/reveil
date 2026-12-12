@@ -1,7 +1,7 @@
 //! One task in full: effective config, next run and recent runs.
 
-use super::{items, local_time, run_table, run_tone, timestamp};
-use crate::cli::{field, load_history, plural, scalar_text, task_data, task_json, task_row};
+use super::{OMP_DEFAULT, items, local_time, model_name, run_table, run_tone, timestamp};
+use crate::cli::{field, load_history, plural, scalar_text, task_data, task_json, task_next};
 use crate::paths::Paths;
 use chrono::Utc;
 use eyre::{Result, bail};
@@ -24,13 +24,13 @@ pub(crate) async fn load(paths: &Paths, id: &str) -> Result<Value> {
         bail!("no task {id} in {}", paths.config.display());
     };
     let scheduled = overrides.get(id);
-    let row = task_row(task, scheduled, Utc::now());
+    let (next, label) = task_next(task, scheduled, Utc::now());
     let mut value = json!({
         "task": task_json(task, &config, paths),
         "next_run": {
-            "at": row.next,
-            "label": row.label,
-            "rescheduled": row.rescheduled,
+            "at": next,
+            "label": label,
+            "rescheduled": scheduled.is_some(),
             "override": scheduled,
         },
         "history": [],
@@ -44,6 +44,20 @@ pub(crate) async fn load(paths: &Paths, id: &str) -> Result<Value> {
 
 fn duration(secs: u64) -> String {
     humantime::format_duration(Duration::from_secs(secs)).to_string()
+}
+
+fn effort_label(model: &str, thinking: Option<&str>) -> String {
+    if let Some(level) = thinking {
+        return level.to_owned();
+    }
+    // omp resolves exact model IDs before interpreting a :level suffix.
+    // Only its live catalog can disambiguate e.g. nanogpt/coding-router:max.
+    match model.rsplit_once(':') {
+        Some((_, level)) if crate::config::THINKING_VALUES.contains(&level) => {
+            format!("{level} (unless part of the model ID)")
+        }
+        _ => OMP_DEFAULT.to_owned(),
+    }
 }
 
 fn next_stat(next: &Value) -> StatItem {
@@ -113,6 +127,16 @@ pub(crate) fn view(value: &Value, selected: Option<&str>) -> View {
         StatItem::new("Timeout", timeout.as_str()),
     ]));
 
+    let model = model_name(task["model"].as_str());
+    let advisor = model_name(task["advisor_model"].as_str());
+    overview = overview.child(
+        ui::kv()
+            .item("Model", model)
+            .item("Effort", effort_label(model, task["thinking"].as_str()))
+            .item("Advisor model", advisor)
+            .item("Advisor effort", effort_label(advisor, None)),
+    );
+
     let mut schedule = ui::kv();
     let rescheduled = &next["override"];
     if rescheduled.is_object() {
@@ -151,15 +175,9 @@ pub(crate) fn view(value: &Value, selected: Option<&str>) -> View {
             field(task, "base_branch")
         ),
     );
-    for (key, label) in [
-        ("model", "Model"),
-        ("thinking", "Thinking"),
-        ("advisor_model", "Advisor model"),
-        ("usage_defer", "Usage defer"),
-        ("pull", "Pull forward"),
-    ] {
-        settings = settings.item(label, field(task, key));
-    }
+    settings = settings
+        .item("Usage defer", field(task, "usage_defer"))
+        .item("Pull forward", field(task, "pull"));
     for (key, label) in [
         ("preflight", "Preflight"),
         ("worktree_preflight", "Worktree preflight"),
@@ -206,4 +224,37 @@ pub(crate) fn view(value: &Value, selected: Option<&str>) -> View {
                 .child(table),
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_tags_are_not_effort_and_missing_overrides_inherit_omp_settings() {
+        let task = json!({
+            "task": {
+                "id": "report",
+                "model": "local/llama:8b",
+                "thinking": "off",
+                "advisor_model": "nanogpt/coding-router:max"
+            }
+        });
+        let text = view(&task, Some("")).plain(120);
+        let field = |label: &str, value: &str| {
+            text.lines()
+                .any(|line| line.contains(label) && line.ends_with(value))
+        };
+        assert!(field("Model", "local/llama:8b"));
+        assert!(field("Effort", "off"));
+        assert!(field("Advisor model", "nanogpt/coding-router:max"));
+        assert!(field("Advisor effort", "max (unless part of the model ID)"));
+
+        let inherited = view(&json!({"task": {"id": "other"}}), Some("")).plain(120);
+        assert!(
+            inherited
+                .lines()
+                .any(|line| line.contains("Advisor effort") && line.ends_with("omp default"))
+        );
+    }
 }

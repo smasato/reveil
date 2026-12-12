@@ -124,7 +124,7 @@ const RESCHEDULE_MIN_SECS: u64 = 15 * 60;
 const RESCHEDULE_MAX_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// omp `--thinking` accepts exactly these values.
-const THINKING_VALUES: &[&str] = &[
+pub(crate) const THINKING_VALUES: &[&str] = &[
     "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto",
 ];
 

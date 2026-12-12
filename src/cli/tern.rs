@@ -2,6 +2,7 @@ mod actions;
 pub(super) mod dashboard;
 pub(super) mod detail;
 pub(super) mod tasks;
+mod upcoming;
 
 use super::{field, scalar_text};
 use chrono::{DateTime, Local, Utc};
@@ -61,6 +62,33 @@ fn local_time(at: DateTime<Utc>) -> String {
     at.with_timezone(&Local)
         .format("%Y-%m-%d %H:%M:%S")
         .to_string()
+}
+
+const OMP_DEFAULT: &str = "omp default";
+
+fn model_name(model: Option<&str>) -> &str {
+    model.unwrap_or(OMP_DEFAULT)
+}
+
+fn model_label(model: Option<&str>, thinking: Option<&str>) -> String {
+    let name = model_name(model);
+    match thinking {
+        Some(effort) => format!("{name} · {effort}"),
+        None => name.to_owned(),
+    }
+}
+
+fn scheduler_notice(status: &Value) -> Option<ui::TextNode<()>> {
+    if status.is_null() {
+        Some(ui::text("Daemon offline").tone(Tone::Muted))
+    } else if !status["dispatch_suspended"].is_null()
+        || !status["config_error"].is_null()
+        || status["backend_uncertain"] == true
+    {
+        Some(ui::text("Check scheduler health in Runs").tone(Tone::Warning))
+    } else {
+        None
+    }
 }
 
 fn run_field(run: &Value, key: &str) -> String {

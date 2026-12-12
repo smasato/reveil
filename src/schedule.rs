@@ -16,6 +16,7 @@
 use chrono::{DateTime, Datelike, NaiveDateTime, TimeZone, Utc};
 use eyre::{Context, Result, eyre};
 use rrule::{Frequency, RRule, RRuleSet, RRuleSetIter, Tz as RRuleTz, Unvalidated};
+use std::ops::ControlFlow;
 use std::str::FromStr;
 
 use crate::model::Task;
@@ -210,6 +211,16 @@ impl<'a> BoundedRecurrence<'a> {
 ///
 /// Errors when the bounded prefix cannot establish an answer.
 pub fn next_after(task: &Task, after: DateTime<Utc>) -> Result<Option<DateTime<Utc>>> {
+    scan_after(task, after, ControlFlow::Break)
+}
+
+/// Visit strictly future occurrences in order, seeking and bounding the
+/// recurrence once for the whole scan. Stop as soon as the caller has enough.
+pub(crate) fn scan_after<T>(
+    task: &Task,
+    after: DateTime<Utc>,
+    mut visit: impl FnMut(DateTime<Utc>) -> ControlFlow<T>,
+) -> Result<Option<T>> {
     let set = recurrence_set(task)?.limit();
     if set.get_rrule()[0]
         .get_until()
@@ -220,8 +231,10 @@ pub fn next_after(task: &Task, after: DateTime<Utc>) -> Result<Option<DateTime<U
     let set = seek_simple_subdaily(task, set, after)?;
     let mut search = BoundedRecurrence::new(task, &set);
     while let Some(date) = search.next()? {
-        if date > after {
-            return Ok(Some(date));
+        if date > after
+            && let ControlFlow::Break(value) = visit(date)
+        {
+            return Ok(Some(value));
         }
     }
     Ok(None)
@@ -238,24 +251,14 @@ pub fn due_between(
     if through <= after {
         return Ok(Vec::new());
     }
-    let set = recurrence_set(task)?.limit();
-    if set.get_rrule()[0]
-        .get_until()
-        .is_some_and(|until| after >= until.with_timezone(&Utc))
-    {
-        return Ok(Vec::new());
-    }
-    let set = seek_simple_subdaily(task, set, after)?;
-    let mut search = BoundedRecurrence::new(task, &set);
     let mut dates = Vec::new();
-    while let Some(date) = search.next()? {
+    scan_after(task, after, |date| {
         if date > through {
-            return Ok(dates);
+            return ControlFlow::Break(());
         }
-        if date > after {
-            dates.push(date);
-        }
-    }
+        dates.push(date);
+        ControlFlow::Continue(())
+    })?;
     Ok(dates)
 }
 
