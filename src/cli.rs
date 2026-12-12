@@ -896,6 +896,16 @@ async fn after_config_change(paths: &Paths, json: bool) -> Result<()> {
     Ok(())
 }
 
+struct TaskRow<'a> {
+    task: &'a crate::model::Task,
+    next: Option<chrono::DateTime<chrono::Utc>>,
+    label: String,
+    rescheduled: bool,
+    file: String,
+    repo: String,
+    timeout: String,
+}
+
 fn task_list(paths: &Paths, json: bool) -> Result<()> {
     let config = config::load(&paths.config)
         .wrap_err_with(|| format!("cannot load config {}", paths.config.display()))?;
@@ -936,9 +946,10 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
         .tasks
         .values()
         .map(|task| {
+            let scheduled = overrides.get(&task.id).filter(|_| task.enabled);
             let (next, label) = if !task.enabled {
                 (None, "disabled".to_string())
-            } else if let Some(value) = overrides.get(&task.id) {
+            } else if let Some(value) = scheduled {
                 let reason = value
                     .reason
                     .as_deref()
@@ -955,27 +966,50 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
                     Err(_) => (None, "invalid schedule".to_string()),
                 }
             };
-            let row = vec![
-                task.id.clone(),
-                task.enabled.to_string(),
+            TaskRow {
+                task,
+                next,
                 label,
-                config
+                rescheduled: scheduled.is_some(),
+                file: config
                     .sources
                     .get(&task.id)
                     .map(|file| source_label(paths, file))
                     .unwrap_or_default(),
-                repo_label(&task.repo),
-                humantime::format_duration(std::time::Duration::from_secs(task.timeout_secs))
-                    .to_string(),
-                truncate(&task.description, 48),
-            ];
-            (next, row)
+                repo: repo_label(&task.repo),
+                timeout: humantime::format_duration(std::time::Duration::from_secs(
+                    task.timeout_secs,
+                ))
+                .to_string(),
+            }
         })
         .collect::<Vec<_>>();
     // Soonest run first; tasks without one follow. The stable sort keeps id
     // order for ties.
-    rows.sort_by_key(|(next, _)| (next.is_none(), *next));
-    let rows = rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>();
+    rows.sort_by_key(|row| (row.next.is_none(), row.next));
+    // The SDK checks both TTYs and negotiates TSP even over SSH or tmux.
+    if let Some(session) = tern_sdk::Session::connect(
+        tern_sdk::Options::new()
+            .app("reveil")
+            .bracketed_paste(false)
+            .kitty_keyboard(false),
+    )? {
+        return print_tern_tasks(session, rows);
+    }
+    let rows = rows
+        .into_iter()
+        .map(|row| {
+            vec![
+                row.task.id.clone(),
+                row.task.enabled.to_string(),
+                row.label,
+                row.file,
+                row.repo,
+                row.timeout,
+                truncate(&row.task.description, 48),
+            ]
+        })
+        .collect::<Vec<_>>();
     print_table(
         &[
             "ID",
@@ -989,6 +1023,61 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
         &rows,
         "",
     );
+    Ok(())
+}
+
+fn print_tern_tasks(mut session: tern_sdk::Session<()>, rows: Vec<TaskRow<'_>>) -> Result<()> {
+    use tern_sdk::ui::{self, BadgeSpec, Column, StatItem, TableRow, Tone};
+
+    let enabled = rows.iter().filter(|row| row.task.enabled).count();
+    let next = rows.first().and_then(|row| row.next).map_or_else(
+        || "None".into(),
+        |at| {
+            at.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        },
+    );
+    let stats = ui::stats([
+        StatItem::new("Tasks", rows.len().to_string()),
+        StatItem::new("Enabled", enabled.to_string()).tone(Tone::Success),
+        StatItem::new("Disabled", (rows.len() - enabled).to_string()),
+        StatItem::new("Next run", next),
+    ]);
+    let tasks = rows.into_iter().map(|row| {
+        let (status, tone) = if !row.task.enabled {
+            ("Disabled", Tone::Neutral)
+        } else if row.rescheduled {
+            ("Rescheduled", Tone::Warning)
+        } else {
+            ("Enabled", Tone::Success)
+        };
+        TableRow::new(row.task.id.clone())
+            .cell("task", row.task.id.clone())
+            .cell("status", BadgeSpec::new(status).tone(tone))
+            .cell("next", row.label)
+            .cell("repo", row.repo)
+            .cell("timeout", row.timeout)
+            .cell("file", row.file)
+            .cell("description", row.task.description.clone())
+    });
+    let table = ui::table()
+        .col(Column::new("task", "Task"))
+        .col(Column::new("status", "Status"))
+        .col(Column::new("next", "Next run"))
+        .col(Column::new("repo", "Repo"))
+        .col(Column::new("timeout", "Timeout"))
+        .col(Column::new("file", "File"))
+        .col(Column::new("description", "Description").grow(1.0))
+        .rows(tasks.collect::<Vec<_>>());
+    let view = tern_sdk::View::new().main(tern_sdk::nodes![stats, table]);
+    let surface = session.open(
+        tern_sdk::SurfaceOptions::flow()
+            .listen(false)
+            .font(tern_sdk::Font::Sans),
+    )?;
+    session.render(surface, view)?;
+    session.close()?;
     Ok(())
 }
 
