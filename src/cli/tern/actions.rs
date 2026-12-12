@@ -20,7 +20,7 @@ enum Kind {
     Resume,
     Cancel,
     Interrupt,
-    Clear,
+    Unblock,
 }
 
 impl Kind {
@@ -32,12 +32,20 @@ impl Kind {
             Self::Delay(30) => "In 30m",
             Self::Delay(60) => "In 1h",
             Self::Delay(_) => "In 1d",
-            Self::Restore => "Regular schedule",
+            Self::Restore => "Restore schedule",
             Self::Resume => "Resume",
             Self::Cancel => "Cancel run",
             Self::Interrupt => "Interrupt",
-            Self::Clear => "Clear",
+            Self::Unblock => "Unblock task",
         }
+    }
+
+    fn dangerous(self) -> bool {
+        matches!(self, Self::Disable | Self::Cancel | Self::Interrupt)
+    }
+
+    fn available(self, online: bool) -> bool {
+        online || matches!(self, Self::Enable | Self::Disable)
     }
 }
 
@@ -48,82 +56,102 @@ pub(super) struct Action {
     segment: Option<u64>,
 }
 
-fn task_kinds(task: &Value) -> &'static [Kind] {
+fn task_kinds(task: &Value, rescheduled: bool) -> &'static [Kind] {
     use Kind::*;
-    if task["enabled"] == true {
+    if task["enabled"] != true {
+        &[Run, Enable]
+    } else if rescheduled {
         &[Run, Disable, Delay(30), Delay(60), Delay(1440), Restore]
     } else {
-        &[Run, Enable]
+        &[Run, Disable, Delay(30), Delay(60), Delay(1440)]
     }
 }
 
-fn run_kinds(run: &Value) -> Vec<Kind> {
+fn run_kinds(run: &Value) -> &'static [Kind] {
     use RunStatus::*;
-    let mut actions = Vec::new();
     if run["awaiting_stop"] == true {
-        return actions;
+        return &[];
     }
     let Ok(status) = RunStatus::deserialize(&run["status"]) else {
-        return actions;
+        return &[];
     };
     match status {
-        Queued => actions.push(Kind::Cancel),
+        Queued => &[Kind::Cancel],
         Starting | Working | Attention if run["finished_at"].is_null() => {
-            if run["tab_closed"] != true {
-                actions.push(Kind::Interrupt);
+            if run["tab_closed"] == true {
+                &[]
+            } else {
+                &[Kind::Interrupt]
             }
         }
-        Failed | Interrupted | TimedOut | Unknown | Attention => {
-            if !run["native_session"].is_null() && !run["worktree"].is_null() {
-                actions.push(Kind::Resume);
-            }
-            if run["released"] != true {
-                actions.push(Kind::Clear);
-            }
-        }
-        _ => (),
+        Failed | Interrupted | TimedOut | Unknown | Attention => match (
+            !run["native_session"].is_null() && !run["worktree"].is_null(),
+            run["released"] != true,
+        ) {
+            (true, true) => &[Kind::Resume, Kind::Unblock],
+            (true, false) => &[Kind::Resume],
+            (false, true) => &[Kind::Unblock],
+            (false, false) => &[],
+        },
+        _ => &[],
     }
-    actions
 }
 
-fn buttons(kinds: &[Kind]) -> Node<()> {
+fn buttons(kinds: &[Kind], online: bool) -> Node<()> {
     let mut row = ui::row().gap("sm").wrap(true);
-    for kind in kinds {
+    for &kind in kinds {
         let label = kind.label();
-        let button = ui::button(label).key(label.replace(' ', "-")).on_click(());
-        row = row.child(match kind {
-            Kind::Run | Kind::Resume => button.variant("primary"),
-            Kind::Cancel | Kind::Interrupt => button.variant("danger"),
-            _ => button,
+        let button = ui::button(label).key(label.replace(' ', "-"));
+        let button = if kind.dangerous() {
+            button.variant("danger")
+        } else if matches!(kind, Kind::Run | Kind::Resume) {
+            button.variant("primary")
+        } else {
+            button
+        };
+        row = row.child(if kind.available(online) {
+            button.on_click(())
+        } else {
+            button.disabled("Start the daemon to use this action.")
         });
     }
     row.into()
 }
 
-pub(super) fn task_buttons(task: &Value) -> Node<()> {
-    buttons(task_kinds(task))
+pub(super) fn task_buttons(task: &Value, rescheduled: bool, online: bool) -> Node<()> {
+    buttons(task_kinds(task, rescheduled), online)
 }
-pub(super) fn run_buttons(run: &Value) -> Node<()> {
-    buttons(&run_kinds(run))
+pub(super) fn run_buttons(run: &Value, online: bool) -> Node<()> {
+    buttons(run_kinds(run), online)
 }
 
 impl Action {
-    pub(super) fn from_event(key: &str, task: Option<&Value>, run: Option<&Value>) -> Option<Self> {
-        let label = key.replace('-', " ");
-        let (target, kind) = if let Some(run) = run {
-            (
-                run,
-                run_kinds(run).into_iter().find(|k| k.label() == label)?,
-            )
+    pub(super) fn from_event(
+        key: &str,
+        task: Option<&Value>,
+        run: Option<&Value>,
+        rescheduled: bool,
+        online: bool,
+    ) -> Option<Self> {
+        let (target, kinds) = if let Some(run) = run {
+            (run, run_kinds(run))
         } else {
             let task = task?;
-            (task, *task_kinds(task).iter().find(|k| k.label() == label)?)
+            (task, task_kinds(task, rescheduled))
         };
+        let kind = kinds
+            .iter()
+            .copied()
+            .find(|kind| kind.available(online) && key.split('-').eq(kind.label().split(' ')))?;
         Some(Self {
             kind,
             id: target["id"].as_str()?.into(),
             segment: target["segment"].as_u64(),
         })
+    }
+
+    pub(super) fn dangerous(&self) -> bool {
+        self.kind.dangerous()
     }
 
     pub(super) fn prompt(&self) -> String {
@@ -142,19 +170,34 @@ impl Action {
             Kind::Resume => format!("Resume {id} with a new time budget?"),
             Kind::Cancel => format!("Cancel queued run {id}?"),
             Kind::Interrupt => format!("Interrupt {id}? Its conversation and work will be kept."),
-            Kind::Clear => format!("Release the task blocked by {id} so it can run again?"),
+            Kind::Unblock => format!("Release the task blocked by {id} so it can run again?"),
         }
     }
 
-    pub(super) async fn execute(self, paths: &Paths) -> Result<String> {
+    pub(super) async fn execute(self, paths: &Paths) -> Result<(ui::Tone, String)> {
+        use ui::Tone::{Success, Warning};
+
         let id = self.id;
         let command = match self.kind {
             Kind::Enable | Kind::Disable => {
-                cli::write_enabled(&id, self.kind == Kind::Enable, paths)?;
+                let enabled = self.kind == Kind::Enable;
+                cli::write_enabled(&id, enabled, paths)?;
+                let state = if enabled { "enabled" } else { "disabled" };
                 return Ok(match ipc::call_opt(paths, Command::Reload).await {
-                    Ok(Some(_)) => format!("Saved {id} and reloaded daemon"),
-                    Ok(None) => format!("Saved {id}; applies at next daemon start"),
-                    Err(e) => format!("Saved {id}, but daemon reload failed: {e:#}"),
+                    Ok(Some(_)) => (
+                        Success,
+                        format!("Schedule for {id} {state}; daemon reloaded"),
+                    ),
+                    Ok(None) => (
+                        Success,
+                        format!("Schedule for {id} {state} on disk; applies at next daemon start"),
+                    ),
+                    Err(e) => (
+                        Warning,
+                        format!(
+                            "Schedule for {id} {state} on disk, but daemon reload failed: {e:#}"
+                        ),
+                    ),
                 });
             }
             Kind::Run => Command::Run { task_id: id },
@@ -175,7 +218,7 @@ impl Action {
                 }
                 match kind {
                     Kind::Resume => Command::Resume { run_id: id },
-                    Kind::Clear => Command::Clear { run_id: id },
+                    Kind::Unblock => Command::Clear { run_id: id },
                     _ => Command::Interrupt {
                         run_id: id,
                         expected: Some((
@@ -187,13 +230,40 @@ impl Action {
             }
         };
         let result = ipc::call(paths, command).await?;
-        Ok(match self.kind {
-            Kind::Interrupt if result["interrupt_sent"] != true && !result["target"].is_null() => {
-                "Interrupt delivery uncertain; check the Tern tab".into()
-            }
+        let message = match self.kind {
             Kind::Run => format!("Queued run {}", super::field(&result, "id")),
-            _ => format!("{} · request accepted", self.kind.label()),
-        })
+            Kind::Delay(_) => format!("Rescheduled next run for {}", super::field(&result, "task")),
+            Kind::Restore if result["cleared"] != true => {
+                return Ok((
+                    Warning,
+                    format!(
+                        "No next-run override remained for {}",
+                        super::field(&result, "task")
+                    ),
+                ));
+            }
+            Kind::Restore => format!(
+                "Restored regular schedule for {}",
+                super::field(&result, "task")
+            ),
+            Kind::Resume => format!("Started resume for run {}", super::field(&result, "id")),
+            Kind::Cancel => format!("Cancelled queued run {}", super::field(&result, "id")),
+            Kind::Interrupt if result["target"].is_null() => {
+                format!("Interrupted run {}", super::field(&result, "id"))
+            }
+            Kind::Interrupt if result["interrupt_sent"] == true => {
+                "Interrupt sent; waiting for the run to stop".into()
+            }
+            Kind::Interrupt => {
+                return Ok((
+                    Warning,
+                    "Interrupt recorded, but delivery is uncertain; check the Tern tab".into(),
+                ));
+            }
+            Kind::Unblock => format!("Unblocked task {}", super::field(&result, "task_id")),
+            Kind::Enable | Kind::Disable => unreachable!("schedule changes return after reload"),
+        };
+        Ok((Success, message))
     }
 }
 
@@ -207,7 +277,7 @@ mod tests {
         let mut run = json!({"status":"attention", "worktree":"/tmp/run", "native_session": {"value":"session"}});
         assert!(run_kinds(&run) == [Kind::Interrupt]);
         run["finished_at"] = json!("2026-01-01T00:00:00Z");
-        assert!(run_kinds(&run) == [Kind::Resume, Kind::Clear]);
+        assert!(run_kinds(&run) == [Kind::Resume, Kind::Unblock]);
         run["released"] = json!(true);
         assert!(run_kinds(&run) == [Kind::Resume]);
         run["awaiting_stop"] = json!(true);
@@ -219,5 +289,72 @@ mod tests {
         assert!(run_kinds(&json!({"status":"queued"})) == [Kind::Cancel]);
         assert!(run_kinds(&json!({"status":"working"})) == [Kind::Interrupt]);
         assert!(run_kinds(&json!({"status":"success"})).is_empty());
+    }
+
+    #[test]
+    fn offline_task_actions_only_allow_configuration_changes() {
+        let enabled = json!({"id": "job", "enabled": true});
+        let disabled = json!({"id": "job", "enabled": false});
+        for key in ["Run-now", "In-30m", "In-1h", "In-1d", "Restore-schedule"] {
+            assert!(
+                Action::from_event(key, Some(&enabled), None, true, true).is_some(),
+                "{key}"
+            );
+            assert!(
+                Action::from_event(key, Some(&enabled), None, true, false).is_none(),
+                "{key}"
+            );
+        }
+        assert!(Action::from_event("Run-now", Some(&disabled), None, false, false).is_none());
+        assert!(
+            Action::from_event("Disable", Some(&enabled), None, true, false)
+                .unwrap()
+                .dangerous()
+        );
+        assert!(
+            !Action::from_event("Enable", Some(&disabled), None, false, false)
+                .unwrap()
+                .dangerous()
+        );
+        assert!(Action::from_event("Enable", Some(&enabled), None, true, false).is_none());
+        assert!(Action::from_event("Disable", Some(&disabled), None, false, false).is_none());
+    }
+
+    #[test]
+    fn restore_requires_both_an_enabled_task_and_an_override() {
+        let enabled = json!({"id": "job", "enabled": true});
+        let disabled = json!({"id": "job", "enabled": false});
+        assert!(Action::from_event("Restore-schedule", Some(&enabled), None, true, true).is_some());
+        assert!(
+            Action::from_event("Restore-schedule", Some(&enabled), None, false, true).is_none()
+        );
+        assert!(
+            Action::from_event("Restore-schedule", Some(&disabled), None, true, true).is_none()
+        );
+    }
+
+    #[test]
+    fn offline_run_actions_do_not_open_confirmations() {
+        let queued = json!({"id": "queued", "status": "queued", "segment": 0});
+        let working = json!({"id": "working", "status": "working", "segment": 0});
+        let failed = json!({
+            "id": "failed", "status": "failed", "segment": 0,
+            "worktree": "/tmp/run", "native_session": {"value": "session"}
+        });
+        for (key, run) in [
+            ("Cancel-run", &queued),
+            ("Interrupt", &working),
+            ("Resume", &failed),
+            ("Unblock-task", &failed),
+        ] {
+            assert!(
+                Action::from_event(key, None, Some(run), false, true).is_some(),
+                "{key}"
+            );
+            assert!(
+                Action::from_event(key, None, Some(run), false, false).is_none(),
+                "{key}"
+            );
+        }
     }
 }

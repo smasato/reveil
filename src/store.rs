@@ -3,14 +3,15 @@
 //! Run state, its audit event and scheduler cursors are stored durably.
 //! Unsupported schemas and corruption are errors, never empty history.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeZone, Utc};
 use eyre::{Context, Result, eyre};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use crate::model::{LockRecord, NativeSession, Override, RunRecord, RunStatus, TernTarget};
 
@@ -18,6 +19,13 @@ use crate::model::{LockRecord, NativeSession, Override, RunRecord, RunStatus, Te
 const SCHEMA_VERSION: u32 = 8;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The fields Tasks displays from the head of a task's history.
+pub(crate) struct LatestRun {
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub status: String,
+}
 
 pub(crate) enum RunSelection {
     History,
@@ -166,7 +174,8 @@ fn encode_status(status: RunStatus) -> Result<String> {
 }
 
 fn decode_status(raw: &str) -> Result<RunStatus> {
-    serde_json::from_value(serde_json::Value::String(raw.to_string()))
+    let input = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(raw);
+    RunStatus::deserialize(input)
         .wrap_err_with(|| format!("stored run status {raw:?} is not a known RunStatus"))
 }
 
@@ -575,6 +584,41 @@ impl Store {
         mapped
             .collect::<rusqlite::Result<Vec<_>>>()
             .wrap_err("read run history")
+    }
+
+    /// The first history entry for each requested task that has a run.
+    pub(crate) fn latest_runs<'a>(
+        &self,
+        task_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<HashMap<String, LatestRun>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT created_at, started_at, status FROM runs WHERE task_id = ?1 \
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            )
+            .wrap_err("prepare latest run query")?;
+        let mut latest = HashMap::new();
+        for task_id in task_ids {
+            let run = stmt
+                .query_row([task_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?))
+                })
+                .optional()
+                .wrap_err_with(|| format!("read latest run for {task_id}"))?;
+            if let Some((created_at, started_at, status)) = run {
+                decode_status(&status)?;
+                latest.insert(
+                    task_id.to_owned(),
+                    LatestRun {
+                        created_at: decode_time(created_at)?,
+                        started_at: decode_opt_time(started_at)?,
+                        status,
+                    },
+                );
+            }
+        }
+        Ok(latest)
     }
 
     /// Active or blocked runs and retained terminals that can be resumed manually.
@@ -1188,6 +1232,40 @@ mod tests {
             .collect();
         assert_eq!(one, ["h3", "h2"]);
         assert!(store.history(Some("nightly"), 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn latest_runs_match_history_order_for_requested_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, path) = store(&dir);
+        let at = base();
+        let first = run_with("z-first", "nightly", RunStatus::Failed, at);
+        let mut second = run_with("a-second", "nightly", RunStatus::TimedOut, at);
+        second.started_at = Some(at + ChronoDuration::seconds(1));
+        let mut older = run_with(
+            "older",
+            "nightly",
+            RunStatus::Success,
+            at + ChronoDuration::seconds(2),
+        );
+        older.created_at = at - ChronoDuration::seconds(1);
+        let other = run_with("other", "other", RunStatus::Queued, at);
+        let removed = run_with("removed", "removed", RunStatus::Success, at);
+        for run in [first, second, older, other, removed] {
+            store.save(&run, "created").unwrap();
+        }
+        drop(store);
+
+        let reader = Store::open_readonly(&path).unwrap();
+        let latest = reader.latest_runs(["nightly", "other", "missing"]).unwrap();
+        assert_eq!(latest.len(), 2);
+        assert_eq!(latest["nightly"].status, "timed_out");
+        assert_eq!(latest["nightly"].created_at, at);
+        assert_eq!(
+            latest["nightly"].started_at,
+            Some(at + ChronoDuration::seconds(1))
+        );
+        assert_eq!(latest["other"].status, "queued");
     }
 
     #[test]

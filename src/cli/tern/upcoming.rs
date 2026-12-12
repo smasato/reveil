@@ -1,13 +1,12 @@
 //! A chronological preview of scheduled occurrences, not a dispatch queue.
 
-use super::{local_time, model_label, scheduler_notice};
+use super::{EMPTY, Filters, local_time, model_label, relative, short_time, time_cell};
 use crate::{config::Config, model::Override, schedule};
-use chrono::{DateTime, Utc};
-use serde_json::Value;
+use chrono::{DateTime, Local, Utc};
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 use tern_sdk::View;
-use tern_sdk::ui::{self, BadgeSpec, Column, TableRow, Tone};
+use tern_sdk::ui::{self, Column, SelectOption, StatItem, TableRow, TextCell, Tone};
 
 const LIMIT: usize = 20;
 
@@ -20,10 +19,20 @@ pub(super) struct Upcoming {
 pub(super) struct Occurrence {
     pub id: String,
     pub task: String,
-    at: DateTime<Utc>,
+    pub at: DateTime<Utc>,
     rescheduled: bool,
     model: String,
     advisor: String,
+}
+
+impl Occurrence {
+    fn kind(&self) -> (&'static str, Tone) {
+        if self.rescheduled {
+            ("Rescheduled", Tone::Warning)
+        } else {
+            ("Regular", Tone::Neutral)
+        }
+    }
 }
 
 impl Upcoming {
@@ -76,42 +85,89 @@ impl Upcoming {
         Self { rows, errors }
     }
 
-    pub fn view(&self, selected: &str, status: &Value) -> View {
-        let mut page = ui::col().child(ui::text(format!(
-            "Next {LIMIT} scheduled runs · Local time"
-        )));
-        if let Some(notice) = scheduler_notice(status) {
-            page = page.child(notice);
+    pub fn visible(&self, f: &Filters) -> impl Iterator<Item = &Occurrence> {
+        self.rows.iter().filter(move |row| {
+            let (kind, _) = row.kind();
+            (f.status.is_empty() || f.status == kind)
+                && f.matches([
+                    row.task.as_str(),
+                    row.model.as_str(),
+                    row.advisor.as_str(),
+                    kind,
+                ])
+        })
+    }
+
+    fn stats(&self, now: DateTime<Utc>) -> ui::Stats<()> {
+        let today = now.with_timezone(&Local).date_naive();
+        let mut today_count = 0;
+        let mut rescheduled = 0;
+        for row in &self.rows {
+            today_count += usize::from(row.at.with_timezone(&Local).date_naive() == today);
+            rescheduled += usize::from(row.rescheduled);
         }
+        let next = self.rows.first().map_or_else(
+            || StatItem::new("Next run", EMPTY),
+            |row| {
+                StatItem::new("Next run", short_time(row.at))
+                    .sub(relative(row.at, now))
+                    .title(local_time(row.at))
+            },
+        );
+        ui::stats([
+            StatItem::new("Upcoming", self.rows.len().to_string())
+                .sub(format!("Next {LIMIT} · Local time")),
+            StatItem::new("Today", today_count.to_string()),
+            StatItem::new("Rescheduled", rescheduled.to_string()).tone(if rescheduled > 0 {
+                Tone::Warning
+            } else {
+                Tone::Neutral
+            }),
+            next,
+        ])
+    }
+
+    pub fn view(&self, page: ui::Col<()>, f: &Filters, now: DateTime<Utc>) -> View {
+        let mut page = page.child(self.stats(now));
         for error in &self.errors {
             page = page.child(ui::text(error.as_str()).tone(Tone::Error));
         }
-        let rows = self.rows.iter().map(|row| {
-            let kind = if row.rescheduled {
-                BadgeSpec::new("Rescheduled").tone(Tone::Warning)
-            } else {
-                BadgeSpec::new("Regular").tone(Tone::Neutral)
-            };
-            TableRow::new(&row.id)
-                .cell("at", local_time(row.at))
-                .cell("task", row.task.as_str())
-                .cell("kind", kind)
-                .cell("model", row.model.as_str())
-                .cell("advisor", row.advisor.as_str())
-        });
+        let rows: Vec<_> = self
+            .visible(f)
+            .map(|row| {
+                let (kind, tone) = row.kind();
+                TableRow::new(&row.id)
+                    .cell("at", time_cell(row.at, now))
+                    .cell("task", row.task.as_str())
+                    .cell("kind", TextCell::new(kind).dot(tone))
+                    .cell("model", row.model.as_str())
+                    .cell("advisor", row.advisor.as_str())
+            })
+            .collect();
+        let filters = f
+            .bar("Search tasks and models", rows.len(), self.rows.len())
+            .child(ui::select().key("status").value(&f.status).options(vec![
+                SelectOption::new("", "All schedules"),
+                SelectOption::new("Regular", "Regular"),
+                SelectOption::new("Rescheduled", "Rescheduled"),
+            ]));
         View::new().main(
-            page.child(
+            page.child(filters).child(
                 ui::table()
                     .key("upcoming")
                     .selectable(true)
-                    .selected(selected)
-                    .col(Column::new("at", "Scheduled").priority(4.))
-                    .col(Column::new("task", "Task").priority(5.).grow(1.))
+                    .selected(&f.selected)
+                    .col(Column::new("at", "Scheduled").priority(5.))
+                    .col(Column::new("task", "Task").priority(4.).grow(1.))
                     .col(Column::new("kind", "Schedule").priority(3.))
                     .col(Column::new("model", "Model · effort").priority(2.))
                     .col(Column::new("advisor", "Advisor · effort").priority(1.))
-                    .empty("No upcoming runs")
-                    .rows(rows.collect::<Vec<_>>()),
+                    .empty(if self.rows.is_empty() {
+                        "No upcoming runs"
+                    } else {
+                        "No matching scheduled runs"
+                    })
+                    .rows(rows),
             ),
         )
     }
@@ -168,10 +224,18 @@ rrule = "FREQ=HOURLY"
                 (now + TimeDelta::days(3), false)
             ]
         );
-        let text = schedule.view("", &Value::Null).plain(180);
+        let mut filters = Filters::default();
+        filters.status = "Rescheduled".into();
+        let dates: Vec<_> = schedule.visible(&filters).map(|row| row.at).collect();
+        assert_eq!(dates, [now + TimeDelta::days(2)]);
+
+        let text = schedule.view(ui::col(), &filters, now).plain(180);
         assert!(text.contains("provider/main · medium"));
         assert!(text.contains("provider/reviewer:high"));
-        assert!(text.contains("Rescheduled"));
+        assert!(
+            text.lines()
+                .any(|line| line.contains("daily") && line.contains("Rescheduled"))
+        );
     }
 
     #[test]
