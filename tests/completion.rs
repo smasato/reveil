@@ -424,8 +424,8 @@ fn set_suggests_editable_fields_and_only_values_of_the_selected_field() {
     for shell in ["zsh", "bash", "fish"] {
         for line in [
             "reveil task set x repo /tmp/",
-            "reveil config set defaults repo ",
-            "reveil task add x --repo ",
+            "reveil config set defaults repo ~/",
+            "reveil task add x --repo /tmp/",
             "reveil --state-dir ",
         ] {
             assert_eq!(complete(path, shell, line), "\x01dirs\n", "{shell}: {line}");
@@ -437,6 +437,59 @@ fn set_suggests_editable_fields_and_only_values_of_the_selected_field() {
                 "{shell}: {line}"
             );
         }
+    }
+}
+
+#[test]
+fn repo_completed_from_an_empty_word_can_be_saved_as_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repo = root.join("project");
+    std::fs::create_dir(&repo).unwrap();
+    let config = root.join("config.toml");
+    std::fs::write(&config, "[defaults]\nbase_branch = 'main'\n").unwrap();
+    let command = || {
+        let mut cmd = reveil();
+        cmd.current_dir(root)
+            .env("REVEIL_CONFIG", &config)
+            .env("REVEIL_STATE_DIR", root.join("state"));
+        cmd
+    };
+    for (line, shell) in [
+        ("reveil config set defaults repo ", "bash"),
+        ("reveil task set nightly repo ", "zsh"),
+        ("reveil task add nightly --repo ", "fish"),
+        ("reveil config set defaults repo pro", "bash"),
+    ] {
+        let output = command()
+            .args(["__complete_word__", "--shell", shell, "--line", line])
+            .output()
+            .unwrap();
+        assert!(output.status.success() && output.stderr.is_empty());
+        let answer = String::from_utf8(output.stdout).unwrap();
+        let row = answer.trim_end_matches('\n');
+        let inserted = match shell {
+            "zsh" => row.split('\t').nth(2).unwrap(),
+            "fish" => row.split('\t').next().unwrap(),
+            _ => row,
+        };
+        let saved = command()
+            .args(["config", "set", "defaults", "repo", inserted])
+            .output()
+            .unwrap();
+        assert!(
+            saved.status.success(),
+            "{line}: {inserted:?}: {}",
+            String::from_utf8_lossy(&saved.stderr)
+        );
+        let text = std::fs::read_to_string(&config).unwrap();
+        let toml: toml::Table = toml::from_str(&text).unwrap();
+        let stored = toml["defaults"]["repo"].as_str().unwrap();
+        assert!(Path::new(stored).is_absolute());
+        assert_eq!(
+            Path::new(stored).canonicalize().unwrap(),
+            repo.canonicalize().unwrap()
+        );
     }
 }
 

@@ -7,7 +7,7 @@ use crate::paths::Paths;
 use crate::store::{RunSelection, Store};
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
-use usage_rs::complete::{self, Candidate, CompleteCtx, CompletionRequest, Files};
+use usage_rs::complete::{self, Candidate, CandidateKind, CompleteCtx, CompletionRequest, Files};
 use usage_rs::{Event, Parser};
 
 type Candidates = Vec<Candidate<'static>>;
@@ -18,20 +18,68 @@ pub(super) fn answer(argv: &[OsString]) -> Option<String> {
         return Cli::completion_request(argv);
     }
     let mut answer = complete::complete(Cli::spec(), &request.split);
-    // usage-rs falls back to the working directory on an empty dynamic result.
-    // Only --config takes files; `set ... repo` needs the shell's directory picker.
-    if answer.files == Some(Files::Any) {
+    if matches!(answer.files, Some(Files::Any | Files::Dirs)) {
         let split = &request.split;
         let input = Input::parse(split.argv());
-        answer.files = if input.config_pending || split.prefix.starts_with("--config=") {
-            Some(Files::Any)
-        } else if input.value_pending && input.field == "repo" && input.fields().contains(&"repo") {
-            Some(Files::Dirs)
+        let attached = split.prefix.strip_prefix("--repo=");
+        let repo = if answer.files == Some(Files::Dirs) {
+            input.pending_flag == Some("repo") || attached.is_some()
         } else {
-            None
+            input.pending_flag.is_none()
+                && !split.prefix.starts_with("--config=")
+                && input.value_pending
+                && input.field == "repo"
+                && input.fields().contains(&"repo")
         };
+        if repo {
+            let prefix = attached.unwrap_or(&split.prefix);
+            if prefix.starts_with('/') || prefix == "~" || prefix.starts_with("~/") {
+                answer.files = Some(Files::Dirs);
+            } else {
+                answer.files = None;
+                answer.candidates = repo_dirs(prefix, attached.is_some());
+            }
+        } else if answer.files == Some(Files::Any)
+            && input.pending_flag != Some("config")
+            && !split.prefix.starts_with("--config=")
+        {
+            // Don't let an empty dynamic result fall back to unrelated files.
+            answer.files = None;
+        }
     }
     Some(complete::render_request(&answer, &request))
+}
+
+// Native directory completion would insert a relative path, which is not a
+// valid repo in a config read later from the daemon's working directory.
+fn repo_dirs(prefix: &str, attached: bool) -> Candidates {
+    let (parent, fragment) = prefix.rsplit_once('/').unwrap_or(("", prefix));
+    let Ok(cwd) = std::env::current_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(cwd.join(parent)) else {
+        return Vec::new();
+    };
+    let mut dirs: Candidates = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if !name.starts_with(fragment) || (name.starts_with('.') && !fragment.starts_with('.'))
+            {
+                return None;
+            }
+            let path = entry.path();
+            let value = path.to_str()?;
+            if value.chars().any(char::is_control) || !path.is_dir() {
+                return None;
+            }
+            let flag = if attached { "--repo=" } else { "" };
+            Some(Candidate::new(format!("{flag}{value}/")).with_kind(CandidateKind::Directory))
+        })
+        .collect();
+    dirs.sort_unstable_by(|a, b| a.value.cmp(&b.value));
+    dirs
 }
 
 // The derive's partial is parsed against the leaf alone. An inherited flag
@@ -40,7 +88,7 @@ pub(super) fn answer(argv: &[OsString]) -> Option<String> {
 struct Input<'a> {
     config: Option<&'a str>,
     state_dir: Option<&'a str>,
-    config_pending: bool,
+    pending_flag: Option<&'static str>,
     value_pending: bool,
     scope: &'a str,
     field: &'a str,
@@ -81,7 +129,7 @@ impl<'a> Input<'a> {
                     }
                 }
                 Err(usage_rs::Error::MissingFlagValue { flag }) => {
-                    input.config_pending = flag.longs.contains(&"config");
+                    input.pending_flag = flag.longs.first().copied();
                     break;
                 }
                 Err(_) => break,
