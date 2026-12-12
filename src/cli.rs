@@ -1059,12 +1059,16 @@ fn print_tern_tasks(mut session: tern_sdk::Session<()>, rows: Vec<TaskRow<'_>>) 
             .cell("timeout", row.timeout)
     });
     let table = ui::table()
-        .col(Column::new("task", "Task"))
-        .col(Column::new("status", "Status"))
-        .col(Column::new("next", "Next run"))
-        .col(Column::new("description", "Description").grow(1.0))
-        .col(Column::new("repo", "Repo"))
-        .col(Column::new("timeout", "Timeout"))
+        .col(Column::new("task", "Task").priority(6.0))
+        .col(Column::new("status", "Status").priority(4.0))
+        .col(Column::new("next", "Next run").priority(3.0))
+        .col(
+            Column::new("description", "Description")
+                .priority(5.0)
+                .grow(1.0),
+        )
+        .col(Column::new("repo", "Repo").priority(2.0))
+        .col(Column::new("timeout", "Timeout").priority(1.0))
         .rows(tasks.collect::<Vec<_>>());
     let view = tern_sdk::View::new().main(tern_sdk::nodes![stats, table]);
     let surface = session.open(
