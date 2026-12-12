@@ -155,6 +155,16 @@ impl Inspect {
     }
 }
 
+/// Revokes an unclaimed resume even when the daemon aborts its worker.
+/// The extension must win the unlink before it can submit the message.
+struct PendingResume(PathBuf);
+
+impl Drop for PendingResume {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// What Tern holds at the pane a launch started in.
 enum Seat {
     Gone,
@@ -601,19 +611,25 @@ impl Tern {
         let before = launch::state(dir, &target.launch_id)?
             .ok_or_else(|| eyre!("omp has not reported its state"))?;
         let key = resume_key(&before)?;
-        let request = dir.join(format!("resume-{key}"));
-        let partial = request.with_extension("tmp");
+        let now = Utc::now();
+        let latest = now + TimeDelta::from_std(PROMPT_GATE_TIMEOUT)?;
+        let expires = run.deadline.map_or(latest, |end| end.min(latest));
+        if expires <= now {
+            bail!("run deadline passed before resume submission");
+        }
+        let deadline = tokio::time::Instant::now() + (expires - now).to_std()?;
+        let request = dir.join(format!("resume-{key}-{}", expires.timestamp_millis()));
+        let partial = dir.join(format!(".resume-{key}.tmp"));
         std::fs::write(&partial, prompt)?;
         std::fs::rename(&partial, &request)?;
-        let deadline = tokio::time::Instant::now() + PROMPT_GATE_TIMEOUT;
+        let _pending = PendingResume(request);
         loop {
             let state = launch::state(dir, &target.launch_id)?;
             if state.is_some_and(|s| s.resume_key.is_some() && s.resume_key != before.resume_key) {
                 return Ok(());
             }
             if tokio::time::Instant::now() >= deadline {
-                let _ = std::fs::remove_file(&request);
-                bail!("omp did not acknowledge the resume within {PROMPT_GATE_TIMEOUT:?}");
+                bail!("omp did not acknowledge the resume before its deadline");
             }
             tokio::time::sleep(POLL_INTERVAL).await;
         }

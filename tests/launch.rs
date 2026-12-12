@@ -261,6 +261,7 @@ fn only_an_addressed_resume_bypasses_the_editor_and_only_once() {
             {"event": "agent_end", "payload": {"messages": [
                 {"role": "assistant", "stopReason": "aborted"}
             ]}},
+            {"event": "resume", "text": "stale", "expired": true},
             {"event": "resume", "text": "continue\nnext line"},
             {"event": "agent_start"},
             {"event": "session_shutdown"}

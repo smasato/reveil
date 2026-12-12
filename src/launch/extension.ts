@@ -115,17 +115,25 @@ export default function reveilLaunch(pi: ExtensionAPI) {
 		if (!reports(ctx)) return;
 		if (ctx.hasUI) {
 			inbox = watch(dir, { persistent: false }, (_event, name) => {
-				if (!state.resume_key || name !== `resume-${state.resume_key}`) return;
+				if (!state.resume_key || !name) return;
+				const prefix = `resume-${state.resume_key}-`;
+				if (!name.startsWith(prefix)) return;
+				const expires = Number(name.slice(prefix.length));
+				if (!Number.isSafeInteger(expires)) return;
 				const path = join(dir, name);
 				try {
 					const prompt = readFileSync(path, "utf8");
+					// The daemon withdraws an unclaimed file on cancellation.
+					// Check the deadline here too, in case the daemon crashed.
 					unlinkSync(path);
-					if (state.phase !== "idle" || !ctx.isIdle() || state.moved.length || state.approvals.length) return;
+					if (Date.now() >= expires || state.phase !== "idle" || !ctx.isIdle()) return;
+					if (state.moved.length || state.approvals.length) return;
 					state.resume_key = randomUUID();
 					void pi.sendUserMessage(prompt).catch(error => {
 						ctx.ui.notify(`reveil: cannot resume: ${error}`, "error");
 					});
 				} catch (error) {
+					if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
 					ctx.ui.notify(`reveil: cannot take resume request: ${error}`, "error");
 				}
 			});

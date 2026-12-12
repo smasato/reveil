@@ -8,7 +8,7 @@
 // `instance` (default 0) picks one of several loads of the module, as omp
 // loads it again for a subagent session. Prints what each handler returned
 // and the notifications the extension showed.
-import { renameSync, writeFileSync } from "node:fs";
+import { existsSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const [extension, script] = process.argv.slice(2);
@@ -57,12 +57,24 @@ for (const step of JSON.parse(script)) {
 		const dir = process.env.REVEIL_LAUNCH_DIR;
 		if (!dir) throw new Error("missing launch directory");
 		const { resume_key } = await Bun.file(join(dir, "state.json")).json();
-		const request = join(dir, `resume-${resume_key}`);
-		writeFileSync(`${request}.tmp`, step.text);
-		renameSync(`${request}.tmp`, request);
-		const timer = setTimeout(() => received.reject(new Error("resume was not delivered")), 2000);
-		await received.promise;
-		clearTimeout(timer);
+		const expires = step.expired ? Date.now() - 1 : Date.now() + 30000;
+		const request = join(dir, `resume-${resume_key}-${expires}`);
+		const partial = join(dir, `.resume-${resume_key}.tmp`);
+		writeFileSync(partial, step.text);
+		renameSync(partial, request);
+		// An expired request is unlinked without sending a message. Observe
+		// the file itself; a second watcher can miss a coalesced removal.
+		if (step.expired) {
+			const deadline = Date.now() + 2000;
+			while (existsSync(request)) {
+				if (Date.now() >= deadline) throw new Error("expired request was not taken");
+				await Bun.sleep(5);
+			}
+		} else {
+			const timer = setTimeout(() => received.reject(new Error("resume was not delivered")), 2000);
+			await received.promise;
+			clearTimeout(timer);
+		}
 		continue;
 	}
 	const handler = instance.handlers.get(step.event);

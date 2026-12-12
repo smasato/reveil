@@ -52,11 +52,11 @@ report() {
 
 report idle null '[]'
 while :; do
-	request="$REVEIL_LAUNCH_DIR/resume-key-$seq"
-	if [ -f "$request" ]; then
+	for request in "$REVEIL_LAUNCH_DIR/resume-key-$seq-"*; do
+		[ -f "$request" ] && [ ! -e "$pane/hold-resume" ] || continue
 		mv "$request" "$pane/prompts"
 		report working null '[]'
-	fi
+	done
 	if [ -s "$pane/input" ]; then
 		mv "$pane/input" "$pane/input.read"
 		while IFS= read -r line; do

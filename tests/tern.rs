@@ -398,6 +398,34 @@ async fn resume_after_escape_never_enters_the_restored_draft() {
 }
 
 #[tokio::test]
+async fn aborting_a_resume_worker_withdraws_the_unclaimed_prompt() {
+    let world = World::new();
+    let mut record = run("cancel");
+    let (target, native) = world.start(&record).await;
+    record.native_session = Some(native);
+    world.steer(&target, "hold-resume");
+    let dir = target.launch_dir.clone();
+    let pending = || {
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("resume-"))
+    };
+    let tern = world.tern.clone();
+    let worker = tokio::spawn(async move { tern.prompt_resume(&target, &record, "late").await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !pending() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    assert!(!pending());
+}
+
+#[tokio::test]
 async fn a_direct_restore_blocks_a_second_writer_without_closing_the_restored_pane() {
     let world = World::new();
     let mut record = run("old");
