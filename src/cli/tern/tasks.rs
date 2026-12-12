@@ -32,6 +32,17 @@ fn stats(rows: &[TaskRow]) -> ui::Stats<()> {
     ])
 }
 
+// Tern sizes badges in character cells. Move the excess from Status (2)
+// to Description (6), keeping the intervening headers and cells aligned.
+pub(super) const TABLE_CSS: &str = "
+    [data-role='tasks']:has(.sf-tbl-c:not(.off) .sf-badge) .sf-tbl-row > :nth-child(n+2):nth-child(-n+5) {
+        margin-right: 20px;
+    }
+    [data-role='tasks']:has(.sf-tbl-c:not(.off) .sf-badge) .sf-tbl-row > :nth-child(n+3):nth-child(-n+6) {
+        margin-left: -20px;
+    }
+";
+
 fn table<'a>(rows: impl Iterator<Item = &'a TaskRow>, interactive: bool) -> ui::Table<()> {
     let columns = [
         ("task", "Task", 8.),
@@ -72,6 +83,7 @@ fn table<'a>(rows: impl Iterator<Item = &'a TaskRow>, interactive: bool) -> ui::
     });
     ui::table()
         .key("tasks")
+        .role("tasks")
         .selectable(interactive)
         .cols(
             columns

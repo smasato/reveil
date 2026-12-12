@@ -425,6 +425,9 @@ pub(crate) async fn open(paths: &Paths, history_filter: Option<HistoryCmd>) -> R
     )?
     .ok_or_else(|| eyre!("interactive mode requires a Tern terminal"))?;
     let surface = session.open(SurfaceOptions::screen().title("reveil").font(Font::Sans))?;
+    if session.caps().has_feature(tern_sdk::wire::feature::STYLES) {
+        session.stylesheet(surface, "tasks", Some(super::tasks::TABLE_CSS))?;
+    }
     let mut app = Dashboard {
         tab: if history_filter.is_some() {
             Tab::History
