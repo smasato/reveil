@@ -17,11 +17,13 @@ base_branch = "main"
 
 [tasks.nightly]
 description = "Run nightly maintenance"
+enabled = true
 prompt = "p"
 rrule = "FREQ=DAILY"
 dtstart = "2026-01-01T00:00:00"
 
 [tasks.bare]
+enabled = true
 prompt = "p"
 rrule = "FREQ=DAILY"
 dtstart = "2026-01-01T00:00:00"
@@ -51,6 +53,36 @@ fn complete_zsh(config: &Path, line: &str) -> Output {
         .unwrap()
 }
 
+fn complete(dir: &Path, shell: &str, line: &str) -> String {
+    let output = reveil()
+        .env("REVEIL_CONFIG", dir.join("config.toml"))
+        .env("REVEIL_STATE_DIR", dir)
+        .args(["__complete_word__", "--shell", shell, "--line", line])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{shell}: {line}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn assert_choices(dir: &Path, line: &str, expected: &[&str]) {
+    for shell in ["zsh", "bash", "fish"] {
+        let output = complete(dir, shell, line);
+        let values: Vec<_> = output
+            .lines()
+            .map(|row| match shell {
+                "zsh" => row.split('\t').nth(2).expect("missing insertion value"),
+                "fish" => row.split('\t').next().unwrap(),
+                _ => row,
+            })
+            .collect();
+        assert_eq!(values, expected, "{shell}: {line}: {output:?}");
+    }
+}
+
 #[test]
 fn run_completion_filters_by_command_and_lock_owner() {
     let dir = tempfile::tempdir().unwrap();
@@ -68,7 +100,7 @@ fn run_completion_filters_by_command_and_lock_owner() {
         ("starting", "starting"),
     ] {
         let run = serde_json::from_value(serde_json::json!({
-            "id": id, "task_id": "nightly", "status": status,
+            "id": id, "task_id": if id == "done" { "archived" } else { "nightly" }, "status": status,
             "scheduled_at": date, "created_at": date, "updated_at": date,
             "finished_at": (!matches!(id, "live" | "active" | "starting" | "pending")).then_some(date),
             "native_session": (id == "xyz").then(|| serde_json::json!({
@@ -90,18 +122,11 @@ fn run_completion_filters_by_command_and_lock_owner() {
     store
         .put_lock("build", "starting", chrono::Utc::now())
         .unwrap();
-    let complete = |state: &Path, line: &str| {
-        let output = reveil()
-            .env("REVEIL_STATE_DIR", state)
-            .args(["__complete_word__", "--shell", "zsh", "--line", line])
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        assert!(output.stderr.is_empty());
-        String::from_utf8(output.stdout).unwrap()
-    };
+    store
+        .put_lock("docs", "active", chrono::Utc::now())
+        .unwrap();
     assert_eq!(
-        complete(dir.path(), "reveil clear "),
+        complete(dir.path(), "zsh", "reveil clear "),
         "abc\tnightly (Failed)\tabc\nxyz\tnightly (Interrupted)\txyz\n"
     );
     for (line, expected) in [
@@ -118,19 +143,51 @@ fn run_completion_filters_by_command_and_lock_owner() {
         ("reveil lock release deploy --run ", vec!["active"]),
         ("reveil lock release --run ", vec!["active", "starting"]),
     ] {
-        let output = complete(dir.path(), line);
-        let mut ids: Vec<_> = output
-            .lines()
-            .filter_map(|s| s.split_once('\t').map(|p| p.0))
-            .collect();
-        ids.sort_unstable();
-        assert_eq!(ids, expected, "{line}: {output}");
+        assert_choices(dir.path(), line, &expected);
     }
     let missing = dir.path().join("missing");
     let line = format!("reveil clear --state-dir={} ab", dir.path().display());
-    assert_eq!(complete(&missing, &line), "abc\tnightly (Failed)\tabc\n");
-    assert!(!complete(&missing, "reveil clear ").contains('\t'));
+    assert_eq!(
+        complete(&missing, "zsh", &line),
+        "abc\tnightly (Failed)\tabc\n"
+    );
+    assert_choices(&missing, "reveil clear ", &[]);
     assert!(!missing.exists());
+
+    let path = dir.path();
+    assert_choices(path, "reveil lock acquire ", &["build", "deploy", "docs"]);
+    assert_choices(path, "reveil lock release d", &["deploy", "docs"]);
+    assert_choices(
+        path,
+        "reveil lock release --run active ",
+        &["deploy", "docs"],
+    );
+    assert_choices(path, "reveil lock release --run=starting ", &["build"]);
+    assert_choices(path, "reveil lock release other --run ", &[]);
+    assert_choices(
+        path,
+        "reveil lock release deploy --run=a",
+        &["--run=active"],
+    );
+    assert_choices(path, "reveil lock release --run other ", &[]);
+    let line = format!(
+        "reveil lock release --state-dir {} build --run ",
+        path.display()
+    );
+    assert_choices(&missing, &line, &["starting"]);
+    assert_choices(path, "reveil history ", &["archived", "nightly"]);
+    write_sample_config(path);
+    assert_choices(
+        path,
+        "reveil history ",
+        &["archived", "bare", "deps-update", "nightly"],
+    );
+    assert_choices(path, "reveil history ar", &["archived"]);
+    assert_eq!(
+        complete(path, "fish", "reveil history ni"),
+        "nightly\tRun nightly maintenance\n"
+    );
+    assert_choices(path, "reveil run ar", &[]);
 }
 
 #[test]
@@ -157,7 +214,7 @@ fn run_completes_tasks_with_descriptions_including_task_files() {
     assert_eq!(
         lines,
         vec![
-            "bare\t\tbare",
+            "bare\tEnabled\tbare",
             "deps-update\tUpdate dependencies\tdeps-update",
             "nightly\tRun nightly maintenance\tnightly",
         ]
@@ -230,13 +287,178 @@ fn run_completion_returns_empty_when_config_is_missing() {
 }
 
 #[test]
-fn task_subcommands_also_complete_tasks_with_descriptions() {
+fn task_choices_follow_the_action_without_excluding_disabled_manual_runs() {
     let dir = tempfile::tempdir().unwrap();
-    write_sample_config(dir.path());
-    let config = dir.path().join("config.toml");
+    let path = dir.path();
+    write_sample_config(path);
+    for command in ["run", "task show", "task set", "task remove", "history"] {
+        assert_choices(
+            path,
+            &format!("reveil {command} "),
+            &["bare", "deps-update", "nightly"],
+        );
+    }
+    assert_choices(path, "reveil task enable ", &["deps-update"]);
+    assert_choices(path, "reveil task enable ni", &[]);
+    assert_choices(path, "reveil task disable ", &["bare", "nightly"]);
+    assert_choices(path, "reveil task reschedule ", &["bare", "nightly"]);
+    assert_choices(path, "reveil task reschedule --clear ", &[]);
+    assert_eq!(
+        complete(path, "zsh", "reveil task disable ni"),
+        "nightly\tRun nightly maintenance\tnightly\n"
+    );
+    assert!(!path.join("state.sqlite3").exists());
+}
 
-    let output = complete_zsh(&config, "reveil task enable ni");
-    assert!(output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(stdout, "nightly\tRun nightly maintenance\tnightly\n");
+#[test]
+fn clear_only_offers_current_overrides_from_the_selected_store_and_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    write_sample_config(path);
+    let config = path.join("config.toml");
+    let tasks = reveil::config::load(&config).unwrap().tasks;
+    let mut store = reveil::store::Store::open(&path.join("state.sqlite3")).unwrap();
+    let now = chrono::Utc::now();
+    for id in ["nightly", "bare", "deps-update", "removed"] {
+        store
+            .put_override(&reveil::model::Override {
+                task_id: id.into(),
+                created_at: now,
+                due_at: now + chrono::TimeDelta::hours(1),
+                source_run: None,
+                reason: None,
+                schedule: if id == "bare" {
+                    "old schedule".into()
+                } else {
+                    tasks
+                        .get(id)
+                        .map(|task| task.schedule_fingerprint())
+                        .unwrap_or_default()
+                },
+            })
+            .unwrap();
+    }
+    let line = format!(
+        "reveil task reschedule --config={} --clear --state-dir {} ",
+        config.display(),
+        path.display()
+    );
+    assert_choices(&path.join("missing"), &line, &["nightly"]);
+    assert_choices(path, "reveil task reschedule --clear b", &[]);
+    assert_eq!(store.overrides().unwrap().len(), 4);
+}
+
+#[test]
+fn set_suggests_editable_fields_and_only_values_of_the_selected_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    assert_choices(
+        path,
+        "reveil config set settings ",
+        &["max_concurrent", "tern_session"],
+    );
+    assert_choices(
+        path,
+        "reveil config set defaults ",
+        &[
+            "base_branch",
+            "base_remote",
+            "model",
+            "repo",
+            "reschedule",
+            "reschedule_max",
+            "reschedule_min",
+            "thinking",
+            "timeout",
+            "timezone",
+        ],
+    );
+    assert_choices(
+        path,
+        "reveil task set nightly ",
+        &[
+            "base_branch",
+            "base_remote",
+            "description",
+            "dtstart",
+            "enabled",
+            "model",
+            "prompt",
+            "repo",
+            "reschedule",
+            "reschedule_max",
+            "reschedule_min",
+            "rrule",
+            "thinking",
+            "timeout",
+            "timezone",
+        ],
+    );
+    assert_choices(
+        path,
+        "reveil config set --json defaults base_",
+        &["base_branch", "base_remote"],
+    );
+    assert_choices(path, "reveil task set x enabled ", &["false", "true"]);
+    assert_choices(path, "reveil config set defaults reschedule t", &["true"]);
+    assert_choices(path, "reveil config set settings enabled ", &[]);
+    assert_choices(path, "reveil task set x prompt ", &[]);
+    for command in [
+        "task add x --thinking",
+        "task set x thinking",
+        "config set defaults thinking",
+    ] {
+        assert_choices(
+            path,
+            &format!("reveil {command} "),
+            &[
+                "auto", "high", "low", "max", "medium", "minimal", "off", "xhigh",
+            ],
+        );
+    }
+    assert_choices(
+        path,
+        "reveil task set x --config cfg thinking m",
+        &["max", "medium", "minimal"],
+    );
+    for shell in ["zsh", "bash", "fish"] {
+        for line in [
+            "reveil task set x repo /tmp/",
+            "reveil config set defaults repo ",
+            "reveil task add x --repo ",
+            "reveil --state-dir ",
+        ] {
+            assert_eq!(complete(path, shell, line), "\x01dirs\n", "{shell}: {line}");
+        }
+        for line in ["reveil --config ", "reveil task set x repo --config=/tmp/"] {
+            assert_eq!(
+                complete(path, shell, line),
+                "\x01files\n",
+                "{shell}: {line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn task_add_suggests_valid_file_stems_but_not_existing_task_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    write_sample_config(path);
+    for name in [
+        "checks.weekly.toml",
+        ".hidden.toml",
+        "not valid.toml",
+        "other.txt",
+    ] {
+        std::fs::write(path.join("tasks").join(name), "").unwrap();
+    }
+    assert_choices(path, "reveil task add ", &[]);
+    assert_choices(
+        path,
+        "reveil task add new --file ",
+        &["checks.weekly", "deps"],
+    );
+    assert_choices(path, "reveil task add new --file=de", &["--file=deps"]);
+    assert_choices(path, "reveil task add new --file missing", &[]);
 }

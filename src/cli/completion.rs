@@ -1,0 +1,299 @@
+//! Shell completion reads the config and the store independently, never the daemon.
+
+use super::Cli;
+use crate::config;
+use crate::model::{LockRecord, Task};
+use crate::paths::Paths;
+use crate::store::{RunSelection, Store};
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
+use usage_rs::complete::{self, Candidate, CompleteCtx, CompletionRequest, Files};
+use usage_rs::{Event, Parser};
+
+type Candidates = Vec<Candidate<'static>>;
+
+pub(super) fn answer(argv: &[OsString]) -> Option<String> {
+    let request = CompletionRequest::parse(argv)?;
+    if request.candidates_for.is_some() {
+        return Cli::completion_request(argv);
+    }
+    let mut answer = complete::complete(Cli::spec(), &request.split);
+    // usage-rs falls back to the working directory on an empty dynamic result.
+    // Only --config takes files; `set ... repo` needs the shell's directory picker.
+    if answer.files == Some(Files::Any) {
+        let split = &request.split;
+        let input = Input::parse(split.argv());
+        answer.files = if input.config_pending || split.prefix.starts_with("--config=") {
+            Some(Files::Any)
+        } else if input.value_pending && input.field == "repo" && input.fields().contains(&"repo") {
+            Some(Files::Dirs)
+        } else {
+            None
+        };
+    }
+    Some(complete::render_request(&answer, &request))
+}
+
+// The derive's partial is parsed against the leaf alone. An inherited flag
+// between positionals stops that parse, so bind the preceding words at the root.
+#[derive(Default)]
+struct Input<'a> {
+    config: Option<&'a str>,
+    state_dir: Option<&'a str>,
+    config_pending: bool,
+    value_pending: bool,
+    scope: &'a str,
+    field: &'a str,
+    lock: &'a str,
+    run: Option<&'a str>,
+    clear: bool,
+}
+
+impl<'a> Input<'a> {
+    fn at(ctx: &CompleteCtx<'a>) -> Self {
+        Self::parse(ctx.words.get(1..ctx.cword).unwrap_or_default())
+    }
+
+    fn parse(words: &'a [String]) -> Self {
+        let argv: Vec<_> = words.iter().map(OsStr::new).collect();
+        let mut parser = Parser::new(Cli::command(), &argv);
+        let mut input = Self::default();
+        while let Some(event) = parser.next_event() {
+            match event {
+                Ok(Event::Flag { flag, value, .. }) => {
+                    let value = value.and_then(|v| std::str::from_utf8(v).ok());
+                    match flag.longs.first().copied() {
+                        Some("config") => input.config = value,
+                        Some("state-dir") => input.state_dir = value,
+                        Some("run") => input.run = value,
+                        Some("clear") => input.clear = true,
+                        _ => {}
+                    }
+                }
+                Ok(Event::Arg { arg, value, .. }) => {
+                    let value = std::str::from_utf8(value).expect("completion words are UTF-8");
+                    if arg.name.eq_ignore_ascii_case("scope") {
+                        input.scope = value;
+                    } else if arg.name.eq_ignore_ascii_case("field") {
+                        input.field = value;
+                    } else if arg.name.eq_ignore_ascii_case("name") {
+                        input.lock = value;
+                    }
+                }
+                Err(usage_rs::Error::MissingFlagValue { flag }) => {
+                    input.config_pending = flag.longs.contains(&"config");
+                    break;
+                }
+                Err(_) => break,
+                _ => {}
+            }
+        }
+        input.value_pending = parser
+            .pending_arg()
+            .is_some_and(|a| a.name.eq_ignore_ascii_case("value"));
+        input
+    }
+
+    fn paths(&self) -> Option<Paths> {
+        fn path(value: Option<&str>, env: &str) -> Option<PathBuf> {
+            value
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os(env)
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                })
+        }
+        Paths::new(
+            path(self.config, "REVEIL_CONFIG"),
+            path(self.state_dir, "REVEIL_STATE_DIR"),
+        )
+        .ok()
+    }
+
+    fn fields(&self) -> &'static [&'static str] {
+        match self.scope {
+            "settings" => config::SETTINGS_FIELDS,
+            "defaults" => config::COMMON_FIELDS,
+            "" => config::TASK_FIELDS,
+            _ => &[],
+        }
+    }
+}
+
+fn command<'a>(ctx: &CompleteCtx<'a>) -> &'a str {
+    ctx.command_path.last().map_or("", |(cmd, _)| cmd.name)
+}
+
+fn task_candidate(id: String, task: Task) -> Candidate<'static> {
+    if task.description.trim().is_empty() {
+        Candidate::described(id, if task.enabled { "Enabled" } else { "Disabled" })
+    } else {
+        Candidate::described(id, task.description)
+    }
+}
+
+pub(super) fn tasks<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
+    let input = Input::at(ctx);
+    let Some(paths) = input.paths() else {
+        return Vec::new();
+    };
+    let mut tasks = config::load(&paths.config)
+        .map(|c| c.tasks)
+        .unwrap_or_default();
+    let command = command(ctx);
+    if command == "reschedule" && input.clear {
+        return Store::open_readonly(&paths.database)
+            .and_then(|store| store.overrides())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|item| item.task_id.starts_with(ctx.prefix))
+            .filter_map(|item| {
+                let task = tasks.remove(&item.task_id)?;
+                if item.invalid_for(Some(&task)).is_some() {
+                    return None;
+                }
+                Some(task_candidate(item.task_id, task))
+            })
+            .collect();
+    }
+    let mut choices = Vec::new();
+    if command == "history" {
+        let ids = Store::open_readonly(&paths.database)
+            .and_then(|store| store.history_task_ids(ctx.prefix))
+            .unwrap_or_default();
+        choices.extend(
+            ids.into_iter()
+                .filter(|id| !tasks.contains_key(id))
+                .map(|id| Candidate::described(id, "History only")),
+        );
+    }
+    choices.extend(
+        tasks
+            .into_iter()
+            .filter(|(id, task)| {
+                id.starts_with(ctx.prefix)
+                    && match command {
+                        "enable" => !task.enabled,
+                        "disable" | "reschedule" => task.enabled,
+                        _ => true,
+                    }
+            })
+            .map(|(id, task)| task_candidate(id, task)),
+    );
+    choices
+}
+
+pub(super) fn runs<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
+    let selection = match command(ctx) {
+        "show" => RunSelection::History,
+        "resume" => RunSelection::Resumable,
+        "interrupt" => RunSelection::Interruptible,
+        "clear" => RunSelection::Clearable,
+        "acquire" => RunSelection::Running,
+        _ => return Vec::new(),
+    };
+    let Some(paths) = Input::at(ctx).paths() else {
+        return Vec::new();
+    };
+    Store::open_readonly(&paths.database)
+        .and_then(|store| store.run_choices(selection, ctx.prefix))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, task, status)| Candidate::described(id, format!("{task} ({status:?})")))
+        .collect()
+}
+
+fn locks(input: &Input<'_>) -> Vec<LockRecord> {
+    let Some(paths) = input.paths() else {
+        return Vec::new();
+    };
+    Store::open_readonly(&paths.database)
+        .and_then(|store| store.locks())
+        .unwrap_or_default()
+}
+
+pub(super) fn lock_names<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
+    let input = Input::at(ctx);
+    let release = command(ctx) == "release";
+    locks(&input)
+        .into_iter()
+        .filter(|lock| !release || input.run.is_none_or(|run| lock.run_id == run))
+        .map(|lock| Candidate::described(lock.name, lock.run_id))
+        .collect()
+}
+
+pub(super) fn lock_holders<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
+    let input = Input::at(ctx);
+    locks(&input)
+        .into_iter()
+        .filter(|lock| input.lock.is_empty() || lock.name == input.lock)
+        .map(|lock| Candidate::described(lock.run_id, lock.name))
+        .collect()
+}
+
+pub(super) fn task_files<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
+    let Some(paths) = Input::at(ctx).paths() else {
+        return Vec::new();
+    };
+    config::task_files(&paths.config)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|file| {
+            let stem = file.file_stem()?.to_str()?;
+            if !config::valid_task_file_stem(stem) || stem.ends_with(".toml") {
+                return None;
+            }
+            Some(Candidate::described(stem, format!("tasks/{stem}.toml")))
+        })
+        .collect()
+}
+
+pub(super) fn fields<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
+    Input::at(ctx)
+        .fields()
+        .iter()
+        .map(|&field| {
+            let help = match field {
+                "max_concurrent" => "Maximum concurrent runs",
+                "tern_session" => "Tern session for run tabs",
+                "description" => "Task description",
+                "prompt" => "Instructions for the agent",
+                "enabled" => "Enable scheduled runs",
+                "repo" => "Repository directory",
+                "base_remote" => "Remote to fetch",
+                "base_branch" => "Starting branch",
+                "timezone" => "IANA time zone",
+                "timeout" => "Per-run time budget",
+                "model" => "omp model",
+                "thinking" => "omp thinking level",
+                "reschedule" => "Allow agent rescheduling",
+                "reschedule_min" => "Minimum reschedule delay",
+                "reschedule_max" => "Maximum reschedule delay",
+                "rrule" => "Recurrence rule",
+                "dtstart" => "First occurrence in local time",
+                _ => return Candidate::new(field),
+            };
+            Candidate::described(field, help)
+        })
+        .collect()
+}
+
+pub(super) fn values<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
+    let input = Input::at(ctx);
+    if !input.fields().contains(&input.field) {
+        return Vec::new();
+    }
+    match input.field {
+        "thinking" => config::THINKING_VALUES
+            .iter()
+            .map(|&v| Candidate::described(v, "omp thinking level"))
+            .collect(),
+        "enabled" | "reschedule" => vec![
+            Candidate::described("true", "Enable"),
+            Candidate::described("false", "Disable"),
+        ],
+        _ => Vec::new(),
+    }
+}

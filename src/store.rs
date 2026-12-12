@@ -559,6 +559,15 @@ impl Store {
         Ok(choices)
     }
 
+    /// Includes task keys whose definitions have since been removed.
+    pub(crate) fn history_task_ids(&self, prefix: &str) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT task_id FROM runs WHERE instr(task_id, ?1) = 1")?;
+        let ids = stmt.query_map([prefix], |row| row.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Most recent runs first; `task_id` filters to one task.
     pub fn history(&self, task_id: Option<&str>, limit: usize) -> Result<Vec<RunRecord>> {
         if limit == 0 {

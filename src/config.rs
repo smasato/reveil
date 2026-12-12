@@ -100,10 +100,10 @@ const SNIPPETS_DIR: &str = "snippets";
 const INCLUDE_MARK: &str = "{{include";
 
 /// Fields accepted in `[settings]`.
-const SETTINGS_FIELDS: &[&str] = &["max_concurrent", "tern_session"];
+pub(crate) const SETTINGS_FIELDS: &[&str] = &["max_concurrent", "tern_session"];
 
 /// Fields accepted in `[defaults]` and also overridable per task.
-const COMMON_FIELDS: &[&str] = &[
+pub(crate) const COMMON_FIELDS: &[&str] = &[
     "repo",
     "base_remote",
     "base_branch",
@@ -116,9 +116,6 @@ const COMMON_FIELDS: &[&str] = &[
     "reschedule_max",
 ];
 
-/// Fields that exist only inside `[tasks.<id>]` and are never inherited.
-const TASK_LOCAL_FIELDS: &[&str] = &["description", "prompt", "enabled", "rrule", "dtstart"];
-
 /// Default bounds on an agent's `next_run` request: 15 minutes and 7 days.
 const RESCHEDULE_MIN_SECS: u64 = 15 * 60;
 const RESCHEDULE_MAX_SECS: u64 = 7 * 24 * 60 * 60;
@@ -128,8 +125,8 @@ pub(crate) const THINKING_VALUES: &[&str] = &[
     "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto",
 ];
 
-/// Key order used when materializing a `[tasks.<id>]` table.
-const TASK_WRITE_ORDER: &[&str] = &[
+/// Editable task fields, in the order used when writing a new task.
+pub(crate) const TASK_FIELDS: &[&str] = &[
     "description",
     "prompt",
     "enabled",
@@ -1424,10 +1421,10 @@ pub fn set_value(
             if task_id.is_none() {
                 return Err(eyre!("task scope requires a task id"));
             }
-            if !(COMMON_FIELDS.contains(&field) || TASK_LOCAL_FIELDS.contains(&field)) {
+            if !TASK_FIELDS.contains(&field) {
                 return Err(eyre!(
                     "unknown task field '{field}'; allowed: {}",
-                    TASK_WRITE_ORDER.join(", ")
+                    TASK_FIELDS.join(", ")
                 ));
             }
         }
@@ -1508,15 +1505,18 @@ fn find_task_file(path: &Path, id: &str) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// Task file path for a `--file` name such as `deps` or `deps.toml`.
-fn named_task_file(path: &Path, name: &str) -> Result<PathBuf> {
-    let stem = name.strip_suffix(".toml").unwrap_or(name);
-    let valid = !stem.is_empty()
+pub(crate) fn valid_task_file_stem(stem: &str) -> bool {
+    !stem.is_empty()
         && !stem.starts_with('.')
         && stem
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if !valid {
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Task file path for a `--file` name such as `deps` or `deps.toml`.
+fn named_task_file(path: &Path, name: &str) -> Result<PathBuf> {
+    let stem = name.strip_suffix(".toml").unwrap_or(name);
+    if !valid_task_file_stem(stem) {
         return Err(eyre!(
             "task file name '{name}' is invalid; use letters, digits and ._- only"
         ));
@@ -1536,11 +1536,10 @@ pub fn add_task(
 ) -> Result<()> {
     check_task_id(id)?;
     for field in fields.keys() {
-        if !(COMMON_FIELDS.contains(&field.as_str()) || TASK_LOCAL_FIELDS.contains(&field.as_str()))
-        {
+        if !TASK_FIELDS.contains(&field.as_str()) {
             return Err(eyre!(
                 "unknown task field '{field}'; allowed: {}",
-                TASK_WRITE_ORDER.join(", ")
+                TASK_FIELDS.join(", ")
             ));
         }
     }
@@ -1555,7 +1554,7 @@ pub fn add_task(
     // Convert values once, up front, so nothing mutates on a later error.
     let label = scope_label("tasks", Some(id));
     let mut items: Vec<(&str, toml_edit::Item)> = Vec::with_capacity(fields.len());
-    for &field in TASK_WRITE_ORDER {
+    for &field in TASK_FIELDS {
         if let Some(value) = fields.get(field)
             && let Some(item) = scalar_item(&label, field, value)?
         {

@@ -7,6 +7,7 @@
 //! [`crate::ipc`]; `history` and `show` fall back to the on-disk store only
 //! when no daemon is provably running.
 
+mod completion;
 mod tern;
 
 use crate::paths::Paths;
@@ -165,8 +166,10 @@ struct ConfigSet {
     #[usage(choices("settings", "defaults"))]
     scope: String,
     /// Field name inside the table.
+    #[usage(complete = completion::fields)]
     field: String,
     /// New value, typed according to the field.
+    #[usage(complete = completion::values)]
     value: String,
 }
 
@@ -207,7 +210,7 @@ enum TaskSub {
 #[derive(Debug, Args)]
 struct TaskReschedule {
     /// Task key.
-    #[usage(value_name = "TASK", complete = complete_tasks)]
+    #[usage(value_name = "TASK", complete = completion::tasks)]
     task: String,
     /// Run next after this long from now, like "30m" or "2d".
     #[usage(long, value_name = "DURATION")]
@@ -226,7 +229,7 @@ struct TaskReschedule {
 #[derive(Debug, Args)]
 struct TaskAdd {
     /// Unique key naming the task; renaming later creates a different task.
-    #[usage(value_name = "TASK")]
+    #[usage(value_name = "TASK", value_hint = usage_rs::ValueHint::Other)]
     id: String,
     /// Instructions the agent executes, stored inline in the config.
     #[usage(long)]
@@ -266,25 +269,27 @@ struct TaskAdd {
     thinking: Option<String>,
     /// Task file to add the task to, e.g. "deps" for tasks/deps.toml next to
     /// the config; created when missing. Omit to use the config file itself.
-    #[usage(long, value_name = "NAME")]
+    #[usage(long, value_name = "NAME", complete = completion::task_files)]
     file: Option<String>,
 }
 
 #[derive(Debug, Args)]
 struct TaskSet {
     /// Task key to change.
-    #[usage(value_name = "TASK", complete = complete_tasks)]
+    #[usage(value_name = "TASK", complete = completion::tasks)]
     task: String,
     /// Field name on the task.
+    #[usage(complete = completion::fields)]
     field: String,
     /// New value, typed according to the field; "" removes model/thinking.
+    #[usage(complete = completion::values)]
     value: String,
 }
 
 #[derive(Debug, Args)]
 struct TaskRemove {
     /// Task key to remove.
-    #[usage(value_name = "TASK", complete = complete_tasks)]
+    #[usage(value_name = "TASK", complete = completion::tasks)]
     task: String,
     /// Do not ask for confirmation.
     #[usage(short = 'y', long)]
@@ -294,21 +299,21 @@ struct TaskRemove {
 #[derive(Debug, Args)]
 struct TaskRef {
     /// Task key.
-    #[usage(value_name = "TASK", complete = complete_tasks)]
+    #[usage(value_name = "TASK", complete = completion::tasks)]
     task: String,
 }
 
 #[derive(Debug, Args)]
 struct RunCmd {
     /// Task key to run.
-    #[usage(value_name = "TASK", complete = complete_tasks)]
+    #[usage(value_name = "TASK", complete = completion::tasks)]
     task: String,
 }
 
 #[derive(Debug, Args)]
 struct RunRef {
     /// Run identifier.
-    #[usage(value_name = "RUN", complete = complete_runs)]
+    #[usage(value_name = "RUN", complete = completion::runs)]
     run: String,
 }
 
@@ -325,7 +330,7 @@ struct HistoryCmd {
     #[usage(short = 'i', long)]
     interactive: bool,
     /// Restrict history to one task.
-    #[usage(value_name = "TASK", complete = complete_tasks)]
+    #[usage(value_name = "TASK", complete = completion::tasks)]
     task: Option<String>,
     /// Most runs to list.
     #[usage(long, default = "20")]
@@ -381,10 +386,10 @@ enum LockSub {
 #[derive(Debug, Args)]
 struct LockAcquire {
     /// Lock name, e.g. "ui-verify".
-    #[usage(value_name = "NAME")]
+    #[usage(value_name = "NAME", complete = completion::lock_names)]
     name: String,
     /// Run that takes the lock; it must be starting or working.
-    #[usage(long, value_name = "RUN", complete = complete_runs)]
+    #[usage(long, value_name = "RUN", complete = completion::runs)]
     run: String,
     /// How long to wait for another holder, like "30m"; omit to try once.
     #[usage(long, value_name = "DURATION")]
@@ -394,10 +399,10 @@ struct LockAcquire {
 #[derive(Debug, Args)]
 struct LockRelease {
     /// Lock name.
-    #[usage(value_name = "NAME")]
+    #[usage(value_name = "NAME", complete = completion::lock_names)]
     name: String,
     /// Run that holds the lock.
-    #[usage(long, value_name = "RUN", complete = complete_lock_holders)]
+    #[usage(long, value_name = "RUN", complete = completion::lock_holders)]
     run: Option<String>,
     /// Release the lock whoever holds it.
     #[usage(long)]
@@ -442,11 +447,21 @@ pub async fn run() -> Result<()> {
     // The launch guard refuses every command line but the permitted one, so
     // it reads its arguments itself: a parser's own rejection would end the
     // start without the guard's exit code and record.
-    if std::env::args_os()
+    match std::env::args_os()
         .nth(1)
-        .is_some_and(|arg| arg == "launch")
+        .as_deref()
+        .and_then(|s| s.to_str())
     {
-        crate::launch::guard(std::env::args_os().skip(1).collect());
+        Some("launch") => crate::launch::guard(std::env::args_os().skip(1).collect()),
+        Some("__complete_word__") => {
+            if let Some(answer) =
+                completion::answer(&std::env::args_os().skip(1).collect::<Vec<_>>())
+            {
+                out!("{answer}");
+                return Ok(());
+            }
+        }
+        _ => {}
     }
     let cli = Cli::parse();
     let json = cli.json;
@@ -1524,105 +1539,5 @@ fn truncate(text: &str, max: usize) -> String {
     text.chars()
         .take(max - 1)
         .chain(std::iter::once('…'))
-        .collect()
-}
-
-fn completion_path(
-    ctx: &usage_rs::complete::CompleteCtx<'_>,
-    flag: &str,
-    env: &str,
-) -> Option<PathBuf> {
-    let mut path = None;
-    let mut iter = ctx.words.iter().take(ctx.cword).skip(1);
-    while let Some(word) = iter.next() {
-        if word == "--" {
-            break;
-        }
-        let (name, value) = match word.split_once('=') {
-            Some(pair) => pair,
-            None if matches!(word.as_str(), "--config" | "--state-dir") => {
-                let Some(value) = iter.next() else { break };
-                (word.as_str(), value.as_str())
-            }
-            None => continue,
-        };
-        if name == flag && !value.is_empty() {
-            path = Some(value);
-        }
-    }
-    path.map(PathBuf::from).or_else(|| {
-        std::env::var_os(env)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    })
-}
-
-fn completion_store(ctx: &usage_rs::complete::CompleteCtx<'_>) -> Result<Store> {
-    let state_dir = completion_path(ctx, "--state-dir", "REVEIL_STATE_DIR");
-    Store::open_readonly(&Paths::new(None, state_dir)?.database)
-}
-
-fn complete_runs<P>(
-    _partial: &P,
-    ctx: &usage_rs::complete::CompleteCtx<'_>,
-) -> Vec<usage_rs::complete::Candidate<'static>> {
-    use crate::store::RunSelection;
-
-    let selection = match ctx.command_path.last().map(|(cmd, _)| cmd.name) {
-        Some("show") => RunSelection::History,
-        Some("resume") => RunSelection::Resumable,
-        Some("interrupt") => RunSelection::Interruptible,
-        Some("clear") => RunSelection::Clearable,
-        Some("acquire") => RunSelection::Running,
-        _ => return Vec::new(),
-    };
-    completion_store(ctx)
-        .and_then(|store| store.run_choices(selection, ctx.prefix))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(id, task, status)| {
-            usage_rs::complete::Candidate::described(id, format!("{task} ({status:?})"))
-        })
-        .collect()
-}
-
-fn complete_lock_holders(
-    partial: &<LockRelease as usage_rs::spec::CommandArgs>::Partial,
-    ctx: &usage_rs::complete::CompleteCtx<'_>,
-) -> Vec<usage_rs::complete::Candidate<'static>> {
-    let Ok(store) = completion_store(ctx) else {
-        return Vec::new();
-    };
-    store
-        .locks()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|lock| partial.name.is_empty() || lock.name.as_bytes() == partial.name)
-        .map(|lock| usage_rs::complete::Candidate::described(lock.run_id, lock.name))
-        .collect()
-}
-
-fn complete_tasks<P>(
-    _partial: &P,
-    ctx: &usage_rs::complete::CompleteCtx<'_>,
-) -> Vec<usage_rs::complete::Candidate<'static>> {
-    let config_path = completion_path(ctx, "--config", "REVEIL_CONFIG");
-    let Ok(paths) = Paths::new(config_path, None) else {
-        return Vec::new();
-    };
-    let Ok(config) = config::load(&paths.config) else {
-        return Vec::new();
-    };
-    config
-        .tasks
-        .into_iter()
-        .map(|(id, task)| {
-            let description = task.description.trim();
-            if description.is_empty() {
-                usage_rs::complete::Candidate::new(id)
-            } else {
-                usage_rs::complete::Candidate::described(id, description)
-            }
-        })
         .collect()
 }
