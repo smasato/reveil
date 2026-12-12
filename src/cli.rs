@@ -7,6 +7,8 @@
 //! [`crate::ipc`]; `history` and `show` fall back to the on-disk store only
 //! when no daemon is provably running.
 
+mod tern;
+
 use crate::paths::Paths;
 use crate::{config, daemon, ipc, schedule, service, store::Store};
 use eyre::{Context, Result, bail, eyre};
@@ -480,7 +482,10 @@ pub async fn run() -> Result<()> {
             )
             .await
         }
-        Some(Commands::Status) => dispatch(&paths, crate::model::Command::Status, json).await,
+        Some(Commands::Status) => {
+            let result = ipc::call(&paths, crate::model::Command::Status).await?;
+            tern::emit(json, &result, tern::status)
+        }
         Some(Commands::History(command)) => history(command, &paths, json).await,
         Some(Commands::Show(command)) => show(&command.run, &paths, json).await,
         Some(Commands::Daemon(command)) => daemon_command(command, paths, json).await,
@@ -981,13 +986,7 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
     // Soonest run first; tasks without one follow. The stable sort keeps id
     // order for ties.
     rows.sort_by_key(|row| (row.next.is_none(), row.next));
-    // The SDK checks both TTYs and negotiates TSP even over SSH or tmux.
-    if let Some(session) = tern_sdk::Session::connect(
-        tern_sdk::Options::new()
-            .app("reveil")
-            .bracketed_paste(false)
-            .kitty_keyboard(false),
-    )? {
+    if let Some(session) = tern::connect()? {
         return print_tern_tasks(session, rows);
     }
     let rows = rows
@@ -1024,7 +1023,7 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn print_tern_tasks(mut session: tern_sdk::Session<()>, rows: Vec<TaskRow<'_>>) -> Result<()> {
+fn print_tern_tasks(session: tern_sdk::Session<()>, rows: Vec<TaskRow<'_>>) -> Result<()> {
     use tern_sdk::ui::{self, BadgeSpec, Column, StatItem, TableRow, Tone};
 
     let enabled = rows.iter().filter(|row| row.task.enabled).count();
@@ -1071,14 +1070,7 @@ fn print_tern_tasks(mut session: tern_sdk::Session<()>, rows: Vec<TaskRow<'_>>) 
         .col(Column::new("timeout", "Timeout").priority(1.0))
         .rows(tasks.collect::<Vec<_>>());
     let view = tern_sdk::View::new().main(tern_sdk::nodes![stats, table]);
-    let surface = session.open(
-        tern_sdk::SurfaceOptions::flow()
-            .listen(false)
-            .font(tern_sdk::Font::Sans),
-    )?;
-    session.render(surface, view)?;
-    session.close()?;
-    Ok(())
+    tern::render(session, view)
 }
 
 /// Next-run overrides saved by the daemon. The task list works without a
@@ -1104,12 +1096,12 @@ async fn history(command: HistoryCmd, paths: &Paths, json: bool) -> Result<()> {
         limit,
     };
     if let Some(result) = ipc::call_opt(paths, request).await? {
-        return emit(json, &result, || print_value(&result));
+        return tern::emit(json, &result, tern::history);
     }
     // No daemon: the SQLite store is the same source of truth, read-only.
     let records = offline_store(paths)?.history(task.as_deref(), limit)?;
     let value = serde_json::to_value(&records)?;
-    emit(json, &value, || print_value(&value))
+    tern::emit(json, &value, tern::history)
 }
 
 async fn show(run_id: &str, paths: &Paths, json: bool) -> Result<()> {
@@ -1117,7 +1109,7 @@ async fn show(run_id: &str, paths: &Paths, json: bool) -> Result<()> {
         run_id: run_id.to_string(),
     };
     if let Some(result) = ipc::call_opt(paths, request).await? {
-        return emit(json, &result, || print_value(&result));
+        return tern::emit(json, &result, tern::show);
     }
     let store = offline_store(paths)?;
     let run = store
@@ -1125,7 +1117,7 @@ async fn show(run_id: &str, paths: &Paths, json: bool) -> Result<()> {
         .ok_or_else(|| eyre!("no run {run_id} in {}", paths.database.display()))?;
     let events = store.events(run_id)?;
     let value = json!({"run": serde_json::to_value(&run)?, "events": events});
-    emit(json, &value, || print_value(&value))
+    tern::emit(json, &value, tern::show)
 }
 
 fn offline_store(paths: &Paths) -> Result<Store> {
