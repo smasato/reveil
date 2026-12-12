@@ -308,7 +308,7 @@ struct RunCmd {
 #[derive(Debug, Args)]
 struct RunRef {
     /// Run identifier.
-    #[usage(value_name = "RUN")]
+    #[usage(value_name = "RUN", complete = complete_runs)]
     run: String,
 }
 
@@ -384,7 +384,7 @@ struct LockAcquire {
     #[usage(value_name = "NAME")]
     name: String,
     /// Run that takes the lock; it must be starting or working.
-    #[usage(long, value_name = "RUN")]
+    #[usage(long, value_name = "RUN", complete = complete_runs)]
     run: String,
     /// How long to wait for another holder, like "30m"; omit to try once.
     #[usage(long, value_name = "DURATION")]
@@ -397,7 +397,7 @@ struct LockRelease {
     #[usage(value_name = "NAME")]
     name: String,
     /// Run that holds the lock.
-    #[usage(long, value_name = "RUN")]
+    #[usage(long, value_name = "RUN", complete = complete_lock_holders)]
     run: Option<String>,
     /// Release the lock whoever holds it.
     #[usage(long)]
@@ -1518,38 +1518,86 @@ fn truncate(text: &str, max: usize) -> String {
         .collect()
 }
 
-fn config_arg_from_words(words: &[String], cword: usize) -> Option<PathBuf> {
-    let before = words.get(1..cword.min(words.len()))?;
-    let mut config = None;
-    let mut iter = before.iter();
+fn completion_path(
+    ctx: &usage_rs::complete::CompleteCtx<'_>,
+    flag: &str,
+    env: &str,
+) -> Option<PathBuf> {
+    let mut path = None;
+    let mut iter = ctx.words.iter().take(ctx.cword).skip(1);
     while let Some(word) = iter.next() {
         if word == "--" {
             break;
         }
-        if word == "--config" {
-            if let Some(value) = iter.next()
-                && !value.is_empty()
-            {
-                config = Some(PathBuf::from(value));
+        let (name, value) = match word.split_once('=') {
+            Some(pair) => pair,
+            None if matches!(word.as_str(), "--config" | "--state-dir") => {
+                let Some(value) = iter.next() else { break };
+                (word.as_str(), value.as_str())
             }
-        } else if let Some(value) = word.strip_prefix("--config=")
-            && !value.is_empty()
-        {
-            config = Some(PathBuf::from(value));
+            None => continue,
+        };
+        if name == flag && !value.is_empty() {
+            path = Some(value);
         }
     }
-    config
+    path.map(PathBuf::from).or_else(|| {
+        std::env::var_os(env)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+fn completion_store(ctx: &usage_rs::complete::CompleteCtx<'_>) -> Result<Store> {
+    let state_dir = completion_path(ctx, "--state-dir", "REVEIL_STATE_DIR");
+    Store::open_readonly(&Paths::new(None, state_dir)?.database)
+}
+
+fn complete_runs<P>(
+    _partial: &P,
+    ctx: &usage_rs::complete::CompleteCtx<'_>,
+) -> Vec<usage_rs::complete::Candidate<'static>> {
+    use crate::store::RunSelection;
+
+    let selection = match ctx.command_path.last().map(|(cmd, _)| cmd.name) {
+        Some("show") => RunSelection::History,
+        Some("resume") => RunSelection::Resumable,
+        Some("interrupt") => RunSelection::Interruptible,
+        Some("clear") => RunSelection::Clearable,
+        Some("acquire") => RunSelection::Running,
+        _ => return Vec::new(),
+    };
+    completion_store(ctx)
+        .and_then(|store| store.run_choices(selection, ctx.prefix))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, task, status)| {
+            usage_rs::complete::Candidate::described(id, format!("{task} ({status:?})"))
+        })
+        .collect()
+}
+
+fn complete_lock_holders(
+    partial: &<LockRelease as usage_rs::spec::CommandArgs>::Partial,
+    ctx: &usage_rs::complete::CompleteCtx<'_>,
+) -> Vec<usage_rs::complete::Candidate<'static>> {
+    let Ok(store) = completion_store(ctx) else {
+        return Vec::new();
+    };
+    store
+        .locks()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|lock| partial.name.is_empty() || lock.name.as_bytes() == partial.name)
+        .map(|lock| usage_rs::complete::Candidate::described(lock.run_id, lock.name))
+        .collect()
 }
 
 fn complete_tasks<P>(
     _partial: &P,
     ctx: &usage_rs::complete::CompleteCtx<'_>,
 ) -> Vec<usage_rs::complete::Candidate<'static>> {
-    let config_path = config_arg_from_words(ctx.words, ctx.cword).or_else(|| {
-        std::env::var_os("REVEIL_CONFIG")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    });
+    let config_path = completion_path(ctx, "--config", "REVEIL_CONFIG");
     let Ok(paths) = Paths::new(config_path, None) else {
         return Vec::new();
     };

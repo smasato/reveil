@@ -20,6 +20,14 @@ const SCHEMA_VERSION: u32 = 8;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub(crate) enum RunSelection {
+    History,
+    Resumable,
+    Interruptible,
+    Clearable,
+    Running,
+}
+
 const SCHEMA: &str = "\
 CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY,
@@ -859,6 +867,51 @@ impl Store {
             )
             .optional()
             .wrap_err("read run")
+    }
+
+    /// Read only the fields shown in shell completion, including older runs
+    /// whose tabs are no longer tracked by the daemon.
+    pub(crate) fn run_choices(
+        &self,
+        selection: RunSelection,
+        prefix: &str,
+    ) -> Result<Vec<(String, String, RunStatus)>> {
+        let order = match selection {
+            RunSelection::History => "created_at DESC, rowid DESC",
+            _ => "scheduled_at ASC, rowid ASC",
+        };
+        let condition = match selection {
+            RunSelection::History => "1",
+            RunSelection::Resumable => {
+                "native_session IS NOT NULL AND worktree IS NOT NULL AND awaiting_stop = 0
+                 AND (status IN ('failed','interrupted','timed_out','unknown')
+                      OR (status = 'attention' AND finished_at IS NOT NULL))"
+            }
+            RunSelection::Interruptible => {
+                "awaiting_stop = 0 AND (status = 'queued' OR
+                 (status IN ('starting','working','attention') AND finished_at IS NULL AND tab_closed = 0))"
+            }
+            RunSelection::Clearable => {
+                "blocked = 1 AND released = 0 AND awaiting_stop = 0
+                 AND status NOT IN ('queued','starting','working')
+                 AND (status != 'attention' OR finished_at IS NOT NULL)"
+            }
+            RunSelection::Running => "status IN ('starting','working')",
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id, task_id, status FROM runs WHERE ({condition})
+             AND (?1 = '' OR instr(id, ?1) = 1) ORDER BY {order}"
+        ))?;
+        let mut rows = stmt.query([prefix])?;
+        let mut choices = Vec::new();
+        while let Some(row) = rows.next()? {
+            choices.push((
+                row.get(0)?,
+                row.get(1)?,
+                decode_status(row.get_ref(2)?.as_str()?)?,
+            ));
+        }
+        Ok(choices)
     }
 
     /// Most recent runs first; `task_id` filters to one task.
