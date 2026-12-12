@@ -68,7 +68,7 @@ async fn connect(paths: &Paths) -> Result<Option<UnixStream>> {
 /// One bounded request/response round trip on an open socket.
 async fn exchange(stream: UnixStream, command: Command) -> Result<Value> {
     let request = RpcRequest {
-        id: ulid::Ulid::new().to_string(),
+        id: ulid::Ulid::generate().to_string(),
         command,
     };
     let mut payload = serde_json::to_vec(&request).wrap_err("serialize RPC request")?;

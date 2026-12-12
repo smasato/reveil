@@ -2629,7 +2629,7 @@ impl<'a> ResourceUse<'a> {
 }
 
 fn new_record(task: &Task, paths: &Paths, scheduled_at: DateTime<Utc>, manual: bool) -> RunRecord {
-    let id = ulid::Ulid::new().to_string().to_lowercase();
+    let id = ulid::Ulid::generate().to_string().to_lowercase();
     let now = Utc::now();
     RunRecord {
         // The work branch and worktree are allocated when the run starts.

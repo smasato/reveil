@@ -282,7 +282,7 @@ impl Tern {
     pub fn create_tab(&self, run: &RunRecord) -> Result<TernTarget> {
         let launches = self.inner.runs_dir.join(&run.id).join("launches");
         private_dir(&launches)?;
-        let launch_id = ulid::Ulid::new().to_string().to_lowercase();
+        let launch_id = ulid::Ulid::generate().to_string().to_lowercase();
         Ok(TernTarget {
             window: WINDOW.into(),
             session: self.inner.session.clone(),

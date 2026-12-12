@@ -1204,7 +1204,7 @@ fn atomic_write(target: &Path, contents: &[u8]) -> Result<()> {
 
     let mut tmp_path = None;
     for _ in 0..16 {
-        let candidate = dir.join(format!(".{file_name}.tmp-{}", ulid::Ulid::new()));
+        let candidate = dir.join(format!(".{file_name}.tmp-{}", ulid::Ulid::generate()));
         match std::fs::File::create_new(&candidate) {
             Ok(mut tmp) => {
                 if let Err(e) = tmp

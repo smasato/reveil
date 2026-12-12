@@ -723,7 +723,7 @@ mod launchd {
         fn write_registration(&self, previous: Option<&Registration>, xml: &str) -> Result<()> {
             let path = self.plist();
             let temporary =
-                path.with_file_name(format!(".{LABEL}.plist.tmp-{}", ulid::Ulid::new()));
+                path.with_file_name(format!(".{LABEL}.plist.tmp-{}", ulid::Ulid::generate()));
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
