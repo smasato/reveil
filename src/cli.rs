@@ -901,7 +901,6 @@ struct TaskRow<'a> {
     next: Option<chrono::DateTime<chrono::Utc>>,
     label: String,
     rescheduled: bool,
-    file: String,
     repo: String,
     timeout: String,
 }
@@ -971,11 +970,6 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
                 next,
                 label,
                 rescheduled: scheduled.is_some(),
-                file: config
-                    .sources
-                    .get(&task.id)
-                    .map(|file| source_label(paths, file))
-                    .unwrap_or_default(),
                 repo: repo_label(&task.repo),
                 timeout: humantime::format_duration(std::time::Duration::from_secs(
                     task.timeout_secs,
@@ -1003,7 +997,11 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
                 row.task.id.clone(),
                 row.task.enabled.to_string(),
                 row.label,
-                row.file,
+                config
+                    .sources
+                    .get(&row.task.id)
+                    .map(|file| source_label(paths, file))
+                    .unwrap_or_default(),
                 row.repo,
                 row.timeout,
                 truncate(&row.task.description, 48),
@@ -1056,19 +1054,17 @@ fn print_tern_tasks(mut session: tern_sdk::Session<()>, rows: Vec<TaskRow<'_>>) 
             .cell("task", row.task.id.clone())
             .cell("status", BadgeSpec::new(status).tone(tone))
             .cell("next", row.label)
+            .cell("description", row.task.description.clone())
             .cell("repo", row.repo)
             .cell("timeout", row.timeout)
-            .cell("file", row.file)
-            .cell("description", row.task.description.clone())
     });
     let table = ui::table()
         .col(Column::new("task", "Task"))
         .col(Column::new("status", "Status"))
         .col(Column::new("next", "Next run"))
+        .col(Column::new("description", "Description").grow(1.0))
         .col(Column::new("repo", "Repo"))
         .col(Column::new("timeout", "Timeout"))
-        .col(Column::new("file", "File"))
-        .col(Column::new("description", "Description").grow(1.0))
         .rows(tasks.collect::<Vec<_>>());
     let view = tern_sdk::View::new().main(tern_sdk::nodes![stats, table]);
     let surface = session.open(
