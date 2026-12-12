@@ -1,46 +1,28 @@
 # reveil
 
-macOS 上で、設定したプロンプトを定期的に omp に実行させる CLI スケジューラです。手元の Mac の Tern で動作します。
+reveil は、手元の Mac でプロンプトを定期的に omp に実行させる CLI スケジューラです。対象リポジトリ、実行時刻、プロンプトを TOML に書きます。デーモンが予定に合わせてリモートブランチを fetch し、実行ごとに専用の worktree と Tern のタブを作ります。
 
-- 設定の正本は、プロンプトを含む TOML ファイルです。
-- デーモンが RRULE の予定に従って、実行ごとに worktree と Tern のタブを作り、omp を起動します。
-- 実行状態は SQLite に保存し、Tern のタブ・omp の会話・wt の worktree を関連付けて管理します。
-- Web UI や独自の PR・CI ワークフローは持ちません。具体的な作業はプロンプトに記述します。
+作業内容はプロンプトで決めます。たとえば「平日の朝に依存関係を調べ、更新があるときだけ PR を作る」と指示できます。reveil は実行結果と会話を記録し、承認や確認が必要なときはタブを残して通知します。Web UI や専用の PR・CI ワークフローはありません。
 
-## 目次
+- 初めて使う：[インストール](#インストール)・[クイックスタート](#クイックスタート)・[launchd による常駐](#launchd-による常駐)
+- 日々の操作：[操作コマンド](#操作コマンド)・[シェル補完](#シェル補完)・[Tern のダッシュボード](#tern-のダッシュボード)
+- タスクを設計する：[設定](#設定)・[スケジュール](#スケジュール)・[同時実行とロック](#同時実行とロック)・[起動前チェック](#起動前チェック)・[使用量に合わせた先送りと先取り](#使用量に合わせた先送りと先取り)
+- 実行を調べる：[Tern での実行](#tern-での実行)・[結果と復旧](#結果と復旧)・[トラブルシューティング](#トラブルシューティング)・[保存先と通知](#保存先と通知)・[開発](#開発)
 
-- [前提](#前提)
-- [ビルドとインストール](#ビルドとインストール)
-- [クイックスタート](#クイックスタート)
-- [設定](#設定)
-- [起動前チェック](#起動前チェック)
-- [次回実行の変更](#次回実行の変更)
-- [使用量に合わせた先送り・先取り](#使用量に合わせた先送り先取り)
-- [実行のルール](#実行のルール)
-- [名前付きロック](#名前付きロック)
-- [Tern での表示と操作](#tern-での表示と操作)
-- [操作コマンド](#操作コマンド)
-- [launchd による常駐](#launchd-による常駐)
-- [保存先と通知](#保存先と通知)
-- [Tern での実行](#tern-での実行)
-- [開発](#開発)
+## インストール
 
-## 前提
+### 必要なもの
 
-- macOS の同じユーザー環境で Tern・omp・wt が利用できること。
-- Tern が起動していること。`tern` が `PATH` にあるか、`/Applications/Tern.app` に入っていること。
-- omp が通常の認証・設定で動作し、対象 remote の fetch が可能なこと。
-- wt のパス設定とフックが構成済みであること。reveil は wt を環境変数 `REVEIL_RUN=1` を付けて実行します。人のための画面を開くフックなど、run の worktree に不要なフックは、この変数を見て省けます。
-- 対象 repo の wt プロジェクトフックが承認済みであること。デーモンはターミナルなしで wt を実行し、`--yes` を渡さないため、未承認のフックがあると準備に失敗します。
-- ビルドには Rust と macOS の開発ツールが必要です。開発用の Rust・hk・pkl は `mise.toml` で固定しています。
+- macOS と開発ツール。ビルドには Rust 1.95 以上が必要です。以下の手順では [mise.toml](mise.toml) で指定した Rust を使います。
+- 起動済みの Tern。reveil は `PATH` 上の `tern`、なければ `/Applications/Tern.app/Contents/MacOS/tern` を使います。Tern 自体の起動・停止・再起動は行いません。
+- 同じユーザーのログインシェルで認証済みの `omp`。対象リポジトリのリモートから `git fetch` できることも確認してください。
+- worktree の配置とフックを設定した Worktrunk（`wt`）。プロジェクトフックを使う場合は、対象リポジトリで内容を確認して `wt config approvals add` で承認しておきます。デーモンは端末なしで `wt` を実行し、`--yes` は渡しません。
 
-Tern 0.9.36、omp 19.2.1、wt 0.81.0 で動作を確認しています。Tern の `tern` コマンドは公開文書に載っていない機能で、Tern の更新で変わる可能性があります。
+reveil は `wt` に `REVEIL_RUN=1` を渡します。エディタを開くなど、人が使うときだけ必要なフックはこの変数で判別できます。
 
-reveil は Tern を起動・停止・再起動しません。承認ダイアログへの自動回答や権限の緩和も行いません。
+### ソースからビルドする
 
-## ビルドとインストール
-
-リポジトリ内で実行します。
+このリポジトリで実行します。`~/.local/bin` を `PATH` に含めてください。
 
 ```sh
 mise trust
@@ -51,208 +33,254 @@ install -m 755 target/release/reveil "$HOME/.local/bin/reveil"
 reveil --version
 ```
 
-`~/.local/bin` を `PATH` に含めてください。ビルドやインストールだけではデーモンは起動しません。
-
-macOS SDK 27 でリンクエラーが起きる環境では、インストール済みの SDK 26.5 を指定するとビルドできます。このパスが存在する環境でのみ使用してください。
-
-```sh
-SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk \
-  mise exec -- cargo build --locked --release
-```
+インストールだけではデーモンは起動しません。既存の環境を更新する場合は、[データベースの互換性](#保存先と通知)と[常駐版の更新](#常駐版の更新)も確認してください。
 
 ## クイックスタート
 
-### 1. 設定を作る
+最初は定期実行を無効にしたまま、リポジトリの `README.md` を読むタスクを手動で試します。
 
-空のタスク一覧と既定値を作成し、エディタで編集します。既存ファイルは上書きしません。
+### 1. タスクを作る
 
 ```sh
 reveil config init
 reveil config edit
 ```
 
-以下は chezmoi リポジトリでの読み取り確認用の例です。`repo` と `base_branch` は対象に合わせて変更してください。
+`config init` は `~/.config/reveil/config.toml` を作成します。既にある場合は `init` を省いてください。`config edit` は `$VISUAL`、未設定なら `$EDITOR` で開きます。
+
+次のブロックをファイルの末尾に追加します。`repo` は手元のリポジトリ、`base_branch` はリモートにあるブランチに変更してください。例では `origin/main` を使います。
 
 ```toml
-[settings]
-tern_session = "reveil"
-max_concurrent = 2
-
-[defaults]
-repo = "~/.local/share/chezmoi"
-base_remote = "origin"
+[tasks.readme-check]
+description = "README のセットアップ手順を確認する"
+repo = "~/src/example"
 base_branch = "main"
-timezone = "Asia/Tokyo"
-timeout = "2h"
-
-[tasks.dotfiles-smoke]
-description = "worktree 内の設定ファイルを読み取り確認する"
 enabled = false
+timezone = "Asia/Tokyo"
 rrule = "FREQ=DAILY"
 dtstart = "2026-01-01T09:00:17"
 timeout = "10m"
 prompt = """
-reveil が準備した worktree 内の mise.toml と hk.pkl を読み、
-ツール管理の仕組みとチェック項目を短く要約してください。
-リポジトリ内のファイルは変更しないでください。
-チェックやスクリプトを実行しないでください。
-インストール、chezmoi apply、コミット、push、PR 作成は禁止です。
-秘密情報や認証情報を含むファイルにはアクセスしないでください。
-確認できた場合は、reveil の指示に従って no_changes の結果レポートを保存してください。
-確認できなかった場合は、成功扱いにせず理由を報告してください。
+worktree の README.md だけを読み、セットアップ手順を日本語で短く要約してください。
+リポジトリの変更、スクリプトの実行、インストール、コミット、push はしないでください。
+確認できたら no_changes で報告し、summary に要約を入れてください。
+確認できなければ、成功扱いにせず理由を報告してください。
 """
 ```
 
+```sh
+reveil config check
+reveil task show readme-check
+```
+
+`config check` は設定全体を検証します。リモートへの接続や `wt` のフック、omp の起動は次の手動実行で確認します。
+
 ### 2. デーモンを起動する
 
-初回確認では、別のターミナルでデーモンをフォアグラウンド起動します。LaunchAgent で既に起動している場合は不要です。同じ state directory で多重起動はできません。CLI が暗黙にデーモンを起動することはありません。
+別のターミナルで次を実行し、そのままにします。既に常駐させている場合は不要です。同じ設定ファイルまたは同じ状態ディレクトリを使うデーモンは多重起動できません。
 
 ```sh
 reveil daemon run
 ```
 
-常駐させる場合は [launchd による常駐](#launchd-による常駐) を参照してください。
+### 3. 手動で実行して結果を見る
 
-### 3. 手動で実行する
+元のターミナルで実行します。
 
 ```sh
 reveil daemon status
-reveil run dotfiles-smoke
-reveil history dotfiles-smoke
+reveil run readme-check
 ```
 
-`run` はタスクを投入し、実行 ID を返します。完了まで待機するコマンドではありません。結果は `reveil show RUN_ID` で確認します。
+`run` はキューに追加した実行の `id` を表示し、完了を待たずに戻ります。次の `RUN_ID` をその値に置き換えます。
 
-Tern では `reveil history dotfiles-smoke -i` で履歴を開き、行を選ぶと実行 ID を入力せずに結果を確認できます。タスクの設定や次回の予定も確認するには [ダッシュボード](#tern-での表示と操作) を使います。
+```sh
+reveil history readme-check
+reveil show RUN_ID
+```
 
-`run` は `enabled=false` でも実行でき、定期実行の設定を変更しません。
+Tern では `reveil history readme-check -i` で行を選んでも詳細を開けます。`status` が `no_changes` になり、`summary` に要約があれば確認完了です。タブが閉じた後も結果は残ります。進まない場合は[結果と復旧](#結果と復旧)を参照してください。
 
 ### 4. 定期実行を有効にする
 
-実行結果を確認してから、必要なタスクだけを有効にします。
-
 ```sh
-reveil task enable dotfiles-smoke
-reveil task disable dotfiles-smoke
+reveil task enable readme-check
+reveil task list
 ```
 
-`disable` は定期実行を無効にする操作で、既に動いている omp を停止しません。実行中の処理を止める場合は `reveil interrupt RUN_ID` を使用します。
+この例では毎日 09:00:17 JST に実行します。`NEXT RUN` は表示端末の現地時刻です。試すだけなら有効にする必要はありません。
+
+定期実行を止めるには `reveil task disable readme-check` を使います。既に始まった作業は止まりません。フォアグラウンド起動から常駐に切り替える場合は、[launchd による常駐](#launchd-による常駐)に進んでください。
+
+## 操作コマンド
+
+`TASK` は設定のタスクキー、`RUN_ID` は 1 回の実行の ID です。同じタスクでも実行ごとに ID が変わります。`resume` は同じ ID のまま作業を続けます。
+
+| 目的 | コマンド |
+| --- | --- |
+| タスクと次回の予定を時刻順に見る | `reveil task list` |
+| 設定、展開後のプロンプト、次回の予定、直近 10 件の履歴を見る | `reveil task show TASK` |
+| 有効・無効を問わず 1 回実行する | `reveil run TASK` |
+| 実行枠、キュー、追跡中の実行、設定エラーを調べる | `reveil status` |
+| 新しい順に履歴を見る。既定は 20 件 | `reveil history [TASK] [--limit N]` |
+| 結果、作業場所、成果物、時系列のイベントを見る | `reveil show RUN_ID` |
+| 未開始なら取り消し、開始後なら中断する | `reveil interrupt RUN_ID` |
+| 同じ worktree と会話で作業を再開する | `reveil resume RUN_ID` |
+| 作業を再開せず、同じタスクの次の実行を許可する | `reveil clear RUN_ID` |
+| 定期実行を有効・無効にする | `reveil task enable TASK` / `reveil task disable TASK` |
+| [次回だけ予定を変える](#次回実行の変更) | `reveil task reschedule TASK --after 2h` |
+| デーモンの稼働を確認する。停止中は終了コード 1 | `reveil daemon status` |
+| デーモンを正常終了する。実行中の omp は止めない | `reveil daemon stop` |
+| 起動の連続失敗で停止した自動実行を再開する | `reveil daemon resume` |
+
+CLI はデーモンを暗黙に起動しません。停止中も設定の確認・編集と保存済みの `history` / `show` は使えます。実行操作、`status`、次回の変更、名前付きロックの操作にはデーモンが必要です。
+
+### テキストと JSON
+
+Tern では `task list`、`task show`、`status`、`history`、`show` を表やカードで表示し、すぐにシェルへ戻ります。通常の端末やパイプではテキストになります。Tern でテキストに固定するには `TERN_TSP=0 reveil task list` を使います。
+
+スクリプトでは `--json` を指定します。表で省略された実行 ID や、時刻の表示形式に依存せず参照できます。
+
+| コマンド | 主なフィールド |
+| --- | --- |
+| `reveil --json config show` | `settings`、タスクキーを添字にした `tasks`。各タスクの `source` は定義元 |
+| `reveil --json task list` | タスクキーごとの設定。次回を変更したタスクには `next_run_override` が付く |
+| `reveil --json task show TASK` | `task.prompt`、`next_run.at`、`next_run.override`、`history`。履歴の取得失敗時は `history_error` |
+| `reveil --json status` | `runs`、`occupied_slots`、`max_concurrent`、`overrides`、`usage`、`config_error`、`dispatch_suspended`、`backend_uncertain` |
+| `reveil --json show RUN_ID` | `run.status`、`run.summary`、`run.artifacts`、`run.cleanup`、`run.rescheduled`、`events` |
+
+### シェル補完
+
+`reveil completion SHELL` で補完スクリプトを出力します。対応シェルは `bash`、`elvish`、`fish`、`nu`、`powershell`、`zsh` です。
+
+zsh では、たとえば次のように補完ファイルを作ります。
+
+```sh
+mkdir -p "$HOME/.zfunc"
+reveil completion zsh > "$HOME/.zfunc/_reveil"
+```
+
+`~/.zshrc` で `compinit` より前に `fpath` を設定し、新しいシェルを開きます。既に `compinit` を呼んでいる場合は 1 行目だけ追加します。
+
+```zsh
+fpath=("$HOME/.zfunc" $fpath)
+autoload -Uz compinit
+compinit
+```
+
+補完は設定と SQLite を直接読みます。デーモンは不要です。`--config` / `--state-dir` を使う場合は、補完したい引数より前に指定してください。
+
+- `task enable` は無効なタスク、`task disable` は有効なタスクを候補にします。`run` は両方、`history` は設定から削除したタスクも対象です。
+- `task reschedule --clear` の後では、現在も有効な変更があるタスクだけを候補にします。
+- `resume`、`interrupt`、`clear` は操作に応じて実行 ID を絞ります。`lock release NAME --run` ではそのロックの保持者を補完します。
+- `config set` / `task set` は編集できるキーと、真偽値や `thinking` の候補を表示します。`task add --file` は既存のタスクファイル名を補完します。`repo` に相対パスを入力して補完すると、設定に保存できる絶対パスを提示します。
+
+## Tern のダッシュボード
+
+`reveil ui` または `reveil task list -i` で Tasks を開きます。`reveil history readme-check --limit 50 -i` なら、指定タスクの最新 50 件を読み込んで History から始めます。`-i` は `--interactive` の短縮形です。`--json` と併用すると JSON が優先されます。`ui` 自体は `--json` に対応しません。
+
+| タブ | 確認できること | 行を開くと |
+| --- | --- | --- |
+| Tasks | 有効・無効、次回と直近の実行、モデルと推論レベル、説明、リポジトリ。列見出しで並べ替え、状態とリポジトリで絞り込み | タスクの設定、プロンプト、最近の実行 |
+| Schedule | 有効なタスク全体で次の 20 件の予定。現地時刻で通常の予定と変更済みの予定を区別 | 選んだ予定の日時とタスクの詳細 |
+| Runs | 実行枠、待機中・実行中の件数、タスクのブロック、設定や使用量のエラー | 実行の詳細とイベント |
+| History | 読み込んだ履歴の結果、開始時刻、所要時間、ブランチ | 実行の詳細とイベント |
+| Locks | 保持中の名前付きロック、保持者、取得時刻 | ロックを保持している実行 |
+
+Schedule は RRULE と次回の変更から計算した予定です。実際にキューに入ったものは Runs で確認します。Runs と History で **Needs action** を選ぶと、対応が必要な実行だけを表示します。
+
+- `Tab` / `Shift+Tab` またはクリックでタブを切り替えます。`/` で検索し、`Ctrl+U` で検索欄を空にします。`Enter` または `Esc` で検索欄から一覧に戻ります。検索条件はタブごとに保持します。
+- `↑` / `↓` と `Enter`、または行のクリックで詳細を開きます。`Esc` で戻り、一覧での `Esc`、`q` または **Quit** で終了します。画面は 5 秒ごとに更新されます。手動更新は **Refresh** です。
+- タスクの詳細では **Run now**（`r`）、**Enable** / **Disable**（`e`）を使えます。有効なタスクは次回を確認時点の 30 分後・1 時間後・1 日後に変更でき、**Restore schedule** で元に戻せます。
+- 実行の詳細では状態に応じて **Cancel run**、**Interrupt**、**Resume**、**Unblock task**（`clear`）を選べます。**Confirm** で実行し、**Cancel** または `Esc` で取り消します。確認中は自動更新が止まり、取り消しの確認中に実行が始まっても中断には切り替わりません。
+
+デーモンの停止中も Tasks、Schedule、保存済みの History を参照でき、定期実行の有効・無効を変更できます。Runs と Locks のライブ情報は表示できません。
 
 ## 設定
 
-既定の設定ファイルは `~/.config/reveil/config.toml` です。同じディレクトリの `tasks/*.toml` もタスクファイルとして読み込み、`snippets/*.md` をプロンプトの[スニペット](#スニペット)として使います。リポジトリ内の設定ファイルは自動探索しません。
+既定の設定ファイルは `~/.config/reveil/config.toml` です。リポジトリ内の設定は自動探索しません。設定を分ける場合も、ファイルの基準は `config.toml` のあるディレクトリです。
+
+| ファイル | 書ける内容 |
+| --- | --- |
+| `config.toml` | 全体の `[settings]`、`[usage]`、共通の `[defaults]`、各タスクの `[tasks.<キー>]` |
+| `tasks/*.toml` | ファイル内の `[defaults]`、共通の `[prompt]`、各タスクの `[tasks.<キー>]` |
+| `snippets/*.md` | 複数のプロンプトから取り込む文章 |
+
+同じキーは **タスク個別の値、タスクファイルの既定値、メイン設定の既定値、組み込みの既定値** の順で優先します。配列は結合せず、配列ごと置き換えます。継承した配列を空にするには `[]` を指定します。
 
 ### 設定項目
 
-`[settings]` はユーザー全体の設定です。
+`[settings]` は全タスクに適用します。
 
-| キー             | 既定値     | 内容                                        |
-| ---------------- | ---------- | ------------------------------------------- |
-| `tern_session`   | `"reveil"` | 実行のタブを置く Tern の session            |
-| `max_concurrent` | `2`        | reveil が起動する処理の同時実行上限。1 以上 |
-| `resource_limits` | `{}`      | [リソースごとの同時実行上限](#スケジュールと同時実行)。各値は 1 以上 |
+| キー | 既定値 | 意味 |
+| --- | --- | --- |
+| `tern_session` | `"reveil"` | 実行タブを置く Tern セッション。なければ作成 |
+| `max_concurrent` | `2` | 全体の同時実行数。1 以上 |
+| `resource_limits` | `{}` | [リソースごとの同時実行数](#同時実行とロック)。各値は 1 以上 |
 
-以下は `[defaults]` で共有でき、各タスクで上書きできます。
+次の項目は `[tasks.<キー>]` にだけ書きます。タスクキーは全ファイルで一意にし、ASCII 英数字と `.`、`_`、`-` を使います。ドットを含むキーは `[tasks."deps.api"]` のように引用してください。改名すると別タスクになります。`description` だけを変えても履歴は分かれません。
 
-| キー                 | 既定値         | 内容                                                                     |
-| -------------------- | -------------- | ------------------------------------------------------------------------ |
-| `repo`               | 必須           | 絶対パスまたは `~/` で始まる repo パス                                   |
-| `base_branch`        | 必須           | fetch して起点にするブランチ。`main` などの推測はしない                  |
-| `base_remote`        | `"origin"`     | fetch 対象の remote                                                      |
-| `timezone`           | `"Asia/Tokyo"` | RRULE と DTSTART に使用する IANA timezone                                |
-| `timeout`            | `"2h"`         | 1 回の実行区間の制限時間。`"10m"` などの文字列または正の整数秒           |
-| `model`              | 指定なし       | omp のモデル指定。省略時は通常の omp 設定を継承                          |
-| `thinking`           | 指定なし       | `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` / `auto` |
-| `advisor_model`      | 指定なし       | omp の advisor のモデル指定。省略時は通常の omp 設定を継承               |
-| `preflight`          | 指定なし       | worktree を作る前に実行する[起動前チェック](#起動前チェック)の配列       |
-| `worktree_preflight` | 指定なし       | worktree を作った後に実行する[起動前チェック](#起動前チェック)の配列     |
-| `reschedule`         | `false`        | `true` なら、omp が[次回の実行時刻を指定](#次回実行の変更)できる         |
-| `reschedule_min`     | `"15m"`        | omp が指定できる次回実行までの時間の下限                                 |
-| `reschedule_max`     | `"7d"`         | omp が指定できる次回実行までの時間の上限                                 |
-| `usage_defer`        | `true`         | `false` なら、[使用量](#使用量に合わせた先送り先取り)が少なくても先送りしない |
-| `pull`               | `true`         | `false` なら、[使用量](#使用量に合わせた先送り先取り)が余っていても先取りしない |
-| `resources`          | `[]`           | 実行中に 1 枠ずつ使うリソース名の配列 |
-| `auto_clear_merged_pr` | `false`      | 対応待ちの理由が PR だけのタスクで、[マージ後にロックを解除](#マージ後の自動解除)する |
+| キー | 既定値 | 意味 |
+| --- | --- | --- |
+| `prompt` | 必須 | 空でない指示文。複数行の TOML 文字列も使用可 |
+| `rrule` | 必須 | `RRULE:` を付けない単一の繰り返し規則 |
+| `dtstart` | 必須 | `timezone` 内の基準日時。`YYYY-MM-DDTHH:MM:SS` |
+| `enabled` | `false` | 定期実行を有効にするかどうか |
+| `description` | 空文字列 | 一覧や補完に表示する説明 |
 
-以下は `[tasks.<task-key>]` にのみ指定します。
+次の項目は `[defaults]` と `[tasks.<キー>]` のどちらにも書けます。時間は `"10m"`、`"2h"` などの文字列か正の整数秒で指定します。
 
-| キー          | 既定値   | 内容                                              |
-| ------------- | -------- | ------------------------------------------------- |
-| `description` | 空文字列 | 一覧に表示する説明                                |
-| `prompt`      | 必須     | 空でないインラインの指示文                        |
-| `enabled`     | `false`  | 定期実行の有効・無効                              |
-| `rrule`       | 必須     | `RRULE:` を付けない単一の RRULE 本体              |
-| `dtstart`     | 必須     | timezone 内の固定日時。`YYYY-MM-DDTHH:MM:SS` 形式 |
+| キー | 既定値 | 意味 |
+| --- | --- | --- |
+| `repo` | 必須 | リポジトリの絶対パスまたは `~/` で始まるパス |
+| `base_branch` | 必須 | 作業の起点にするブランチ。`main` などを推測しない |
+| `base_remote` | `"origin"` | fetch するリモート |
+| `timezone` | `"Asia/Tokyo"` | [スケジュール](#スケジュール)に使う IANA タイムゾーン |
+| `timeout` | `"2h"` | 準備を含む 1 回の実行区間の制限時間 |
+| `model` | omp の設定 | メインのモデル。使用量を判断する場合は `provider/model` 形式で指定 |
+| `thinking` | omp の設定 | `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`auto` |
+| `advisor_model` | omp の設定 | advisor のモデル。`provider/model:high` のように推論レベルも指定可 |
+| `resources` | `[]` | 実行中に各 1 枠を使うリソース名の配列 |
+| `preflight` | `[]` | worktree 作成前の[起動前チェック](#起動前チェック) |
+| `worktree_preflight` | `[]` | worktree 作成後の起動前チェック |
+| `reschedule` | `false` | omp に[次回実行の変更](#次回実行の変更)を許可 |
+| `reschedule_min` / `reschedule_max` | `"15m"` / `"7d"` | omp が指定できる次回までの時間の下限と上限 |
+| `usage_defer` / `pull` | どちらも `true` | `[usage]` による[先送りと先取り](#使用量に合わせた先送りと先取り)を個別に許可 |
+| `auto_clear_merged_pr` | `false` | [PR のマージ後にタスクのロックを解除](#マージ後の自動解除) |
 
-タスクキーが識別子です。キーの変更は別タスクとして扱い、以前の履歴は残ります。`description` の変更では識別子は変わりません。
+`prompt_file`、cron、任意の omp 引数、認証プロファイルの切り替え、承認を回避する設定には対応しません。プロンプトは実行記録に残るため、認証情報を含めないでください。
 
-`prompt_file`、cron、任意の omp 引数、認証プロファイル切り替え、承認回避の設定には対応しません。プロンプトに認証情報を埋め込まないでください。
+### タスクファイルとスニペット
 
-### タスクファイル
-
-同系統のタスクは、設定ファイルと同じディレクトリの `tasks/` に置いた TOML ファイルにまとめられます。`tasks/` 直下の `.toml` ファイルをファイル名の順にすべて読み込みます。`.` で始まるファイルや、拡張子が `.toml` 以外のファイルは読みません。
-
-```toml
-# ~/.config/reveil/tasks/deps.toml
-[defaults]
-timeout = "3h"
-
-[prompt]
-header = """
-このファイルのタスクに共通する前置き"""
-footer = """
-このファイルのタスクに共通する後書き"""
-
-[tasks.deps-example]
-description = "例"
-prompt = """
-タスク固有の指示"""
-rrule = "FREQ=DAILY"
-dtstart = "2026-01-01T09:00:00"
-```
-
-- `[defaults]` には設定ファイルの `[defaults]` と同じキーを書けます。そのファイルのタスクにだけ適用され、設定ファイルの既定値より優先します。タスク個別の指定はさらに優先します。
-- `[prompt]` の `header` と `footer` は、そのファイルの各タスクの `prompt` の前後に、空行を 1 つ挟んで付きます。omp に渡すプロンプトと `--json config show` は結合後の内容です。設定ファイルに書いたタスクには付きません。
-- `[settings]` は設定ファイルにだけ書けます。
-- タスクは設定ファイルの `[tasks.*]` にも書けます。タスクキーはすべてのファイルを通して一意です。重複すると設定エラーになり、新しい実行を停止します。
-- `advisor_model` は、その実行の omp に渡す設定（`modelRoles.advisor`）になります。`"openai-codex/gpt-6.2-astra:medium"` のように、モデルの後に `:` で thinking を付けられます。再開した区間には、再開する時点の設定の値を使います。タスクを消した後に再開した場合は指定なし（通常の omp 設定を継承）になります。
-
-### スニペット
-
-複数のタスクファイルで使う文章は、設定ファイルと同じディレクトリの `snippets/` に `<名前>.md` として置き、`{{include <名前>}}` だけを書いた行で取り込めます。次の例では、`~/.config/reveil/snippets/review-rules.md` に次の内容を置きます。
+たとえば、次の文章を `~/.config/reveil/snippets/read-only.md` に保存します。
 
 ```markdown
-## レビューの規則
-- PR 本文に、確認した内容と未確認の内容を分けて書く
+リポジトリを変更せず、調べたファイルと判断の根拠を summary に書いてください。
 ```
+
+`~/.config/reveil/tasks/review.toml` から取り込む例です。
 
 ```toml
-# ~/.config/reveil/tasks/deps.toml
-[tasks.deps-example]
-prompt = """
-依存を更新してください。
+[defaults]
+repo = "~/src/example"
+base_branch = "main"
+timeout = "30m"
 
-{{include review-rules}}"""
-rrule = "FREQ=DAILY"
-dtstart = "2026-01-01T09:00:00"
+[prompt]
+header = "日本語で報告してください。"
+footer = "{{include read-only}}"
+
+[tasks.docs-review]
+description = "手順書とビルド設定の差を調べる"
+prompt = "README.md のビルド手順と mise.toml のタスクを比較してください。"
+rrule = "FREQ=WEEKLY;BYDAY=MO"
+dtstart = "2026-01-05T09:00:00"
 ```
 
-- `prompt` と、タスクファイルの `[prompt]` の `header`・`footer` の中で使えます。行の前後の空白は無視し、行全体をスニペットの中身に置き換えます。スニペットの先頭と末尾の改行は除きます。
-- 名前に使えるのは ASCII の英数字・`-`・`_` です。
-- 次の場合は設定エラーになり、新しい実行を停止します。
-  - スニペットのファイルがない
-  - `{{include` を行の途中に書いた、または名前が不正
-  - スニペットの中に `{{include` がある（入れ子は使えません）
-  - スニペットの中身が空
-- omp に渡すプロンプトと `--json config show` は展開後の内容です。`config show` はスニペットのファイルも表示します。
-- デーモンはスニペットの追加・変更・削除も再読み込みします。どのタスクも取り込んでいないスニペットは、壊れたリンクでもエラーになりません。
-
-### RRULE と時刻
-
-- 例の `FREQ=DAILY` と `dtstart = "2026-01-01T09:00:17"` は、毎日 09:00:17 JST に対応します。秒を 00 に丸めません。
-- `dtstart` は固定の基準日時です。デーモン起動時刻で置き換えません。`Z` や UTC オフセットを付けず、`timezone` 内の日時を指定します。
-- 一度だけ起動する場合は `FREQ=DAILY;COUNT=1` と未来の `dtstart` を組み合わせます。過去の日時では追いかけ実行しません。
-- RRULE の探索量には上限があります。上限に達した場合はエラーを返し、途中までの結果を完全なスケジュールとして扱いません。
+- `tasks/` 直下にある `.toml` ファイルを名前順に読みます。`.` で始まるファイルは除外します。
+- `[prompt]` はそのファイルの各タスクにだけ適用します。`header`、タスクの `prompt`、`footer` を空行で区切って結合します。
+- `{{include 名前}}` は `prompt`、`header`、`footer` の独立した行に書きます。前後の空白を無視し、行全体をスニペットの内容に置き換えます。名前に使えるのは ASCII 英数字と `-`、`_` です。
+- 参照先がない、空、別の `{{include` を含む、または指示の途中に `{{include` を書いた場合は設定エラーです。スニペットの入れ子は使えません。
 
 ### 検証と編集
 
@@ -260,207 +288,82 @@ dtstart = "2026-01-01T09:00:00"
 reveil config check
 reveil config show
 reveil --json config show
-reveil task list
-reveil task show dotfiles-smoke
-reveil config set settings max_concurrent 2
-reveil task set dotfiles-smoke timeout 10m
-reveil task add deps-example --file deps --prompt "..." --rrule "FREQ=DAILY" --dtstart "2026-01-01T09:00:00"
+reveil config set settings max_concurrent 4
+reveil task set readme-check timeout 15m
 ```
 
-- `config show` は設定ファイル、各タスクファイル、各スニペットの内容を表示します。`--json config show` は既定値・header・footer・スニペットを反映した設定と、各タスクの定義元（`source`）を表示します。
-- `task list` は次回の実行が近い順に並びます。次回の実行がないタスク（無効など）は後ろに並びます。
-  - `NEXT RUN` は現地時間を UTC オフセット付きで表示します（例: `2026-10-14T22:30:00+09:00`）。タイムゾーンは環境変数 `TZ` に従い、未設定ならシステム設定（`/etc/localtime`）を使います。[次回実行を変更](#次回実行の変更)している場合は `(rescheduled: 理由)` が付きます。
-  - テキスト表示の `FILE` は定義元のファイルです。Tern の一覧では省略します。定義元は `reveil task show TASK` で確認できます。
-  - `REPO` は repo パスの末尾 2 要素です（ghq の配置なら `owner/repo`）。
-- `task show TASK` は既定値を反映した設定、展開後のプロンプト、次回の予定、直近 10 件の実行履歴を表示します。履歴がまだなくても設定を確認できます。`--json task show TASK` ではそれぞれ `task`（プロンプトは `task.prompt`）、`next_run`、`history` に入ります。履歴の読み込みに失敗した場合は `history_error` に理由が入ります。
-- CLI による編集はコメントを保持し、そのタスクを定義しているファイルを更新します。`task add` は `--file deps` のように指定すると `tasks/deps.toml` に追加し、ファイルがなければ作成します。省略時は設定ファイルに追加します。追加したタスクは無効状態です。
-- 編集後は、すべてのファイルを合わせて検証してから書き込みます。
-- `preflight`、`worktree_preflight`、`advisor_model`、`usage_defer`、`pull` と `[usage]` は CLI では編集できません。ファイルを直接編集してください。
-- デーモンはタスクファイルとスニペットの追加・削除を含めて変更を再読み込みし、不正な設定では新しい実行を停止します。
+`config show` はメイン設定、タスクファイル、スニペットの原文を表示します。`--json config show` と `task show TASK` では、既定値とスニペットを反映した内容を確認できます。
 
-chezmoi などで管理する場合は、管理元を編集して適用してください。配布先だけを CLI で編集すると、次の適用で変更が失われることがあります。
-
-## 起動前チェック
-
-omp を起動する前に、シェルコマンドで「実行できる状態か」「やることがあるか」を判定できます。
-
-| キー                 | 実行する時点                                     | カレントディレクトリ | 1 コマンドの制限時間 | ログ                                  |
-| -------------------- | ------------------------------------------------ | -------------------- | -------------------- | ------------------------------------- |
-| `preflight`          | worktree を作る前                                | `repo`               | 60 秒                | `runs/RUN_ID/preflight.log`           |
-| `worktree_preflight` | worktree を作り、wt のフックが終わった後、タブを作る前 | worktree       | 5 分                 | `runs/RUN_ID/worktree-preflight.log`  |
-
-```toml
-[defaults]
-preflight = ["pnpm exec portless doctor | grep -q 'Proxy is responding on port 443'"]
-```
-
-- コマンドは `/bin/sh -c` で順に実行します。PATH などの環境はデーモンのものです。
-- 定期実行と `reveil run` で実行します。`resume` と、人が実行のタブで直接続けた処理では実行しません。
-- 同じ repo の `preflight` と、デーモンによる base の fetch は同時に実行しません。`preflight` の中で base を fetch しても、別の実行の fetch と競合しません。`worktree_preflight` にはこの排他がないため、その中で base を fetch しないでください。
-- タスク側の指定は、タスクファイルや設定ファイルの既定値を置き換えます。空の配列 `[]` で無効にできます。
-- `worktree_preflight` は、依存のインストール後の状態を調べる確認（`pnpm dedupe --check` や `pnpm audit` など）に使います。
-
-### 終了コード
-
-| 終了コード           | その回の扱い                                                                                   |
-| -------------------- | ---------------------------------------------------------------------------------------------- |
-| `0`                  | 次のコマンドへ進む。すべて 0 なら omp を起動する                                               |
-| `10`                 | 「やることなし」。`no_changes` にし、残りのコマンドを実行せず、omp を起動しない。通知しない |
-| それ以外・時間切れ   | `skipped` にし、omp を起動しない。失敗したコマンドと出力の末尾を summary に残し、通知する |
-
-- どちらの場合も、出力の末尾を summary に残します。
-- `skipped` は同じタスクをブロックしません。原因を直したら `reveil run TASK` で実行できます。次の定期実行も通常どおり行います。
-- `worktree_preflight` が `skipped` または `no_changes` で止まった場合は、worktree を削除します。
-
-### 状態のキー
-
-確認したい状態を判定できても、「やることなし」とまでは言い切れない場合があります。たとえば新しい版はあるが、公開からの日数が足りず、早めに採用するかは omp に判断させたい場合です。このような場合、チェックは見た状態を表す文字列（キー）を、環境変数 `REVEIL_PREFLIGHT_KEY` が指すファイルに書けます。
+次は対象リポジトリのルートで、無効なタスクを `tasks/checks.toml` に追加する例です。`--file` を省くとメイン設定に追加します。
 
 ```sh
-printf '%s\n' "pino 10.4.0>10.4.1~" > "$REVEIL_PREFLIGHT_KEY"
+reveil task add weekly-check --file checks \
+  --repo "$PWD" --base-branch main \
+  --prompt "README.md に記載されたテスト手順を要約してください。" \
+  --rrule "FREQ=WEEKLY;BYDAY=FR" --dtstart "2026-01-02T17:00:00"
 ```
 
-- すべてのチェックが終わった後、reveil はキーを実行に記録し、同じタスクでキーを記録した直前の実行と比べます。直前の実行が `no_changes` で終わり、キーが同じなら、その回は omp を起動せずに `no_changes` にします。summary には、判断した実行の ID とその summary を残します。
-- 直前の実行が `no_changes` 以外で終わった場合や、キーが変わった場合は、通常どおり omp を起動します。日時で判断が変わる場合は、その変化もキーに含めてください（例: 公開から日数が経った版の印）。
-- `reveil run` による手動実行と、[次回実行の変更](#次回実行の変更)で始まった実行は、キーが同じでも omp を起動します。[使用量に合わせて先取りした](#使用量に合わせた先送り先取り)実行は、通常の予定の実行と同じにキーと比べます。
-- キーを書くのは終了コード 0 のときだけ意味があります。`worktree_preflight` がある場合は、worktree を作る前ではなく、その後で比べます。最後に書かれた内容がキーです。空のファイルや 64 KiB を超える内容はキーとして扱いません。
+`task set`、`task enable`、`task disable`、`task remove` は定義元のファイルを更新します。`reveil task remove TASK` は確認後に設定だけを削除し、履歴は残します。非対話で削除する場合は `--yes` が必要です。
 
-## 次回実行の変更
+`config set` と `task set` はコメントを保持し、全ファイルを合わせて検証してから書き込みます。`model` と `thinking` は値に `""` を渡すと個別指定を外せます。`[usage]`、`resource_limits`、`resources`、`advisor_model`、両方の起動前チェック、`usage_defer`、`pull`、`auto_clear_merged_pr` は TOML を直接編集してください。
 
-タスクの次回の実行を 1 回だけ別の時刻に置き換えられます。reveil はその時刻まで通常の予定を飛ばし、タスクを 1 回起動してから、通常の予定に戻ります。飛ばした予定は追いかけ実行しません。
+デーモンはファイルの追加・削除も含めて設定を再読み込みします。未知のキーやタスクキーの重複などがあると、修正するまで新しい実行を始めません。`config edit` は保存後に検証するため、エラー時はファイルを修正して再度 `config check` を実行してください。chezmoi などで配布する場合は、配布先ではなく管理元を編集します。
 
-### omp が指定する
+## スケジュール
 
-`reschedule = true` のタスクでは、omp が結果レポートで次回の実行時刻を指定できます。指定方法は reveil がプロンプトへ追加します。いつ指定するかは、タスクのプロンプトに書いてください。
+`dtstart` は起動時刻ではなく、繰り返しの基準日時です。`Z` や UTC オフセットは付けません。秒は丸めず、`timezone` と組み合わせて解釈します。
 
-```toml
-[tasks.deps-example]
-reschedule = true
-reschedule_min = "1h"
-reschedule_max = "3d"
-```
+| 実行したい時刻 | `rrule` | `dtstart` の指定例 |
+| --- | --- | --- |
+| 毎日 09:00:17 | `FREQ=DAILY` | `2026-01-01T09:00:17` |
+| 平日 09:00 | `FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR` | `2026-01-05T09:00:00` |
+| 2 週間ごとの月曜 10:00 | `FREQ=WEEKLY;INTERVAL=2;BYDAY=MO` | `2026-01-05T10:00:00` |
+| 一度だけ | `FREQ=DAILY;COUNT=1` | 実行したい未来の日時 |
+
+`task list` は次回の予定が近い順に並び、予定がないタスクは末尾に置きます。テキストの `NEXT RUN` は `TZ`、未設定ならシステムのタイムゾーンを使い、UTC オフセットを付けます。RRULE の探索上限に達した場合は、途中までの計算を完全な予定として扱わずエラーにします。
+
+デーモンの停止中や Mac のスリープ中に過ぎた予定は、後からまとめて実行しません。見逃した期間を `missed` として記録します。再起動時は未開始のキューを取り消し、既存の実行と Tern の状態を照合してから新しい作業を始めます。
+
+### 次回実行の変更
+
+次回だけ別の時刻に置き換えられます。変更先までの通常の予定は飛ばし、指定時刻の 1 回が過ぎたら元の RRULE に戻ります。定期実行を有効にしたタスクで、次のいずれかを使います。
+
+| 操作 | コマンド |
+| --- | --- |
+| 今から 2 日後に変更 | `reveil task reschedule TASK --after 2d --reason "リリース待ち"` |
+| 未来の日時を RFC 3339 で指定 | `reveil task reschedule TASK --at 2027-01-15T09:00:00+09:00` |
+| 変更を取り消す | `reveil task reschedule TASK --clear` |
+
+`--after` と `--at` には任意で `--reason` を付けられます。人が指定する場合は `reschedule` の許可も時間の上下限も不要です。`task list` に変更理由が表示されます。
+
+タスクを無効化・削除したり、`timezone`、`dtstart`、`rrule` を変えたりすると変更は取り消されます。停止中に変更時刻を過ぎた場合も `missed` になり、追いかけ実行しません。
+
+### omp に次回を指定させる
+
+`reschedule = true` にし、「公開から 24 時間未満の版だけが残ったら、条件を満たす時刻に再確認する」など、いつ変更するかを `prompt` に書きます。reveil がレポートの書き方を補います。
 
 ```json
 {
   "outcome": "no_changes",
-  "summary": "...",
+  "summary": "更新候補の公開から 18 時間のため、今回は見送りました。",
   "artifacts": [],
-  "next_run": {"after": "6h", "reason": "公開から日数が足りない版がある"}
+  "next_run": {"after": "6h", "reason": "公開から 24 時間後に再確認"}
 }
 ```
 
-- `after` は `30m`、`6h`、`2d` などの時間で、reveil がレポートを読んだ時点から数えます。`reschedule_min` と `reschedule_max` の範囲に収めます。
-- 有効なのは、実行が `success` または `no_changes` で終わった場合だけです。
-- 書式が不正な指定や、`reschedule` を有効にしていないタスクの指定は無視します。実行の結果は変えず、無視した理由を実行のイベント（`reveil show RUN_ID`）に残します。
-- 指定した実行が、後から人の対応待ちや `failed` などに変わった場合は、変更を取り消します。
+`after` はレポートを読んだ時点からの時間です。範囲外なら `reschedule_min` または `reschedule_max` に合わせます。対象は有効なタスクの `success` / `no_changes` だけです。不正な指定や[先取り](#先取り)した実行の指定は結果を変えずに無視し、理由を `show RUN_ID` のイベントに残します。
 
-### 人が指定する
+指定元の実行が後から対応待ちや失敗に変わった場合、`reschedule` を無効にした場合、指定済みの時間が新しい `reschedule_max` を超える場合も、omp による変更を取り消します。
 
-```sh
-reveil task reschedule TASK --after 2d --reason "リリース待ち"
-reveil task reschedule TASK --at 2026-11-03T09:00:00+09:00
-reveil task reschedule TASK --clear
-```
+## 同時実行とロック
 
-- 有効なタスクなら、`reschedule = true` でなくても使えます。`reschedule_min` と `reschedule_max` の制限も受けません。時刻は未来である必要があります。
-- 起動中のデーモンが必要です。
-- `--clear` は変更を取り消し、通常の予定に戻します。
+同じタスクは重ねて実行しません。キュー待ち、実行中、人の対応待ち、未解除の失敗などがあると、次の予定は `skipped` になり、手動の `run` も受け付けません。別のタスクとの競合には、必要な期間に応じて次のどちらかを使います。
 
-### 変更の確認と取り消し
+### 実行全体の上限
 
-- 変更中のタスクは、`reveil task list` の `NEXT RUN` に `(rescheduled: 理由)` と表示します。`--json task list` の `next_run_override` と、`--json status` の `overrides` でも確認できます。
-- 変更で始まった実行は、`reveil --json show RUN_ID` の `rescheduled` が `true` になります。
-- タスクのスケジュール（`timezone`・`dtstart`・`rrule`）を変えた場合、タスクを無効にした場合、タスクを削除した場合は、変更を取り消します。omp が指定した変更は、`reschedule` を無効にした場合と、`reschedule_max` を超える場合も取り消します。
-- デーモン停止中に変更後の時刻を過ぎた場合は、`missed` として記録し、追いかけ実行しません。
-
-## 使用量に合わせた先送り・先取り
-
-設定ファイルに `[usage]` を書くと、デーモンが provider の使用量の上限（omp の `omp usage --json`）を定期的に読み、予定の実行を動かします。`[usage]` は設定ファイルにだけ書けます。書かなければ、予定どおりに実行します。
+`config.toml` の既存の `[settings]` を編集します。次の例では全体で 4 件、テストを実行するタスクは 2 件、計測は 1 件までです。
 
 ```toml
-[usage]
-command = ["omp", "usage", "--json"]  # 既定値
-refresh = "5m"                        # 既定値。読み直す間隔。1 分以上
-defer_margin = "5m"                   # 既定値。リセットから先送りした実行までの間
-pull_lookahead = "5h"                 # 既定値。先取りの対象にする、次の予定までの時間
-advisor_provider = "openai-codex"     # advisor_model のないタスクの advisor の provider
-
-[usage.windows."anthropic/5h"]
-defer_below = 15          # 残りがこの % 未満なら先送り
-pull_within = "2h"        # リセットまでこの時間以内で、
-pull_min_remaining = 30   # 残りがこの % 以上なら先取り
-pull_floor = 50           # 残りがこの % 未満のあいだは、どの枠でも先取りしない
-
-[usage.windows."anthropic/7d"]
-defer_below = 10
-pull_within = "24h"
-pull_min_remaining = 30
-```
-
-- `usage.windows` のキーは `<provider>/<枠>` です。provider は使用量のレポートの `provider`、枠は各上限の `scope.windowId`（`5h`・`7d`・`spend-cap` など）です。設定にない枠は判断に使いません。
-- 特定のモデルだけの上限（ID の `:` 区切りが 3 つ以上あるもの、例: `anthropic:7d:<モデル>`）と、リセットの時刻がない上限は使いません。
-- タスクの provider は、`model` と `advisor_model` の `/` の前の部分です（`anthropic/claude-opus-5-5` なら `anthropic`）。`advisor_model` がないタスクの advisor は `advisor_provider` とみなします。
-- 同じ provider にアカウントが複数ある場合（omp が使えるアカウントに切り替える場合）は、どれか 1 つのアカウントで、すべての枠が `defer_below` 以上なら使えるとみなします。
-- 使用量を読めない場合や、読んだ結果が `refresh` の 3 倍より古い場合は、先送りも先取りもしません。読めなかった理由は `reveil --json status` の `usage.error` に出ます。
-
-### 先送り
-
-予定の実行を始めるときに、タスクの `model` の provider で、どのアカウントにも残りが `defer_below` 未満の枠があれば、その実行を `skipped` にします。そして、どれかのアカウントの枠がすべてリセットされる最も早い時刻の `defer_margin` 後に、タスクを 1 回起動するよう[次回実行を変更](#次回実行の変更)します。それまでの通常の予定は飛ばします。
-
-- advisor の provider の枠では先送りしません。
-- `reveil run` による手動実行は先送りしません。
-- `usage_defer = false` のタスクは先送りしません。`[defaults]` にも書け、CLI では編集できません。
-- 変更の理由は `usage: <枠> <残り>% left < <閾値>%` です。`reveil task list` の `(rescheduled: …)` で確認でき、`reveil task reschedule TASK --clear` で取り消せます。
-
-### 先取り
-
-リセットまで `pull_within` 以内で、残りが `pull_min_remaining` 以上の枠があれば、その枠の provider を `model` か advisor で使うタスクのうち、次の予定が `pull_lookahead` 以内のものを、予定より前に 1 回起動します。リセットまでに使い切れない分を使うためです。
-
-- 対象は有効なタスクのうち、`model` と advisor の provider のどちらにも、先取りできるアカウントがあるものです。先取りできるアカウントとは、どの枠も `defer_below` を下回らず、`pull_floor` を設定した枠がレポートにあり、その残りが `pull_floor` 以上のアカウントです。余っている枠も、このアカウントの枠だけを数えます。レポートにない provider は、`pull_floor` を設定していなければ判断に使わず、設定していれば先取りしません。
-- `pull = false` のタスクは先取りしません。`[defaults]` にも書け、CLI では編集できません。
-- 次の予定が近い順に、空いている実行枠（`max_concurrent` から実行中と待機中を引いた数）まで起動します。
-- 必要なリソースに空きがないタスクは先取りしません。
-- `pull_floor` は先送りには使いません。たとえば `anthropic/5h` に `pull_floor = 50` を書くと、7 日枠が余っていても、5 時間枠の残りが 50% を切っているあいだは先取りしません。
-- 同じ枠の同じリセットまでに先取りするのは、1 タスクにつき 1 回です。
-- 先取りした実行も起動前チェックとキーの比較を行います。やることがなければ omp を起動しません。
-- 先取りした実行が omp を起動した場合（実行のイベントに `prompt submission intent committed` があります）は、その後に来る最初の通常の予定を `skipped` にします。同じ作業を 2 回しないためです。先取りした実行を作ってから `pull_lookahead` 以内に来る予定だけが対象です。`skipped` の summary に先取りした実行の ID を、イベントに `occurrence covered by an early run` を残します。
-- 先取りした実行が omp を起動しなかった場合（起動前チェックやキーの比較で止まった場合など）は、通常の予定をそのまま実行します。
-- 先取りした実行の準備中（omp を起動する前）に通常の予定が来た場合は、[同じタスクの実行中](#スケジュールと同時実行)として `skipped` になります。
-- [次回実行の変更](#次回実行の変更)で始まる実行は、先取りした実行が omp を起動していても、それを理由に `skipped` にはしません。
-- 通常の予定の時刻は変えません。先取りした実行が結果レポートで `next_run` を指定しても、適用しません（無視した理由はイベントに残します）。
-  - そのため、`reschedule = true` のタスクで先取りした実行が omp を起動すると、その回は omp が指定した次回実行も、次の通常の予定も実行されません。次回実行を指定させるタスクは `pull = false` にしてください。
-- 先取りした実行が始まる前に、`model` の provider が先送りの条件に当たった場合は、その実行を `skipped` にします（次回実行は変更しません）。
-- 先取りした実行は、`reveil show RUN_ID` のイベントに `run pulled forward for usage: …` と、使った枠・残り・リセットの時刻を残します。
-
-## 実行のルール
-
-### 作業場所
-
-実行は、`tern_session` の session に、実行ごとのタブを作って動かします。session がなければ作ります。
-
-実行を始めると、デーモンが指定 remote・branch を厳密に fetch し、実行ごとに一意なブランチで `wt switch --create` を実行して worktree を作ります。
-
-- 同じ repo の fetch は、準備時と片付け時を含めて 1 つずつ順に実行します。
-- fetch が失敗した場合は、10 秒後に 1 回だけやり直します。それでも失敗した場合は、古いローカル参照で作業を続けず `failed` にします。
-- wt の承認が必要なフックがある場合も `failed` になります。`wt config approvals add` で承認してから、`reveil run TASK` を実行するか、次の定期実行を待ってください。
-- 準備のコマンドと出力は `runs/RUN_ID/setup.log` に残ります。
-
-新しい実行では omp の自動再開を無効にし、新規会話用のタブを作ります。タブと omp の作業ディレクトリは作成した worktree です。AGENTS.md やスキルなどのプロジェクトのコンテキストも、fetch した最新のコードから読み込みます。
-
-起点は fetch した remote のブランチです。親 repo の未コミット変更や未 push コミットを起点にはしません。
-
-### 作業ブランチ
-
-作業ブランチ名は `omp/<Unix 秒>-<slug>` です。Unix 秒は worktree を作る時刻です。slug はタスクキーの英数字・`-`・`_` 以外を `-` に置き換え、先頭 40 文字にしたものです。
-
-`a.b` と `a-b` のように、別のタスクから同じ名前ができることがあります。名前が reveil の履歴・ローカル・remote のいずれかに既にある場合は、末尾に `-2`、`-3` と番号を付けます。omp には、このブランチだけにコミットし、PR の head にするよう指示します。
-
-### スケジュールと同時実行
-
-全体の上限に加えて、同じリソースを使うタスクの同時実行数も制限できます。次の例では、全体で 4 件、テストはそのうち 2 件までです。計測はテストの枠と計測の枠を 1 つずつ使うため、同時に 1 件しか実行しません。
-
-```toml
-# config.toml
 [settings]
 max_concurrent = 4
 
@@ -469,172 +372,179 @@ tests = 2
 measurement = 1
 ```
 
-```toml
-# tasks/tests.toml
-[defaults]
-resources = ["tests"]
+テストだけなら `resources = ["tests"]`、計測も行うタスクなら `resources = ["tests", "measurement"]` を指定します。名前は ASCII 英数字と `._-` で付けます。未定義の名前や配列内の重複は設定エラーです。
 
-[tasks.benchmark]
-resources = ["tests", "measurement"]
-prompt = "処理時間を計測してください。"
-rrule = "FREQ=DAILY"
-dtstart = "2026-01-01T02:00:00"
-```
+- 全体と必要なリソースの両方に空きがあるタスクから、予定時刻順に起動します。特定のリソースを待つ間も、ほかのタスクは先に進めます。
+- `run` は空きを待ちます。`resume` は空きがなければエラーになるため、後で再開してください。
+- 人の対応待ちは全体とリソースの枠を解放しますが、同じタスクのロックは保持します。人がタブで作業を続けると再び実行数に含め、上限に達している間は新しい自動実行を始めません。
 
-`resources` は配列ごと上書きします。継承を外すには `[]` を指定します。未定義の名前や配列内の重複は設定エラーです。実行の一部分だけを排他制御する場合は、別の仕組みである[名前付きロック](#名前付きロック)を使います。
+### 名前付きロック
 
-- キューからは、全体と必要なリソースの両方に空きがあるタスクを予定時刻順に起動します。特定のリソースを待つ間も、ほかのタスクは先に進めます。CLI の `run` と `resume` も上限を守ります。
-- 同じタスクが実行中または人の対応待ちの場合、次の予定は `skipped` になり、後でまとめて実行しません。
-- 人の対応待ちは全体とリソースの実行枠を解放しますが、同じタスクのロックは保持します。
-- 人が実行のタブで直接続けた処理も実行数に含めます。手動操作で上限を超えた場合、新しい自動実行を抑止します。
-- デーモン停止中に過ぎた予定は `missed` として記録し、追いかけ実行しません。再起動時は、未開始のキューを取り消します。
-- 起動時は既存の実行を照合してから新しい作業を開始します。状態が不明な処理へのプロンプト再送や、自動の再実行は行いません。
-
-### タイムアウト
-
-制限時間には worktree の準備（fetch と wt のフック）、CI やツールの待ち時間を含み、人の対応待ちは含めません。準備中のタイムアウトや中断では wt を停止します。omp の起動後のタイムアウトでは omp に割り込み、会話と worktree を保持します。
-
-デーモンを再起動しても既存の期限は延長されません。同じ会話を手動再開すると、新しい実行区間として制限時間を設定し直します。タスク設定が残っている場合は、その時点の `timeout` を使います。
-
-`reveil show` の `first_started_at` は最初の実行区間の開始時刻、`started_at` は現在の区間の開始時刻です。`status` と `history` の `STARTED` は現在の区間を表します。
-
-### 結果
-
-omp が `idle` になっただけでは成功としません。omp が worktree の外に保存する `result.json` と、omp の会話の状態を照合します。レポートの書式と保存先は reveil がプロンプトへ追加するため、タスクごとにパスを埋め込む必要はありません。
-
-レポートの outcome は `success`、`no_changes`、`needs_attention`、`failed` です。欠落・不正なレポートは `unknown` とし、成功扱いにはしません。
-
-| 実行状態                                           | 扱い                                                                       |
-| -------------------------------------------------- | -------------------------------------------------------------------------- |
-| `success` / `no_changes`                           | 結果と会話参照を保存後、実行タブを閉じて worktree を削除する               |
-| `attention`                                        | 承認や確認など、人の対応を待つ。タブを保持する                             |
-| `failed` / `timed_out` / `interrupted` / `unknown` | 今後の同じタスクをブロックし、明示的な復旧を待つ（例外は[起動の失敗](#起動の失敗)） |
-| `missed`                                           | 起動すべき時刻に実行できず、追いかけ実行しなかった予定                     |
-| `skipped`                                          | 同じタスクの実行・ロックと重複した予定、起動前チェックに失敗した予定、自動実行の停止中に来た予定、[先取りした実行](#先取り)が omp を起動済みの予定 |
-| `cancelled`                                        | 開始前に取り消されたキュー項目                                             |
-
-起動前チェックが決めた `no_changes`（終了コード `10`、またはキーが同じ）では、タブを作りません。`worktree_preflight` で止まった場合だけ worktree を作り、その後で削除します。
-
-### マージ後の自動解除
-
-人が PR をマージすれば次の実行に進めるタスクにだけ `auto_clear_merged_pr = true` を指定します。デーモンから認証済みの GitHub CLI（`gh`）を使えるようにし、`needs_attention` の `artifacts` には `https://github.com/OWNER/REPO/pull/番号` を 1 件だけ記録してください。
-
-デーモンは起動時と 5 分ごとに照合します。報告後に同じリポジトリの実行ブランチから `base_branch` へマージされ、PR の URL が一致し、同じ会話が待機したままであれば、`reveil clear` と同様にタスクのロックだけを解除します。履歴は `attention` のまま残り、タブと worktree も残ります。
-
-未マージのまま閉じた PR、フォークからの PR、成果物が複数ある実行、照合中に再開した実行は解除しません。GitHub や Tern に確認できない場合も、ロックを保持します。
-
-### 片付け
-
-`success` / `no_changes` では、タブを閉じた後に `wt remove` で worktree を削除します。`-f` や `-D` は付けません。
-
-- 削除の前に、設定にあるタスクの `base_remote` / `base_branch` を fetch し直します。実行中にマージされたブランチを、wt が最新の参照と比べて判定できるようにするためです。fetch に失敗しても削除は続け、その旨を `cleanup` とログに残します。
-- 未コミットの変更がある場合は削除に失敗し、worktree が残ります。マージ済みと判定できないブランチも wt の判断で残ります。
-- 結果は `reveil show` の `cleanup` に記録します。削除の失敗は通知しますが、同じタスクはブロックしません。
-
-それ以外の状態では、調査のため worktree とブランチを残します。履歴・結果・omp のネイティブ会話は自動削除しません。
-
-### 起動の失敗
-
-- タブも worktree も作る前に失敗した実行（fetch の失敗、wt の準備の失敗など）は `failed` になりますが、同じタスクはブロックしません。調べたり片付けたりするものがないためです。
-- プロンプトの送信に失敗し、omp が `idle` のままで、ネイティブ会話にメッセージが 1 件もない場合は、プロンプトが omp に届かなかったと判断します。この場合はタブを閉じて入力欄に残った指示を破棄し、worktree を削除して `failed` にします。同じタスクはブロックしません。会話ファイルを読めない場合や、メッセージが記録されている場合は、作業が始まった可能性があるため `unknown` にして残します。
-- 起動の失敗が 3 回続くと、自動実行を止めます。失敗の多くは Tern・omp・ネットワークなど共通の原因によるもので、続けても同じように失敗するためです。止めた時点で未開始のキューを取り消し、1 回通知します。止めている間に来た予定は `skipped` として記録し、`reveil run` も受け付けません。omp がプロンプトを受け付けると、失敗の回数は 0 に戻ります。
-- 止めた理由は `reveil daemon status` の `dispatch_suspended` に表示します。原因を直してから `reveil daemon resume` で再開してください。再開すると失敗の回数も 0 に戻ります。止めている間の予定は追いかけ実行しません。止めた状態はデーモンのメモリにだけあるため、デーモンを再起動しても解除されます。
-
-## 名前付きロック
-
-実行中の omp が共有の資源（専用ブラウザやポートなど）を使う間、`reveil lock` で名前付きのロックを持てます。同じ名前のロックを持てる実行は 1 つだけです。名前は事前の宣言なしに使えます（英数字と `._-`）。
+共有ブラウザを使う間だけ排他制御したい場合などは、実行中の omp に次の操作を指示します。`RUN_ID` は reveil が指示に含める実行 ID です。ロック名は事前宣言不要で、同じ名前を保持できる実行は 1 件です。
 
 ```sh
 reveil lock acquire ui-verify --run RUN_ID --wait 30m
-reveil lock release ui-verify --run RUN_ID
-reveil lock list
 ```
 
-- `acquire` は実行中（`starting` / `working`）の実行だけが使えます。同じ実行がもう一度取得しても成功します。`--wait` の間は 5 秒ごとに取り直し、取得できれば終了コード 0、待ち切れなければ 3 で終わります。待っている実行が複数ある場合、取得の順番は保証しません。
-- 実行が実行枠を手放すと（終了、人の対応待ち、中断、タイムアウト、`unknown`）、reveil がその実行のロックを解放します。デーモンの再起動時も、実行中でない実行のロックを解放します。
-- 保持者以外は `release` できません。人が強制的に外す場合は `reveil lock release NAME --force` を使います。
+取得に成功したときだけ共有資源を使い、作業後に `reveil lock release ui-verify --run RUN_ID` で解放します。保持者は `reveil lock list` で確認できます。
 
-## Tern での表示と操作
+`acquire` は `starting` / `working` の実行だけが使えます。取得済みの同じ実行が再度取得しても成功します。`--wait` を省くと 1 回だけ試し、指定すると 5 秒ごとに再試行します。成功は終了コード 0、ほかの実行が保持したまま待ち時間が切れると 3 です。取得順は保証しません。
 
-### 一度だけ表示する
+終了、対応待ち、中断などで実行枠を手放すとロックも自動で解放します。再起動時も実行中でない保持者のロックを解除します。保持者以外が強制解除する場合は、共有資源を使用中でないことを確認して `reveil lock release NAME --force` を使ってください。これはタスク自体のブロックを解除する `clear` とは別の操作です。
 
-Tern では次のコマンドが表やカードを表示し、すぐにシェルに戻ります。結果はスクロールバックに残ります。
+## 起動前チェック
 
-| コマンド                | 表示内容                                                         |
-| ----------------------- | ---------------------------------------------------------------- |
-| `reveil task list`      | タスク数、有効・無効の件数、次回の実行時刻、タスク一覧           |
-| `reveil task show TASK` | タスクの設定、次回の予定と変更理由、プロンプト、最近の実行履歴   |
-| `reveil status`         | 実行枠の使用状況、キュー、追跡中の実行、設定エラーや自動実行の停止理由 |
-| `reveil history [TASK]` | 実行ごとの状態、開始時刻、所要時間、実行 ID、ブランチなど         |
-| `reveil show RUN_ID`    | 1 回の実行の結果、worktree、詳細情報、時系列で展開できるイベント |
+omp に依頼する前に、実行できる状態か、作業対象があるかをシェルコマンドで判定できます。
 
-`task list` の列は左から Task、Status、Next run、Description、Repo、Timeout です。幅が足りないときは Timeout、Repo、Next run、Status、Description の順に隠れ、タスク名は残ります。`status` と `history` の表も幅に合わせて列を減らします。再開した実行の Started と Duration は、再開後の区間の開始時刻と経過時間です。
+| 設定 | 実行場所とタイミング | 1 コマンドの上限 | 実行ディレクトリ内のログ |
+| --- | --- | --- | --- |
+| `preflight` | `repo`。fetch と worktree 作成の前 | 60 秒 | `preflight.log` |
+| `worktree_preflight` | 新しい worktree。`wt` のフック完了後、タブ作成前 | 5 分 | `worktree-preflight.log` |
 
-通常の端末やパイプへの出力はテキストです。Tern でも `TERN_TSP=0 reveil task list` のように指定するとテキストで表示できます。スクリプトからは `reveil --json task list` のように `--json` を指定してください。
+たとえば `README.md` があるときだけ確認するには、タスクに `worktree_preflight = ["test -f README.md || exit 10"]` を追加します。最新のリモートの内容で判断するには、元のチェックアウトで動く `preflight` ではなく `worktree_preflight` を使います。
 
-### ダッシュボードを開く
+各コマンドはデーモンの環境で `/bin/sh -c` により順に実行します。同じリポジトリの `preflight` と reveil の fetch は同時に実行しません。`worktree_preflight` にはこの排他がないため、その中で起点のブランチを fetch しないでください。
+
+| 終了コード | その回の扱い |
+| --- | --- |
+| `0` | 次のチェックへ進む |
+| `10` | 作業対象なし。残りのチェックと omp を実行せず `no_changes`。通知なし |
+| その他・時間切れ | 残りのチェックと omp を実行せず `skipped`。失敗したコマンドと出力末尾を `summary` に残して通知 |
+
+チェックで終了しても同じタスクはブロックしません。作成済みの worktree は片付けます。定期実行と手動の `run` の両方でチェックしますが、`resume` やタブでの続行時には実行しません。
+
+### 前回と同じ状態なら omp を起動しない
+
+たとえば依存関係の更新候補をチェックで列挙し、採用の可否だけを omp に判断させる場合、候補を表すキーを `REVEIL_PREFLIGHT_KEY` が指すファイルに書いて `0` で終了します。
 
 ```sh
-reveil ui
-reveil task list -i
-reveil history dotfiles-smoke --limit 50 -i
+printf '%s\n' 'pino 10.4.0>10.4.1' > "$REVEIL_PREFLIGHT_KEY"
 ```
 
-`reveil ui` と `reveil task list -i` は Tasks から、`reveil history -i` は History から開きます。`-i` は `--interactive` の短縮形です。対話表示には Tern が必要です。`task list` と `history` では `--json` が `-i` より優先されます。`reveil ui` は `--json` に対応しません。
+すべてのチェックに通った後、同じタスクでキーを記録した直前の実行と比較します。前回が `no_changes` でキーが同じなら、omp を起動せず今回も `no_changes` にし、前回の ID と要約を残します。日数で採用条件が変わる場合は、その判定もキーに含めてください。
 
-画面は 5 秒ごとに更新されます。すぐに更新するには **Refresh** を押します。画面下のタブをクリックするか、`Tab` / `Shift+Tab` で切り替えます。
+最後に書かれた内容を使い、空のキーと 64 KiB を超えるキーは無視します。手動の `run` と次回変更による実行はキーが同じでも再確認します。先取りした実行では通常どおり比較します。
 
-- **Tasks**：`/` または検索欄のクリックで、タスク名・説明・repo を入力しながら絞り込めます。状態と repo のフィルターも併用できます。列見出しをクリックすると並べ替え、もう一度クリックすると昇順と降順が切り替わります。`Ctrl+U` で検索欄を空にし、`Enter` または `Esc` で検索欄から一覧に戻ります。
-- **Runs**：実行枠とスケジューラの状態を確認し、追跡中の実行から詳細を開けます。
-- **History**：新しい順に履歴を表示します。`history -i` で指定したタスクと `--limit` が反映されます。
-- **Locks**：保持中の名前付きロック、保持者の実行 ID、取得時刻を確認できます。
+## 使用量に合わせた先送りと先取り
 
-Tasks、Runs、History では、行をクリックするか、`↑` / `↓` で選んで `Enter` を押すと詳細を開きます。タスクの詳細からも最近の実行を選べます。`Esc` で前の画面に戻り、一覧で `Esc` を押すか **Quit** を選ぶと終了します。検索中や確認中でなければ `q` でも終了できます。
+`config.toml` に `[usage]` を追加すると、デーモンが `omp usage --json` の残量とリセット時刻を見て実行時刻を調整します。省略時は調整しません。
 
-### 詳細画面から操作する
+```toml
+[usage]
+command = ["omp", "usage", "--json"]
+refresh = "5m"
+defer_margin = "5m"
+pull_lookahead = "5h"
+advisor_provider = "openai-codex"
 
-操作を選ぶと確認画面が開きます。**Confirm** で実行し、**Cancel** または `Esc` で取り消します。確認中は自動更新が止まります。
+[usage.windows."anthropic/5h"]
+defer_below = 15
+pull_within = "2h"
+pull_min_remaining = 30
+pull_floor = 50
 
-- タスクの詳細では **Run now**（`r`）で手動実行、**Enable** / **Disable**（`e`）で定期実行を切り替えます。無効なタスクも手動実行できます。
-- 有効なタスクでは、次回だけ確認時点から 30 分後・1 時間後・1 日後に変更できます。**Regular schedule** で変更を取り消します。[次回実行の変更](#次回実行の変更)も参照してください。
-- 実行の詳細では、状態に応じて **Cancel run**（開始前の取り消し）、**Interrupt**（中断）、**Resume**（再開）、**Clear**（タスクのブロック解除）が表示されます。取り消しを確認する間に実行が始まった場合は、中断せずに操作を拒否します。
+[usage.windows."anthropic/7d"]
+defer_below = 10
+pull_within = "24h"
+pull_min_remaining = 30
+```
 
-デーモンが停止中でも、設定や保存済みの履歴は確認できます。タスクの有効・無効の変更は設定ファイルに保存され、次の起動時に反映されます。手動実行、次回実行の変更、実行中の処理の操作にはデーモンが必要です。
+`command`、`refresh`、`defer_margin`、`pull_lookahead` は上の値が既定です。`refresh` は 1 分以上です。`advisor_provider` は任意で、`advisor_model` 未指定時の判定にだけ使います。omp のモデル設定は変更しません。
 
-## 操作コマンド
+`windows` には `<provider>/<scope.windowId>` を 1 件以上指定します。割合はすべて使用済みではなく**残りのパーセント**（0～100）です。`model` と `advisor_model` の `/` より前をプロバイダー名として照合します。メインの `model` が未指定なら、通常の omp 設定からプロバイダーを推測して先送りすることはありません。
 
-`TASK` は設定内のタスクキー、`RUN_ID` は個々の実行 ID に置き換えてください。`ui` 以外は `--json` に対応します。
+設定にない枠、モデル固有の上限、リセット時刻がない上限は使いません。読み取りに失敗した場合や、結果が `refresh` の 3 倍より古い場合は、新たな先送り・先取りを行いません。エラーは `reveil --json status` の `usage.error` で確認できます。
 
-| コマンド                            | 用途                                                            |
-| ----------------------------------- | --------------------------------------------------------------- |
-| `reveil ui`                         | [Tern のダッシュボード](#ダッシュボードを開く)を開く            |
-| `reveil status`                     | 設定エラー、実行枠、使用量、追跡中の処理とそのブランチを確認    |
-| `reveil history [TASK] [-i]`        | 新しい順に履歴を確認。`--limit` の既定は 20 件。`-i` で対話表示 |
-| `reveil show RUN_ID`                | 実行詳細・結果・状態遷移を確認                                  |
-| `reveil run TASK`                   | タスクを今すぐ 1 回実行。無効なタスクも実行できる               |
-| `reveil interrupt RUN_ID`           | 処理を中断する。未開始ならキューを取り消す                      |
-| `reveil resume RUN_ID`              | 保存された同じ omp 会話を、同じ worktree で新しい制限時間で再開 |
-| `reveil clear RUN_ID`               | 同じタスクの今後の実行を許可するため、ロックを解除              |
-| `reveil task list [-i]`             | タスクと次回の実行を確認。`-i` で検索・絞り込み・並べ替え       |
-| `reveil task show TASK`             | タスクの設定、プロンプト、次回の予定、直近 10 件の履歴を確認    |
-| `reveil task enable\|disable TASK`  | 定期実行を有効・無効にする                                      |
-| `reveil task reschedule TASK`       | 次回の実行を 1 回だけ置き換える、または取り消す                 |
-| `reveil task remove TASK`           | 設定からタスクを削除。過去の履歴は保持                          |
-| `reveil daemon status`              | デーモンの稼働とスケジューラの状態を確認                        |
-| `reveil daemon stop`                | スケジューラを正常終了。実行中の omp は中断しない               |
-| `reveil daemon resume`              | 起動の連続失敗で止まった自動実行を再開                          |
-| `reveil lock list`                  | 名前付きロックと保持している実行を確認                          |
-| `reveil lock release NAME --force`  | 残ったロックを人が強制的に解放する                              |
+### 先送り
 
-承認や質問の画面で停止している場合は、その実行の Tern のタブで内容を確認して対応してください。`resume` は承認画面への回答を代行しません。会話参照がない場合や、ネイティブ会話ファイルが削除されている場合は再開できません。worktree が削除されている場合は作り直さず、実行を `failed` にします。
+予定の実行を始めるとき、メインモデルのどのアカウントにも `defer_below` 未満の枠があれば、その回を `skipped` にします。いずれかのアカウントで不足した枠がすべてリセットされる最も早い時刻に `defer_margin` を足し、[次回の予定](#次回実行の変更)に設定します。`task list` で `usage:` から始まる理由を確認でき、`task reschedule TASK --clear` で取り消せます。
 
-`clear` は再実行でも削除でもありません。実行中・停止処理中のロックは解除できません。中断後は停止を確認してから解除し、必要な場合だけ新しい `run` を投入してください。
+advisor の残量だけでは先送りしません。手動の `run` と `usage_defer = false` のタスクも先送りしません。
+
+### 先取り
+
+リセットまでが `pull_within` 以内で、残量が `pull_min_remaining` 以上の枠があるとき、次の予定が `pull_lookahead` 以内のタスクを早めに実行します。`pull_within` と `pull_min_remaining` は対で指定します。
+
+- メインモデルと advisor のうち、レポートに載っているプロバイダーごとに、どの枠も `defer_below` を下回らず、すべての `pull_floor` を満たすアカウントが必要です。レポートにないプロバイダーは、`pull_floor` の指定がなければ判定から外し、指定があれば先取りしません。
+- `pull_floor` を指定した枠がレポートにない場合も先取りしません。上の例では 7 日枠に余裕があっても、5 時間枠の残りが 50% 未満なら先取りしません。
+- 有効なタスクを予定の近い順に選びます。実行中と待機中の分を除いて、全体と必要なリソースの両方に空きがある場合だけ起動します。同じ枠の同じリセットまでに先取りするのは 1 タスクにつき 1 回です。
+- 開始前にメインモデルの残量が不足した場合は、先取り分だけを `skipped` にします。次回の予定は変更しません。
+
+先取りで **omp への指示の送信段階まで進んだ場合**、`pull_lookahead` 内の最初の通常予定は `skipped` になります。イベントに `occurrence covered by an early run`、要約に先取りした実行の ID が残ります。起動前チェックで終了した場合は通常予定を残します。ただし準備中に予定が来た場合は、同じタスクの重複として扱います。
+
+先取りは RRULE を変えず、変更済みの次回実行も置き換えません。先取りした実行がレポートで指定した `next_run` は無視します。omp が次回の時刻を決めるタスクや、予定より早く始めたくないタスクには `pull = false` を指定してください。
+
+## Tern での実行
+
+### 作業場所とブランチ
+
+デーモンは `base_remote` から `base_branch` を fetch し、そのリモート追跡ブランチを起点に `wt switch --create` で worktree を作成します。元のチェックアウトの未コミット変更や未 push のコミットは取り込みません。プロジェクトの指示やスキルも新しい worktree から読み込みます。
+
+同じリポジトリの fetch は準備・片付けを通して直列に実行します。準備時に失敗したら 10 秒後に 1 回だけ再試行し、再び失敗したら古い参照を使わず `failed` にします。
+
+ブランチ名は `omp/<Unix 秒>-<slug>` です。`slug` はタスクキーの英数字・`-`・`_` 以外を `-` に変えた先頭 40 文字です。履歴、ローカル、リモートと重複する場合は `-2`、`-3` と末尾に番号を付けます。omp にはこのブランチで作業し、元のチェックアウトを変更しないよう指示します。
+
+### 会話とタブ
+
+`tern_session` に `reveil TASK` というタブを作り、worktree を作業ディレクトリにしてログインシェルから omp を起動します。新しい実行では自動再開を無効にし、advisor は標準のサービス階層を使います。承認への自動回答や権限の緩和は行いません。
+
+初回の指示全文は `initial-prompt.txt` に保存し、そのファイルを読むよう伝える短い指示を 1 回だけ貼り付けます。omp が反応するまでは 3 秒おきに最長 30 秒、Enter だけを再送します。状態は画面の文字ではなく、同梱の [omp 拡張](src/launch/extension.ts) が書く `state.json` で確認します。拡張の起動を確認できなければ、指示を送りません。
+
+実行タブで `/new`、`/resume`、`/branch` による会話の置き換えはできません。同じ会話内を移動する `/tree` は使えます。Tern の自動復元や `/fork` によるコマンドの再実行も起動ガードが拒否します。会話の切り替えや複数の会話ファイルを検出した場合は、別の会話に入力したりタブを閉じたりせず、進行中の実行を `interrupted` にします。
+
+### タイムアウト
+
+`timeout` は実行枠を確保してから数えます。起動前チェック、fetch、`wt` のフック、CI やツールの待ち時間を含みます。キュー待ちや人の対応待ちは含みません。デーモンを再起動しても期限は延びません。
+
+手動で続行すると新しい実行区間になり、その時点のタスクの `timeout` で期限を設定し直します。`show` の `first_started_at` は最初の開始時刻、`started_at` は現在の区間の開始時刻です。Tern の Started と Duration も現在の区間を表します。
+
+## 結果と復旧
+
+`reveil show RUN_ID` で `status`、`summary`、`released`、イベントを確認します。`released = true` なら、その実行は同じタスクの次回起動を妨げません。
+
+| 状態 | 意味と次の操作 |
+| --- | --- |
+| `queued` | 開始待ち。実行枠、リソース、Tern の接続を `status` で確認。不要なら `interrupt` で取り消す |
+| `starting` / `working` | 準備中または作業中。止める場合は `interrupt` |
+| `success` / `no_changes` | 作業完了または変更不要。`summary` と `artifacts` を確認 |
+| `attention` | 承認待ち、または omp が `needs_attention` と報告。実行タブと報告を確認 |
+| `failed` / `timed_out` / `interrupted` | 失敗、時間切れ、中断。原因を調べ、作業を続けるかブロックを解除する |
+| `unknown` | 送信や結果を確定できない。再実行の前に会話、変更、作成済みの PR などを確認 |
+| `skipped` | 重複、起動前チェックの失敗、使用量の調整、自動実行の停止などで見送った予定。理由は `summary` に残る |
+| `missed` | デーモンの停止などで実行時刻を過ぎた予定。自動では実行し直さない |
+| `cancelled` | 開始前に取り消した実行 |
+
+### 続けるか、次の実行を許可するか
+
+- **承認や質問に答える**：対象の Tern タブで内容を確認して回答します。`resume` は回答を代行しません。実行中の `interrupt` は omp に `Esc` を送るため、承認画面では拒否になります。
+- **同じ作業を続ける**：`reveil resume RUN_ID` を使います。元の omp が待機していればそのタブを使い、終了していれば保存した会話を新しいタブで開きます。再開指示は拡張経由で新しいメッセージとして渡し、入力欄の下書きには触れません。会話や worktree がなければ作り直さず、再開を拒否します。
+- **次の実行を許可する**：作業を続ける必要がなければ `reveil clear RUN_ID` でタスクのロックを解除します。タブ、会話、worktree、履歴は削除しません。キュー待ち、実行中、停止処理中は解除できません。中断後は `awaiting_stop` が `false` になってから操作してください。
+
+`clear` 自体は再実行しません。新しい worktree で今すぐやり直す場合だけ、解除後に `reveil run TASK` を実行してください。
+
+### レポートと片付け
+
+omp が待機状態になっただけでは成功としません。reveil が指示に追加した保存先の `result.json` と会話の状態を照合します。レポートには `outcome`（`success`、`no_changes`、`needs_attention`、`failed`）、空でない `summary`、成果物の絶対 URL の配列 `artifacts` を記載します。成果物がなければ `[]` です。
+
+レポートは作業の完了時に書きます。途中の報告を残すと、omp が止まった時点で最終結果として扱われます。再開や人の返信後にも新しい報告が必要です。報告の欠落、不正な内容、1 MiB を超えるレポートは `unknown` になります。報告済みの対応待ちに advisor の返答だけが続いた場合は、未解決の `attention` を維持します。
+
+`success` / `no_changes` では結果と会話参照を保存し、実行タブを閉じて `wt remove` で worktree を片付けます。
+
+- 人が追加したペインがある、または実行ペインがなく安全に閉じられない場合は、タブの残りと worktree を保持し、`cleanup` に `skipped` と記録します。
+- 同じリポジトリの設定が残っていれば、起点のブランチを再度 fetch します。失敗しても削除は試み、`cleanup` とログに記録します。
+- 強制削除はしません。未コミットの変更がある worktree や、`wt` がマージ済みと判定できないブランチは残ります。削除に失敗した場合は通知しますが、次の実行はブロックしません。
+
+### マージ後の自動解除
+
+人が PR をマージすれば次の実行に進めるタスクでは、`auto_clear_merged_pr = true` を指定できます。デーモンから認証済みの GitHub CLI（`gh`）を使えるようにし、omp には `needs_attention` の `artifacts` に `https://github.com/OWNER/REPO/pull/番号` を 1 件だけ記録するよう指示します。
+
+デーモンは起動時と 5 分ごとに確認します。報告後に同じリポジトリの実行ブランチから `base_branch` にマージされ、PR の URL が一致し、同じ会話が待機したままのときだけ、`clear` と同様にロックを解除します。履歴は `attention` のままで、タブと worktree も残ります。
+
+未マージで閉じた PR、フォークからの PR、成果物が複数ある実行は対象外です。GitHub や Tern に確認できない場合や、確認中に作業を再開した場合も解除しません。
 
 ## launchd による常駐
 
-`reveil service install` が plist の作成・更新、launchd への登録、デーモンの起動、IPC の応答確認まで行います。plist を手で配置したり、`launchctl` で登録したりする必要はありません。
-
-常駐させるバイナリを先にインストールし、そのバイナリから実行してください。ビルドディレクトリのバイナリを使うと、そのパスが登録されます。
+ログイン中のユーザーの LaunchAgent として登録します。`sudo` は不要です。フォアグラウンドで `daemon run` を起動している場合は、先に `reveil daemon stop` で正常終了してください。
 
 ```sh
 "$HOME/.local/bin/reveil" service install
@@ -642,115 +552,88 @@ reveil service status
 reveil daemon status
 ```
 
-| コマンド                   | 用途                                                                                         |
-| -------------------------- | -------------------------------------------------------------------------------------------- |
-| `reveil service install`   | 登録を作成・更新して起動する。登録内容が変わらず正常稼働中なら再起動しない                   |
-| `reveil service status`    | plist の有無、launchd への登録、管理対象デーモンの稼働状態、PID、ログパスを読み取り専用で確認 |
-| `reveil service restart`   | 登録内容を更新し、管理対象のスケジューラを明示的に再起動して応答を確認                       |
-| `reveil service uninstall` | 管理対象のスケジューラを停止し、launchd の登録と所有する plist だけを削除                    |
+`service install` は実行したバイナリの絶対パスを登録し、plist の作成、launchd への登録、起動、応答確認まで行います。ビルドディレクトリのバイナリから登録しないでください。
 
-`service status` では未登録を通常の状態として表示しますが、権限や launchd、IPC のエラーを未登録扱いにはしません。スケジューラの実行枠や追跡中の処理は `reveil status` で確認します。
+| コマンド | 動作 |
+| --- | --- |
+| `reveil service install` | 新規登録または更新。停止中なら起動し、登録に変更がなく正常に動作中なら再起動しない |
+| `reveil service status` | plist、登録状態、管理対象デーモンの稼働と PID、ログの場所を確認 |
+| `reveil service restart` | 登録内容を更新し、登録済みのデーモンを明示的に再起動 |
+| `reveil service uninstall` | 管理対象デーモンを停止し、登録と所有する plist だけを削除 |
 
-### 登録内容
+ログイン時に起動し、異常終了時だけ再起動します。`daemon stop` で正常終了した直後には再起動しません。再び起動するには `service install` または `service restart` を実行します。
 
-- 管理するのはログイン中のユーザーの LaunchAgent だけです。`sudo` は使わず、通常のユーザーで実行してください。システムサービスや他の OS への登録は行いません。
-- ラベルは `com.github.smasato.reveil`、plist は `~/Library/LaunchAgents/com.github.smasato.reveil.plist` です。
-- 実行ファイル・設定ファイル・state directory の絶対パスと、登録時の `PATH` を保存します。認証情報やシェルの環境全体はコピーしません。
-- `--config` / `--state-dir` や環境変数で選んだ設定・状態の保存先は、以後の service 操作でも同じように指定してください。
-- 標準出力と標準エラーは state directory 内の `daemon.log` に保存します。既定のパスは `~/.local/state/reveil/daemon.log` です。登録時にログの保存先も準備します。
+**デーモンの停止・再起動・登録解除では、実行中の omp は止まりません。** 停止中はタイムアウトによる割り込みもできません。作業自体を止める場合は、先に `reveil interrupt RUN_ID` を実行し、停止を確認してください。登録解除後も設定、履歴、会話、worktree は残ります。
 
-```sh
-tail -f "$HOME/.local/state/reveil/daemon.log"
-```
+### 常駐版の更新
 
-### 起動と再起動
+同じパスのバイナリを入れ替えた後は `reveil service restart` を使います。このリポジトリでは `mise run deploy` で release ビルド、`~/.local/bin/reveil` へのインストール、`service restart` をまとめて実行できます。初回登録には使えません。
 
-ログイン時に起動し、異常終了時だけ再起動します。`KeepAlive.SuccessfulExit=false` と `ThrottleInterval=10` を使い、`reveil daemon stop` による正常終了の直後は再起動しません。停止した登録済みサービスは `service install` または `service restart` で再び起動できます。登録と更新をアプリ側が管理する設計と、このクラッシュ再起動の方針は [pitchfork の BootManager](https://github.com/jdx/pitchfork/blob/main/src/boot_manager.rs) を参考にしています。
+### 登録内容と競合
 
-デーモンの停止・再起動・登録解除は、実行中の omp を中断しません。`service uninstall` も設定、SQLite の履歴、結果、omp のネイティブ会話、worktree を削除しません。停止中はタイムアウトによる割り込みも行えないため、作業そのものを止める場合は先に `reveil interrupt RUN_ID` を実行してください。
+- 登録はユーザーごとに 1 つです。plist は `~/Library/LaunchAgents/com.github.smasato.reveil.plist` です。reveil が管理するため、dotfiles などで別途配布しないでください。
+- 登録時の `PATH` と設定ファイル・状態ディレクトリの絶対パスを保存します。シェルの環境全体や認証情報はコピーしません。既定以外の保存先を使う場合は、以後の操作でも同じパスを指定します。`mise run deploy` には `REVEIL_CONFIG` / `REVEIL_STATE_DIR` を使います。
+- 別のプログラムや異なる設定・状態ディレクトリを指す登録は上書きしません。切り替える場合は元のパスで `service uninstall` を実行した後、新しいパスで `service install` を実行します。シンボリックリンクなど通常ファイルでない plist も拒否します。
+- 既存の登録を引き継ぐ場合は `KeepAlive.SuccessfulExit=false` と正の `ThrottleInterval` を維持します。新規登録時の `ThrottleInterval` は 10 秒です。異なる再起動方針は上書きしません。
 
-### バイナリの更新
+## トラブルシューティング
 
-同じパスのバイナリを更新した後は `service restart` を使います。`service install` は登録内容が変わらず正常稼働中なら再起動しません。
+まず `reveil daemon status` で起動状態、`reveil status` でキューと停止理由、`reveil show RUN_ID` で個別の実行を確認します。
 
-リポジトリ内で開発中の版に常駐版を入れ替える場合は、`mise run deploy` で release ビルド、`~/.local/bin/reveil` へのインストール、`service restart` をまとめて実行できます。初回の `service install` は行わないため、未登録の場合は先に登録してください。`--config` / `--state-dir` を既定以外にしている場合は、`REVEIL_CONFIG` / `REVEIL_STATE_DIR` を同じ値にして実行します。
+| 症状 | 確認と対処 |
+| --- | --- |
+| `config_error` がある | `reveil config check` で対象ファイルを特定して修正します。正常な設定を読み込むと新規実行を再開します。 |
+| `queued` のまま、`backend_uncertain` が `true` | Tern に接続できないか、追跡中の実行を確認できません。Tern の起動と `tern` のパスを確認します。接続が戻ればキューから開始します。 |
+| `dispatch_suspended` に理由がある | 起動が 3 回連続で失敗しました。原因を直して `reveil daemon resume` を実行します。停止時に未開始のキューを取り消し、停止中の予定は `skipped` にします。手動の `run` も受け付けません。 |
+| fetch や `wt` の準備で `failed` | `setup.log` でリモート、ブランチ、認証、フックの承認を確認します。タブも worktree も作る前の失敗なら `clear` は不要です。 |
+| 指示の送信に失敗した | 自動で再送しません。omp が待機中で会話にメッセージがなく、安全にタブを閉じられた場合は `failed` として片付け、ロックを解除します。送信の有無が不明なら、会話とイベントを確認してから復旧します。 |
+| Tern 再起動後に `interrupted` になった | Tern の自動復元では omp を再起動しません。元の会話と worktree を確認し、`reveil resume RUN_ID` を使います。 |
+| `Unix socket path is too long` | `daemon.sock` を含むパスを 104 バイト未満にします。CLI とデーモンの両方で短い `--state-dir` を指定してください。 |
 
-### 競合
-
-ユーザーごとに登録するサービスは一つです。
-
-- 同じラベルや plist が reveil 以外のプログラム・異なる設定・state directory を指す場合、上書きや停止はしません。切り替える場合は、元の設定・state directory を指定して `service uninstall` した後、新しい保存先で `service install` してください。
-- plist が symlink や通常ファイル以外の場合は拒否します。
-- 既存の reveil 用 plist が `daemon run` と同じ設定・state directory を指していれば、`service install` が引き継ぎます。異常終了時だけ再起動する `KeepAlive` と、既存の正の `ThrottleInterval` は保持します。異なる再起動方針は黙って上書きせず、登録・更新時にエラーを返します。
-- ファイル名だけで reveil の所有物とは判断しません。競合時はエラーに示された元の登録を確認してください。登録された実行ファイルがなくなっていても、所有権を確認できる登録の `service status` と `service uninstall` は利用できます。
-- plist を dotfiles などで別に管理しないでください。適用のたびに plist が上書き・削除されます。設定 TOML の管理は構いません。
-- 同じ socket でフォアグラウンドのデーモンが動いている場合、service 操作が勝手に停止して置き換えることはありません。常駐へ切り替える場合は、元のターミナルで終了するか `reveil daemon stop` で正常終了してから登録してください。
+起動失敗の連続回数は omp が指示を受け付けるとリセットされます。`daemon resume` は停止と失敗回数を解除します。停止状態はメモリ上にあり、デーモンの再起動でも解除されます。見送った予定は再実行しません。
 
 ## 保存先と通知
 
-| 保存先                                | 内容                                                                                   |
-| ------------------------------------- | -------------------------------------------------------------------------------------- |
-| `~/.config/reveil/config.toml`        | 設定とインラインプロンプト                                                             |
-| `~/.config/reveil/tasks/*.toml`       | タスクファイル（任意）                                                                 |
-| `~/.local/state/reveil/state.sqlite3` | 実行状態、履歴、会話参照、次回実行の変更                                               |
-| `~/.local/state/reveil/daemon.sock`   | CLI とデーモン間の Unix socket                                                         |
-| `~/.local/state/reveil/daemon.log`    | LaunchAgent の標準出力・標準エラー                                                     |
-| `~/.local/state/reveil/runs/RUN_ID/`  | 実行指示のスナップショット、起動前チェック・準備・片付けのログ、結果、再開区間の結果   |
+設定は `XDG_CONFIG_HOME`、状態は `XDG_STATE_HOME` に従います。設定ファイルは `--config` / `REVEIL_CONFIG`、状態ディレクトリは `--state-dir` / `REVEIL_STATE_DIR` で個別に変更できます。CLI とデーモンには同じパスを指定します。
 
-設定は `XDG_CONFIG_HOME`、状態は `XDG_STATE_HOME` に従います。`--config` / `REVEIL_CONFIG` と `--state-dir` / `REVEIL_STATE_DIR` で個別に変更できます。CLI とデーモンで同じ設定と state directory を使用してください。
+状態ディレクトリの既定は `~/.local/state/reveil/` です。
 
-omp の会話は元の保存先を参照し、トランスクリプトや認証ファイルを複製しません。
+| 相対パス | 内容 |
+| --- | --- |
+| `state.sqlite3` | 実行状態、履歴、イベント、会話参照、スケジュールの進捗、次回の変更、名前付きロック |
+| `daemon.sock` | CLI とデーモン間の Unix ソケット |
+| `daemon.log` | LaunchAgent の標準出力と標準エラー |
+| `runs/RUN_ID/initial-prompt.txt` | 作業場所や報告方法を含む初回の指示全文 |
+| `runs/RUN_ID/*.log` | `preflight.log`、`setup.log`、`worktree-preflight.log`、`cleanup.log` |
+| `runs/RUN_ID/result.json` | 初回の結果レポート。`resume` 後は `segment-N/result.json` |
+| `runs/RUN_ID/sessions/` | omp が保存する実行の会話ファイル。SQLite には参照を保存 |
+| `runs/RUN_ID/launches/` | 起動ごとの記録、拡張が報告する `state.json`、拒否した再起動の `refusals.jsonl` |
+
+この版が読み書きする SQLite のスキーマは **v8 のみ**です。非対応のデータベースは自動移行・初期化せず、変更を加えずにエラーを返します。履歴、結果、会話は自動削除しません。
 
 ### 通知
 
-通知は macOS の通知（`osascript`）で表示します。Tern には外から呼べる通知の仕組みがないためです。成功した実行は通知しません。次の場合に、タスク名と summary の先頭を通知します。
+対応待ち、失敗、中断、タイムアウト、結果不明、起動前チェックの失敗、自動実行の停止、Tern への接続待ちの開始、worktree の削除失敗を macOS に通知します。正常終了や作業対象なしでは通知しません。
 
-- スケジューラ側の失敗やタイムアウト
-- `needs_attention`・`failed`・`unknown` で終わった実行
-- 承認や質問で人の対応を待ち始めた実行
-- omp が終了した実行と、タブや会話を見失った実行（どちらも `interrupted`）
-- 起動前チェックで `skipped` になった予定
-- 自動実行の停止
-- Tern に接続できず、実行が待ち始めたとき
-- worktree の削除の失敗
-
-通知は 1 回送るだけで、送り直しません。`osascript` の通知は「スクリプトエディタ」の名義で出ます。その通知を許可していない場合や、集中モードの間は表示されません。
-
-## Tern での実行
-
-この版が読み書きできる `state.sqlite3` は schema v8 のみです。古いデータベースを開こうとすると、内容を変更せずにエラーを返します。
-
-動きは次のとおりです。
-
-- 実行ごとに、`tern_session` の session にタブを 1 つ作ります。session がなければ作ります。タブ名は `reveil <タスク名>` です。
-- omp は、ログインシェル（`$SHELL -lic`）を通して起動します。手で開いたターミナルと同じ環境になります。
-- omp は、起動ガード `reveil launch <DIR> -- <COMMAND>...` を通して起動します。ガードは、reveil が `DIR` に許可を書いたコマンドラインを 1 回だけ実行します。同じコマンドラインの 2 回目の実行と、引数が足されたコマンドラインは、終了コード 75 で拒否し、`DIR/refusals.jsonl` に記録します。人が直接実行するコマンドではなく、`reveil --help` には表示しません。
-- 会話の状態は、reveil の omp 拡張（`src/launch/extension.ts`）が `DIR/state.json` に書きます。内容は、会話のファイル、実行中かどうか、承認待ちのツール呼び出し、最後のループの終わり方です。reveil は端末の画面ではなく、このファイルで状態を判断します。拡張が読み込まれず状態が出ない場合、指示は送らず、実行は失敗になります。
-- 指示は、貼り付けを 1 回送り、続けて Enter を送ります。omp が動き出したことを状態で確かめます。動き出さない間は、3 秒おきに Enter だけを送り直します（最長 30 秒）。Tern の窓の中では、omp の入力欄は起動してしばらく Enter を受け付けず、その間の Enter は捨てられるためです。入力欄が空のときの Enter は何も送らないので、指示が 2 回送られることはありません。30 秒たっても動き出さなければ、実行は `unknown` になり、指示は入力欄に残ります。
-- 拡張は、会話を置き換える `/new`・`/resume`・`/branch` を取り消します。`/tree` は同じ会話ファイルの中の移動なので取り消しません。subagent の会話は状態に含めません。
-- 実行の会話は `~/.local/state/reveil/runs/RUN_ID/sessions/` に保存します。ここに会話が 2 つあるか、拡張が別の会話への切り替えを記録した場合、reveil はその実行に入力を送らず、タブも閉じません。実行は `interrupted` になり、通知します。
-- 中断は `Esc` を 1 回送ります。承認待ちの画面では、`Esc` は拒否として扱われます。
-- 成功した実行のタブは閉じ、worktree を削除します。`/fork` でガードが拒否した pane も一緒に閉じます。タブに人が足した pane があるときは、何も閉じず、worktree も残します（`cleanup` に `skipped` と記録します）。実行の pane だけが先に閉じられていた場合も、残りを確かめられないので worktree を残します。
-
-Tern のデーモンが止まると、中で動いていた omp も終了します。Tern は起動し直したあと、各 pane のコマンドラインに `--restore` を足して実行し直します。ガードはこれを拒否するので、reveil が決めていない再開は起きません。このとき実行は `interrupted` になり、通知します。続きは `reveil resume <RUN>` で再開してください。reveil は、止まったタブを閉じ、新しいタブで同じ会話を `--resume` 付きで開き、続きの指示を送ります。
-
-omp の `/fork` は、別の pane で元のコマンドラインに `--fork` を足して実行します。ガードはこれも拒否するので、会話の複製はできません。元の実行はそのまま続きます。
-
-Tern に接続できないあいだ、reveil は追跡中の実行の状態を変えず、新しい実行も始めません。予定の時刻が来た実行と `reveil run` の実行は `queued` のまま待ち、Tern に接続できるようになると始まります。待ち始めたときに 1 回通知します。待っているあいだ、`reveil status` の `backend_uncertain` は `true` になります。
-
-`reveil status` の `backend_uncertain` は、Tern に接続できない、または追跡中の実行を確かめられないことを表します。
+通知は `osascript` で 1 回だけ送り、再送しません。表示されない場合は「スクリプトエディタ」の通知許可と集中モードを確認してください。常駐時のログは `tail -f "$HOME/.local/state/reveil/daemon.log"` で確認できます。
 
 ## 開発
 
-Rust 2024、Tokio、usage-rs、toml_edit、RRULE、rusqlite を使用しています。Tern のネイティブ表示と対話操作には `tern-sdk` を使用しています。
+Rust 2024 を使います。Rust、hk、pkl のバージョンは [mise.toml](mise.toml) に固定しています。一部のテストは omp 拡張を `bun` で実行するため、`bun` を `PATH` に含めてください。
+
+| コマンド | 内容 |
+| --- | --- |
+| `mise run fmt` | Rust コードを整形 |
+| `mise run check` | 全ターゲットを型チェック |
+| `mise run clippy` | 警告をエラーとして Clippy を実行 |
+| `mise run test` | テストを実行 |
+| `mise run ci` | フォーマット確認、Clippy、テストを順に実行 |
+
+`hk check` / `hk fix` も使えます。Git フックは自動インストールしません。`mise run deploy` は検証ではなく[常駐版の更新](#常駐版の更新)です。
+
+macOS SDK 27 でリンクエラーになる環境では、次のパスに SDK 26.5 がインストールされている場合に限り、明示的に指定してビルドできます。
 
 ```sh
-mise run fmt
-mise run check
-mise run ci
-mise run deploy
+SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk \
+  mise exec -- cargo build --locked --release
 ```
-
-`ci` はフォーマット確認、警告をエラー扱いにした Clippy、テストを実行します。`deploy` は常駐版の入れ替えです（[バイナリの更新](#バイナリの更新)を参照）。`hk check` / `hk fix` も利用できますが、このリポジトリは Git フックを自動インストールしません。
-
-テストの一部は omp 拡張を `bun` で実行します。`bun` を `PATH` に含めてください。
