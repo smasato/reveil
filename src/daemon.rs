@@ -2002,6 +2002,12 @@ impl Engine {
                             .started_at
                             .is_some_and(|start| Utc::now() - start > TimeDelta::seconds(10))
                     {
+                        if fresh.is_some()
+                            && run.segment > 0
+                            && self.restore_advisor_attention(&mut run)?
+                        {
+                            return Ok(());
+                        }
                         self.unknown_report(&mut run, "agent settled without a new valid result.json; idle does not establish success").await?;
                         return Ok(());
                     }
@@ -2012,6 +2018,43 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    // omp can start another turn for advisor feedback after reporting idle.
+    // Only retain an already committed request for human input, never success.
+    fn restore_advisor_attention(&mut self, run: &mut RunRecord) -> Result<bool> {
+        let previous = self
+            .store
+            .events(&run.id)?
+            .into_iter()
+            .rev()
+            .find_map(|mut event| {
+                let snapshot = event.get_mut("run")?;
+                (snapshot["segment"].as_u64()? < u64::from(run.segment)).then(|| snapshot.take())
+            });
+        let Some(previous) = previous else {
+            return Ok(false);
+        };
+        let previous: RunRecord = serde_json::from_value(previous)?;
+        let (Some(finished), Some(session)) = (previous.finished_at, &previous.native_session)
+        else {
+            return Ok(false);
+        };
+        if previous.status != RunStatus::Attention
+            || previous.released
+            || previous.segment != run.segment - 1
+            || previous.report_stamp != run.report_stamp
+            || run.native_session.as_ref() != Some(session)
+            || !advisor_followup(session, finished)
+        {
+            return Ok(false);
+        }
+        run.status = RunStatus::Attention;
+        run.summary = previous.summary;
+        run.finished_at = Some(Utc::now());
+        run.deadline = None;
+        self.persist(run, "advisor follow-up retained pending human input")?;
+        Ok(true)
     }
 
     async fn unknown_report(&mut self, run: &mut RunRecord, message: &str) -> Result<()> {
@@ -2451,6 +2494,49 @@ fn transcript_has_no_messages(native: Option<&NativeSession>) -> bool {
         entries += 1;
     }
     entries > 0
+}
+
+fn advisor_followup(session: &NativeSession, since: DateTime<Utc>) -> bool {
+    use std::io::BufRead;
+    if session.agent != "omp" || session.kind != "path" {
+        return false;
+    }
+    let Ok(file) = File::open(&session.value) else {
+        return false;
+    };
+    let mut advisor = false;
+    for line in std::io::BufReader::new(file).lines() {
+        let Some(entry) = line
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        else {
+            return false;
+        };
+        let kind = entry["type"].as_str();
+        if !matches!(kind, Some("message" | "custom_message")) {
+            continue;
+        }
+        let Some(at) = entry["timestamp"]
+            .as_str()
+            .and_then(|s| s.parse::<DateTime<Utc>>().ok())
+        else {
+            return false;
+        };
+        if at < since {
+            continue;
+        }
+        match kind {
+            Some("custom_message") if entry["customType"] == "advisor" => advisor = true,
+            Some("message")
+                if advisor
+                    && matches!(
+                        entry["message"]["role"].as_str(),
+                        Some("assistant" | "toolResult" | "developer")
+                    ) => {}
+            _ => return false,
+        }
+    }
+    advisor
 }
 
 fn new_record(task: &Task, paths: &Paths, scheduled_at: DateTime<Utc>, manual: bool) -> RunRecord {

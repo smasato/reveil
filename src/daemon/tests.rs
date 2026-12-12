@@ -354,6 +354,66 @@ async fn idle_is_not_success_without_a_fresh_report() {
 }
 
 #[tokio::test]
+async fn only_advisor_followups_keep_a_committed_attention_report() {
+    for (followup, expected) in [
+        ("advisor", RunStatus::Attention),
+        ("advisor-user", RunStatus::Unknown),
+        ("user", RunStatus::Unknown),
+        ("missing", RunStatus::Unknown),
+        ("fresh", RunStatus::Failed),
+    ] {
+        let (_root, mut engine, task) = fixture();
+        let run = active_run(&mut engine, &task);
+        let transcript = &run.native_session.as_ref().unwrap().value;
+        std::fs::write(
+            &run.result_path,
+            r#"{"outcome":"needs_attention","summary":"review","artifacts":["https://example.test/pull/1"]}"#,
+        )
+        .unwrap();
+        engine
+            .apply_observation(&run.id, native("idle"))
+            .await
+            .unwrap();
+        let pending = engine.record(&run.id).unwrap();
+        assert_eq!(pending.status, RunStatus::Attention);
+        let at = pending.finished_at.unwrap() + TimeDelta::milliseconds(1);
+        let advisor = json!({"type":"custom_message","customType":"advisor","timestamp":at});
+        let user = json!({"type":"message","message":{"role":"user"},"timestamp":at});
+        let assistant = json!({"type":"message","message":{"role":"assistant"},"timestamp":at});
+        match followup {
+            "missing" => {}
+            "user" => std::fs::write(transcript, user.to_string()).unwrap(),
+            "advisor-user" => std::fs::write(transcript, format!("{advisor}\n{user}")).unwrap(),
+            _ => std::fs::write(transcript, format!("{advisor}\n{assistant}")).unwrap(),
+        }
+        engine
+            .apply_observation(&run.id, native("working"))
+            .await
+            .unwrap();
+        assert_eq!(engine.slots().unwrap(), 1);
+        if followup == "fresh" {
+            std::fs::write(
+                &run.result_path,
+                r#"{"outcome":"failed","summary":"updated","artifacts":[]}"#,
+            )
+            .unwrap();
+        }
+        engine
+            .apply_observation(&run.id, native("idle"))
+            .await
+            .unwrap();
+        let settled = engine.record(&run.id).unwrap();
+        assert_eq!(settled.status, expected, "{followup}");
+        assert_eq!(engine.slots().unwrap(), 0);
+        if expected == RunStatus::Attention {
+            assert_eq!(settled.summary.as_deref(), Some("review"));
+            assert_eq!(settled.artifacts, pending.artifacts);
+            assert!(!settled.released);
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_stale_success_report_cannot_complete_a_resumed_segment() {
     let (_root, mut engine, task) = fixture();
     let mut run = active_run(&mut engine, &task);
