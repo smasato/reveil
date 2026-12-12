@@ -14,8 +14,7 @@ use serde::de::DeserializeOwned;
 
 use crate::model::{LockRecord, NativeSession, Override, RunRecord, RunStatus, TernTarget};
 
-/// On-disk schema generation. Bump only with a deliberate migration; opening
-/// a database written by a newer build is a hard error, never a reset.
+/// Opening an unsupported schema is a hard error, never a reset.
 const SCHEMA_VERSION: u32 = 8;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -94,81 +93,6 @@ CREATE TABLE IF NOT EXISTS overrides (
     created_at INTEGER NOT NULL,
     schedule TEXT NOT NULL
 );";
-
-/// Version 1 stored a per-run ULID branch at queue time and let the agent
-/// create the worktree; version 2 records the daemon-created worktree and
-/// guarantees work branch uniqueness across all runs.
-const MIGRATE_V1_TO_V2: &str = "\
-ALTER TABLE runs ADD COLUMN worktree TEXT;
-ALTER TABLE runs ADD COLUMN cleanup TEXT;
-CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_branch ON runs (branch) WHERE branch != '';";
-
-/// Columns added by version 2; a version-1 database lacks exactly these.
-const V2_COLUMNS: &[&str] = &["worktree", "cleanup"];
-
-/// Version 3 keeps the first segment's start next to the current one.
-const MIGRATE_V2_TO_V3: &str = "ALTER TABLE runs ADD COLUMN first_started_at INTEGER;";
-
-/// Columns added by version 3; a version-2 database lacks exactly these.
-const V3_COLUMNS: &[&str] = &["first_started_at"];
-
-/// Version 4 adds named locks that active runs hold for shared resources.
-const MIGRATE_V3_TO_V4: &str = "\
-CREATE TABLE IF NOT EXISTS locks (
-    name TEXT PRIMARY KEY,
-    run_id TEXT NOT NULL REFERENCES runs (id),
-    acquired_at INTEGER NOT NULL
-);";
-
-/// Version 5 keeps the state preflight checks reported for each run.
-const MIGRATE_V4_TO_V5: &str = "ALTER TABLE runs ADD COLUMN preflight_key TEXT;";
-
-/// Columns added by version 5; a version-4 database lacks exactly these.
-const V5_COLUMNS: &[&str] = &["preflight_key"];
-
-/// Version 6 adds one-time next-run overrides and marks the runs they start.
-const MIGRATE_V5_TO_V6: &str = "\
-ALTER TABLE runs ADD COLUMN rescheduled INTEGER NOT NULL DEFAULT 0;
-CREATE TABLE IF NOT EXISTS overrides (
-    task_id TEXT PRIMARY KEY,
-    due_at INTEGER NOT NULL,
-    source_run TEXT REFERENCES runs (id),
-    reason TEXT,
-    created_at INTEGER NOT NULL,
-    schedule TEXT NOT NULL
-);";
-
-/// Columns added by version 6; a version-5 database lacks exactly these.
-const V6_COLUMNS: &[&str] = &["rescheduled"];
-
-/// Version 7 recorded which execution backend ran each run. The default is
-/// the one backend every earlier run used.
-const MIGRATE_V6_TO_V7: &str = "ALTER TABLE runs ADD COLUMN backend TEXT NOT NULL DEFAULT 'herdr';";
-
-/// Columns added by version 7; a version-6 database lacks exactly these.
-const V7_COLUMNS: &[&str] = &["backend"];
-
-/// Version 8 runs every task in Tern and drops the two columns that said
-/// where a run ran. The stored target of a Herdr run has a shape this build
-/// no longer reads, so it is cleared; the run's status, summary and events
-/// stay as history.
-const MIGRATE_V7_TO_V8: &str = "\
-UPDATE runs SET target = NULL WHERE backend = 'herdr';
-ALTER TABLE runs DROP COLUMN backend;
-ALTER TABLE runs DROP COLUMN herdr_session;";
-
-/// Columns dropped by version 8: `herdr_session` from every earlier version
-/// and `backend` from version 7.
-const V8_DROPPED_COLUMNS: &[&str] = &["herdr_session", "backend"];
-
-/// The Herdr runs a version-7 database still tracks, by the condition
-/// [`Store::tracked`] had in that version.
-const V7_TRACKED_HERDR_RUNS: &str = "\
-SELECT id FROM runs WHERE backend = 'herdr' AND (
-    (blocked = 1 AND released = 0)
-    OR awaiting_stop = 1
-    OR (target IS NOT NULL AND tab_closed = 0)
-) ORDER BY scheduled_at ASC, rowid ASC";
 
 /// Every RunRecord field persisted, in schema order.
 const RUN_COLUMNS: &[&str] = &[
@@ -272,231 +196,33 @@ fn apply_schema(conn: &Connection) -> Result<()> {
         .wrap_err("commit schema initialization")
 }
 
-/// Upgrade a verified version-1 database to version 2. Existing branch values
-/// are unique ULID names, so the unique index cannot reject them.
-fn migrate_v1(conn: &Connection) -> Result<()> {
-    check_tables(conn, 1)?;
-    let v1_columns: Vec<&str> = v7_columns()
-        .into_iter()
-        .filter(|name| {
-            !V2_COLUMNS.contains(name)
-                && !V3_COLUMNS.contains(name)
-                && !V5_COLUMNS.contains(name)
-                && !V6_COLUMNS.contains(name)
-                && !V7_COLUMNS.contains(name)
-        })
-        .collect();
-    check_runs_columns(conn, &v1_columns)?;
-    let transaction = conn
-        .unchecked_transaction()
-        .wrap_err("begin schema migration")?;
-    transaction
-        .execute_batch(MIGRATE_V1_TO_V2)
-        .wrap_err("migrate schema v1 to v2")?;
-    transaction
-        .pragma_update(None, "user_version", 2)
-        .wrap_err("record schema version")?;
-    transaction.commit().wrap_err("commit schema migration")
-}
-
-/// Upgrade a verified version-2 database to version 3. The first start of
-/// existing runs is recovered from their audit events, which snapshot the
-/// whole record on every save; runs without such an event fall back to
-/// their current `started_at`.
-fn migrate_v2(conn: &Connection) -> Result<()> {
-    check_tables(conn, 2)?;
-    let v2_columns: Vec<&str> = v7_columns()
-        .into_iter()
-        .filter(|name| {
-            !V3_COLUMNS.contains(name)
-                && !V5_COLUMNS.contains(name)
-                && !V6_COLUMNS.contains(name)
-                && !V7_COLUMNS.contains(name)
-        })
-        .collect();
-    check_runs_columns(conn, &v2_columns)?;
-    let transaction = conn
-        .unchecked_transaction()
-        .wrap_err("begin schema migration")?;
-    transaction
-        .execute_batch(MIGRATE_V2_TO_V3)
-        .wrap_err("migrate schema v2 to v3")?;
-    let mut first = std::collections::HashMap::<String, i64>::new();
-    {
-        let mut events = transaction
-            .prepare("SELECT run_id, data FROM events ORDER BY id")
-            .wrap_err("read events for migration")?;
-        let rows = events
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .wrap_err("query events for migration")?;
-        for row in rows {
-            let (run_id, data) = row.wrap_err("read event for migration")?;
-            if first.contains_key(&run_id) {
-                continue;
-            }
-            let event: serde_json::Value = decode_json(&data, "event")?;
-            let started = &event["run"]["started_at"];
-            if started.is_null() {
-                continue;
-            }
-            let started: DateTime<Utc> = serde_json::from_value(started.clone())
-                .wrap_err_with(|| format!("event of run {run_id} has an invalid started_at"))?;
-            first.insert(run_id, encode_time(started));
-        }
-    }
-    for (run_id, started) in &first {
-        transaction
-            .execute(
-                "UPDATE runs SET first_started_at = ?1 WHERE id = ?2",
-                params![started, run_id],
-            )
-            .wrap_err("backfill first_started_at")?;
-    }
-    transaction
-        .execute(
-            "UPDATE runs SET first_started_at = started_at WHERE first_started_at IS NULL",
-            [],
-        )
-        .wrap_err("backfill first_started_at from started_at")?;
-    transaction
-        .pragma_update(None, "user_version", 3)
-        .wrap_err("record schema version")?;
-    transaction.commit().wrap_err("commit schema migration")
-}
-
-/// Upgrade a verified version-3 database to version 4 (empty lock table).
-fn migrate_v3(conn: &Connection) -> Result<()> {
-    check_tables(conn, 3)?;
-    check_runs_columns(conn, &v4_columns())?;
-    let transaction = conn
-        .unchecked_transaction()
-        .wrap_err("begin schema migration")?;
-    transaction
-        .execute_batch(MIGRATE_V3_TO_V4)
-        .wrap_err("migrate schema v3 to v4")?;
-    transaction
-        .pragma_update(None, "user_version", 4)
-        .wrap_err("record schema version")?;
-    transaction.commit().wrap_err("commit schema migration")
-}
-
-/// Upgrade a verified version-4 database to version 5. Existing runs have no
-/// preflight key, so the first keyed run of each task always starts omp.
-fn migrate_v4(conn: &Connection) -> Result<()> {
-    check_tables(conn, 4)?;
-    check_runs_columns(conn, &v4_columns())?;
-    let transaction = conn
-        .unchecked_transaction()
-        .wrap_err("begin schema migration")?;
-    transaction
-        .execute_batch(MIGRATE_V4_TO_V5)
-        .wrap_err("migrate schema v4 to v5")?;
-    transaction
-        .pragma_update(None, "user_version", 5)
-        .wrap_err("record schema version")?;
-    transaction.commit().wrap_err("commit schema migration")
-}
-
-/// Upgrade a verified version-5 database to version 6. Existing runs were
-/// all started by the regular schedule or by hand, and no override exists.
-fn migrate_v5(conn: &Connection) -> Result<()> {
-    check_tables(conn, 5)?;
-    let v5_columns: Vec<&str> = v7_columns()
-        .into_iter()
-        .filter(|name| !V6_COLUMNS.contains(name) && !V7_COLUMNS.contains(name))
-        .collect();
-    check_runs_columns(conn, &v5_columns)?;
-    let transaction = conn
-        .unchecked_transaction()
-        .wrap_err("begin schema migration")?;
-    transaction
-        .execute_batch(MIGRATE_V5_TO_V6)
-        .wrap_err("migrate schema v5 to v6")?;
-    transaction
-        .pragma_update(None, "user_version", 6)
-        .wrap_err("record schema version")?;
-    transaction.commit().wrap_err("commit schema migration")
-}
-
-/// Upgrade a verified version-6 database to version 7. The column default
-/// records where every existing run ran.
-fn migrate_v6(conn: &Connection) -> Result<()> {
-    check_tables(conn, 6)?;
-    let v6_columns: Vec<&str> = v7_columns()
-        .into_iter()
-        .filter(|name| !V7_COLUMNS.contains(name))
-        .collect();
-    check_runs_columns(conn, &v6_columns)?;
-    let transaction = conn
-        .unchecked_transaction()
-        .wrap_err("begin schema migration")?;
-    transaction
-        .execute_batch(MIGRATE_V6_TO_V7)
-        .wrap_err("migrate schema v6 to v7")?;
-    transaction
-        .pragma_update(None, "user_version", 7)
-        .wrap_err("record schema version")?;
-    transaction.commit().wrap_err("commit schema migration")
-}
-
-/// Upgrade a verified version-7 database to version 8. Refuses, changing
-/// nothing, while a Herdr run is still tracked: this build could neither
-/// observe nor stop it.
-fn migrate_v7(conn: &Connection) -> Result<()> {
-    check_tables(conn, 7)?;
-    check_runs_columns(conn, &v7_columns())?;
-    let transaction = conn
-        .unchecked_transaction()
-        .wrap_err("begin schema migration")?;
-    let tracked = transaction
-        .prepare(V7_TRACKED_HERDR_RUNS)
-        .wrap_err("inspect tracked Herdr runs")?
-        .query_map([], |row| row.get(0))
-        .wrap_err("read tracked Herdr runs")?
-        .collect::<rusqlite::Result<Vec<String>>>()
-        .wrap_err("collect tracked Herdr runs")?;
-    if !tracked.is_empty() {
+fn check_version(path: &Path, version: u32) -> Result<()> {
+    if version != SCHEMA_VERSION {
         return Err(eyre!(
-            "cannot upgrade the database to schema v{SCHEMA_VERSION}: Herdr run(s) {} are still tracked, and this build runs only Tern. \
-             Finish or clear them and close their tabs with the previous reveil version, then start this one again",
-            tracked.join(", ")
+            "{} uses unsupported schema version {version} (this build understands {SCHEMA_VERSION}); refusing to touch it",
+            path.display()
         ));
     }
-    transaction
-        .execute_batch(MIGRATE_V7_TO_V8)
-        .wrap_err("migrate schema v7 to v8")?;
-    transaction
-        .pragma_update(None, "user_version", SCHEMA_VERSION)
-        .wrap_err("record schema version")?;
-    transaction.commit().wrap_err("commit schema migration")
-}
-
-/// Run columns of versions 3 and 4, which share the runs layout.
-fn v4_columns() -> Vec<&'static str> {
-    v7_columns()
-        .into_iter()
-        .filter(|name| {
-            !V5_COLUMNS.contains(name) && !V6_COLUMNS.contains(name) && !V7_COLUMNS.contains(name)
-        })
-        .collect()
-}
-
-/// Run columns of version 7: the current ones and those version 8 dropped.
-/// Earlier layouts are this one without the columns added since.
-fn v7_columns() -> Vec<&'static str> {
-    RUN_COLUMNS
-        .iter()
-        .chain(V8_DROPPED_COLUMNS)
-        .copied()
-        .collect()
+    Ok(())
 }
 
 /// The tables, columns and branch uniqueness index the current schema requires.
 fn check_required_schema(conn: &Connection) -> Result<()> {
-    check_tables(conn, SCHEMA_VERSION)?;
-    check_runs_columns(conn, RUN_COLUMNS)?;
+    for table in ["runs", "events", "cursors", "locks", "overrides"] {
+        let count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |row| row.get(0),
+            )
+            .wrap_err("inspect sqlite_master")?;
+        if count == 0 {
+            return Err(eyre!(
+                "database declares schema v{SCHEMA_VERSION} but table {table:?} is missing"
+            ));
+        }
+    }
+    check_runs_columns(conn)?;
     let index: i64 = conn
         .query_row(
             "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_runs_branch'",
@@ -512,34 +238,7 @@ fn check_required_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn check_tables(conn: &Connection, version: u32) -> Result<()> {
-    let tables: &[&str] = if version >= 6 {
-        &["runs", "events", "cursors", "locks", "overrides"]
-    } else if version >= 4 {
-        &["runs", "events", "cursors", "locks"]
-    } else {
-        &["runs", "events", "cursors"]
-    };
-    for table in tables {
-        let count: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                [table],
-                |row| row.get(0),
-            )
-            .wrap_err("inspect sqlite_master")?;
-        if count == 0 {
-            return Err(eyre!(
-                "database declares schema v{version} but table {table:?} is missing"
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// A runs table stamped with a known version but missing columns that
-/// version persists is corruption, not an empty history.
-fn check_runs_columns(conn: &Connection, required: &[&str]) -> Result<()> {
+fn check_runs_columns(conn: &Connection) -> Result<()> {
     let declared: Vec<String> = conn
         .prepare("SELECT name FROM pragma_table_info('runs')")
         .wrap_err("inspect runs columns")?
@@ -547,7 +246,7 @@ fn check_runs_columns(conn: &Connection, required: &[&str]) -> Result<()> {
         .wrap_err("read runs columns")?
         .collect::<rusqlite::Result<Vec<String>>>()
         .wrap_err("collect runs columns")?;
-    let missing: Vec<&str> = required
+    let missing: Vec<&str> = RUN_COLUMNS
         .iter()
         .copied()
         .filter(|name| !declared.iter().any(|d| d == name))
@@ -613,9 +312,7 @@ pub struct Store {
 }
 
 impl Store {
-    /// Open (creating and migrating as needed) a writable store at `path`.
-    /// Refuses databases from a newer or inconsistent schema instead of
-    /// silently resetting them.
+    /// Open a writable store, initializing only an empty database.
     pub fn open(path: &Path) -> Result<Store> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -630,79 +327,24 @@ impl Store {
         conn.busy_timeout(BUSY_TIMEOUT)
             .wrap_err("set busy timeout")?;
 
-        match user_version(&conn)? {
-            0 => {
-                let objects: i64 = conn.query_row(
-                    "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
-                    [],
-                    |row| row.get(0),
-                )?;
-                if objects != 0 {
-                    return Err(eyre!(
-                        "{} contains an unversioned nonempty database; refusing to initialize over it",
-                        path.display()
-                    ));
-                }
-                apply_schema(&conn)?;
-                check_required_schema(&conn)?;
-            }
-            1 => {
-                migrate_v1(&conn)?;
-                migrate_v2(&conn)?;
-                migrate_v3(&conn)?;
-                migrate_v4(&conn)?;
-                migrate_v5(&conn)?;
-                migrate_v6(&conn)?;
-                migrate_v7(&conn)?;
-                check_required_schema(&conn)?;
-            }
-            2 => {
-                migrate_v2(&conn)?;
-                migrate_v3(&conn)?;
-                migrate_v4(&conn)?;
-                migrate_v5(&conn)?;
-                migrate_v6(&conn)?;
-                migrate_v7(&conn)?;
-                check_required_schema(&conn)?;
-            }
-            3 => {
-                migrate_v3(&conn)?;
-                migrate_v4(&conn)?;
-                migrate_v5(&conn)?;
-                migrate_v6(&conn)?;
-                migrate_v7(&conn)?;
-                check_required_schema(&conn)?;
-            }
-            4 => {
-                migrate_v4(&conn)?;
-                migrate_v5(&conn)?;
-                migrate_v6(&conn)?;
-                migrate_v7(&conn)?;
-                check_required_schema(&conn)?;
-            }
-            5 => {
-                migrate_v5(&conn)?;
-                migrate_v6(&conn)?;
-                migrate_v7(&conn)?;
-                check_required_schema(&conn)?;
-            }
-            6 => {
-                migrate_v6(&conn)?;
-                migrate_v7(&conn)?;
-                check_required_schema(&conn)?;
-            }
-            7 => {
-                migrate_v7(&conn)?;
-                check_required_schema(&conn)?;
-            }
-            SCHEMA_VERSION => check_required_schema(&conn)?,
-            other => {
+        let version = user_version(&conn)?;
+        if version == 0 {
+            let objects: i64 = conn.query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
+                [],
+                |row| row.get(0),
+            )?;
+            if objects != 0 {
                 return Err(eyre!(
-                    "{} uses unsupported schema version {other} (this build understands {SCHEMA_VERSION}); refusing to touch it",
+                    "{} contains an unversioned nonempty database; refusing to initialize over it",
                     path.display()
                 ));
             }
+            apply_schema(&conn)?;
+        } else {
+            check_version(path, version)?;
         }
+        check_required_schema(&conn)?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .wrap_err("enable WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")
@@ -723,13 +365,7 @@ impl Store {
         })?;
         conn.busy_timeout(BUSY_TIMEOUT)
             .wrap_err("set busy timeout")?;
-        let version = user_version(&conn)?;
-        if version != SCHEMA_VERSION {
-            return Err(eyre!(
-                "{} uses unsupported schema version {version} (this build understands {SCHEMA_VERSION}); restart the daemon with this build to migrate it",
-                path.display()
-            ));
-        }
+        check_version(path, user_version(&conn)?)?;
         check_required_schema(&conn)?;
         Ok(Store { conn })
     }
@@ -1554,53 +1190,10 @@ mod tests {
         assert!(store.history(Some("nightly"), 0).unwrap().is_empty());
     }
 
-    /// The version-1 `runs` layout, as written by earlier builds.
-    const V1_SCHEMA: &str = "\
-CREATE TABLE runs (
-    id TEXT PRIMARY KEY, task_id TEXT NOT NULL, scheduled_at INTEGER NOT NULL,
-    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, started_at INTEGER,
-    finished_at INTEGER, status TEXT NOT NULL,
-    blocked INTEGER NOT NULL GENERATED ALWAYS AS (
-        status IN ('queued','starting','working','attention','failed','timed_out','interrupted','unknown')
-    ) VIRTUAL,
-    repo TEXT NOT NULL, timeout_secs INTEGER NOT NULL, herdr_session TEXT NOT NULL,
-    branch TEXT NOT NULL, result_path TEXT NOT NULL, target TEXT, native_session TEXT,
-    deadline INTEGER, summary TEXT, artifacts TEXT NOT NULL,
-    released INTEGER NOT NULL DEFAULT 0, prompt_submitted INTEGER NOT NULL DEFAULT 0,
-    saw_activity INTEGER NOT NULL DEFAULT 0, tab_closed INTEGER NOT NULL DEFAULT 0,
-    segment INTEGER NOT NULL DEFAULT 1, report_stamp TEXT,
-    awaiting_stop INTEGER NOT NULL DEFAULT 0, manual INTEGER NOT NULL DEFAULT 0,
-    interrupt_sent INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs (id),
-    at INTEGER NOT NULL, reason TEXT NOT NULL, data TEXT NOT NULL);
-CREATE TABLE cursors (task_id TEXT PRIMARY KEY, value INTEGER NOT NULL);
-INSERT INTO runs (id, task_id, scheduled_at, created_at, updated_at, status, repo,
-    timeout_secs, herdr_session, branch, result_path, artifacts)
-    VALUES ('old', 'nightly', 0, 0, 0, 'success', '/repo', 60, 'default',
-    'reveil/nightly/01old', '/tmp/r.json', '[]');
-PRAGMA user_version = 1;";
-
     #[test]
-    fn version_one_history_migrates_and_work_branches_stay_unique() {
+    fn work_branches_are_unique_except_for_empty_names() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.sqlite3");
-        Connection::open(&path)
-            .unwrap()
-            .execute_batch(V1_SCHEMA)
-            .unwrap();
-        assert!(
-            Store::open_readonly(&path).is_err(),
-            "readers never migrate"
-        );
-        let store = Store::open(&path).unwrap();
-        let old = store.get("old").unwrap().unwrap();
-        assert_eq!(old.branch, "reveil/nightly/01old");
-        assert!(old.worktree.is_none() && old.cleanup.is_none());
-        drop(store);
-        let mut store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&store.conn).unwrap(), SCHEMA_VERSION);
-
+        let (mut store, _) = store(&dir);
         for id in ["queued-1", "queued-2"] {
             store
                 .save(
@@ -1623,505 +1216,23 @@ PRAGMA user_version = 1;";
     }
 
     #[test]
-    fn version_two_history_recovers_the_first_start_of_resumed_runs() {
+    fn unsupported_schema_versions_leave_history_untouched() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.sqlite3");
-        let first = base() + ChronoDuration::minutes(1);
-        let resumed = base() + ChronoDuration::hours(5);
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(V1_SCHEMA).unwrap();
-            migrate_v1(&conn).unwrap();
-            assert_eq!(user_version(&conn).unwrap(), 2);
-            conn.execute(
-                // The failed run was cleared: one that still blocked its task
-                // would stop the upgrade at version 7.
-                "INSERT INTO runs (id, task_id, scheduled_at, created_at, updated_at, started_at, \
-                 status, released, repo, timeout_secs, herdr_session, branch, result_path, artifacts) \
-                 VALUES ('resumed', 'nightly', 0, 0, 0, ?1, 'success', 0, '/repo', 60, 'default', \
-                 'omp/1-nightly', '/tmp/r.json', '[]'), \
-                 ('no-events', 'nightly', 0, 0, 0, ?2, 'failed', 1, '/repo', 60, 'default', \
-                 'omp/2-nightly', '/tmp/r.json', '[]')",
-                params![encode_time(resumed), encode_time(first)],
-            )
-            .unwrap();
-            for started in [None, Some(first), Some(resumed)] {
-                let data = serde_json::json!({ "run": { "started_at": started } }).to_string();
-                conn.execute(
-                    "INSERT INTO events (run_id, at, reason, data) VALUES ('resumed', 0, 'save', ?1)",
-                    [data],
-                )
-                .unwrap();
-            }
-        }
-        let store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&store.conn).unwrap(), SCHEMA_VERSION);
-        let run = store.get("resumed").unwrap().unwrap();
-        assert_eq!(
-            run.started_at,
-            Some(resumed),
-            "current segment start is kept"
-        );
-        assert_eq!(
-            run.first_started_at,
-            Some(first),
-            "first start comes from events"
-        );
-        let fallback = store.get("no-events").unwrap().unwrap();
-        assert_eq!(fallback.first_started_at, Some(first));
-        assert!(
-            store
-                .get("old")
-                .unwrap()
-                .unwrap()
-                .first_started_at
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn schema_version_is_enforced() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.sqlite3");
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("CREATE TABLE stray (x); PRAGMA user_version = 99")
-                .unwrap();
-        }
-        assert!(Store::open(&path).is_err());
-        assert!(Store::open_readonly(&path).is_err());
-
-        // Version matches but required tables are gone -> still an error.
-        let path2 = dir.path().join("half.sqlite3");
-        {
-            let conn = Connection::open(&path2).unwrap();
-            conn.execute_batch("CREATE TABLE runs (id TEXT PRIMARY KEY); PRAGMA user_version = 1")
-                .unwrap();
-        }
-        assert!(Store::open(&path2).is_err());
-        assert!(Store::open_readonly(&path2).is_err());
-    }
-
-    /// The schema a version-7 build created, with the two columns version 8
-    /// drops.
-    const V7_SCHEMA: &str = "\
-CREATE TABLE runs (
-    id TEXT PRIMARY KEY,
-    task_id TEXT NOT NULL,
-    scheduled_at INTEGER NOT NULL,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    started_at INTEGER,
-    first_started_at INTEGER,
-    finished_at INTEGER,
-    status TEXT NOT NULL,
-    blocked INTEGER NOT NULL GENERATED ALWAYS AS (
-        status IN ('queued','starting','working','attention','failed','timed_out','interrupted','unknown')
-    ) VIRTUAL,
-    repo TEXT NOT NULL,
-    timeout_secs INTEGER NOT NULL,
-    herdr_session TEXT NOT NULL,
-    branch TEXT NOT NULL,
-    worktree TEXT,
-    cleanup TEXT,
-    result_path TEXT NOT NULL,
-    target TEXT,
-    native_session TEXT,
-    deadline INTEGER,
-    summary TEXT,
-    artifacts TEXT NOT NULL,
-    released INTEGER NOT NULL DEFAULT 0,
-    prompt_submitted INTEGER NOT NULL DEFAULT 0,
-    saw_activity INTEGER NOT NULL DEFAULT 0,
-    tab_closed INTEGER NOT NULL DEFAULT 0,
-    segment INTEGER NOT NULL DEFAULT 1,
-    report_stamp TEXT,
-    awaiting_stop INTEGER NOT NULL DEFAULT 0,
-    manual INTEGER NOT NULL DEFAULT 0,
-    interrupt_sent INTEGER NOT NULL DEFAULT 0,
-    preflight_key TEXT,
-    rescheduled INTEGER NOT NULL DEFAULT 0,
-    backend TEXT NOT NULL DEFAULT 'herdr'
-);
-CREATE INDEX idx_runs_task_created ON runs (task_id, created_at DESC);
-CREATE INDEX idx_runs_task_blocked ON runs (task_id, blocked, released);
-CREATE INDEX idx_runs_tracked ON runs (released, tab_closed, awaiting_stop);
-CREATE UNIQUE INDEX idx_runs_branch ON runs (branch) WHERE branch != '';
-CREATE TABLE events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id TEXT NOT NULL REFERENCES runs (id),
-    at INTEGER NOT NULL,
-    reason TEXT NOT NULL,
-    data TEXT NOT NULL
-);
-CREATE INDEX idx_events_run ON events (run_id, id);
-CREATE TABLE cursors (task_id TEXT PRIMARY KEY, value INTEGER NOT NULL);
-CREATE TABLE locks (
-    name TEXT PRIMARY KEY,
-    run_id TEXT NOT NULL REFERENCES runs (id),
-    acquired_at INTEGER NOT NULL
-);
-CREATE TABLE overrides (
-    task_id TEXT PRIMARY KEY,
-    due_at INTEGER NOT NULL,
-    source_run TEXT REFERENCES runs (id),
-    reason TEXT,
-    created_at INTEGER NOT NULL,
-    schedule TEXT NOT NULL
-);
-PRAGMA user_version = 7;";
-
-    const HERDR_TARGET: &str = r#"{"server_identity":"dev:1 ino:2 ctime:3","workspace_id":"ws-9","tab_id":"tab-3","pane_id":"pane-4","terminal_id":"42","agent_name":"rv-01arx"}"#;
-    const TERN_TARGET: &str = r#"{"window":"","session":"reveil","launch_id":"01launch","launch_dir":"/state/runs/tern-working/launches/01launch"}"#;
-    const NATIVE_SESSION: &str =
-        r#"{"source":"herdr:omp","agent":"omp","kind":"path","value":"/sessions/run.jsonl"}"#;
-
-    /// A run row of a version-7 database.
-    struct V7Run {
-        id: &'static str,
-        backend: &'static str,
-        status: &'static str,
-        released: bool,
-        tab_closed: bool,
-        awaiting_stop: bool,
-        target: Option<&'static str>,
-    }
-
-    /// Insert `run` as a version-7 build saved it and return the event of
-    /// that save, which snapshots the record with its backend and target.
-    fn insert_v7(conn: &Connection, run: &V7Run) -> serde_json::Value {
-        conn.execute(
-            "INSERT INTO runs (id, task_id, scheduled_at, created_at, updated_at, status, repo, \
-             timeout_secs, herdr_session, branch, result_path, target, native_session, summary, \
-             artifacts, released, tab_closed, awaiting_stop, backend) \
-             VALUES (?1, 'nightly', 0, 0, 0, ?2, '/repo', 60, 'default', ?3, '/tmp/r.json', ?4, \
-             ?5, ?6, '[]', ?7, ?8, ?9, ?10)",
-            params![
-                run.id,
-                run.status,
-                format!("omp/{}", run.id),
-                run.target,
-                NATIVE_SESSION,
-                format!("{} summary", run.id),
-                run.released,
-                run.tab_closed,
-                run.awaiting_stop,
-                run.backend,
-            ],
-        )
-        .unwrap();
-        let target: Option<serde_json::Value> =
-            run.target.map(|raw| serde_json::from_str(raw).unwrap());
-        let event = serde_json::json!({
-            "at": T0,
-            "reason": "saved",
-            "status": run.status,
-            "run": {
-                "id": run.id,
-                "backend": run.backend,
-                "herdr_session": "default",
-                "target": target,
-            },
-        });
-        conn.execute(
-            "INSERT INTO events (run_id, at, reason, data) VALUES (?1, 0, 'saved', ?2)",
-            params![run.id, event.to_string()],
-        )
-        .unwrap();
-        event
-    }
-
-    fn runs_columns(conn: &Connection) -> Vec<String> {
-        conn.prepare("SELECT name FROM pragma_table_info('runs')")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap()
-    }
-
-    /// The schema version, the schema and every run and event row.
-    fn dump(path: &Path) -> Vec<String> {
-        let conn = Connection::open(path).unwrap();
-        let mut lines = vec![format!("user_version = {}", user_version(&conn).unwrap())];
-        for query in [
-            "SELECT name, sql FROM sqlite_master ORDER BY name",
-            "SELECT * FROM runs ORDER BY id",
-            "SELECT * FROM events ORDER BY id",
-        ] {
-            let mut statement = conn.prepare(query).unwrap();
-            let width = statement.column_count();
-            let mut rows = statement.query([]).unwrap();
-            while let Some(row) = rows.next().unwrap() {
-                let cells: Vec<String> = (0..width)
-                    .map(|index| {
-                        format!("{:?}", row.get::<_, rusqlite::types::Value>(index).unwrap())
-                    })
-                    .collect();
-                lines.push(cells.join(" | "));
-            }
-        }
-        lines
-    }
-
-    #[test]
-    fn version_seven_history_migrates_and_herdr_runs_lose_only_their_target() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.sqlite3");
-        let herdr = [
-            // Finished normally: never released, and reveil closed its tab.
-            V7Run {
-                id: "herdr-done",
-                backend: "herdr",
-                status: "success",
-                released: false,
-                tab_closed: true,
-                awaiting_stop: false,
-                target: Some(HERDR_TARGET),
-            },
-            // Failed, then cleared, and a human closed its tab.
-            V7Run {
-                id: "herdr-cleared",
-                backend: "herdr",
-                status: "failed",
-                released: true,
-                tab_closed: true,
-                awaiting_stop: false,
-                target: Some(HERDR_TARGET),
-            },
-            // Never started, so it never had a target.
-            V7Run {
-                id: "herdr-missed",
-                backend: "herdr",
-                status: "missed",
-                released: true,
-                tab_closed: false,
-                awaiting_stop: false,
-                target: None,
-            },
-        ];
-        let saved: Vec<serde_json::Value> = {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(V7_SCHEMA).unwrap();
-            insert_v7(
-                &conn,
-                &V7Run {
-                    id: "tern-working",
-                    backend: "tern",
-                    status: "working",
-                    released: false,
-                    tab_closed: false,
-                    awaiting_stop: false,
-                    target: Some(TERN_TARGET),
-                },
-            );
-            herdr.iter().map(|run| insert_v7(&conn, run)).collect()
-        };
-        assert!(
-            Store::open_readonly(&path).is_err(),
-            "readers never migrate"
-        );
-
-        let store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&store.conn).unwrap(), 8);
-        let columns = runs_columns(&store.conn);
-        assert!(
-            !columns
-                .iter()
-                .any(|name| name == "backend" || name == "herdr_session"),
-            "{columns:?}"
-        );
-        for (run, event) in herdr.iter().zip(&saved) {
-            let migrated = store.get(run.id).unwrap().unwrap();
-            assert_eq!(encode_status(migrated.status).unwrap(), run.status);
-            assert_eq!(migrated.summary, Some(format!("{} summary", run.id)));
-            assert_eq!(migrated.released, run.released, "{}", run.id);
-            assert_eq!(migrated.tab_closed, run.tab_closed, "{}", run.id);
-            assert!(migrated.native_session.is_some(), "{}", run.id);
-            assert_eq!(migrated.target, None, "{}", run.id);
-            // The event still shows the record as version 7 saved it.
-            assert_eq!(
-                store.events(run.id).unwrap(),
-                std::slice::from_ref(event),
-                "{}",
-                run.id
-            );
-        }
-        let tern = store.get("tern-working").unwrap().unwrap();
-        assert_eq!(tern.status, RunStatus::Working);
-        assert_eq!(
-            tern.target,
-            Some(TernTarget {
-                window: String::new(),
-                session: "reveil".into(),
-                launch_id: "01launch".into(),
-                launch_dir: PathBuf::from("/state/runs/tern-working/launches/01launch"),
-            })
-        );
-        let ids = |runs: Vec<RunRecord>| runs.into_iter().map(|run| run.id).collect::<Vec<_>>();
-        assert_eq!(ids(store.tracked().unwrap()), ["tern-working"]);
-        assert_eq!(store.history(None, 10).unwrap().len(), 4);
+        let (mut store, path) = store(&dir);
+        store.save(&fixture("run-1"), "created").unwrap();
         drop(store);
-        let reader = Store::open_readonly(&path).unwrap();
-        assert_eq!(reader.history(Some("nightly"), 10).unwrap().len(), 4);
-    }
 
-    #[test]
-    fn version_seven_with_a_tracked_herdr_run_is_refused_and_left_unchanged() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.sqlite3");
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(V7_SCHEMA).unwrap();
-            for run in [
-                V7Run {
-                    id: "herdr-done",
-                    backend: "herdr",
-                    status: "success",
-                    released: false,
-                    tab_closed: true,
-                    awaiting_stop: false,
-                    target: Some(HERDR_TARGET),
-                },
-                // Cleared, but its tab is still open.
-                V7Run {
-                    id: "herdr-tab",
-                    backend: "herdr",
-                    status: "interrupted",
-                    released: true,
-                    tab_closed: false,
-                    awaiting_stop: false,
-                    target: Some(HERDR_TARGET),
-                },
-                // Still blocks its task.
-                V7Run {
-                    id: "herdr-blocking",
-                    backend: "herdr",
-                    status: "failed",
-                    released: false,
-                    tab_closed: true,
-                    awaiting_stop: false,
-                    target: None,
-                },
-                // Its agent has not stopped yet.
-                V7Run {
-                    id: "herdr-stopping",
-                    backend: "herdr",
-                    status: "timed_out",
-                    released: true,
-                    tab_closed: true,
-                    awaiting_stop: true,
-                    target: Some(HERDR_TARGET),
-                },
-                // A tracked Tern run is no obstacle.
-                V7Run {
-                    id: "tern-working",
-                    backend: "tern",
-                    status: "working",
-                    released: false,
-                    tab_closed: false,
-                    awaiting_stop: false,
-                    target: Some(TERN_TARGET),
-                },
-            ] {
-                insert_v7(&conn, &run);
-            }
-        }
-        let before = dump(&path);
-        assert_eq!(before[0], "user_version = 7");
-
-        let Err(error) = Store::open(&path) else {
-            panic!("a tracked Herdr run must stop the migration");
-        };
-        let message = format!("{error:#}");
-        for id in ["herdr-tab", "herdr-blocking", "herdr-stopping"] {
-            assert!(message.contains(id), "{message}");
-        }
-        assert!(
-            !message.contains("herdr-done") && !message.contains("tern-working"),
-            "{message}"
-        );
-        assert!(message.contains("previous reveil version"), "{message}");
-        assert_eq!(dump(&path), before);
-
-        // What the previous version records once the runs ended and their
-        // tabs closed.
-        Connection::open(&path)
-            .unwrap()
-            .execute_batch(
-                "UPDATE runs SET released = 1, tab_closed = 1, awaiting_stop = 0 \
-                 WHERE backend = 'herdr'",
-            )
-            .unwrap();
-        let store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&store.conn).unwrap(), 8);
-    }
-
-    /// A version-6 database: the version-1 layout taken through every
-    /// migration up to it.
-    fn version_six(path: &Path) -> Connection {
-        let conn = Connection::open(path).unwrap();
-        conn.execute_batch(V1_SCHEMA).unwrap();
-        for migrate in [migrate_v1, migrate_v2, migrate_v3, migrate_v4, migrate_v5] {
-            migrate(&conn).unwrap();
-        }
-        assert_eq!(user_version(&conn).unwrap(), 6);
-        conn
-    }
-
-    #[test]
-    fn version_six_history_migrates_through_seven_to_eight() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.sqlite3");
-        // A finished run of the one backend version 6 had.
-        version_six(&path)
-            .execute(
-                "INSERT INTO runs (id, task_id, scheduled_at, created_at, updated_at, status, repo, \
-                 timeout_secs, herdr_session, branch, result_path, target, summary, artifacts, \
-                 tab_closed) \
-                 VALUES ('done', 'nightly', 0, 0, 0, 'success', '/repo', 60, 'default', \
-                 'omp/1-nightly', '/tmp/r.json', ?1, 'merged', '[]', 1)",
-                [HERDR_TARGET],
-            )
-            .unwrap();
-        assert!(
-            Store::open_readonly(&path).is_err(),
-            "readers never migrate"
-        );
-
-        let mut store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&store.conn).unwrap(), 8);
-        let done = store.get("done").unwrap().unwrap();
-        assert_eq!(done.status, RunStatus::Success);
-        assert_eq!(done.summary.as_deref(), Some("merged"));
-        assert_eq!(done.target, None);
-        assert!(store.get("old").unwrap().is_some());
-
-        // The migrated layout takes new runs.
-        let run = fixture("run-2");
-        store.save(&run, "created").unwrap();
-        assert_eq!(store.get("run-2").unwrap().unwrap().target, run.target);
-    }
-
-    #[test]
-    fn an_older_database_with_a_tracked_run_stops_at_version_seven() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.sqlite3");
-        version_six(&path)
-            .execute_batch("UPDATE runs SET status = 'failed' WHERE id = 'old'")
-            .unwrap();
-
-        let Err(error) = Store::open(&path) else {
-            panic!("a tracked run of the removed backend must stop the migration");
-        };
-        assert!(format!("{error:#}").contains("run(s) old "), "{error:#}");
-        // Version 7 is what the previous build opens to settle the run.
         let conn = Connection::open(&path).unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 7);
-        assert!(
-            runs_columns(&conn).iter().any(|name| name == "backend"),
-            "the layout is version 7's"
-        );
+        for version in (1..SCHEMA_VERSION).chain([99]) {
+            conn.pragma_update(None, "user_version", version).unwrap();
+            assert!(Store::open(&path).is_err());
+            assert!(Store::open_readonly(&path).is_err());
+            assert_eq!(user_version(&conn).unwrap(), version);
+        }
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .unwrap();
+        let reader = Store::open_readonly(&path).unwrap();
+        assert_eq!(reader.events("run-1").unwrap()[0]["reason"], "created");
     }
 
     #[test]
@@ -2141,7 +1252,7 @@ PRAGMA user_version = 7;";
         let store = Store::open(&path);
         assert!(
             store.is_err(),
-            "declared v1 schema missing tables must fail open"
+            "a database missing required tables must fail open"
         );
 
         // Dropping a table out from under a live handle must error on read,
