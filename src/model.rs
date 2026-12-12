@@ -297,6 +297,9 @@ pub enum Command {
     },
     Interrupt {
         run_id: String,
+        /// Dashboard confirmations apply only to the observed status and segment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<(RunStatus, u32)>,
     },
     Clear {
         run_id: String,

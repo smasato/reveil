@@ -1404,6 +1404,27 @@ async fn a_rescheduled_run_looks_again_despite_an_unchanged_key() {
 }
 
 #[tokio::test]
+async fn cancelling_a_queued_run_cannot_interrupt_it_after_dispatch() {
+    let (_root, mut engine, task) = fixture();
+    let mut run = engine.queue(&task, fixed_time(), false, true).unwrap();
+    let cancel = Command::Interrupt {
+        run_id: run.id.clone(),
+        expected: Some((RunStatus::Queued, run.segment)),
+    };
+    begin_segment(&mut run, Utc::now()).unwrap();
+    run.status = RunStatus::Working;
+    engine
+        .persist(&mut run, "started before cancellation arrived")
+        .unwrap();
+    let error = engine.command(cancel).await.unwrap_err();
+    assert!(error.to_string().contains("interrupt cancelled"));
+    let current = engine.record(&run.id).unwrap();
+    assert_eq!(current.status, RunStatus::Working);
+    assert!(!current.interrupt_sent);
+    assert!(current.finished_at.is_none());
+}
+
+#[tokio::test]
 async fn reschedule_command_sets_and_clears_a_human_override() {
     let (_root, mut engine, task) = fixture();
     std::fs::write(

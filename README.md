@@ -18,6 +18,7 @@ macOS 上で、設定したプロンプトを定期的に omp に実行させる
 - [使用量に合わせた先送り・先取り](#使用量に合わせた先送り先取り)
 - [実行のルール](#実行のルール)
 - [名前付きロック](#名前付きロック)
+- [Tern での表示と操作](#tern-での表示と操作)
 - [操作コマンド](#操作コマンド)
 - [launchd による常駐](#launchd-による常駐)
 - [保存先と通知](#保存先と通知)
@@ -121,6 +122,8 @@ reveil history dotfiles-smoke
 ```
 
 `run` はタスクを投入し、実行 ID を返します。完了まで待機するコマンドではありません。結果は `reveil show RUN_ID` で確認します。
+
+Tern では `reveil history dotfiles-smoke -i` で履歴を開き、行を選ぶと実行 ID を入力せずに結果を確認できます。タスクの設定や次回の予定も確認するには [ダッシュボード](#tern-での表示と操作) を使います。
 
 `run` は `enabled=false` でも実行でき、定期実行の設定を変更しません。
 
@@ -255,6 +258,7 @@ reveil config check
 reveil config show
 reveil --json config show
 reveil task list
+reveil task show dotfiles-smoke
 reveil config set settings max_concurrent 2
 reveil task set dotfiles-smoke timeout 10m
 reveil task add deps-example --file deps --prompt "..." --rrule "FREQ=DAILY" --dtstart "2026-01-01T09:00:00"
@@ -263,8 +267,9 @@ reveil task add deps-example --file deps --prompt "..." --rrule "FREQ=DAILY" --d
 - `config show` は設定ファイル、各タスクファイル、各スニペットの内容を表示します。`--json config show` は既定値・header・footer・スニペットを反映した設定と、各タスクの定義元（`source`）を表示します。
 - `task list` は次回の実行が近い順に並びます。次回の実行がないタスク（無効など）は後ろに並びます。
   - `NEXT RUN` は現地時間を UTC オフセット付きで表示します（例: `2026-10-14T22:30:00+09:00`）。タイムゾーンは環境変数 `TZ` に従い、未設定ならシステム設定（`/etc/localtime`）を使います。[次回実行を変更](#次回実行の変更)している場合は `(rescheduled: 理由)` が付きます。
-  - `FILE` は定義元のファイルです。
+  - テキスト表示の `FILE` は定義元のファイルです。Tern の一覧では省略します。定義元は `reveil task show TASK` で確認できます。
   - `REPO` は repo パスの末尾 2 要素です（ghq の配置なら `owner/repo`）。
+- `task show TASK` は既定値を反映した設定、展開後のプロンプト、次回の予定、直近 10 件の実行履歴を表示します。履歴がまだなくても設定を確認できます。`--json task show TASK` ではそれぞれ `task`（プロンプトは `task.prompt`）、`next_run`、`history` に入ります。履歴の読み込みに失敗した場合は `history_error` に理由が入ります。
 - CLI による編集はコメントを保持し、そのタスクを定義しているファイルを更新します。`task add` は `--file deps` のように指定すると `tasks/deps.toml` に追加し、ファイルがなければ作成します。省略時は設定ファイルに追加します。追加したタスクは無効状態です。
 - 編集後は、すべてのファイルを合わせて検証してから書き込みます。
 - `preflight`、`worktree_preflight`、`advisor_model`、`usage_defer`、`pull` と `[usage]` は CLI では編集できません。ファイルを直接編集してください。
@@ -511,20 +516,69 @@ reveil lock list
 - 実行が実行枠を手放すと（終了、人の対応待ち、中断、タイムアウト、`unknown`）、reveil がその実行のロックを解放します。デーモンの再起動時も、実行中でない実行のロックを解放します。
 - 保持者以外は `release` できません。人が強制的に外す場合は `reveil lock release NAME --force` を使います。
 
+## Tern での表示と操作
+
+### 一度だけ表示する
+
+Tern では次のコマンドが表やカードを表示し、すぐにシェルに戻ります。結果はスクロールバックに残ります。
+
+| コマンド                | 表示内容                                                         |
+| ----------------------- | ---------------------------------------------------------------- |
+| `reveil task list`      | タスク数、有効・無効の件数、次回の実行時刻、タスク一覧           |
+| `reveil task show TASK` | タスクの設定、次回の予定と変更理由、プロンプト、最近の実行履歴   |
+| `reveil status`         | 実行枠の使用状況、キュー、追跡中の実行、設定エラーや自動実行の停止理由 |
+| `reveil history [TASK]` | 実行ごとの状態、開始時刻、所要時間、実行 ID、ブランチなど         |
+| `reveil show RUN_ID`    | 1 回の実行の結果、worktree、詳細情報、時系列で展開できるイベント |
+
+`task list` の列は左から Task、Status、Next run、Description、Repo、Timeout です。幅が足りないときは Timeout、Repo、Next run、Status、Description の順に隠れ、タスク名は残ります。`status` と `history` の表も幅に合わせて列を減らします。再開した実行の Started と Duration は、再開後の区間の開始時刻と経過時間です。
+
+通常の端末やパイプへの出力はテキストです。Tern でも `TERN_TSP=0 reveil task list` のように指定するとテキストで表示できます。スクリプトからは `reveil --json task list` のように `--json` を指定してください。
+
+### ダッシュボードを開く
+
+```sh
+reveil ui
+reveil task list -i
+reveil history dotfiles-smoke --limit 50 -i
+```
+
+`reveil ui` と `reveil task list -i` は Tasks から、`reveil history -i` は History から開きます。`-i` は `--interactive` の短縮形です。対話表示には Tern が必要です。`task list` と `history` では `--json` が `-i` より優先されます。`reveil ui` は `--json` に対応しません。
+
+画面は 5 秒ごとに更新されます。すぐに更新するには **Refresh** を押します。画面下のタブをクリックするか、`Tab` / `Shift+Tab` で切り替えます。
+
+- **Tasks**：`/` または検索欄のクリックで、タスク名・説明・repo を入力しながら絞り込めます。状態と repo のフィルターも併用できます。列見出しをクリックすると並べ替え、もう一度クリックすると昇順と降順が切り替わります。`Ctrl+U` で検索欄を空にし、`Enter` または `Esc` で検索欄から一覧に戻ります。
+- **Runs**：実行枠とスケジューラの状態を確認し、追跡中の実行から詳細を開けます。
+- **History**：新しい順に履歴を表示します。`history -i` で指定したタスクと `--limit` が反映されます。
+- **Locks**：保持中の名前付きロック、保持者の実行 ID、取得時刻を確認できます。
+
+Tasks、Runs、History では、行をクリックするか、`↑` / `↓` で選んで `Enter` を押すと詳細を開きます。タスクの詳細からも最近の実行を選べます。`Esc` で前の画面に戻り、一覧で `Esc` を押すか **Quit** を選ぶと終了します。検索中や確認中でなければ `q` でも終了できます。
+
+### 詳細画面から操作する
+
+操作を選ぶと確認画面が開きます。**Confirm** で実行し、**Cancel** または `Esc` で取り消します。確認中は自動更新が止まります。
+
+- タスクの詳細では **Run now**（`r`）で手動実行、**Enable** / **Disable**（`e`）で定期実行を切り替えます。無効なタスクも手動実行できます。
+- 有効なタスクでは、次回だけ確認時点から 30 分後・1 時間後・1 日後に変更できます。**Regular schedule** で変更を取り消します。[次回実行の変更](#次回実行の変更)も参照してください。
+- 実行の詳細では、状態に応じて **Cancel run**（開始前の取り消し）、**Interrupt**（中断）、**Resume**（再開）、**Clear**（タスクのブロック解除）が表示されます。取り消しを確認する間に実行が始まった場合は、中断せずに操作を拒否します。
+
+デーモンが停止中でも、設定や保存済みの履歴は確認できます。タスクの有効・無効の変更は設定ファイルに保存され、次の起動時に反映されます。手動実行、次回実行の変更、実行中の処理の操作にはデーモンが必要です。
+
 ## 操作コマンド
 
-`TASK` は設定内のタスクキー、`RUN_ID` は個々の実行 ID に置き換えてください。各コマンドは `--json` に対応します。
+`TASK` は設定内のタスクキー、`RUN_ID` は個々の実行 ID に置き換えてください。`ui` 以外は `--json` に対応します。
 
 | コマンド                            | 用途                                                            |
 | ----------------------------------- | --------------------------------------------------------------- |
+| `reveil ui`                         | [Tern のダッシュボード](#ダッシュボードを開く)を開く            |
 | `reveil status`                     | 設定エラー、実行枠、使用量、追跡中の処理とそのブランチを確認    |
-| `reveil history [TASK]`             | 実行履歴とブランチを新しい順に確認。`--limit` の既定は 20 件    |
+| `reveil history [TASK] [-i]`        | 新しい順に履歴を確認。`--limit` の既定は 20 件。`-i` で対話表示 |
 | `reveil show RUN_ID`                | 実行詳細・結果・状態遷移を確認                                  |
 | `reveil run TASK`                   | タスクを今すぐ 1 回実行。無効なタスクも実行できる               |
 | `reveil interrupt RUN_ID`           | 処理を中断する。未開始ならキューを取り消す                      |
 | `reveil resume RUN_ID`              | 保存された同じ omp 会話を、同じ worktree で新しい制限時間で再開 |
 | `reveil clear RUN_ID`               | 同じタスクの今後の実行を許可するため、ロックを解除              |
-| `reveil task list`                  | タスクと次回の実行を確認                                        |
+| `reveil task list [-i]`             | タスクと次回の実行を確認。`-i` で検索・絞り込み・並べ替え       |
+| `reveil task show TASK`             | タスクの設定、プロンプト、次回の予定、直近 10 件の履歴を確認    |
 | `reveil task enable\|disable TASK`  | 定期実行を有効・無効にする                                      |
 | `reveil task reschedule TASK`       | 次回の実行を 1 回だけ置き換える、または取り消す                 |
 | `reveil task remove TASK`           | 設定からタスクを削除。過去の履歴は保持                          |
@@ -650,7 +704,7 @@ Tern に接続できないあいだ、reveil は追跡中の実行の状態を�
 
 ## 開発
 
-Rust 2024、Tokio、usage-rs、toml_edit、RRULE、rusqlite を使用しています。
+Rust 2024、Tokio、usage-rs、toml_edit、RRULE、rusqlite を使用しています。Tern のネイティブ表示と対話操作には `tern-sdk` を使用しています。
 
 ```sh
 mise run fmt

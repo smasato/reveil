@@ -90,6 +90,8 @@ struct Cli {
 
 #[derive(Debug, Subcommands)]
 enum Commands {
+    /// Browse tasks, runs, history and locks in a live Tern dashboard.
+    Ui,
     /// Inspect and edit the TOML config.
     Config(ConfigCmd),
     /// Manage scheduled tasks.
@@ -178,7 +180,9 @@ struct TaskCmd {
 #[derive(Debug, Subcommands)]
 enum TaskSub {
     /// List configured tasks with their next scheduled run.
-    List,
+    List(ListCmd),
+    /// Inspect effective settings, prompt and recent runs for a task.
+    Show(TaskRef),
     /// Add a disabled task; enable it separately with `task enable`.
     Add(Box<TaskAdd>),
     /// Set one field on a task: description, prompt, enabled, repo,
@@ -309,7 +313,17 @@ struct RunRef {
 }
 
 #[derive(Debug, Args)]
+struct ListCmd {
+    /// Search, filter and sort in Tern.
+    #[usage(short = 'i', long)]
+    interactive: bool,
+}
+
+#[derive(Debug, Args)]
 struct HistoryCmd {
+    /// Open run details by selecting a row in Tern.
+    #[usage(short = 'i', long)]
+    interactive: bool,
     /// Restrict history to one task.
     #[usage(value_name = "TASK", complete = complete_tasks)]
     task: Option<String>,
@@ -440,6 +454,14 @@ pub async fn run() -> Result<()> {
     match cli.command {
         // arg_required_else_help already printed help.
         None => Ok(()),
+        Some(Commands::Ui) => {
+            if json {
+                bail!(
+                    "`ui` requires an interactive Tern session; use --json status or --json task list"
+                );
+            }
+            tern::dashboard::open(&paths, None).await
+        }
         Some(Commands::Config(command)) => config_command(command, &paths, json).await,
         Some(Commands::Task(command)) => task_command(command, &paths, json).await,
         Some(Commands::Run(command)) => {
@@ -467,6 +489,7 @@ pub async fn run() -> Result<()> {
                 &paths,
                 crate::model::Command::Interrupt {
                     run_id: command.run,
+                    expected: None,
                 },
                 json,
             )
@@ -719,7 +742,26 @@ fn require_config(paths: &Paths) -> Result<()> {
 async fn task_command(command: TaskCmd, paths: &Paths, json: bool) -> Result<()> {
     match command.command {
         None => Ok(()),
-        Some(TaskSub::List) => task_list(paths, json),
+        Some(TaskSub::List(cmd)) if cmd.interactive && !json => {
+            tern::dashboard::open(paths, None).await
+        }
+        Some(TaskSub::List(_)) => task_list(paths, json),
+        Some(TaskSub::Show(cmd)) => {
+            let value = tern::detail::load(paths, &cmd.task).await?;
+            if !json && let Some(session) = tern::connect()? {
+                return tern::render(session, tern::detail::view(&value, None));
+            }
+            emit(json, &value, || {
+                print_value(&value["task"]);
+                outln!("next run: {}", field(&value["next_run"], "label"));
+                if let Some(error) = value["history_error"].as_str() {
+                    outln!("History unavailable: {error}");
+                } else {
+                    outln!("Recent runs:");
+                    print_value(&value["history"]);
+                }
+            })
+        }
         Some(TaskSub::Add(add)) => {
             require_config(paths)?;
             let id = add.id;
@@ -858,7 +900,7 @@ fn local_time(value: &str) -> String {
         .unwrap_or_else(|_| value.to_string())
 }
 
-async fn set_enabled(task: &str, enabled: bool, paths: &Paths, json: bool) -> Result<()> {
+fn write_enabled(task: &str, enabled: bool, paths: &Paths) -> Result<()> {
     require_config(paths)?;
     config::set_value(
         &paths.config,
@@ -867,7 +909,11 @@ async fn set_enabled(task: &str, enabled: bool, paths: &Paths, json: bool) -> Re
         "enabled",
         if enabled { "true" } else { "false" },
     )
-    .wrap_err_with(|| format!("cannot set enabled on task {task}"))?;
+    .wrap_err_with(|| format!("cannot set enabled on task {task}"))
+}
+
+async fn set_enabled(task: &str, enabled: bool, paths: &Paths, json: bool) -> Result<()> {
+    write_enabled(task, enabled, paths)?;
     emit(json, &json!({"task": task, "enabled": enabled}), || {
         outln!(
             "{} task {task}",
@@ -901,8 +947,11 @@ async fn after_config_change(paths: &Paths, json: bool) -> Result<()> {
     Ok(())
 }
 
-struct TaskRow<'a> {
-    task: &'a crate::model::Task,
+struct TaskRow {
+    id: String,
+    description: String,
+    enabled: bool,
+    timeout_secs: u64,
     next: Option<chrono::DateTime<chrono::Utc>>,
     label: String,
     rescheduled: bool,
@@ -910,7 +959,7 @@ struct TaskRow<'a> {
     timeout: String,
 }
 
-fn task_list(paths: &Paths, json: bool) -> Result<()> {
+fn task_data(paths: &Paths) -> Result<(config::Config, BTreeMap<String, crate::model::Override>)> {
     let config = config::load(&paths.config)
         .wrap_err_with(|| format!("cannot load config {}", paths.config.display()))?;
     // Only overrides the daemon would still honor; it discards the rest.
@@ -923,6 +972,11 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
         })
         .map(|value| (value.task_id.clone(), value))
         .collect();
+    Ok((config, overrides))
+}
+
+fn task_list(paths: &Paths, json: bool) -> Result<()> {
+    let (config, overrides) = task_data(paths)?;
     if json {
         let mut tasks = tasks_json(&config, paths);
         if let Value::Object(map) = &mut tasks {
@@ -939,71 +993,26 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
         outln!("no tasks configured; add one with `reveil task add`");
         return Ok(());
     }
-    let now = chrono::Utc::now();
-    // `Local` follows `TZ`, falling back to /etc/localtime.
-    let local = |instant: chrono::DateTime<chrono::Utc>| {
-        instant
-            .with_timezone(&chrono::Local)
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
-    };
-    let mut rows = config
-        .tasks
-        .values()
-        .map(|task| {
-            let scheduled = overrides.get(&task.id).filter(|_| task.enabled);
-            let (next, label) = if !task.enabled {
-                (None, "disabled".to_string())
-            } else if let Some(value) = scheduled {
-                let reason = value
-                    .reason
-                    .as_deref()
-                    .map(|reason| format!(": {}", truncate(reason, 40)))
-                    .unwrap_or_default();
-                (
-                    Some(value.due_at),
-                    format!("{} (rescheduled{reason})", local(value.due_at)),
-                )
-            } else {
-                match schedule::next_after(task, now) {
-                    Ok(Some(instant)) => (Some(instant), local(instant)),
-                    Ok(None) => (None, "never".to_string()),
-                    Err(_) => (None, "invalid schedule".to_string()),
-                }
-            };
-            TaskRow {
-                task,
-                next,
-                label,
-                rescheduled: scheduled.is_some(),
-                repo: repo_label(&task.repo),
-                timeout: humantime::format_duration(std::time::Duration::from_secs(
-                    task.timeout_secs,
-                ))
-                .to_string(),
-            }
-        })
-        .collect::<Vec<_>>();
-    // Soonest run first; tasks without one follow. The stable sort keeps id
-    // order for ties.
-    rows.sort_by_key(|row| (row.next.is_none(), row.next));
+    let rows = task_rows(&config, &overrides);
     if let Some(session) = tern::connect()? {
-        return print_tern_tasks(session, rows);
+        return tern::render(session, tern::tasks::tasks_view(&rows));
     }
     let rows = rows
         .into_iter()
         .map(|row| {
+            let source = config
+                .sources
+                .get(&row.id)
+                .map(|file| source_label(paths, file))
+                .unwrap_or_default();
             vec![
-                row.task.id.clone(),
-                row.task.enabled.to_string(),
+                row.id,
+                row.enabled.to_string(),
                 row.label,
-                config
-                    .sources
-                    .get(&row.task.id)
-                    .map(|file| source_label(paths, file))
-                    .unwrap_or_default(),
+                source,
                 row.repo,
                 row.timeout,
-                truncate(&row.task.description, 48),
+                truncate(&row.description, 48),
             ]
         })
         .collect::<Vec<_>>();
@@ -1023,54 +1032,63 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn print_tern_tasks(session: tern_sdk::Session<()>, rows: Vec<TaskRow<'_>>) -> Result<()> {
-    use tern_sdk::ui::{self, BadgeSpec, Column, StatItem, TableRow, Tone};
+fn task_rows(
+    config: &config::Config,
+    overrides: &BTreeMap<String, crate::model::Override>,
+) -> Vec<TaskRow> {
+    let now = chrono::Utc::now();
+    let mut rows = config
+        .tasks
+        .values()
+        .map(|task| task_row(task, overrides.get(&task.id), now))
+        .collect::<Vec<_>>();
+    rows.sort_by_key(|row| (row.next.is_none(), row.next));
+    rows
+}
 
-    let enabled = rows.iter().filter(|row| row.task.enabled).count();
-    let next = rows.first().and_then(|row| row.next).map_or_else(
-        || "None".into(),
-        |at| {
-            at.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string()
-        },
-    );
-    let stats = ui::stats([
-        StatItem::new("Tasks", rows.len().to_string()),
-        StatItem::new("Enabled", enabled.to_string()).tone(Tone::Success),
-        StatItem::new("Disabled", (rows.len() - enabled).to_string()),
-        StatItem::new("Next run", next),
-    ]);
-    let tasks = rows.into_iter().map(|row| {
-        let (status, tone) = if !row.task.enabled {
-            ("Disabled", Tone::Neutral)
-        } else if row.rescheduled {
-            ("Rescheduled", Tone::Warning)
-        } else {
-            ("Enabled", Tone::Success)
-        };
-        TableRow::new(row.task.id.clone())
-            .cell("task", row.task.id.clone())
-            .cell("status", BadgeSpec::new(status).tone(tone))
-            .cell("next", row.label)
-            .cell("description", row.task.description.clone())
-            .cell("repo", row.repo)
-            .cell("timeout", row.timeout)
-    });
-    let table = ui::table()
-        .col(Column::new("task", "Task").priority(6.0))
-        .col(Column::new("status", "Status").priority(4.0))
-        .col(Column::new("next", "Next run").priority(3.0))
-        .col(
-            Column::new("description", "Description")
-                .priority(5.0)
-                .grow(1.0),
+fn task_row(
+    task: &crate::model::Task,
+    scheduled: Option<&crate::model::Override>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> TaskRow {
+    // `Local` follows `TZ`, falling back to /etc/localtime.
+    let local = |instant: chrono::DateTime<chrono::Utc>| {
+        instant
+            .with_timezone(&chrono::Local)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+    };
+    let scheduled = scheduled.filter(|_| task.enabled);
+    let (next, label) = if !task.enabled {
+        (None, "disabled".to_string())
+    } else if let Some(value) = scheduled {
+        let reason = value
+            .reason
+            .as_deref()
+            .map(|reason| format!(": {}", truncate(reason, 40)))
+            .unwrap_or_default();
+        (
+            Some(value.due_at),
+            format!("{} (rescheduled{reason})", local(value.due_at)),
         )
-        .col(Column::new("repo", "Repo").priority(2.0))
-        .col(Column::new("timeout", "Timeout").priority(1.0))
-        .rows(tasks.collect::<Vec<_>>());
-    let view = tern_sdk::View::new().main(tern_sdk::nodes![stats, table]);
-    tern::render(session, view)
+    } else {
+        match schedule::next_after(task, now) {
+            Ok(Some(instant)) => (Some(instant), local(instant)),
+            Ok(None) => (None, "never".to_string()),
+            Err(_) => (None, "invalid schedule".to_string()),
+        }
+    };
+    TaskRow {
+        id: task.id.clone(),
+        description: task.description.clone(),
+        enabled: task.enabled,
+        timeout_secs: task.timeout_secs,
+        next,
+        label,
+        rescheduled: scheduled.is_some(),
+        repo: repo_label(&task.repo),
+        timeout: humantime::format_duration(std::time::Duration::from_secs(task.timeout_secs))
+            .to_string(),
+    }
 }
 
 /// Next-run overrides saved by the daemon. The task list works without a
@@ -1090,34 +1108,56 @@ fn saved_overrides(paths: &Paths) -> Vec<crate::model::Override> {
 }
 
 async fn history(command: HistoryCmd, paths: &Paths, json: bool) -> Result<()> {
-    let HistoryCmd { task, limit } = command;
-    let request = crate::model::Command::History {
-        task_id: task.clone(),
-        limit,
-    };
-    if let Some(result) = ipc::call_opt(paths, request).await? {
-        return tern::emit(json, &result, tern::history);
+    if command.interactive && !json {
+        return tern::dashboard::open(paths, Some(command)).await;
     }
-    // No daemon: the SQLite store is the same source of truth, read-only.
-    let records = offline_store(paths)?.history(task.as_deref(), limit)?;
-    let value = serde_json::to_value(&records)?;
+    let value = history_data(paths, command.task.as_deref(), command.limit, false).await?;
     tern::emit(json, &value, tern::history)
 }
 
+async fn load_history(paths: &Paths, task: Option<&str>, limit: usize) -> Result<Value> {
+    history_data(paths, task, limit, true).await
+}
+
+async fn history_data(
+    paths: &Paths,
+    task: Option<&str>,
+    limit: usize,
+    allow_empty: bool,
+) -> Result<Value> {
+    let request = crate::model::Command::History {
+        task_id: task.map(str::to_owned),
+        limit,
+    };
+    if let Some(result) = ipc::call_opt(paths, request).await? {
+        return Ok(result);
+    }
+    if allow_empty && !paths.database.try_exists()? {
+        return Ok(json!([]));
+    }
+    Ok(serde_json::to_value(
+        offline_store(paths)?.history(task, limit)?,
+    )?)
+}
+
 async fn show(run_id: &str, paths: &Paths, json: bool) -> Result<()> {
+    let value = load_run(run_id, paths).await?;
+    tern::emit(json, &value, tern::show)
+}
+
+async fn load_run(run_id: &str, paths: &Paths) -> Result<Value> {
     let request = crate::model::Command::Show {
         run_id: run_id.to_string(),
     };
     if let Some(result) = ipc::call_opt(paths, request).await? {
-        return tern::emit(json, &result, tern::show);
+        return Ok(result);
     }
     let store = offline_store(paths)?;
     let run = store
         .get(run_id)?
         .ok_or_else(|| eyre!("no run {run_id} in {}", paths.database.display()))?;
     let events = store.events(run_id)?;
-    let value = json!({"run": serde_json::to_value(&run)?, "events": events});
-    tern::emit(json, &value, tern::show)
+    Ok(json!({"run": run, "events": events}))
 }
 
 fn offline_store(paths: &Paths) -> Result<Store> {
@@ -1220,15 +1260,17 @@ fn tasks_json(config: &config::Config, paths: &Paths) -> Value {
     let tasks = config
         .tasks
         .iter()
-        .map(|(id, task)| {
-            let mut value = serde_json::to_value(task).unwrap_or(Value::Null);
-            if let (Value::Object(map), Some(file)) = (&mut value, config.sources.get(id)) {
-                map.insert("source".into(), Value::String(source_label(paths, file)));
-            }
-            (id.clone(), value)
-        })
+        .map(|(id, task)| (id.clone(), task_json(task, config, paths)))
         .collect::<serde_json::Map<_, _>>();
     Value::Object(tasks)
+}
+
+fn task_json(task: &crate::model::Task, config: &config::Config, paths: &Paths) -> Value {
+    let mut value = serde_json::to_value(task).unwrap_or(Value::Null);
+    if let (Value::Object(map), Some(file)) = (&mut value, config.sources.get(&task.id)) {
+        map.insert("source".into(), Value::String(source_label(paths, file)));
+    }
+    value
 }
 
 /// A config file path relative to the config directory, e.g.

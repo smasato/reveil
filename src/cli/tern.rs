@@ -1,3 +1,8 @@
+mod actions;
+pub(super) mod dashboard;
+pub(super) mod detail;
+pub(super) mod tasks;
+
 use super::{field, scalar_text};
 use chrono::{DateTime, Local, Utc};
 use eyre::Result;
@@ -117,6 +122,10 @@ pub(super) fn history(value: &Value) -> View {
 }
 
 pub(super) fn status(value: &Value) -> View {
+    status_view(value, None)
+}
+
+fn status_view(value: &Value, selected: Option<&str>) -> View {
     let runs = items(&value["runs"]);
     let stats = ui::stats([
         StatItem::new(
@@ -164,7 +173,14 @@ pub(super) fn status(value: &Value) -> View {
         details = details.item("Override", scalar_text(entry));
     }
     View::new().main(
-        page.child(run_table(runs, "No tracked runs")).child(
+        page.child(match selected {
+            Some(id) => run_table(runs, "No tracked runs")
+                .key("runs")
+                .selectable(true)
+                .selected(id),
+            None => run_table(runs, "No tracked runs"),
+        })
+        .child(
             ui::card()
                 .head("Scheduler details")
                 .collapsible(true)

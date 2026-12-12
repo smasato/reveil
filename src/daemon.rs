@@ -2281,8 +2281,13 @@ impl Engine {
                 let run = self.record(&run_id)?;
                 Ok(serde_json::to_value(self.launch_resume(run).await?)?)
             }
-            Command::Interrupt { run_id } => {
+            Command::Interrupt { run_id, expected } => {
                 let run = self.record(&run_id)?;
+                if expected.is_some_and(|state| state != (run.status, run.segment))
+                    || (expected.is_some() && (run.awaiting_stop || run.finished_at.is_some()))
+                {
+                    bail!("run {run_id} changed; interrupt cancelled");
+                }
                 if run.tab_closed && run.status != RunStatus::Queued {
                     bail!("run has no live target");
                 }
