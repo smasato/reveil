@@ -39,6 +39,7 @@ fn start(line: &[String], pane: &str) -> Output {
     Command::new(&line[0])
         .args(&line[1..])
         .env("TERN_PANE", pane)
+        .env("OSC7577_TOKEN", "test-terminal")
         .stdin(Stdio::null())
         .output()
         .unwrap()
@@ -82,6 +83,24 @@ fn a_permitted_command_line_runs_once_as_the_recorded_process() {
     assert_eq!(refusals[0].tern_pane.as_deref(), Some("pane-2"));
     assert_eq!(refusals[0].argv, permitted.line[1..]);
     assert_eq!(launch::started(&permitted.dir).unwrap(), Some(started));
+}
+
+#[test]
+fn a_guarded_agent_cannot_register_its_own_terminal_restart_command() {
+    let root = tempfile::tempdir().unwrap();
+    let command = [
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "test -z \"${OSC7577_TOKEN+x}\" && test \"$TERN_PANE\" = 101".to_owned(),
+    ];
+    let line = launch::permit(
+        Path::new(REVEIL),
+        &root.path().join("launch"),
+        "id",
+        &command,
+    )
+    .unwrap();
+    assert!(start(&line, "101").status.success());
 }
 
 #[test]
@@ -228,6 +247,27 @@ fn the_extension_reports_a_turn_and_its_approval_wait() {
 
     // Another launch's report is never taken for this launch's state.
     assert!(launch::state(dir.path(), "launch-2").is_err());
+}
+
+#[test]
+fn only_an_addressed_resume_bypasses_the_editor_and_only_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = deliver(
+        dir.path(),
+        "launch-1",
+        json!([
+            {"event": "session_start", "session_file": "/s/a.jsonl"},
+            {"event": "agent_start"},
+            {"event": "agent_end", "payload": {"messages": [
+                {"role": "assistant", "stopReason": "aborted"}
+            ]}},
+            {"event": "resume", "text": "continue\nnext line"},
+            {"event": "agent_start"},
+            {"event": "session_shutdown"}
+        ]),
+    );
+    assert_eq!(output["messages"], json!(["continue\nnext line"]));
+    assert!(output["notes"].as_array().unwrap().is_empty());
 }
 
 #[test]

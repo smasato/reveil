@@ -101,6 +101,8 @@ pub struct State {
     pub session_id: Option<String>,
     /// Finished agent loops.
     pub turns: u64,
+    /// One-use address for delivering a resume without touching the editor.
+    pub resume_key: Option<String>,
     /// How the last finished loop ended, e.g. `stop` or `aborted`.
     pub stop_reason: Option<String>,
     /// Tool calls waiting for a human's approval.
@@ -213,6 +215,10 @@ fn admit(dir: &Path, argv: &[String]) -> Result<std::process::Command> {
     std::fs::rename(&partial, dir.join(STARTED))?;
     let mut command = std::process::Command::new(&argv[3]);
     command
+        // OSC 7577 lets omp replace this pane's restart command with
+        // `omp --restore`, bypassing the permit. Leave Tern's original
+        // command (the guard) in charge of restores and forks.
+        .env_remove("OSC7577_TOKEN")
         .args(&argv[4..])
         .env("REVEIL_LAUNCH_DIR", dir)
         .env("REVEIL_LAUNCH_ID", started.launch_id);

@@ -376,6 +376,48 @@ async fn a_live_agent_is_resumed_in_place() {
 }
 
 #[tokio::test]
+async fn resume_after_escape_never_enters_the_restored_draft() {
+    let world = World::new();
+    let mut record = run("interrupted");
+    let (target, native) = world.start(&record).await;
+    world.tern.prompt(&target, "first").await.unwrap();
+    world.tern.interrupt(&target, Some(&native)).await.unwrap();
+    world.reaches(&target, Some(&native), "idle").await;
+    record.target = Some(target.clone());
+    record.native_session = Some(native.clone());
+    let resumed = world.tern.resume_target(&record).await.unwrap();
+    world
+        .tern
+        .prompt_resume(&resumed, &record, "continue")
+        .await
+        .unwrap();
+    assert_eq!(world.status(&target, Some(&native)).await, "working");
+    let pane = world.pane(&target);
+    assert_eq!(world.read(&format!("panes/{pane}/prompts")), "continue");
+    assert_eq!(world.sent(), ["paste first", "keys Enter", "keys Escape"]);
+}
+
+#[tokio::test]
+async fn a_direct_restore_blocks_a_second_writer_without_closing_the_restored_pane() {
+    let world = World::new();
+    let mut record = run("old");
+    let (target, native) = world.start(&record).await;
+    let pane = world.pane(&target);
+    record.target = Some(target.clone());
+    record.native_session = Some(native.clone());
+    let restore = world.state().join("panes").join(&pane).join("restore");
+    std::fs::write(restore, &native.value).unwrap();
+    world
+        .reaches(&target, Some(&native), "identity changed")
+        .await;
+    let error = world.tern.resume_target(&record).await.unwrap_err();
+    assert!(error.to_string().contains("open in Tern pane"));
+    assert_eq!(world.calls("new").len(), 1);
+    assert!(world.calls("close").is_empty());
+    assert!(world.sent().is_empty());
+}
+
+#[tokio::test]
 async fn omp_without_the_extension_never_receives_the_prompt() {
     let world = World::new();
     std::fs::write(world.state().join("omp-silent"), "").unwrap();
@@ -412,6 +454,13 @@ async fn a_second_conversation_in_the_run_changes_its_identity() {
     assert!(world.tern.close_tab(&target, Some(&native)).await.is_err());
     assert!(world.calls("send").is_empty());
     assert!(world.calls("close").is_empty());
+
+    let mut record = run("run-1");
+    record.target = Some(target);
+    record.native_session = Some(native.clone());
+    let error = world.tern.resume_target(&record).await.unwrap_err();
+    assert!(error.to_string().contains("multiple conversations"));
+    assert_eq!(world.calls("new").len(), 1);
 
     // So does a conversation other than the one the run saved.
     let other = NativeSession {

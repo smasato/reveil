@@ -12,7 +12,8 @@
 // stay silent.
 //
 // `src/launch.rs` reads the file; the field names are shared with its `State`.
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { type FSWatcher, readFileSync, renameSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 
@@ -34,6 +35,7 @@ export default function reveilLaunch(pi: ExtensionAPI) {
 		session_file: null as string | null,
 		session_id: null as string | null,
 		turns: 0,
+		resume_key: null as string | null,
 		stop_reason: null as string | null,
 		approvals: [] as string[],
 		blocked: 0,
@@ -105,7 +107,32 @@ export default function reveilLaunch(pi: ExtensionAPI) {
 		publish(event, ctx);
 	}
 
-	pi.on("session_start", (_event, ctx) => report("session_start", ctx));
+	// Esc can return an aborted prompt to the editor, even across --resume.
+	// A resume is a new user message, not an edit to that draft. Watch only
+	// for this instance's one-use file, never replay an earlier request.
+	let inbox: FSWatcher | undefined;
+	pi.on("session_start", (_event, ctx) => {
+		if (!reports(ctx)) return;
+		if (ctx.hasUI) {
+			inbox = watch(dir, { persistent: false }, (_event, name) => {
+				if (!state.resume_key || name !== `resume-${state.resume_key}`) return;
+				const path = join(dir, name);
+				try {
+					const prompt = readFileSync(path, "utf8");
+					unlinkSync(path);
+					if (state.phase !== "idle" || !ctx.isIdle() || state.moved.length || state.approvals.length) return;
+					state.resume_key = randomUUID();
+					void pi.sendUserMessage(prompt).catch(error => {
+						ctx.ui.notify(`reveil: cannot resume: ${error}`, "error");
+					});
+				} catch (error) {
+					ctx.ui.notify(`reveil: cannot take resume request: ${error}`, "error");
+				}
+			});
+			state.resume_key = randomUUID();
+		}
+		publish("session_start", ctx);
+	});
 	pi.on("session_before_switch", (_event, ctx) => cancel("session_before_switch", ctx));
 	pi.on("session_before_branch", (_event, ctx) => cancel("session_before_branch", ctx));
 	pi.on("session_switch", (_event, ctx) => report("session_switch", ctx));
@@ -137,9 +164,11 @@ export default function reveilLaunch(pi: ExtensionAPI) {
 			state.approvals = state.approvals.filter((id) => id !== event.toolCallId);
 		}),
 	);
-	pi.on("session_shutdown", (_event, ctx) =>
+	pi.on("session_shutdown", (_event, ctx) => {
+		inbox?.close();
 		report("session_shutdown", ctx, () => {
+			state.resume_key = null;
 			state.phase = "shutdown";
-		}),
-	);
+		});
+	});
 }

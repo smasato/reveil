@@ -125,7 +125,15 @@ inspect)
 		line=$(tr '\n' ' ' <"$pane/argv" | sed 's/\\/\\\\/g; s/"/\\"/g')
 		exited=null
 		[ -e "$pane/exited" ] && exited=$(cat "$pane/exited")
-		panes="$panes${panes:+,}{\"pane\":$id,\"args\":[\"-c\",\"$line\"],\"exited\":$exited}"
+		session_file=null
+		if [ -e "$pane/session-file" ]; then
+			session_file="\"$(cat "$pane/session-file")\""
+		fi
+		args="[\"-c\",\"$line\"]"
+		if [ -e "$pane/restore" ]; then
+			args="[\"omp\",\"--restore\",\"$(cat "$pane/restore")\"]"
+		fi
+		panes="$panes${panes:+,}{\"pane\":$id,\"args\":$args,\"exited\":$exited,\"omp_session_file\":$session_file}"
 		[ -e "$pane/tab" ] && continue
 		blocks="{\"id\":$id}"
 		for other in "$state"/panes/*/; do

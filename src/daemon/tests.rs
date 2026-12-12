@@ -1191,6 +1191,32 @@ async fn failed_cleanup_is_recorded_without_blocking_the_task() {
 }
 
 #[tokio::test]
+async fn resume_of_an_unowned_tern_writer_does_not_reserve_a_segment() {
+    let (root, mut engine, task) = fixture();
+    let mut run = active_run(&mut engine, &task);
+    run.target = Some(tern_tab(&engine, root.path(), &run, 1, &[]));
+    run.worktree = Some(task.repo.clone());
+    let pane = tern_state(root.path()).join("panes/101");
+    std::fs::write(pane.join("argv"), "omp\n").unwrap();
+    std::fs::write(
+        pane.join("session-file"),
+        &run.native_session.as_ref().unwrap().value,
+    )
+    .unwrap();
+    engine.persist(&mut run, "old run before restore").unwrap();
+    engine.observe_all().await.unwrap();
+    let stopped = engine.record(&run.id).unwrap();
+    assert_eq!(stopped.status, RunStatus::Interrupted);
+
+    let error = engine.launch_resume(stopped).await.unwrap_err();
+    assert!(error.to_string().contains("open in Tern pane 101"));
+    let saved = engine.record(&run.id).unwrap();
+    assert_eq!(saved.status, RunStatus::Interrupted);
+    assert_eq!(saved.segment, run.segment);
+    assert!(engine.workers.is_empty());
+}
+
+#[tokio::test]
 async fn resume_refuses_to_recreate_a_missing_worktree() {
     let (_root, mut engine, task) = fixture();
     let mut run = active_run(&mut engine, &task);

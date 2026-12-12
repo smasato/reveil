@@ -1508,16 +1508,14 @@ impl Engine {
             bail!(summary);
         }
         let tern = self.tern()?;
-        if let Some(target) = &run.target {
-            match tern.observe(target, run.native_session.as_ref()).await? {
-                Observation::Live(observation) if observation.status == "blocked" => bail!(
-                    "agent is waiting for human input; answer it in its Tern tab, not through resume"
-                ),
-                Observation::Live(observation) if observation.status == "working" => {
-                    bail!("agent is already working")
-                }
-                _ => {}
+        match tern.check_resume(&run).await? {
+            Observation::Live(observation) if observation.status == "blocked" => bail!(
+                "agent is waiting for human input; answer it in its Tern tab, not through resume"
+            ),
+            Observation::Live(observation) if observation.status == "working" => {
+                bail!("agent is already working")
             }
+            _ => {}
         }
         let initial_not_submitted = run.segment == 0 && !run.prompt_submitted;
         if let Some(task) = self.config.tasks.get(&run.task_id) {
@@ -1563,7 +1561,7 @@ impl Engine {
                         .await?;
                     persist_ready(&sender, &id, observation).await?;
                     persist_fence(&sender, &id).await?;
-                    tern.prompt(&target, &text).await
+                    tern.prompt_resume(&target, &worker_run, &text).await
                 }
                 .await;
                 report_worker(&sender, id, outcome).await;

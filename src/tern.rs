@@ -125,11 +125,34 @@ struct Pane {
     #[serde(default)]
     args: Vec<String>,
     exited: Option<i64>,
+    omp_session_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Created {
     block: u64,
+}
+
+impl Inspect {
+    /// Older launches could be restored directly as omp, outside the guard.
+    /// Opening their transcript a second time makes omp fork it on disk.
+    fn ensure_unclaimed(&self, transcript: &Path) -> Result<()> {
+        for pane in &self.panes {
+            if pane.exited.is_none()
+                && (pane.omp_session_file.as_deref() == Some(transcript)
+                    || pane.args.windows(2).any(|pair| {
+                        matches!(pair[0].as_str(), "--restore" | "--resume")
+                            && Path::new(&pair[1]) == transcript
+                    }))
+            {
+                bail!(
+                    "saved conversation is open in Tern pane {}; inspect and close that pane before resuming",
+                    pane.pane
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What Tern holds at the pane a launch started in.
@@ -284,7 +307,7 @@ impl Tern {
         if let Some(thinking) = &task.thinking {
             args.extend(["--thinking".to_string(), thinking.clone()]);
         }
-        let pane = self.launch(target, cwd, args, &task.id).await?;
+        let pane = self.launch(target, cwd, args, &task.id, None).await?;
         self.wait_ready(target, Some(pane), None).await
     }
 
@@ -298,11 +321,7 @@ impl Tern {
         cwd: &Path,
         overlay_path: &Path,
     ) -> Result<AgentObservation> {
-        let expected = run
-            .native_session
-            .as_ref()
-            .filter(|native| native.agent == "omp" && native.kind == "path")
-            .ok_or_else(|| eyre!("run has no saved omp conversation to resume"))?;
+        let expected = saved_session(run)?;
         if target.launch_dir.exists() {
             return self.wait_ready(target, None, Some(expected)).await;
         }
@@ -323,7 +342,9 @@ impl Tern {
             "--resume".to_string(),
             expected.value.clone(),
         ];
-        let pane = self.launch(target, cwd, args, &run.task_id).await?;
+        let pane = self
+            .launch(target, cwd, args, &run.task_id, Some(transcript))
+            .await?;
         self.wait_ready(target, Some(pane), Some(expected)).await
     }
 
@@ -334,6 +355,7 @@ impl Tern {
         cwd: &Path,
         omp_args: Vec<String>,
         task_id: &str,
+        resume: Option<&Path>,
     ) -> Result<u64> {
         let mut script = format!("exec {}", quote(&self.inner.programs.omp));
         for arg in &omp_args {
@@ -352,9 +374,11 @@ impl Tern {
         let created = async {
             let _opening = self.inner.opening.lock().await;
             *self.inner.inspected.lock().await = None;
-            let exists = self
-                .inspect()
-                .await?
+            let inspect = self.inspect().await?;
+            if let Some(transcript) = resume {
+                inspect.ensure_unclaimed(transcript)?;
+            }
+            let exists = inspect
                 .sessions
                 .iter()
                 .any(|session| session.name == target.session);
@@ -564,6 +588,37 @@ impl Tern {
         }
     }
 
+    /// Submit a resume to the verified extension, not to the editor: omp
+    /// may have put a withdrawn prompt there, alongside the user's draft.
+    pub async fn prompt_resume(
+        &self,
+        target: &TernTarget,
+        run: &RunRecord,
+        prompt: &str,
+    ) -> Result<()> {
+        self.live_pane(target, Some(saved_session(run)?)).await?;
+        let dir = &target.launch_dir;
+        let before = launch::state(dir, &target.launch_id)?
+            .ok_or_else(|| eyre!("omp has not reported its state"))?;
+        let key = resume_key(&before)?;
+        let request = dir.join(format!("resume-{key}"));
+        let partial = request.with_extension("tmp");
+        std::fs::write(&partial, prompt)?;
+        std::fs::rename(&partial, &request)?;
+        let deadline = tokio::time::Instant::now() + PROMPT_GATE_TIMEOUT;
+        loop {
+            let state = launch::state(dir, &target.launch_id)?;
+            if state.is_some_and(|s| s.resume_key.is_some() && s.resume_key != before.resume_key) {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let _ = std::fs::remove_file(&request);
+                bail!("omp did not acknowledge the resume within {PROMPT_GATE_TIMEOUT:?}");
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
     /// Interrupt the run agent with one Escape, after identity checks. Omp
     /// aborts the active turn on Escape; on an open approval it is a refusal.
     pub async fn interrupt(
@@ -638,12 +693,39 @@ impl Tern {
         Ok(())
     }
 
+    /// Check before reserving a segment, and again when selecting its tab.
+    pub(crate) async fn check_resume(&self, run: &RunRecord) -> Result<Observation> {
+        let expected = saved_session(run)?;
+        let observation = if let Some(old) = &run.target {
+            let observation = self.observe(old, Some(expected)).await?;
+            if let Observation::Live(agent) = &observation {
+                if agent.status == "idle" {
+                    let state = launch::state(&old.launch_dir, &old.launch_id)?
+                        .ok_or_else(|| eyre!("omp has not reported its state"))?;
+                    resume_key(&state)?;
+                }
+                return Ok(observation);
+            }
+            observation
+        } else {
+            Observation::Gone
+        };
+        let transcript = Path::new(&expected.value);
+        let sessions = self.inner.runs_dir.join(&run.id).join("sessions");
+        if has_second_transcript(&sessions, transcript)? {
+            bail!("multiple conversations in this run; inspect the session files before resuming");
+        }
+        self.inspect().await?.ensure_unclaimed(transcript)?;
+        Ok(observation)
+    }
+
     /// The target a resume continues in: the run's own while its agent is
     /// alive, otherwise a new launch. A tab whose agent exited is closed
     /// first; its conversation is in the transcript, not in the pane.
     pub async fn resume_target(&self, run: &RunRecord) -> Result<TernTarget> {
+        let observation = self.check_resume(run).await?;
         if let Some(old) = &run.target {
-            match self.observe(old, run.native_session.as_ref()).await? {
+            match observation {
                 Observation::Live(_) => return Ok(old.clone()),
                 Observation::Exited => {
                     if let Err(error) = self.close_tab(old, run.native_session.as_ref()).await {
@@ -655,6 +737,26 @@ impl Tern {
         }
         self.create_tab(run)
     }
+}
+
+fn saved_session(run: &RunRecord) -> Result<&NativeSession> {
+    run.native_session
+        .as_ref()
+        .filter(|native| native.agent == "omp" && native.kind == "path")
+        .ok_or_else(|| eyre!("run has no saved omp conversation to resume"))
+}
+
+fn resume_key(state: &State) -> Result<&str> {
+    if state.phase != Phase::Idle || !state.approvals.is_empty() {
+        bail!("omp is not idle; inspect its Tern tab before resuming");
+    }
+    state
+        .resume_key
+        .as_deref()
+        .filter(|key| !key.is_empty() && !key.contains('/'))
+        .ok_or_else(|| {
+            eyre!("this launch cannot receive a direct resume; close its idle tab and resume again")
+        })
 }
 
 /// What the launch's omp last reported, as the daemon's observation. Only
@@ -678,7 +780,7 @@ fn observation(target: &TernTarget, expected: Option<&NativeSession>) -> Result<
     if expected.is_some_and(|expected| {
         (&expected.agent, &expected.kind, &expected.value)
             != (&native.agent, &native.kind, &native.value)
-    }) || has_second_transcript(target, transcript)?
+    }) || has_second_transcript(&sessions_dir(target)?, transcript)?
     {
         return Ok(Observation::IdentityChanged);
     }
@@ -728,12 +830,11 @@ fn sessions_dir(target: &TernTarget) -> Result<PathBuf> {
 /// `transcript`. This catches a replaced conversation even when the
 /// extension did not see the switch. Subagent transcripts live in
 /// subdirectories and do not count.
-fn has_second_transcript(target: &TernTarget, transcript: &Path) -> Result<bool> {
-    let sessions = sessions_dir(target)?;
-    if transcript.parent() != Some(sessions.as_path()) {
+fn has_second_transcript(sessions: &Path, transcript: &Path) -> Result<bool> {
+    if transcript.parent() != Some(sessions) {
         return Ok(false);
     }
-    let entries = match std::fs::read_dir(&sessions) {
+    let entries = match std::fs::read_dir(sessions) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error).wrap_err_with(|| format!("read {}", sessions.display())),

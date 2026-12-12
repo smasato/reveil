@@ -45,13 +45,18 @@ report() {
 	[ -e "$FAKE_TERN/omp-silent" ] && return
 	seq=$((seq + 1))
 	# A fixed past time: a finished loop counts as settled at once.
-	printf '{"launch_id":"%s","pid":%s,"seq":%s,"updated_at":"2026-01-01T00:00:00Z","phase":"%s","session_file":"%s","session_id":"s","turns":%s,"stop_reason":%s,"approvals":%s,"blocked":0,"moved":[]}' \
-		"$REVEIL_LAUNCH_ID" $$ "$seq" "$1" "$transcript" "$turns" "$2" "$3" >"$REVEIL_LAUNCH_DIR/state.json.tmp"
+	printf '{"launch_id":"%s","pid":%s,"seq":%s,"updated_at":"2026-01-01T00:00:00Z","phase":"%s","session_file":"%s","session_id":"s","turns":%s,"stop_reason":%s,"approvals":%s,"blocked":0,"moved":[],"resume_key":"key-%s"}' \
+		"$REVEIL_LAUNCH_ID" $$ "$seq" "$1" "$transcript" "$turns" "$2" "$3" "$seq" >"$REVEIL_LAUNCH_DIR/state.json.tmp"
 	mv "$REVEIL_LAUNCH_DIR/state.json.tmp" "$REVEIL_LAUNCH_DIR/state.json"
 }
 
 report idle null '[]'
 while :; do
+	request="$REVEIL_LAUNCH_DIR/resume-key-$seq"
+	if [ -f "$request" ]; then
+		mv "$request" "$pane/prompts"
+		report working null '[]'
+	fi
 	if [ -s "$pane/input" ]; then
 		mv "$pane/input" "$pane/input.read"
 		while IFS= read -r line; do
