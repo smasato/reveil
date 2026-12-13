@@ -49,13 +49,17 @@ pub(super) fn attention_rows(runs: &[Value], online: bool, all: bool) -> Value {
                 if !all && !category.needs_action() {
                     return None;
                 }
-                Some(serde_json::json!({
+                let mut row = serde_json::json!({
                     "run_id": run["id"], "task_id": run["task_id"], "status": run["status"],
-                    "segment": run["segment"], "category": category.filter(),
+                    "segment": run["segment"], "category": category.reply_group().filter(),
                     "blocks_task": category != attention::Category::Released,
                     "available_actions": actions::commands(run, online),
                     "summary": run["summary"], "artifacts": run["artifacts"],
-                }))
+                });
+                if let Some(approval) = attention::approval(run) {
+                    row["approval"] = approval.clone();
+                }
+                Some(row)
             })
             .collect(),
     )
@@ -259,6 +263,38 @@ fn time_cell(at: DateTime<Utc>, now: DateTime<Utc>) -> TextCell {
         at.with_timezone(&Local)
             .format("%Y-%m-%d %H:%M:%S %:z")
             .to_string(),
+    )
+}
+
+fn outbox_notice(status: &Value, now: DateTime<Utc>) -> Option<ui::Card<()>> {
+    let outbox = &status["outbox"];
+    let mut counts = [
+        ("pending", "pending", Tone::Neutral),
+        ("retrying", "retrying", Tone::Warning),
+        ("failed", "failed (last 24h)", Tone::Error),
+    ]
+    .into_iter()
+    .filter_map(|(key, label, tone)| {
+        let count = outbox[key].as_u64().filter(|count| *count > 0)?;
+        Some((count, label, tone))
+    })
+    .peekable();
+    counts.peek()?;
+    let counts =
+        counts.map(|(count, label, tone)| ui::badge(format!("{count} {label}")).tone(tone));
+    Some(
+        layout::card("Notification delivery", ui::Icon::Bell)
+            .key("notification-delivery")
+            .child(layout::toolbar().children(counts))
+            .children(timestamp(&outbox["next_retry_at"]).map(|at| {
+                ui::text(format!(
+                    "Next retry: {} · {}",
+                    calendar_time(at, now),
+                    relative(at, now)
+                ))
+                .title(local_time_tz(at))
+                .tone(Tone::Muted)
+            })),
     )
 }
 

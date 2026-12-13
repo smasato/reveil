@@ -1448,6 +1448,7 @@ mod tests {
             native_session: None,
             deadline: None,
             summary: None,
+            approval: None,
             artifacts: Vec::new(),
             released: true,
             prompt_submitted: false,

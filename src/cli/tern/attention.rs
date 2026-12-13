@@ -8,8 +8,16 @@ use super::items;
 use serde_json::Value;
 use tern_sdk::ui::{Span, Tone};
 
+pub(super) fn approval(run: &Value) -> Option<&Value> {
+    run.get("approval").filter(|value| {
+        value.is_object() && run["status"] == "attention" && run["finished_at"].is_null()
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Category {
+    /// A live permission request, distinct from a report asking for review.
+    NeedsApproval,
     /// The agent waits for an answer or a decision.
     NeedsReply,
     /// The daemon watches this PR for a qualifying merge.
@@ -27,7 +35,8 @@ pub(super) enum Category {
 impl Category {
     /// In the order filters list them. Counts are indexed by discriminant,
     /// so this is the declaration order too.
-    pub(super) const ALL: [Self; 6] = [
+    pub(super) const ALL: [Self; 7] = [
+        Self::NeedsApproval,
         Self::NeedsReply,
         Self::WaitingForMerge,
         Self::PrClosed,
@@ -62,6 +71,7 @@ impl Category {
             None if !run["finished_at"].is_null() && pull_requests(run).next().is_some() => {
                 Self::Unclassified
             }
+            _ if approval(run).is_some() => Self::NeedsApproval,
             _ => Self::NeedsReply,
         })
     }
@@ -69,12 +79,17 @@ impl Category {
     pub(super) fn needs_action(self) -> bool {
         matches!(
             self,
-            Self::NeedsReply | Self::PrClosed | Self::NeedsRecovery | Self::Unclassified
+            Self::NeedsApproval
+                | Self::NeedsReply
+                | Self::PrClosed
+                | Self::NeedsRecovery
+                | Self::Unclassified
         )
     }
 
     pub(super) fn label(self) -> &'static str {
         match self {
+            Self::NeedsApproval => "Needs approval",
             Self::NeedsReply => "Needs reply",
             Self::WaitingForMerge => "Waiting for merge",
             Self::PrClosed => "PR closed",
@@ -84,9 +99,18 @@ impl Category {
         }
     }
 
+    /// The CLI and existing saved reply filters include permission requests.
+    pub(super) fn reply_group(self) -> Self {
+        match self {
+            Self::NeedsApproval => Self::NeedsReply,
+            other => other,
+        }
+    }
+
     /// The action filter value selecting this category; never a run status.
     pub(super) fn filter(self) -> &'static str {
         match self {
+            Self::NeedsApproval => "needs_approval",
             Self::NeedsReply => "needs_reply",
             Self::WaitingForMerge => "waiting_for_merge",
             Self::PrClosed => "pr_closed",
@@ -104,7 +128,7 @@ impl Category {
 
     pub(super) fn tone(self) -> Tone {
         match self {
-            Self::NeedsReply | Self::PrClosed => Tone::Warning,
+            Self::NeedsApproval | Self::NeedsReply | Self::PrClosed => Tone::Warning,
             Self::WaitingForMerge => Tone::Pending,
             Self::NeedsRecovery => Tone::Error,
             Self::Unclassified | Self::Released => Tone::Neutral,
@@ -114,6 +138,7 @@ impl Category {
     /// What a run of this category waits for.
     pub(super) fn hint(self) -> &'static str {
         match self {
+            Self::NeedsApproval => "The agent is waiting for permission to use a tool.",
             Self::NeedsReply => "The agent waits for an answer or a decision.",
             Self::WaitingForMerge => {
                 "PR state unverified here. The daemon releases the task only after verifying a qualifying merge and an unchanged, idle session."
@@ -160,7 +185,8 @@ impl ActionFilter {
         match self {
             Self::All => true,
             Self::NeedsAction => needs_action(run),
-            Self::Category(category) => Category::of(run) == Some(category),
+            Self::Category(wanted) => Category::of(run)
+                .is_some_and(|category| category == wanted || category.reply_group() == wanted),
         }
     }
 }
@@ -171,7 +197,7 @@ pub(in crate::cli) fn needs_action(run: &Value) -> bool {
     Category::of(run).is_some_and(Category::needs_action)
 }
 
-/// The run's category, or `""` for a run nobody has to look at: active,
+/// What the run waits for, or `""` for a run nobody has to look at: active,
 /// queued, cleanly finished or still stopping.
 pub(super) fn label(run: &Value) -> &'static str {
     Category::of(run).map_or("", Category::label)

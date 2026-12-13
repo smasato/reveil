@@ -92,7 +92,7 @@ impl Engine {
             return Ok(());
         }
         let mut run = self.record(id)?;
-        let Some((url, number)) = self.pending_pr(&run) else {
+        let Some((url, _)) = self.pending_pr(&run) else {
             return Ok(());
         };
         if run.updated_at != updated_at
@@ -125,13 +125,16 @@ impl Engine {
             && file_stamp(&run.result_path)? == run.report_stamp
         {
             run.released = pr.state == "MERGED";
-            self.persist_event(&mut run, &format!("{reason}: {}", pr.url), event)?;
-            if pr.state == "CLOSED" {
-                self.send_notification(format!(
-                    "reveil {}: PR #{number} closed without merging. Review the run before unblocking the task: reveil show {id}",
-                    run.task_id
-                ));
-            }
+            self.atomically(|engine| {
+                engine.persist_event(&mut run, &format!("{reason}: {}", pr.url), event)?;
+                if pr.state == "CLOSED" {
+                    engine.store.enqueue_notice(&Notice::ClosedPr {
+                        id: id.to_owned(),
+                        segment: run.segment,
+                    })?;
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }

@@ -23,13 +23,16 @@
 
 use chrono::{DateTime, Utc};
 use eyre::{Context, Result, bail, eyre};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+
+use crate::model::Approval;
 
 /// Exit code of a refused start (`EX_TEMPFAIL`).
 pub const REFUSED: i32 = 75;
@@ -107,11 +110,95 @@ pub struct State {
     pub stop_reason: Option<String>,
     /// Tool calls waiting for a human's approval.
     pub approvals: Vec<String>,
+    /// Optional detail for the oldest call in `approvals`.
+    #[serde(default, deserialize_with = "deserialize_approval")]
+    approval: Option<ApprovalReport>,
     /// Cancelled attempts to replace the conversation.
     pub blocked: u64,
     /// Replacements that were not cancelled. Not empty means the agent no
     /// longer runs the conversation in `session_file`.
     pub moved: Vec<Moved>,
+}
+
+impl State {
+    /// The oldest pending approval as reported by omp, if it sent details.
+    pub fn approval(&self) -> Option<Approval> {
+        if self.phase != Phase::Working || self.approvals.is_empty() {
+            return None;
+        }
+        let report = self.approval.as_ref()?;
+        Some(Approval {
+            tool: report.tool.map(str::to_owned),
+            target: report.target.map(str::to_owned),
+            requested_at: report.requested_at,
+            pending: self.approvals.len(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ApprovalReport {
+    tool: Option<&'static str>,
+    target: Option<&'static str>,
+    requested_at: DateTime<Utc>,
+}
+
+fn deserialize_approval<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<ApprovalReport>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    // Keep these display allowlists in sync with launch/extension.ts.
+    const TOOLS: &[&str] = &[
+        "ast_edit", "ast_grep", "bash", "edit", "eval", "github", "gitlab", "glob", "grep", "read",
+        "write",
+    ];
+    const BASH_TARGETS: &[&str] = &[
+        "Git commit",
+        "Git fetch",
+        "Git pull",
+        "Git push",
+        "GitHub PR create",
+        "GitHub PR merge",
+        "GitHub PR update",
+    ];
+    const GITHUB_TARGETS: &[&str] = &[
+        "GitHub PR checkout",
+        "GitHub PR create",
+        "GitHub PR push",
+        "GitHub PR update",
+    ];
+
+    // Discard malformed optional details without rejecting the launch state.
+    let value = Value::deserialize(deserializer)?;
+    let Some(requested_at) = value
+        .get("requested_at")
+        .and_then(Value::as_str)
+        .filter(|at| (20..=35).contains(&at.len()))
+        .and_then(|at| at.parse().ok())
+    else {
+        return Ok(None);
+    };
+    let tool = approval_label(value.get("tool"), TOOLS);
+    let targets = match tool {
+        Some("bash") => BASH_TARGETS,
+        Some("github") => GITHUB_TARGETS,
+        _ => &[],
+    };
+    Ok(Some(ApprovalReport {
+        tool,
+        target: approval_label(value.get("target"), targets),
+        requested_at,
+    }))
+}
+
+fn approval_label(value: Option<&Value>, allowed: &[&'static str]) -> Option<&'static str> {
+    let value = value?.as_str()?;
+    if value.len() > 32 {
+        return None;
+    }
+    allowed.iter().copied().find(|&label| label == value)
 }
 
 /// Permit one start of `command` and return the command line to run for it.

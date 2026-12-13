@@ -3,8 +3,8 @@ use super::{
     attention::{self, ActionFilter, Category, needs_action},
     calendar_time,
     facets::{Repositories, Status, StatusCounts, StatusScope, run_status},
-    field, format_duration, items, layout, local_time, relative, resources, run_tone, scalar_text,
-    status_label, time_cell, timestamp,
+    field, format_duration, items, layout, local_time, outbox_notice, relative, resources,
+    run_tone, scalar_text, status_label, time_cell, timestamp,
 };
 use crate::model::RunStatus;
 use chrono::{DateTime, Utc};
@@ -373,9 +373,10 @@ fn attention_stat(runs: &[Value]) -> StatItem {
         });
     let breakdown = Category::ALL
         .into_iter()
+        .map(Category::label)
         .zip(categories)
         .filter(|(_, count)| *count > 0)
-        .map(|(category, count)| format!("{} {count}", category.label()))
+        .map(|(label, count)| format!("{label} {count}"))
         .collect::<Vec<_>>()
         .join(" · ");
     if breakdown.is_empty() {
@@ -506,6 +507,7 @@ pub(super) fn runs(
             page = page.child(ui::text(format!("{label}: {message}")).tone(Tone::Error));
         }
     }
+    page = page.children(outbox_notice(value, now));
     page = match filters {
         Some(f) => {
             let summary = layout::summary([
@@ -772,6 +774,38 @@ mod tests {
         filters.statuses = StatusFilter::from_key("failed").unwrap();
         filters.action = ActionFilter::NeedsAction;
         assert_eq!(ids(&runs, &filters), ["broken"]);
+    }
+
+    #[test]
+    fn approval_rows_keep_the_reply_filter_but_name_the_approval() {
+        let runs = json!([
+            {"id": "approve", "task_id": "publish", "status": "attention",
+                "approval": {"tool": "bash", "target": "git push",
+                    "requested_at": REPORTED, "pending": 1},
+                "summary": "Tool approval required: bash · git push"},
+            {"id": "reply", "task_id": "review", "status": "attention", "finished_at": REPORTED,
+                "summary": "Please decide whether to ship the report."},
+        ]);
+        let mut filters = Filters::default();
+        filters.action = ActionFilter::from_key("needs_reply").unwrap();
+        assert_eq!(ids(&runs, &filters), ["approve", "reply"]);
+        filters.action = ActionFilter::from_key("needs_approval").unwrap();
+        assert_eq!(ids(&runs, &filters), ["approve"]);
+        assert_eq!(ids(&runs, &searching("needs approval")), ["approve"]);
+
+        let text = View::new()
+            .main(run_table(items(&runs).iter(), "none", true, Utc::now()))
+            .plain(260);
+        assert!(text.lines().any(|line| {
+            line.contains("publish")
+                && line.contains("[Needs approval]")
+                && line.contains("git push")
+        }));
+        assert!(text.lines().any(|line| {
+            line.contains("review")
+                && line.contains("[Needs reply]")
+                && !line.contains("Needs approval")
+        }));
     }
 
     #[test]

@@ -391,6 +391,7 @@ pub(crate) mod testing {
             interrupt_sent: false,
             manual: false,
             rescheduled: false,
+            approval: None,
             preflight_key: None,
         }
     }
@@ -828,7 +829,7 @@ mod tests {
         };
         assert_eq!(
             store.calendar_runs(minute(20), minute(30)).unwrap(),
-            [stopping.clone()]
+            std::slice::from_ref(&stopping)
         );
 
         stopped.awaiting_stop = false;

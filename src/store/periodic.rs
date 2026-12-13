@@ -15,7 +15,6 @@ use rusqlite::{Statement, params};
 use super::events::KIND;
 use super::{
     AGENT_STARTED, RUN_COLUMNS, Store, decode_status, decode_time, encode_time, run_from_row,
-    run_projection,
 };
 use crate::model::{RunRecord, RunStatus};
 
@@ -223,7 +222,7 @@ impl Store {
         let mut runs = snapshot
             .prepare(&format!(
                 "SELECT {}, {AGENT_STARTED} FROM runs WHERE {condition} ORDER BY {order}, rowid",
-                run_projection()
+                self.run_projection()
             ))
             .wrap_err("prepare period query")?;
         let mut events = snapshot

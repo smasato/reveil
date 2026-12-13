@@ -385,6 +385,9 @@ pub struct RunRecord {
     pub result_path: PathBuf,
     pub target: Option<TernTarget>,
     pub native_session: Option<NativeSession>,
+    /// Only while omp is waiting. Past requests remain in event snapshots.
+    #[serde(default)]
+    pub approval: Option<Approval>,
     pub deadline: Option<DateTime<Utc>>,
     pub summary: Option<String>,
     pub artifacts: Vec<String>,
@@ -437,10 +440,20 @@ pub enum Outcome {
     Failed,
 }
 
+/// Safe labels for the oldest outstanding request, not the command or prompt.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Approval {
+    pub tool: Option<String>,
+    pub target: Option<String>,
+    pub requested_at: DateTime<Utc>,
+    pub pending: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct AgentObservation {
     pub status: String,
     pub native_session: Option<NativeSession>,
+    pub approval: Option<Approval>,
 }
 
 #[derive(Clone, Debug)]

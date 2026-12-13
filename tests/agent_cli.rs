@@ -84,9 +84,9 @@ dtstart = "2026-01-01T00:00:00"
         daemon
     }
 
-    fn save(&self, id: &str, status: &str, released: bool) {
+    fn run(id: &str, status: &str, released: bool) -> model::RunRecord {
         let at = "2026-01-01T00:00:00Z";
-        let run = serde_json::from_value(json!({
+        serde_json::from_value(json!({
             "id": id, "task_id": "review", "status": status, "scheduled_at": at,
             "created_at": at, "updated_at": at, "started_at": at,
             "finished_at": (status != "working").then_some(at), "repo": "/tmp", "timeout_secs": 60,
@@ -94,10 +94,13 @@ dtstart = "2026-01-01T00:00:00"
             "prompt_submitted": true, "saw_activity": true, "tab_closed": false,
             "segment": 1, "awaiting_stop": false, "interrupt_sent": false, "manual": true
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    fn save(&self, id: &str, status: &str, released: bool) {
         Store::open(&self.paths.database)
             .unwrap()
-            .save(&run, "test outcome")
+            .save(&Self::run(id, status, released), "test outcome")
             .unwrap();
     }
 }
@@ -331,6 +334,46 @@ fn offline_wait_distinguishes_result_attention_failure_and_timeout() {
         fixture.json(&["task", "list", "--fields", "id,next_run"], 0),
         json!({"review": {"id":"review", "next_run":null}})
     );
+}
+
+#[test]
+fn offline_attention_carries_live_approval_details_but_not_on_reported_results() {
+    let fixture = Fixture::new();
+    fixture.save("reported", "attention", false);
+    let approval = json!({
+        "tool": "bash", "target": "git push",
+        "requested_at": "2026-01-01T00:00:12Z", "pending": 2
+    });
+    let mut run = Fixture::run("approval-wait", "attention", false);
+    run.task_id = "inspect".into();
+    run.finished_at = None;
+    run.approval = Some(serde_json::from_value(approval.clone()).unwrap());
+    run.summary = Some("Tool approval required: bash · git push".into());
+    Store::open(&fixture.paths.database)
+        .unwrap()
+        .save(&run, "tool approval requested")
+        .unwrap();
+
+    let value = fixture.json(&["attention"], 0);
+    let rows = value.as_array().unwrap();
+    let waiting = rows
+        .iter()
+        .find(|row| row["run_id"] == "approval-wait")
+        .unwrap();
+    let reported = rows.iter().find(|row| row["run_id"] == "reported").unwrap();
+    assert_eq!(waiting["category"], "needs_reply");
+    assert_eq!(reported["category"], "needs_reply");
+    assert_eq!(waiting["approval"], approval);
+    assert!(reported.get("approval").is_none());
+
+    let output = fixture.cli().arg("attention").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.lines().any(|line| {
+        line.contains("approval-wait")
+            && line.contains("Tool approval required: bash · git push")
+            && line.contains(r#""pending":2"#)
+    }));
 }
 
 #[test]

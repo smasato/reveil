@@ -15,9 +15,80 @@
 import { randomUUID } from "node:crypto";
 import { type FSWatcher, readFileSync, renameSync, unlinkSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ToolApprovalRequestedEvent } from "@oh-my-pi/pi-coding-agent";
 
 type Phase = "idle" | "working" | "shutdown";
+type PendingApproval = {
+	toolCallId: string;
+	report: { tool: string | undefined; target: string | undefined; requested_at: string };
+};
+
+// Keep these display allowlists in sync with the untrusted-state reader in launch.rs.
+const approvalTools: Readonly<Record<string, true>> = {
+	ast_edit: true,
+	ast_grep: true,
+	bash: true,
+	edit: true,
+	eval: true,
+	github: true,
+	gitlab: true,
+	glob: true,
+	grep: true,
+	read: true,
+	write: true,
+};
+const bashTargets: ReadonlyArray<readonly [string, string]> = [
+	["git commit", "Git commit"],
+	["git fetch", "Git fetch"],
+	["git pull", "Git pull"],
+	["git push", "Git push"],
+	["gh pr create", "GitHub PR create"],
+	["gh pr edit", "GitHub PR update"],
+	["gh pr merge", "GitHub PR merge"],
+];
+const githubTargets: Readonly<Record<string, string>> = {
+	pr_checkout: "GitHub PR checkout",
+	pr_create: "GitHub PR create",
+	pr_push: "GitHub PR push",
+	pr_update: "GitHub PR update",
+};
+
+// omp 19.6 provides a rendered prompt, not structured targets. Recognize only
+// the known single-command and JSON prompt forms, and return fixed labels.
+function approvalTarget(tool: string | undefined, { prompt, reason }: ToolApprovalRequestedEvent): string | undefined {
+	if (tool !== "bash" && tool !== "github") return;
+	const full: unknown = prompt?.full;
+	if (typeof full !== "string" || full.length > 2048) return;
+	let header = `Allow tool: ${tool}\n`;
+	if (reason) {
+		if (reason.length > 256 || /[\r\n]/u.test(reason)) return;
+		header += `Reason: ${reason}\n`;
+	}
+	if (!full.startsWith(header)) return;
+	const detail = full.slice(header.length);
+	if (tool === "bash") {
+		const prefix = "Command: ";
+		if (!detail.startsWith(prefix)) return;
+		const command = detail.slice(prefix.length);
+		// No shell syntax, quoted arguments, multi-line or truncated previews.
+		if (/[^A-Za-z0-9 ._/-]/u.test(command)) return;
+		return bashTargets.find(
+			([operation]) => command.startsWith(operation) &&
+				(command.length === operation.length || command[operation.length] === " "),
+		)?.[1];
+	}
+	const prefix = "Arguments:\n";
+	if (!detail.startsWith(prefix)) return;
+	try {
+		const args: unknown = JSON.parse(detail.slice(prefix.length));
+		if (args !== null && typeof args === "object" && "op" in args &&
+			typeof args.op === "string" && Object.hasOwn(githubTargets, args.op)) {
+			return githubTargets[args.op];
+		}
+	} catch {
+		// omp can render arguments that aren't valid JSON (e.g. multi-line strings).
+	}
+}
 
 export default function reveilLaunch(pi: ExtensionAPI) {
 	const dir = process.env.REVEIL_LAUNCH_DIR;
@@ -37,10 +108,12 @@ export default function reveilLaunch(pi: ExtensionAPI) {
 		turns: 0,
 		resume_key: null as string | null,
 		stop_reason: null as string | null,
-		approvals: [] as string[],
 		blocked: 0,
 		moved: [] as { event: string; session_file: string | null; at: string }[],
 	};
+	// Provider tool call IDs can repeat across concurrent loops. omp's
+	// approvalId identifies the request; retain tool call IDs on disk.
+	const approvals = new Map<string, PendingApproval>();
 	let owns: boolean | undefined;
 	let warned = false;
 
@@ -67,9 +140,10 @@ export default function reveilLaunch(pi: ExtensionAPI) {
 
 	// Never throws: omp drops the result of a handler that throws, and a
 	// cancelling handler must still return its cancellation.
-	function publish(event: string, ctx: ExtensionContext) {
+	function publish(event: string, ctx: ExtensionContext, change?: (at: string) => void) {
 		try {
 			const at = new Date().toISOString();
+			change?.(at);
 			const current = ctx.sessionManager.getSessionFile() ?? null;
 			if (state.session_file === null) {
 				state.session_file = current;
@@ -80,7 +154,15 @@ export default function reveilLaunch(pi: ExtensionAPI) {
 			state.seq += 1;
 			state.updated_at = at;
 			const partial = `${file}.tmp`;
-			writeFileSync(partial, JSON.stringify(state), { mode: 0o600 });
+			writeFileSync(
+				partial,
+				JSON.stringify({
+					...state,
+					approvals: Array.from(approvals.values(), ({ toolCallId }) => toolCallId),
+					approval: approvals.values().next().value?.report,
+				}),
+				{ mode: 0o600 },
+			);
 			renameSync(partial, file);
 		} catch (error) {
 			if (warned) return;
@@ -101,10 +183,9 @@ export default function reveilLaunch(pi: ExtensionAPI) {
 		return { cancel: true };
 	}
 
-	function report(event: string, ctx: ExtensionContext, change?: () => void) {
+	function report(event: string, ctx: ExtensionContext, change?: (at: string) => void) {
 		if (!reports(ctx)) return;
-		change?.();
-		publish(event, ctx);
+		publish(event, ctx, change);
 	}
 
 	// Esc can return an aborted prompt to the editor, even across --resume.
@@ -127,7 +208,7 @@ export default function reveilLaunch(pi: ExtensionAPI) {
 					// Check the deadline here too, in case the daemon crashed.
 					unlinkSync(path);
 					if (Date.now() >= expires || state.phase !== "idle" || !ctx.isIdle()) return;
-					if (state.moved.length || state.approvals.length) return;
+					if (state.moved.length || approvals.size) return;
 					state.resume_key = randomUUID();
 					void pi.sendUserMessage(prompt).catch(error => {
 						ctx.ui.notify(`reveil: cannot resume: ${error}`, "error");
@@ -157,25 +238,34 @@ export default function reveilLaunch(pi: ExtensionAPI) {
 			const last = event.messages?.findLast((message) => message.role === "assistant");
 			state.turns += 1;
 			state.stop_reason = last && "stopReason" in last && typeof last.stopReason === "string" ? last.stopReason : null;
-			state.approvals = [];
+			approvals.clear();
 			// Background work omp is still waiting for starts another loop.
 			state.phase = event.willContinue ? "working" : "idle";
 		}),
 	);
 	pi.on("tool_approval_requested", (event, ctx) =>
-		report("tool_approval_requested", ctx, () => {
-			state.approvals.push(event.toolCallId);
+		report("tool_approval_requested", ctx, (at) => {
+			const name: unknown = event.toolName;
+			const tool = typeof name === "string" && name.length <= 32 && Object.hasOwn(approvalTools, name)
+				? name
+				: undefined;
+			const id = event.toolCallId;
+			approvals.set(event.approvalId, {
+				toolCallId: id.length > 0 && id.length <= 128 && !/[^A-Za-z0-9_-]/u.test(id) ? id : randomUUID(),
+				report: { tool, target: approvalTarget(tool, event), requested_at: at },
+			});
 		}),
 	);
 	pi.on("tool_approval_resolved", (event, ctx) =>
 		report("tool_approval_resolved", ctx, () => {
-			state.approvals = state.approvals.filter((id) => id !== event.toolCallId);
+			approvals.delete(event.approvalId);
 		}),
 	);
 	pi.on("session_shutdown", (_event, ctx) => {
 		inbox?.close();
 		report("session_shutdown", ctx, () => {
 			state.resume_key = null;
+			approvals.clear();
 			state.phase = "shutdown";
 		});
 	});

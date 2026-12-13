@@ -2,8 +2,9 @@
 //! whose panes really run their command: the real launch guard, then a
 //! stand-in omp (`tests/tern/fake-omp.sh`).
 
-use reveil::model::{NativeSession, Observation, RunRecord, RunStatus, Task, TernTarget};
+use reveil::model::{Approval, NativeSession, Observation, RunRecord, RunStatus, Task, TernTarget};
 use reveil::tern::{Programs, Tern};
+use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -239,6 +240,7 @@ fn run(id: &str) -> RunRecord {
         tab_closed: false,
         segment: 0,
         report_stamp: None,
+        approval: None,
         awaiting_stop: false,
         interrupt_sent: false,
         manual: false,
@@ -517,6 +519,49 @@ async fn an_approval_wait_is_blocked_and_escape_ends_the_loop() {
     let (target, native) = world.start(&run("run-1")).await;
     world.tern.prompt(&target, "work").await.unwrap();
     world.reaches(&target, Some(&native), "blocked").await;
+    let approval = || async {
+        let Observation::Live(agent) = world.tern.observe(&target, Some(&native)).await.unwrap()
+        else {
+            panic!("approval wait should keep the run live");
+        };
+        assert_eq!(agent.status, "blocked");
+        agent.approval
+    };
+
+    // One launch using the old state format is still blocked.
+    assert!(approval().await.is_none());
+    let state_path = target.launch_dir.join("state.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    state["approvals"] = json!(["call-1", "call-2"]);
+    state["approval"] = json!({
+        "tool": "bash",
+        "target": "Git push",
+        "requested_at": "2026-01-01T00:00:00Z",
+        "pending": 99
+    });
+    std::fs::write(&state_path, state.to_string()).unwrap();
+    let mut expected = Approval {
+        tool: Some("bash".into()),
+        target: Some("Git push".into()),
+        requested_at: "2026-01-01T00:00:00Z".parse().unwrap(),
+        pending: 2,
+    };
+    assert_eq!(approval().await.unwrap(), expected);
+
+    state["approval"]["target"] = json!("Git push\u{1b}https://demo:fake-token@example.invalid");
+    std::fs::write(&state_path, state.to_string()).unwrap();
+    expected.target = None;
+    assert_eq!(approval().await.unwrap(), expected);
+
+    state["approval"]["tool"] = json!("mcp__fake_token");
+    state["approval"]["target"] = json!("Git push");
+    std::fs::write(&state_path, state.to_string()).unwrap();
+    expected.tool = None;
+    assert_eq!(approval().await.unwrap(), expected);
+    state["approval"] = json!(["malformed"]);
+    std::fs::write(&state_path, state.to_string()).unwrap();
+    assert!(approval().await.is_none());
+
     // No prompt goes into an open approval.
     assert!(world.tern.prompt(&target, "more").await.is_err());
     assert_eq!(world.calls("send").len(), 2);

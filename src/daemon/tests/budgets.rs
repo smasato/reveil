@@ -63,7 +63,7 @@ async fn check_dollar_limit(period: &str, limits: Budget) {
     finish(&mut engine, &run, RunStatus::Success, "done");
     read_charges(&mut engine, &task, now).await;
     assert!(engine.budgets.block(&task, now).is_none());
-    assert!(engine.notifications.is_none());
+    assert_eq!(engine.status().unwrap()["outbox"]["pending"], 0);
 
     // Exercise both addition within one conversation and across sessions.
     if period == "daily" {

@@ -21,14 +21,13 @@ pub(super) fn available(conn: &Connection) -> Result<bool> {
     }
 }
 
-/// Held pull requests came later. A database that no daemon knowing them has
-/// opened yet is complete without their table and holds none.
-fn has_holds(conn: &Connection) -> Result<bool> {
+/// Side tables added later may not exist in a read-only v8 history.
+fn has_table(conn: &Connection, name: &str) -> Result<bool> {
     Ok(conn
         .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_holds')",
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
         )?
-        .query_row([], |row| row.get(0))?)
+        .query_row([name], |row| row.get(0))?)
 }
 
 /// Whether run `?2` may change a saved hold: it recorded that hold itself, or
@@ -51,7 +50,11 @@ fn has_reservation_ids(conn: &Connection) -> Result<bool> {
 }
 
 pub(super) fn initialize(conn: &Connection) -> Result<()> {
-    if available(conn)? && has_holds(conn)? && has_reservation_ids(conn)? {
+    if available(conn)?
+        && has_table(conn, "task_holds")?
+        && has_reservation_ids(conn)?
+        && has_table(conn, "task_memory_fences")?
+    {
         return Ok(());
     }
     let tx = conn.unchecked_transaction()?;
@@ -99,14 +102,49 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
              END;",
         )?;
     }
+    if !has_table(&tx, "task_memory_fences")? {
+        // Legacy reports saved the payload and its note in the same transaction.
+        // Without a note, protect the saved decision from other pre-upgrade runs.
+        tx.execute_batch(
+            "CREATE TABLE task_memory_fences (
+                task_id TEXT PRIMARY KEY,
+                recorded_event INTEGER NOT NULL,
+                source_run TEXT REFERENCES runs(id)
+             );
+             INSERT INTO task_memory_fences(task_id, recorded_event, source_run)
+             SELECT memory.task_id, coalesce(
+                 (SELECT id FROM events
+                  WHERE run_id=memory.source_run AND reason='task memory updated'
+                  ORDER BY id DESC LIMIT 1),
+                 (SELECT max(id) FROM events), 0
+             ), memory.source_run FROM task_memory AS memory;",
+        )?;
+    }
     tx.commit().wrap_err("initialize task state")
+}
+
+/// Keep the event fence even though the memory itself is no longer visible.
+/// Only a withdrawal leaves its own run eligible to report a new decision.
+fn record_memory_discard(conn: &Connection, task_id: &str, source_run: Option<&str>) -> Result<()> {
+    conn.prepare_cached(
+        "UPDATE task_memory_fences SET recorded_event=(SELECT coalesce(max(id), 0) FROM events), \
+         source_run=?2 WHERE task_id=?1",
+    )?
+    .execute(params![task_id, source_run])?;
+    Ok(())
 }
 
 /// A run whose success was withdrawn no longer vouches for what it left to
 /// later runs. Joins the caller's save.
 pub(super) fn withdraw(conn: &Connection, task_id: &str, run: &str) -> Result<()> {
-    for sql in [
+    if conn.execute(
         "DELETE FROM task_memory WHERE task_id=?1 AND source_run=?2",
+        params![task_id, run],
+    )? != 0
+    {
+        record_memory_discard(conn, task_id, Some(run))?;
+    }
+    for sql in [
         "DELETE FROM follow_ups WHERE task_id=?1 AND source_run=?2",
         "UPDATE task_holds SET pr=NULL, head=NULL, reason=NULL, recorded_event=(SELECT max(id) FROM events)
          WHERE task_id=?1 AND source_run=?2 AND pr IS NOT NULL",
@@ -175,35 +213,57 @@ impl Store {
         }))
     }
 
-    pub(crate) fn put_memory(&mut self, task: &Task, value: &TaskMemory) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO task_memory(task_id, fingerprint, source_run, updated_at, memory) \
-             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(task_id) DO UPDATE SET \
-             fingerprint=excluded.fingerprint, source_run=excluded.source_run, \
-             updated_at=excluded.updated_at, memory=excluded.memory",
-            params![
-                task.id,
-                task.execution_fingerprint(),
-                value.source_run,
-                encode_time(value.updated_at),
-                json_string(&value.memory, "task memory")?
-            ],
-        )?;
-        Ok(())
+    /// Write only if this conversation knows the current memory decision.
+    /// A resume does not see the context of a new launch.
+    pub(crate) fn put_memory(&mut self, task: &Task, value: &TaskMemory) -> Result<bool> {
+        let tx = self.conn.savepoint()?;
+        let recorded = tx
+            .prepare_cached(
+                "INSERT INTO task_memory_fences(task_id, recorded_event, source_run) \
+                 VALUES (?1, (SELECT coalesce(max(id), 0) FROM events), ?2) \
+                 ON CONFLICT(task_id) DO UPDATE SET \
+                 recorded_event=excluded.recorded_event, source_run=excluded.source_run \
+                 WHERE task_memory_fences.source_run=?2 OR task_memory_fences.recorded_event < \
+                    (SELECT id FROM events WHERE run_id=?2 AND json_extract(data, '$.kind')='launch' \
+                     ORDER BY id LIMIT 1)",
+            )?
+            .execute(params![task.id, value.source_run])?
+            != 0;
+        if recorded {
+            tx.execute(
+                "INSERT INTO task_memory(task_id, fingerprint, source_run, updated_at, memory) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(task_id) DO UPDATE SET \
+                 fingerprint=excluded.fingerprint, source_run=excluded.source_run, \
+                 updated_at=excluded.updated_at, memory=excluded.memory",
+                params![
+                    task.id,
+                    task.execution_fingerprint(),
+                    value.source_run,
+                    encode_time(value.updated_at),
+                    json_string(&value.memory, "task memory")?
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(recorded)
     }
 
     pub(crate) fn clear_memory(&mut self, task_id: &str, expected: Option<&str>) -> Result<bool> {
-        let cleared = self.conn.execute(
+        let tx = self.conn.savepoint()?;
+        let cleared = tx.execute(
             "DELETE FROM task_memory WHERE task_id=?1 AND (?2 IS NULL OR source_run=?2)",
             params![task_id, expected],
         )? != 0;
-        if !cleared && expected.is_some() {
+        if cleared {
+            record_memory_discard(&tx, task_id, None)?;
+        } else if expected.is_some() {
             return Err(CommandError::new(
                 ErrorCode::StateChanged,
                 "task memory changed; review it before clearing",
             )
             .into());
         }
+        tx.commit()?;
         Ok(cleared)
     }
 
@@ -211,7 +271,7 @@ impl Store {
     /// reported it. Unlike memory it is not tied to the task's definition: it
     /// points at open work, which an edited prompt does not close.
     pub(crate) fn task_hold(&self, task: &Task) -> Result<Option<TaskHold>> {
-        if !self.has_continuity || !has_holds(&self.conn)? {
+        if !self.has_continuity || !has_table(&self.conn, "task_holds")? {
             return Ok(None);
         }
         let row = self
@@ -429,7 +489,7 @@ impl Store {
         if !self.has_continuity {
             return Ok(loss);
         }
-        if after.is_none() && has_holds(&self.conn)? {
+        if after.is_none() && has_table(&self.conn, "task_holds")? {
             loss.held_pr = self
                 .conn
                 .prepare_cached("SELECT pr FROM task_holds WHERE task_id=?1 AND pr IS NOT NULL")?
@@ -476,11 +536,13 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (id, saved) in states {
             let (memory, follow_ups) = context_discard(tasks.get(&id), &saved);
-            if memory {
-                tx.execute(
+            if memory
+                && tx.execute(
                     "DELETE FROM task_memory WHERE task_id=?1 AND fingerprint=?2",
                     params![id, saved],
-                )?;
+                )? != 0
+            {
+                record_memory_discard(&tx, &id, None)?;
             }
             if follow_ups {
                 tx.execute(

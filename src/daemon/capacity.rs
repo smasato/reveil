@@ -303,6 +303,7 @@ impl Engine {
             "dispatch_suspended": self.dispatch_suspended,
             "usage": self.usage_status(),
             "budgets": self.budgets.status(config, now),
+            "outbox": self.store.outbox_status(now)?,
             "overrides": self.store.overrides()?,
             "resources": resources,
             "runs": runs,

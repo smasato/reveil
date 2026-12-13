@@ -1,4 +1,5 @@
 use reveil::launch::{self, Phase, REFUSED};
+use reveil::model::Approval;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -205,18 +206,74 @@ fn deliver(dir: &Path, launch_id: &str, steps: Value) -> Value {
 fn the_extension_reports_a_turn_and_its_approval_wait() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(launch::state(dir.path(), "launch-1").unwrap(), None);
-    let steps = |last: Value| {
-        let mut steps = vec![
-            json!({"event": "session_start", "session_file": "/s/a.jsonl"}),
-            json!({"event": "agent_start"}),
-            json!({"event": "tool_approval_requested", "payload": {"toolCallId": "call-1"}}),
-        ];
-        steps.extend(last.as_array().unwrap().iter().cloned());
-        Value::from(steps)
+    let request = |id: &str, tool: &str, full: &str, compact: &str| {
+        let reason = "target not yet approved";
+        let header = format!("Allow tool: {tool}\nReason: {reason}");
+        json!({"event": "tool_approval_requested", "snapshot": true, "payload": {
+            "type": "tool_approval_requested", "sessionId": "session-id",
+            "approvalId": id, "toolCallId": "call-1", "toolName": tool,
+            "approvalMode": "always-ask-cached", "reason": reason, "answerable": true,
+            "safetyChecks": false,
+            "prompt": {"full": format!("{header}\n{full}"), "compact": format!("{header}\n{compact}")}
+        }})
+    };
+    let resolve = |id: &str, tool: &str| {
+        json!({"event": "tool_approval_resolved", "snapshot": true, "payload": {
+            "type": "tool_approval_resolved", "sessionId": "session-id",
+            "approvalId": id, "toolCallId": "call-1", "toolName": tool,
+            "approved": false, "by": "local"
+        }})
+    };
+    let push = "f8bca5e2-484f-442f-bd96-54723a9aa2a1";
+    let pr = "f246db28-ab42-4b53-9a8c-fb21f910dfcb";
+    let command = "Command: git push origin private-branch";
+    let output = deliver(
+        dir.path(),
+        "launch-1",
+        json!([
+            {"event": "session_start", "session_file": "/s/a.jsonl"},
+            {"event": "agent_start"},
+            request(push, "bash", command, command),
+            request(pr, "github",
+                "Arguments:\n{\n  \"op\": \"pr_create\",\n  \"repo\": \"private-org/private-repo\"\n}",
+                "Arguments: { \"op\": \"pr_create\", \"repo\": \"private-org/private-repo\" }"),
+            resolve(push, "bash"),
+            resolve(pr, "github"),
+            request("f0fa5605-74dc-4126-85de-4914fafdb4cb", "mcp__private_tool",
+                "Arguments:\n{\n  \"url\": \"https://demo:mock-approval-credential@example.invalid/\"\n}",
+                "Arguments: { \"url\": \"https://demo:mock-approval-credential@example.invalid/\" }"),
+            {"event": "agent_end", "snapshot": true, "payload": {"messages": [
+                {"role": "user"},
+                {"role": "assistant", "stopReason": "aborted"},
+                {"role": "toolResult"},
+            ]}},
+            {"event": "agent_start"},
+            request("184f174a-6db5-4ad5-acfc-aeea0d3cce91", "bash",
+                "Command:\n  ✓ git push origin private-branch (allowed: git push)\n  ? printenv (requires approval)",
+                "Command:\n  ✓ git push origin private-branch (allowed: git push)\n  ? printenv (requires approval)"),
+            {"event": "session_shutdown"},
+        ]),
+    );
+    let raw_states = output["snapshots"].as_array().unwrap();
+    for state in raw_states {
+        let raw = state.as_str().unwrap();
+        for private in [
+            "private-branch",
+            "private-org",
+            "mcp__private_tool",
+            "mock-approval-credential",
+        ] {
+            assert!(
+                !raw.contains(private),
+                "state saved private approval data: {private}"
+            );
+        }
+    }
+    let snapshot = |index: usize| -> launch::State {
+        serde_json::from_str(raw_states[index].as_str().unwrap()).unwrap()
     };
 
-    deliver(dir.path(), "launch-1", steps(json!([])));
-    let waiting = launch::state(dir.path(), "launch-1").unwrap().unwrap();
+    let waiting = snapshot(0);
     assert_eq!(waiting.phase, Phase::Working);
     assert_eq!(waiting.approvals, ["call-1"]);
     assert_eq!(
@@ -225,26 +282,53 @@ fn the_extension_reports_a_turn_and_its_approval_wait() {
     );
     assert_eq!(waiting.session_id.as_deref(), Some("session-id"));
     assert_eq!((waiting.seq, waiting.turns), (3, 0));
+    let first = waiting.approval().unwrap();
+    assert_eq!(first.tool.as_deref(), Some("bash"));
+    assert_eq!(first.target.as_deref(), Some("Git push"));
+    assert_eq!(first.requested_at, waiting.updated_at);
+    assert_eq!(first.pending, 1);
 
-    deliver(
-        dir.path(),
-        "launch-1",
-        steps(json!([
-            {"event": "tool_approval_resolved", "payload": {"toolCallId": "call-1", "approved": false}},
-            {"event": "agent_end", "payload": {"messages": [
-                {"role": "user"},
-                {"role": "assistant", "stopReason": "aborted"},
-                {"role": "toolResult"},
-            ]}},
-        ])),
+    let both = snapshot(1);
+    assert_eq!(
+        both.approval(),
+        Some(Approval {
+            pending: 2,
+            ..first
+        })
     );
-    let ended = launch::state(dir.path(), "launch-1").unwrap().unwrap();
+    // The provider reused its call ID. Only the corresponding approval ID
+    // disappears; the next request has its own label and receipt time.
+    let after_first = snapshot(2);
+    assert_eq!(after_first.approvals, ["call-1"]);
+    let next = after_first.approval().unwrap();
+    assert_eq!(next.tool.as_deref(), Some("github"));
+    assert_eq!(next.target.as_deref(), Some("GitHub PR create"));
+    assert_eq!(next.requested_at, both.updated_at);
+    assert_eq!(next.pending, 1);
+
+    let resolved = snapshot(3);
+    assert!(resolved.approvals.is_empty());
+    assert!(resolved.approval().is_none());
+    let unknown = snapshot(4).approval().unwrap();
+    assert_eq!(
+        (unknown.tool, unknown.target, unknown.pending),
+        (None, None, 1)
+    );
+    let ended = snapshot(5);
     assert_eq!(ended.phase, Phase::Idle);
     assert_eq!(ended.stop_reason.as_deref(), Some("aborted"));
     assert!(ended.approvals.is_empty());
+    assert!(ended.approval().is_none());
     assert_eq!((ended.turns, ended.blocked), (1, 0));
     assert!(ended.moved.is_empty());
 
+    let compound = snapshot(6).approval().unwrap();
+    assert_eq!(compound.tool.as_deref(), Some("bash"));
+    assert!(compound.target.is_none());
+    let shutdown = launch::state(dir.path(), "launch-1").unwrap().unwrap();
+    assert_eq!(shutdown.phase, Phase::Shutdown);
+    assert!(shutdown.approvals.is_empty());
+    assert!(shutdown.approval().is_none());
     // Another launch's report is never taken for this launch's state.
     assert!(launch::state(dir.path(), "launch-2").is_err());
 }

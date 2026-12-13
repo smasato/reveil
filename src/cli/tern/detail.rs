@@ -622,39 +622,44 @@ fn empty_state(
 
 fn memory_card(value: &Value, online: Option<bool>) -> ui::Card<()> {
     let interactive = online.is_some();
-    let mut card = detail_card("Task memory", Icon::Message, interactive).key("memory");
+    let card = detail_card("Task memory", Icon::Message, interactive).key("memory");
     if let Some(error) = state_error(value, "memory_error") {
         return card.child(ui::text(format!("Task memory unavailable: {error}")).tone(Tone::Error));
     }
     let memory = &value["memory"];
-    if memory.is_null() {
-        return empty_state(
+    let card = if memory.is_null() {
+        empty_state(
             card,
             "No task memory saved",
             Icon::Message,
             "Context appears here when a run saves memory for this task.",
             interactive,
-        );
-    }
-    let mut info = ui::kv();
-    for (key, label) in [("decision", "Decision"), ("next_check", "Next check")] {
-        if let Some(text) = memory[key].as_str().filter(|text| !text.is_empty()) {
-            info = info.item(label, text);
+        )
+    } else {
+        let mut info = ui::kv();
+        for (key, label) in [("decision", "Decision"), ("next_check", "Next check")] {
+            if let Some(text) = memory[key].as_str().filter(|text| !text.is_empty()) {
+                info = info.item(label, text);
+            }
         }
-    }
-    for url in items(&memory["watch"]).iter().filter_map(Value::as_str) {
-        info = info.item("Watch", reference(url));
-    }
-    card = card.child(
-        info.item("Source run", field(memory, "source_run"))
-            .item("Updated", super::run_field(memory, "updated_at")),
+        for url in items(&memory["watch"]).iter().filter_map(Value::as_str) {
+            info = info.item("Watch", reference(url));
+        }
+        card.child(
+            info.item("Source run", field(memory, "source_run"))
+                .item("Updated", super::run_field(memory, "updated_at")),
+        )
+    };
+    let card = card.child(
+        ui::text("Older conversations cannot overwrite newer task memory or restore it after you clear it.")
+            .tone(Tone::Muted),
     );
-    if let Some(online) = online {
+    if let Some(online) = online.filter(|_| !memory.is_null()) {
         let button = ui::button("Clear memory")
             .key(CLEAR_MEMORY)
             .icon(Icon::X)
             .variant("danger");
-        card = card.child(
+        card.child(
             layout::toolbar()
                 .children(source_run_button(memory))
                 .child(if online {
@@ -662,9 +667,10 @@ fn memory_card(value: &Value, online: Option<bool>) -> ui::Card<()> {
                 } else {
                     button.disabled("Start the daemon to clear saved memory.")
                 }),
-        );
+        )
+    } else {
+        card
     }
-    card
 }
 
 fn hold_card(value: &Value, interactive: bool) -> ui::Card<()> {

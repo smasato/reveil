@@ -15,7 +15,7 @@ pub(crate) use show::check_event_fields;
 use super::events::{KIND, KINDS};
 use super::{
     AGENT_STARTED, RUN_COLUMNS, Store, decode_json, decode_opt_time, decode_status,
-    encode_opt_time, json_string, run_from_row, run_projection,
+    encode_opt_time, json_string, run_from_row,
 };
 use crate::model::{CommandError, ErrorCode, NativeSession, RunRecord, RunStatus, TernTarget};
 
@@ -202,6 +202,7 @@ fn column_json(row: &rusqlite::Row<'_>, index: usize, column: &str) -> Result<Va
         | "manual" | "interrupt_sent" | "rescheduled" => json!(row.get::<_, bool>(index)?),
         "target" => stored_json::<TernTarget>(row, index, column)?,
         "native_session" => stored_json::<NativeSession>(row, index, column)?,
+        "approval" => stored_json::<crate::model::Approval>(row, index, column)?,
         "artifacts" => stored_json::<Vec<String>>(row, index, column)?,
         _ => json!(row.get::<_, Option<String>>(index)?),
     })
@@ -352,8 +353,9 @@ impl Store {
                 .iter()
                 .copied()
                 .filter(|name| *name != FIRST_RESULT_AT)
+                .map(|name| super::run_column(name, self.has_approval))
                 .collect(),
-            None => vec![run_projection()],
+            None => vec![self.run_projection()],
         };
         // The first result follows what is read of the run itself.
         let after_run = match direct {

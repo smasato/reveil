@@ -1,8 +1,10 @@
 //! A run's outcome, recovery context and audit history.
 
 use super::{
-    EMPTY, attention::Category, field, format_duration, items, layout, local_time, run_field,
-    run_tone, status_label, timestamp,
+    EMPTY,
+    attention::{self, Category},
+    field, format_duration, items, layout, local_time, local_time_tz, run_field, run_tone,
+    status_label, timestamp,
 };
 use crate::{
     cli::{history::show, plural},
@@ -156,15 +158,24 @@ fn execution_details(run: &Value, info: ui::Kv<()>) -> ui::Kv<()> {
         })
 }
 
+fn stale_memory_note(event: &Value) -> bool {
+    event["kind"] == "note" && event["data"]["memory_ignored"] == "stale"
+}
+
 fn event_label(event: &Value) -> String {
     let time = timestamp(&event["at"])
         .map(local_time)
         .unwrap_or_else(|| field(event, "at"));
     let reason = nonblank(&event["reason"]).unwrap_or("Run event");
-    let reason = reason.strip_prefix("next_run ignored: ").map_or_else(
-        || Cow::Borrowed(reason),
-        |why| Cow::Owned(format!("Next run request ignored: {why}")),
-    );
+    let reason = if stale_memory_note(event) {
+        let why = reason.strip_prefix("memory ignored: ").unwrap_or(reason);
+        Cow::Owned(format!("Task memory protected: {why}"))
+    } else {
+        reason.strip_prefix("next_run ignored: ").map_or_else(
+            || Cow::Borrowed(reason),
+            |why| Cow::Owned(format!("Next run request ignored: {why}")),
+        )
+    };
     let mut label = format!("{time} · {reason}");
     if let Some(status) = nonblank(&event["status"]) {
         label.push_str(" · ");
@@ -262,7 +273,45 @@ fn identity(run: &Value, interactive: bool) -> ui::Card<()> {
     )
 }
 
+fn approval_card(run: &Value, interactive: bool) -> Option<ui::Card<()>> {
+    let approval = attention::approval(run)?;
+    let mut card = if interactive {
+        layout::card("Tool approval pending", Icon::Lock).key("run-approval")
+    } else {
+        ui::card().head("Tool approval pending")
+    };
+    let mut info = ui::kv()
+        .item(
+            "Tool",
+            nonblank(&approval["tool"]).unwrap_or("Not reported"),
+        )
+        .item(
+            "Target",
+            nonblank(&approval["target"]).unwrap_or("Not reported"),
+        );
+    if let Some(at) = timestamp(&approval["requested_at"]) {
+        let waiting = (chrono::Utc::now() - at).to_std().unwrap_or_default();
+        info = info
+            .item("Requested at", local_time_tz(at))
+            .item("Waiting for", format_duration(waiting.as_secs()));
+    }
+    if let Some(count) = approval["pending"].as_u64().filter(|count| *count > 1) {
+        card = card.meta("Oldest request shown");
+        info = info.item("Pending requests", count.to_string());
+    }
+    let hint = match (has_tab(run), interactive) {
+        (true, true) => "Use Open Tern tab to review the request.",
+        (true, false) => "Review the request in the run's Tern tab.",
+        (false, _) => "This run has no open Tern tab.",
+    };
+    Some(card.child(info).child(ui::text(hint).tone(Tone::Muted)))
+}
+
 fn outcome(run: &Value, interactive: bool) -> Option<ui::Card<()>> {
+    if attention::approval(run).is_some() {
+        // The approval card already contains the facts in the short summary.
+        return (!interactive).then(|| identity(run, false));
+    }
     let summary = nonblank(&run["summary"]);
     let notice = notice(run, interactive);
     let card = if interactive {
@@ -336,6 +385,7 @@ pub(super) fn view(value: &Value) -> View {
     let run = &value["run"];
     let mut page = ui::col()
         .children(outcome(run, false))
+        .children(approval_card(run, false))
         .children(artifact_card(run, false));
 
     let mut info = ui::kv().item("Run ID", field(run, "id"));
@@ -602,6 +652,7 @@ impl Timeline {
             ));
         let page = match self.section {
             Section::Overview => page
+                .children(approval_card(run, true))
                 .children(outcome(run, true))
                 .children(artifact_card(run, true))
                 .child(self.details(run)),
@@ -723,7 +774,9 @@ impl Timeline {
                 .enumerate()
                 .map(|(index, event)| {
                     let mut item = event_item(index, event).open(false);
-                    if let Some(status) = nonblank(&event["status"]) {
+                    if stale_memory_note(event) {
+                        item.icon = Some(Icon::Lock);
+                    } else if let Some(status) = nonblank(&event["status"]) {
                         item.icon = Some(status_icon(status));
                     }
                     item
@@ -871,6 +924,50 @@ mod tests {
         let stopping = render(json!({"status": "interrupted", "awaiting_stop": true}));
         assert!(stopping.contains("Waiting for the agent to stop"));
         assert!(!stopping.contains("Needs recovery:"));
+    }
+
+    #[test]
+    fn live_approval_explains_the_wait_without_repeating_the_summary() {
+        let at = "2030-04-07T09:03:12Z".parse().unwrap();
+        let mut run = json!({
+            "status": "attention",
+            "repo": "/work/widgets",
+            "target": target(),
+            "approval": {"tool": "bash", "target": "git push", "requested_at": at, "pending": 3},
+            "summary": "Tool approval required: bash · git push",
+        });
+        let text = render(run.clone());
+        for expected in [
+            "Tool approval pending",
+            "Waiting for",
+            "Oldest request shown",
+            BUTTON,
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        assert!(text.contains(&local_time_tz(at)));
+        assert!(
+            text.lines().any(|line| {
+                line.contains("Pending requests") && line.trim_end().ends_with('3')
+            })
+        );
+        assert_eq!(text.matches("git push").count(), 1, "{text}");
+        assert!(!text.contains("Needs reply:"), "{text}");
+
+        run["approval"]["pending"] = json!(1);
+        run["approval"]["tool"] = Value::Null;
+        run["approval"]["target"] = Value::Null;
+        let text = render(run);
+        assert!(
+            text.lines()
+                .any(|line| { line.contains("Target") && line.contains("Not reported") })
+        );
+        assert!(
+            text.lines()
+                .any(|line| { line.contains("Repository") && line.contains("/work/widgets") })
+        );
+        assert_eq!(text.matches("/work/widgets").count(), 1, "{text}");
+        assert!(!text.contains("Pending requests"), "{text}");
     }
 
     #[test]
@@ -1291,6 +1388,25 @@ mod tests {
         let events = timeline.page(ui::col(), &shown).plain(180);
         assert!(events.contains("Another run queued"));
         assert!(!events.contains("Agent started"));
+    }
+
+    #[test]
+    fn stale_memory_events_explain_the_protection_without_relabeling_other_notes() {
+        let value = json!({
+            "run": {"status": "success"},
+            "events": [
+                {"kind": "note", "data": {"memory_ignored": "stale"},
+                    "reason": "memory ignored: task memory was cleared after the run started"},
+                {"kind": "note", "data": {},
+                    "reason": "memory ignored: task definition changed"},
+            ],
+        });
+        let text = view(&value).plain(180);
+        assert!(
+            text.contains("Task memory protected: task memory was cleared after the run started")
+        );
+        assert!(!text.contains("memory ignored: task memory was cleared"));
+        assert!(text.contains("memory ignored: task definition changed"));
     }
 
     #[test]

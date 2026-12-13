@@ -65,16 +65,24 @@ impl Engine {
                 .and_then(|task| memory.map(|memory| (task, memory)))
             {
                 Ok((task, memory)) => {
-                    self.store.put_memory(
+                    if self.store.put_memory(
                         task,
                         &TaskMemory {
                             memory,
                             source_run: run.id.clone(),
                             updated_at: at,
                         },
-                    )?;
-                    self.store
-                        .note(&run.id, at, "task memory updated", json!({}))?;
+                    )? {
+                        self.store
+                            .note(&run.id, at, "task memory updated", json!({}))?;
+                    } else {
+                        self.store.note(
+                            &run.id,
+                            at,
+                            "memory ignored: task memory changed after this run launched",
+                            json!({"memory_ignored":"stale"}),
+                        )?;
+                    }
                 }
                 Err(why) => {
                     self.store

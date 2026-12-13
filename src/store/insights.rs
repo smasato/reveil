@@ -431,6 +431,7 @@ mod tests {
             interrupt_sent: false,
             manual: false,
             rescheduled: false,
+            approval: None,
             preflight_key: None,
         }
     }

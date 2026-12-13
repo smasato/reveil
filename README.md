@@ -214,8 +214,8 @@ Tern では `task list`、`task show`、`status`、`history`、`show` を表や�
 | `reveil --json task follow-up list TASK` | `key`、`due_at`、`expires_at`、`attempt`、`reason`、`ref`、`source_run` などを含む配列。予約がなければ `[]` |
 | `reveil --json task show TASK --explain` | `task` はタスクキー。`fields.<設定名>.value` と `source`、順序付きの `prompt_parts`。時間の値は秒単位 |
 | `reveil --json doctor` | `checks` の各項目に `name`、`status`、`message`。必要に応じて `path`、`hint` |
-| `reveil --json status` | `runs`、`occupied_slots`、`max_concurrent`、`resources`、`overrides`、`usage`、`budgets`、`config_error`、`dispatch_suspended`、`backend_uncertain` |
-| `reveil --json show RUN_ID` | `run.status`、`run.summary`、`run.artifacts`、`run.cleanup`、`run.rescheduled`、`events` |
+| `reveil --json status` | `runs`、`occupied_slots`、`max_concurrent`、`resources`、`overrides`、`usage`、`budgets`、[`outbox`](#通知)、`config_error`、`dispatch_suspended`、`backend_uncertain` |
+| `reveil --json show RUN_ID` | `run.status`、`run.summary`、`run.approval`、`run.artifacts`、`run.cleanup`、`run.rescheduled`、`events` |
 
 実行の理由を集計するには、表示文の `events[].reason` ではなく `events[].version` と `events[].kind` を使います。バージョン `1` では、たとえば `usage_pulled_forward` に先取りの判断に使った `window`、残量の百分率 `remaining`、リセット時刻 `resets_at` が付きます。次回の変更が使用量による先送りかどうかは `next_run.override.usage_deferred` で判別できます。
 
@@ -233,6 +233,10 @@ reveil --json task list --fields id,enabled,model,next_run
 `attention` は Tern の **Needs action** と同じ基準で実行を選びます。各行の `run_id`、`task_id`、`status`、`segment`、`summary`、`artifacts` に加えて、`blocks_task` で次の実行を妨げているか、`available_actions` で操作候補を確認できます。デーモン停止中は保存済みの状態を使い、操作候補は空になります。
 
 `category` は `needs_reply`（返答や判断待ち）、`needs_recovery`（失敗などからの復旧待ち）、`pr_closed`（未マージで終了）、`unclassified`（返答待ちかマージ待ちか未確認）のいずれかです。`attention --all` は追跡中の `waiting_for_merge`（マージ待ち）と `released`（解除済み）も含めます。
+
+ツールの承認待ちも `needs_reply` です。詳細を取得できた場合、`reveil --json attention` の行と `status`、`show` の実行に `approval` が付きます。`tool` はツール名、`target` は判別できた操作、`requested_at` は拡張が要求を受けた時刻、`pending` は未回答の件数です。複数あるときは最も古い要求を表示します。
+
+承認の詳細には、あらかじめ許可したツール名と Git・GitHub の操作名だけを使います。判別できない項目は `null` です。コマンド全文、引数、承認画面の本文は転記しません。古い拡張などで詳細を取得できない場合は、対象の Tern タブで確認してください。
 
 `task list --summary` はタスクキーごとに `id`、`enabled`、`model`、`next_run`、`last_status`、`source` を返し、プロンプトを省きます。`--fields` で必要な項目だけを選べます。
 
@@ -423,6 +427,8 @@ Insights の **Task outcomes and waits** では、タスクごとに次の値を
 Schedule は RRULE と次回の変更から計算した予定です。変更時刻を過ぎた指定は今後の予定に数えません。追加確認の予約はタスク詳細の **Pending follow-ups** に表示し、定期実行の起動率や平均実行時間の計算には含めません。
 
 キューに入った実行は Runs で確認します。実行詳細の **Execution details** を開くと、**Trigger** で定期実行と先取り、追加確認などを区別できます。Runs と History で **Needs action** を選ぶと、対応が必要な実行だけを表示します。
+
+ツールの承認待ちだけを探すには、Runs または History の **Action** で **Needs approval** を選びます。実行詳細の **Tool approval pending** で操作と待ち時間を確認し、**Open Tern tab** で元のタブを開いて回答します。**Needs reply** フィルターには通常の返答待ちと承認待ちの両方が含まれます。`reveil ui` から承認を代行することはありません。
 
 - `Tab` / `Shift+Tab` またはクリックでタブを切り替えます。`/` で検索し、`Ctrl+U` で検索欄を空にします。`Enter` または `Esc` で検索欄から一覧に戻ります。検索条件はタブごとに保持します。
 - `↑` / `↓` と `Enter`、または行のクリックで詳細を開きます。`Esc` で戻り、一覧での `Esc`、`q` または **Quit** で終了します。画面は 5 秒ごとに更新されます。手動更新は **Refresh** です。
@@ -657,7 +663,11 @@ omp は `success` / `no_changes` の[レポート](#レポートと片付け)に
 
 `memory` は設定を変えずに使えます。判断と理由を `decision`、参照先の絶対 HTTP(S) URL の配列を `watch`、次に確認する点を `next_check` に書きます。少なくとも 1 項目に内容が必要で、`memory` 全体で 4 KiB までです。`next_check` だけでは実行を予約しません。
 
-タスクごとに最新の 1 件を保存します。新しい `memory` は前の内容を丸ごと置き換え、省略すれば前の内容が残ります。新規実行では omp に参考情報として渡し、現在の状態を確認するよう指示します。指示や承認としては扱いません。`resume` は元の会話を使います。
+タスクごとに 1 件を保存します。`memory` を省略すれば前の内容が残ります。新規実行では omp に参考情報として渡し、現在の状態を確認するよう指示します。指示や承認としては扱いません。`resume` は元の会話を使います。
+
+引き継ぎを更新できるのは、現在の内容を残した実行と、その保存後に新しく開始した実行です。たとえば、実行 B が引き継ぎを保存した後で、それより古い実行 A を再開しても、A の `memory` は B の内容を上書きしません。`reveil task memory clear TASK` で削除すると、削除前からある会話は元の書き手も含めて引き継ぎを復活させられません。
+
+この場合も実行結果は保存し、`follow_up` や `hold` はそれぞれの条件で判断します。`reveil ui` の実行詳細では **Events** に **Task memory protected** と表示します。`reveil --json show RUN_ID` では該当イベントの `data.memory_ignored` が `stale` になります。
 
 同じ会話で作業を続けても、その実行が残した引き継ぎと未開始の追加確認は、作業中や承認待ちには消えません。再開後に失敗、結果不明、`needs_attention` の報告で終わった場合は破棄します。中断や時間切れの場合は、デーモンが停止を確認するまで保持します。
 
@@ -959,7 +969,7 @@ omp が待機状態になっただけでは成功としません。reveil が指
 
 デーモンは起動時と 5 分ごとに確認します。報告後に同じリポジトリの実行ブランチから `base_branch` にマージされ、PR の URL が一致し、同じ会話が待機したままのときだけ、`clear` と同様にロックを解除します。履歴は `attention` のままで、タブと worktree も残ります。
 
-PR が未マージのまま閉じたことを確認すると、ロックを残して 1 回だけ通知します。Tern の Overview では **Waiting for merge** から **Needs action** に移り、**PR closed** と表示します。PR が閉じたままなら、デーモンを再起動しても再通知しません。
+マージ待ちの間は通知しません。PR が未マージのまま閉じたことを確認すると、ロックを残して[通知](#通知)を 1 件登録します。Tern の Overview では **Waiting for merge** から **Needs action** に移り、**PR closed** と表示します。PR が閉じたままなら、デーモンを再起動しても同じ通知を新たに登録しません。
 
 `reveil show RUN_ID` で作業内容を確認し、続けるなら `reveil resume RUN_ID`、次の実行を許可するなら `reveil clear RUN_ID` を使います。PR を再オープンした場合は、デーモンが確認するとマージ待ちに戻ります。
 
@@ -1036,7 +1046,7 @@ reveil doctor --login-shell
 
 | 相対パス | 内容 |
 | --- | --- |
-| `state.sqlite3` | 実行状態、履歴、イベント、会話参照、引き継ぎ、保留中の PR、追加確認の予約、予算の通知記録、スケジュールの進捗、次回の変更、名前付きロック |
+| `state.sqlite3` | 実行状態、承認待ちの詳細、履歴、イベント、会話参照、引き継ぎ、保留中の PR、追加確認の予約、通知の送信待ちと失敗記録、予算の通知記録、スケジュールの進捗、次回の変更、名前付きロック |
 | `daemon.sock` | CLI とデーモン間の Unix ソケット |
 | `daemon.log` | LaunchAgent の標準出力と標準エラー |
 | `runs/RUN_ID/initial-prompt.txt` | 作業場所や報告方法を含む初回の指示全文 |
@@ -1054,7 +1064,18 @@ reveil doctor --login-shell
 
 対応待ち、失敗、中断、タイムアウト、結果不明、起動前チェックの失敗、予算への到達、自動実行の停止、Tern への接続待ちの開始、worktree の削除失敗を macOS に通知します。[自動解除を待っている PR](#マージ後の自動解除) が未マージのまま閉じたときも通知します。正常終了や作業対象なしでは通知しません。
 
-デーモンは通知の送信を待たずに、次の予定や CLI からの要求を処理します。通知は `osascript` で順に 1 回ずつ送り、再送しません。送信待ちが 64 件あるときは、新しい通知を破棄してログに記録します。デーモンの終了時は送信を最長 2 秒待ちます。
+デーモンは実行状態の変更と一緒に通知を SQLite の送信待ちキュー（Outbox）に保存します。送信中も次の予定や CLI からの要求を処理します。`osascript` に渡せなければ、失敗してから順に 5 秒後、30 秒後、5 分後に再送します。初回を含めて最大 4 回です。送信前に状態を確認し、回答済みの承認や解除済みのロックなど、対応が済んだ通知は破棄します。
+
+終了時は送信を最長 2 秒待ち、未送信分は次の起動時に引き継ぎます。送信成功は `osascript` が正常終了したという意味で、画面への表示や既読は確認できません。正常終了から送信記録の更新までにデーモンが停止すると、同じ通知が再送されることがあります。
+
+送信待ちや失敗があると、`reveil ui` の Overview と Runs に **Notification delivery** が表示されます。`reveil --json status` の `outbox` でも確認できます。
+
+| フィールド | 意味 |
+| --- | --- |
+| `pending` | 初回の送信を終えていない件数 |
+| `retrying` | 再送待ちまたは再送中の件数 |
+| `next_retry_at` | 次の再送予定時刻。再送待ちがなければ `null` |
+| `failed` | 直近 24 時間に再送の上限に達した件数 |
 
 通知が表示されない場合は「スクリプトエディタ」の通知許可と集中モードを確認してください。常駐時のログは `tail -f "$HOME/.local/state/reveil/daemon.log"` で確認できます。
 

@@ -840,6 +840,7 @@ fn observation(target: &TernTarget, expected: Option<&NativeSession>) -> Result<
     Ok(Observation::Live(AgentObservation {
         status: status(&state).into(),
         native_session: Some(native),
+        approval: state.approval(),
     }))
 }
 
@@ -847,6 +848,7 @@ fn unknown() -> Observation {
     Observation::Live(AgentObservation {
         status: "unknown".into(),
         native_session: None,
+        approval: None,
     })
 }
 

@@ -21,6 +21,24 @@ fn pending(engine: &Engine, task: &Task) -> FollowUp {
     pending.pop().unwrap()
 }
 
+fn memory_report(decision: &str) -> String {
+    json!({"outcome":"success", "summary":"checked", "memory":{"decision":decision}}).to_string()
+}
+
+fn assert_stale_memory(engine: &Engine, run: &RunRecord) {
+    assert!(
+        engine.store.events(&run.id).unwrap().iter().any(|event| {
+            event["kind"] == "note"
+                && event["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.starts_with("memory ignored: "))
+                && event["data"] == json!({"memory_ignored":"stale"})
+        }),
+        "run {} should retain its result and audit why its memory was ignored",
+        run.id
+    );
+}
+
 #[tokio::test]
 async fn memory_survives_restart_and_ignores_bad_reports_but_not_a_clear() {
     let (_root, mut engine, task) = fixture();
@@ -89,6 +107,155 @@ async fn memory_survives_restart_and_ignores_bad_reports_but_not_a_clear() {
 }
 
 #[tokio::test]
+async fn an_older_conversation_cannot_replace_memory_or_suppress_other_handoffs() {
+    let (_root, mut engine, task) = fixture();
+    let task = enable(&mut engine, &task);
+    let old = active_run(&mut engine, &task);
+    report(&mut engine, &old, &memory_report("Keep v1")).await;
+
+    // The next run was queued before this revision, but launches after it.
+    let mut next = engine.enqueue(&task, fixed_time(), true).unwrap();
+    engine
+        .apply_observation(&old.id, native("working"))
+        .await
+        .unwrap();
+    report(
+        &mut engine,
+        &old,
+        &memory_report("Keep the verified v1 release"),
+    )
+    .await;
+    let revised = engine.store.task_memory(&task).unwrap().unwrap();
+    assert_eq!(revised.memory.decision, "Keep the verified v1 release");
+    engine.reserve_slot(&mut next, &task, Utc::now()).unwrap();
+    let next = working_run(&mut engine, next);
+    report(&mut engine, &next, &memory_report("Use v3 instead")).await;
+    let current = engine.store.task_memory(&task).unwrap().unwrap();
+    assert_eq!(current.source_run, next.id);
+    assert_eq!(current.memory.decision, "Use v3 instead");
+
+    engine
+        .apply_observation(&old.id, native("working"))
+        .await
+        .unwrap();
+    let mut stale: Value = serde_json::from_str(HANDOFF).unwrap();
+    stale["hold"] = held(1);
+    let done = report(&mut engine, &old, &stale.to_string()).await;
+    assert_eq!(done.status, RunStatus::NoChanges);
+    let retained = engine.store.task_memory(&task).unwrap().unwrap();
+    assert_eq!(retained.source_run, next.id);
+    assert_eq!(retained.memory, current.memory);
+    assert_stale_memory(&engine, &old);
+    assert_eq!(pending(&engine, &task).source_run, old.id);
+    assert_eq!(engine.store.task_hold(&task).unwrap().unwrap().pr, pr(1));
+}
+
+#[tokio::test]
+async fn a_memory_clear_fences_preexisting_conversations_across_restart() {
+    let (_root, mut engine, task) = fixture();
+    let source = active_run(&mut engine, &task);
+    report(
+        &mut engine,
+        &source,
+        &memory_report("Keep the original version"),
+    )
+    .await;
+    let reader = active_run(&mut engine, &task);
+    report(
+        &mut engine,
+        &reader,
+        r#"{"outcome":"success","summary":"read the saved decision"}"#,
+    )
+    .await;
+    assert_eq!(
+        engine
+            .command(Command::ClearMemory {
+                task_id: task.id.clone(),
+                expected_source: Some(source.id.clone()),
+            })
+            .await
+            .unwrap()["cleared"],
+        true
+    );
+
+    let mut engine = engine_for(engine.paths.clone(), (*engine.config).clone());
+    engine.recover().await.unwrap();
+    for run in [source, reader] {
+        engine
+            .apply_observation(&run.id, native("working"))
+            .await
+            .unwrap();
+        let done = report(
+            &mut engine,
+            &run,
+            &memory_report("Restore the old decision"),
+        )
+        .await;
+        assert_eq!(done.status, RunStatus::Success);
+        assert!(engine.store.task_memory(&task).unwrap().is_none());
+        assert_stale_memory(&engine, &run);
+    }
+
+    let next = active_run(&mut engine, &task);
+    report(&mut engine, &next, &memory_report("Make a fresh decision")).await;
+    assert_eq!(
+        engine.store.task_memory(&task).unwrap().unwrap().source_run,
+        next.id
+    );
+}
+
+#[tokio::test]
+async fn legacy_v8_memory_keeps_its_event_order_after_upgrade() {
+    let (_root, mut engine, task) = fixture();
+    let old = active_run(&mut engine, &task);
+    report(&mut engine, &old, &memory_report("Use legacy v1")).await;
+    let source = active_run(&mut engine, &task);
+    report(&mut engine, &source, &memory_report("Use supported v2")).await;
+    let saved = engine.store.task_memory(&task).unwrap().unwrap();
+    let reader = active_run(&mut engine, &task);
+    report(
+        &mut engine,
+        &reader,
+        r#"{"outcome":"success","summary":"read the saved decision"}"#,
+    )
+    .await;
+
+    let (paths, config) = (engine.paths.clone(), (*engine.config).clone());
+    drop(engine);
+    rusqlite::Connection::open(&paths.database)
+        .unwrap()
+        .execute_batch("DROP TABLE task_memory_fences")
+        .unwrap();
+    let readonly = Store::open_readonly(&paths.database).unwrap();
+    let legacy = readonly.task_memory(&task).unwrap().unwrap();
+    assert_eq!(legacy.source_run, source.id);
+    assert_eq!(legacy.memory, saved.memory);
+    drop(readonly);
+
+    let mut engine = engine_for(paths, config);
+    engine.recover().await.unwrap();
+    engine
+        .apply_observation(&old.id, native("working"))
+        .await
+        .unwrap();
+    report(&mut engine, &old, &memory_report("Restore legacy v1")).await;
+    let retained = engine.store.task_memory(&task).unwrap().unwrap();
+    assert_eq!(retained.source_run, source.id);
+    assert_eq!(retained.memory, saved.memory);
+    assert_stale_memory(&engine, &old);
+
+    engine
+        .apply_observation(&reader.id, native("working"))
+        .await
+        .unwrap();
+    report(&mut engine, &reader, &memory_report("Upgrade to v3")).await;
+    assert_eq!(
+        engine.store.task_memory(&task).unwrap().unwrap().source_run,
+        reader.id
+    );
+}
+
+#[tokio::test]
 async fn changing_inputs_invalidates_old_and_in_flight_handoffs() {
     let (_root, mut engine, task) = fixture();
     opt_in(&mut engine, &task);
@@ -126,6 +293,39 @@ async fn changing_inputs_invalidates_old_and_in_flight_handoffs() {
             .iter()
             .any(|reason| reason.contains("task definition changed"))
     );
+
+    Arc::make_mut(&mut engine.config)
+        .tasks
+        .insert(task.id.clone(), task.clone());
+    engine
+        .store
+        .reconcile_context(&engine.config.tasks)
+        .unwrap();
+    engine
+        .apply_observation(&first.id, native("working"))
+        .await
+        .unwrap();
+    let done = report(
+        &mut engine,
+        &first,
+        &memory_report("Restore a discarded decision"),
+    )
+    .await;
+    assert_eq!(done.status, RunStatus::Success);
+    assert!(engine.store.task_memory(&task).unwrap().is_none());
+    assert_stale_memory(&engine, &first);
+
+    let fresh = active_run(&mut engine, &task);
+    report(
+        &mut engine,
+        &fresh,
+        &memory_report("Use the restored configuration"),
+    )
+    .await;
+    assert_eq!(
+        engine.store.task_memory(&task).unwrap().unwrap().source_run,
+        fresh.id
+    );
 }
 
 #[tokio::test]
@@ -135,6 +335,13 @@ async fn resuming_keeps_context_until_a_new_outcome_withdraws_it() {
     let run = active_run(&mut engine, &task);
     report(&mut engine, &run, HANDOFF).await;
     let check = pending(&engine, &task);
+    let reader = active_run(&mut engine, &task);
+    report(
+        &mut engine,
+        &reader,
+        r#"{"outcome":"success","summary":"read the saved decision"}"#,
+    )
+    .await;
     for state in ["working", "blocked", "working"] {
         engine
             .apply_observation(&run.id, native(state))
@@ -175,6 +382,35 @@ async fn resuming_keeps_context_until_a_new_outcome_withdraws_it() {
     .await;
     assert!(engine.store.task_memory(&task).unwrap().is_none());
     assert!(engine.store.follow_ups(&task).unwrap().is_empty());
+    engine
+        .apply_observation(&reader.id, native("working"))
+        .await
+        .unwrap();
+    let done = report(
+        &mut engine,
+        &reader,
+        &memory_report("Restore the withdrawn decision"),
+    )
+    .await;
+    assert_eq!(done.status, RunStatus::Success);
+    assert!(engine.store.task_memory(&task).unwrap().is_none());
+    assert_stale_memory(&engine, &reader);
+
+    // The producer may correct its own outcome unless the memory was cleared.
+    engine
+        .apply_observation(&run.id, native("working"))
+        .await
+        .unwrap();
+    report(
+        &mut engine,
+        &run,
+        &memory_report("Confirm a replacement decision"),
+    )
+    .await;
+    assert_eq!(
+        engine.store.task_memory(&task).unwrap().unwrap().source_run,
+        run.id
+    );
     engine.stop_notifications().await;
 }
 

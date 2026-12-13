@@ -1,7 +1,7 @@
 use super::{
     EMPTY, Filters,
     attention::{self, Category},
-    items, layout, lists, model_label,
+    items, layout, lists, model_label, outbox_notice,
     resources::{self, Constraints},
     run_tone, status_label, time_cell, timestamp,
     upcoming::{Occurrence, Upcoming},
@@ -105,6 +105,7 @@ fn run_matches(status: &Value, run: &Value, f: &Filters) -> bool {
                 .into_iter()
                 .filter_map(|key| run[key].as_str()),
         ) || (state.contains('_') && f.matches([status_label(state).as_str()]))
+            || f.matches([attention::label(run)])
             || constraints.iter().any(|reason| f.matches([reason.label()]))
             || items(&run["waiting"]).iter().any(|wait| {
                 f.matches(
@@ -501,6 +502,7 @@ impl Overview {
                 },
             ));
         }
+        page = page.children(outbox_notice(status, now));
         let searching = !f.text().trim().is_empty();
         if (online || !focused) && shown == 0 && (focused || searching) {
             page = page.child(layout::no_matches("No matching runs or tasks").frame(true));
@@ -694,6 +696,42 @@ rrule = "FREQ=DAILY;COUNT=1"
         assert!(overview.constrained_task(&status, &f, "deploy"));
         assert!(!overview.constrained_task(&status, &f, "expired"));
         assert!(!overview.constrained_task(&Value::Null, &f, "deploy"));
+    }
+
+    #[test]
+    fn notification_delivery_is_quiet_when_idle_and_shows_the_next_retry() {
+        let now = "2026-12-13T12:00:00Z".parse().unwrap();
+        let overview = Overview::default();
+        let render = |status: &Value| {
+            View::new()
+                .main(overview.view(ui::col(), status, &Filters::default(), now))
+                .plain(160)
+        };
+        assert!(!render(&json!({})).contains("Notification delivery"));
+        assert!(
+            !render(&json!({
+                "outbox": {"pending": 0, "retrying": 0, "failed": 0, "next_retry_at": null}
+            }))
+            .contains("Notification delivery")
+        );
+
+        let status = json!({
+            "outbox": {
+                "pending": 2, "retrying": 3, "failed": 1,
+                "next_retry_at": "2026-12-13T12:05:00Z"
+            }
+        });
+        let text = render(&status);
+        for expected in [
+            "Notification delivery",
+            "2 pending",
+            "3 retrying",
+            "1 failed (last 24h)",
+            "Next retry:",
+            "in 5m",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
     }
 
     #[test]

@@ -28,9 +28,10 @@ pub(super) enum Constraint {
 }
 
 impl Constraint {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::BudgetReached,
         Self::Run(Category::NeedsRecovery),
+        Self::Run(Category::NeedsApproval),
         Self::Run(Category::NeedsReply),
         Self::Run(Category::PrClosed),
         Self::Run(Category::WaitingForMerge),
@@ -72,7 +73,7 @@ impl Constraint {
             Self::Deferred | Self::Stopping => Icon::Clock,
             Self::Run(Category::NeedsReply) => Icon::Message,
             Self::Run(Category::WaitingForMerge) => Icon::Merge,
-            Self::QueueBlocked => Icon::Lock,
+            Self::Run(Category::NeedsApproval) | Self::QueueBlocked => Icon::Lock,
             Self::Run(Category::Unclassified) => Icon::Help,
             Self::Run(_) => Icon::Warn,
         }
@@ -874,6 +875,26 @@ mod tests {
         );
         assert_eq!(cell.icon, Some(Icon::Gauge));
         assert_eq!(cell.tone, Some(Tone::Warning));
+    }
+
+    #[test]
+    fn task_constraints_distinguish_live_approvals_from_reported_requests() {
+        let status = json!({"runs": [
+            {"task_id":"publish", "id":"approval", "status":"attention",
+                "approval":{"tool":"bash","target":"Git push","pending":1}},
+            {"task_id":"review", "id":"report", "status":"attention", "finished_at":"2026-12-01T10:00:00Z"}
+        ]});
+        let render = |task| {
+            View::new()
+                .main(task_state(&status, task).unwrap())
+                .plain(180)
+        };
+        let approval = render("publish");
+        assert!(
+            approval.contains("Needs approval") && !approval.contains("Needs reply"),
+            "{approval}"
+        );
+        assert!(render("review").contains("Needs reply"));
     }
 
     #[test]

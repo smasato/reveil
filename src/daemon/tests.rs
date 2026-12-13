@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 
 mod budgets;
 mod continuity;
+mod outbox;
 mod preflight;
 
 fn fixed_time() -> DateTime<Utc> {
@@ -83,11 +84,11 @@ fn engine_for(paths: Paths, config: Config) -> Engine {
         next_due: HashMap::new(),
         overrides: HashMap::new(),
         terns: HashMap::new(),
-        notifications: None,
+        notifications: JoinSet::new(),
         workers: HashMap::new(),
         worker_tx,
         backend_uncertain: false,
-        queue_waiting: false,
+        queue_waiting: 0,
         startup_failures: 0,
         dispatch_suspended: None,
         last_tick: fixed_time(),
@@ -259,6 +260,7 @@ fn native(status: &str) -> Observation {
     Observation::Live(AgentObservation {
         status: status.into(),
         native_session: None,
+        approval: None,
     })
 }
 
@@ -537,6 +539,7 @@ async fn a_stalled_notifier_does_not_hold_up_status_or_the_next_occurrence() {
             .apply_observation(&run.id, native("blocked"))
             .await
             .unwrap();
+        engine.dispatch_notification(Utc::now()).unwrap();
         engine.tick_at(fixed_time()).unwrap();
         engine.command(Command::Status).await.unwrap()
     })
@@ -2904,6 +2907,11 @@ async fn closing_a_pr_requires_action_once_until_it_reopens_or_merges() {
         &json!({"outcome":"needs_attention","summary":"review","artifacts":[url]}).to_string(),
     )
     .await;
+    assert_eq!(
+        engine.status().unwrap()["outbox"]["pending"],
+        0,
+        "a passive merge wait requires no action"
+    );
     let mut pr = json!({
         "url": url, "headRefName": run.branch, "baseRefName": task.base_branch,
         "isCrossRepository": false, "state": "CLOSED", "mergedAt": null

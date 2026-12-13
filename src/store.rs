@@ -9,6 +9,7 @@ mod events;
 pub(crate) use events::{Baseline, RunEvent};
 pub mod history;
 pub(crate) mod insights;
+pub(crate) mod outbox;
 pub(crate) mod periodic;
 pub(crate) mod timeline;
 
@@ -84,7 +85,8 @@ CREATE TABLE IF NOT EXISTS runs (
     manual INTEGER NOT NULL DEFAULT 0,
     interrupt_sent INTEGER NOT NULL DEFAULT 0,
     preflight_key TEXT,
-    rescheduled INTEGER NOT NULL DEFAULT 0
+    rescheduled INTEGER NOT NULL DEFAULT 0,
+    approval TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_runs_task_created ON runs (task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_task_blocked ON runs (task_id, blocked, released);
@@ -149,12 +151,15 @@ const RUN_COLUMNS: &[&str] = &[
     "interrupt_sent",
     "preflight_key",
     "rescheduled",
+    "approval",
 ];
 
-fn run_projection() -> &'static str {
-    static PROJECTION: std::sync::LazyLock<String> =
-        std::sync::LazyLock::new(|| RUN_COLUMNS.join(", "));
-    &PROJECTION
+fn run_column(name: &'static str, has_approval: bool) -> &'static str {
+    if name == "approval" && !has_approval {
+        "NULL AS approval"
+    } else {
+        name
+    }
 }
 
 /// Timestamps use integer microseconds since the Unix epoch.
@@ -229,8 +234,8 @@ fn check_version(path: &Path, version: u32) -> Result<()> {
     Ok(())
 }
 
-/// The tables, columns and branch uniqueness index the current schema requires.
-fn check_required_schema(conn: &Connection) -> Result<()> {
+/// Check required v8 objects and report whether the optional approval column exists.
+fn check_required_schema(conn: &Connection) -> Result<bool> {
     for table in ["runs", "events", "cursors", "locks", "overrides"] {
         let count: i64 = conn
             .query_row(
@@ -245,7 +250,6 @@ fn check_required_schema(conn: &Connection) -> Result<()> {
             ));
         }
     }
-    check_runs_columns(conn)?;
     let index: i64 = conn
         .query_row(
             "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_runs_branch'",
@@ -258,10 +262,6 @@ fn check_required_schema(conn: &Connection) -> Result<()> {
             "database declares schema v{SCHEMA_VERSION} but the branch uniqueness index is missing"
         ));
     }
-    Ok(())
-}
-
-fn check_runs_columns(conn: &Connection) -> Result<()> {
     let declared: Vec<String> = conn
         .prepare("SELECT name FROM pragma_table_info('runs')")
         .wrap_err("inspect runs columns")?
@@ -272,10 +272,10 @@ fn check_runs_columns(conn: &Connection) -> Result<()> {
     let missing: Vec<&str> = RUN_COLUMNS
         .iter()
         .copied()
-        .filter(|name| !declared.iter().any(|d| d == name))
+        .filter(|name| *name != "approval" && !declared.iter().any(|d| d == name))
         .collect();
     if missing.is_empty() {
-        Ok(())
+        Ok(declared.iter().any(|name| name == "approval"))
     } else {
         Err(eyre!("runs table is missing required columns {missing:?}"))
     }
@@ -311,6 +311,11 @@ fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
             .map(|raw| decode_json::<NativeSession>(&raw, "native_session"))
             .transpose()
             .map_err(field)?,
+        approval: row
+            .get::<_, Option<String>>("approval")?
+            .map(|raw| decode_json(&raw, "approval"))
+            .transpose()
+            .map_err(field)?,
         deadline: decode_opt_time(row.get("deadline")?).map_err(field)?,
         summary: row.get("summary")?,
         artifacts: decode_json(&row.get::<_, String>("artifacts")?, "artifacts").map_err(field)?,
@@ -334,9 +339,23 @@ pub struct Store {
     conn: Connection,
     /// A reader may open an older v8 database before the first new daemon start.
     has_continuity: bool,
+    has_approval: bool,
 }
 
 impl Store {
+    fn run_projection(&self) -> &'static str {
+        static CURRENT: std::sync::LazyLock<String> =
+            std::sync::LazyLock::new(|| RUN_COLUMNS.join(", "));
+        static LEGACY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            RUN_COLUMNS
+                .iter()
+                .map(|name| run_column(name, false))
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
+        if self.has_approval { &CURRENT } else { &LEGACY }
+    }
+
     /// Open a writable store, initializing only an empty database.
     pub fn open(path: &Path) -> Result<Store> {
         if let Some(parent) = path.parent() {
@@ -369,7 +388,7 @@ impl Store {
         } else {
             check_version(path, version)?;
         }
-        check_required_schema(&conn)?;
+        let has_approval = check_required_schema(&conn)?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .wrap_err("enable WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")
@@ -377,6 +396,10 @@ impl Store {
         conn.pragma_update(None, "synchronous", "FULL")
             .wrap_err("set synchronous")?;
         continuity::initialize(&conn)?;
+        if !has_approval {
+            conn.execute_batch("ALTER TABLE runs ADD COLUMN approval TEXT")?;
+        }
+        outbox::initialize(&conn)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS budget_alerts (
                 task_id TEXT NOT NULL,
@@ -388,6 +411,7 @@ impl Store {
         Ok(Store {
             conn,
             has_continuity: true,
+            has_approval: true,
         })
     }
 
@@ -427,11 +451,12 @@ impl Store {
         conn.busy_timeout(BUSY_TIMEOUT)
             .wrap_err("set busy timeout")?;
         check_version(path, user_version(&conn)?)?;
-        check_required_schema(&conn)?;
+        let has_approval = check_required_schema(&conn)?;
         let has_continuity = continuity::available(&conn)?;
         Ok(Store {
             conn,
             has_continuity,
+            has_approval,
         })
     }
 
@@ -457,7 +482,13 @@ impl Store {
             .as_ref()
             .map(|native| json_string(native, "run.native_session"))
             .transpose()?;
+        let approval = run
+            .approval
+            .as_ref()
+            .map(|value| json_string(value, "run.approval"))
+            .transpose()?;
         let artifacts = json_string(&run.artifacts, "run.artifacts")?;
+        let reopened = matches!(event, RunEvent::PrReopened);
         let event = json_string(
             &events::Snapshot {
                 version: 1,
@@ -477,8 +508,8 @@ impl Store {
              worktree, cleanup, \
              result_path, target, native_session, deadline, summary, artifacts, released, \
              prompt_submitted, saw_activity, tab_closed, segment, report_stamp, awaiting_stop, manual, interrupt_sent, \
-             first_started_at, preflight_key, rescheduled) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31) \
+             first_started_at, preflight_key, rescheduled, approval) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32) \
              ON CONFLICT (id) DO UPDATE SET \
              task_id=excluded.task_id, scheduled_at=excluded.scheduled_at, \
              created_at=excluded.created_at, updated_at=excluded.updated_at, \
@@ -494,7 +525,7 @@ impl Store {
              segment=excluded.segment, report_stamp=excluded.report_stamp, \
              awaiting_stop=excluded.awaiting_stop, manual=excluded.manual, interrupt_sent=excluded.interrupt_sent, \
              first_started_at=excluded.first_started_at, preflight_key=excluded.preflight_key, \
-             rescheduled=excluded.rescheduled",
+             rescheduled=excluded.rescheduled, approval=excluded.approval",
             params![
                 run.id,
                 run.task_id,
@@ -527,6 +558,7 @@ impl Store {
                 encode_opt_time(run.first_started_at),
                 run.preflight_key,
                 run.rescheduled,
+                approval,
             ],
         )
         .wrap_err("insert run row")?;
@@ -535,6 +567,7 @@ impl Store {
             params![run.id, encode_time(run.updated_at), reason, event],
         )
         .wrap_err("insert run event")?;
+        outbox::reconcile_run(&tx, run, reopened)?;
         // An interrupt records intent before delivery. Withdraw this run's
         // earlier success only once the agent has actually stopped.
         if run.segment > 0
@@ -581,7 +614,7 @@ impl Store {
     pub fn get(&self, run_id: &str) -> Result<Option<RunRecord>> {
         self.conn
             .query_row(
-                &format!("SELECT {} FROM runs WHERE id = ?1", run_projection()),
+                &format!("SELECT {} FROM runs WHERE id = ?1", self.run_projection()),
                 [run_id],
                 run_from_row,
             )
@@ -653,7 +686,7 @@ impl Store {
             .conn
             .prepare(&format!(
                 "SELECT {} FROM runs {} ORDER BY created_at DESC, rowid DESC LIMIT ?1",
-                run_projection(),
+                self.run_projection(),
                 if task_id.is_some() {
                     "WHERE task_id = ?2"
                 } else {
@@ -732,7 +765,7 @@ impl Store {
                  WHERE (blocked = 1 AND released = 0) OR awaiting_stop = 1 \
                  OR (target IS NOT NULL AND tab_closed = 0) \
                  ORDER BY scheduled_at ASC, rowid ASC",
-                run_projection()
+                self.run_projection()
             ))
             .wrap_err("prepare tracked query")?;
         let mapped = stmt
@@ -753,7 +786,7 @@ impl Store {
                      WHERE task_id = ?1 AND ((blocked = 1 AND released = 0) OR awaiting_stop = 1) \
                      AND (?2 IS NULL OR id != ?2) \
                      ORDER BY scheduled_at ASC, rowid ASC LIMIT 1",
-                    run_projection()
+                    self.run_projection()
                 ),
                 params![task_id, except],
                 run_from_row,
@@ -1028,6 +1061,7 @@ mod tests {
             interrupt_sent: false,
             manual: false,
             rescheduled: false,
+            approval: None,
             preflight_key: Some("pino 10.4.0>10.4.1~".into()),
         }
     }
@@ -1460,16 +1494,36 @@ mod tests {
         let (mut db, path) = store(&dir);
         db.save(&fixture("legacy"), "preserved").unwrap();
         db.conn
-            .execute_batch("DROP TABLE follow_ups; DROP TABLE task_memory")
+            .execute_batch(
+                "DROP TABLE follow_ups; DROP TABLE task_memory; \
+                ALTER TABLE runs DROP COLUMN approval; DROP TABLE notification_outbox;",
+            )
             .unwrap();
         drop(db);
         let reader = Store::open_readonly(&path).unwrap();
         assert_eq!(reader.events("legacy").unwrap()[0]["reason"], "preserved");
+        assert!(reader.get("legacy").unwrap().unwrap().approval.is_none());
+        let page = reader
+            .history_page(
+                &history::HistoryQuery {
+                    fields: Some(vec!["id".into(), "approval".into()]),
+                    limit: 1,
+                    ..Default::default()
+                },
+                |run| Ok(serde_json::to_value(run)?),
+            )
+            .unwrap();
+        assert_eq!(
+            page["runs"],
+            serde_json::json!([{"id":"legacy","approval":null}])
+        );
         assert!(!continuity::available(&reader.conn).unwrap());
         drop(reader);
 
         let writer = Store::open(&path).unwrap();
         assert_eq!(writer.events("legacy").unwrap()[0]["reason"], "preserved");
+        assert!(writer.get("legacy").unwrap().unwrap().approval.is_none());
+        assert_eq!(writer.outbox_status(Utc::now()).unwrap()["pending"], 0);
         assert!(writer.due_follow_ups(Utc::now()).unwrap().is_empty());
         writer.conn.execute_batch("DROP TABLE task_memory").unwrap();
         // A missing half of the extension is damage, not a fresh database.

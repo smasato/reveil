@@ -55,14 +55,18 @@ impl Totals {
         }
     }
 
-    fn exceeded(&self, limits: Budget) -> impl Iterator<Item = (&'static str, NaiveDate, String)> {
+    fn exceeded(
+        &self,
+        limits: Budget,
+    ) -> impl Iterator<Item = (&'static str, NaiveDate, f64, f64)> {
         [
             ("daily", self.day, self.daily_usd, limits.daily_usd),
             ("weekly", self.week, self.weekly_usd, limits.weekly_usd),
-        ].into_iter().filter_map(|(period, start, cost, limit)| {
+        ]
+        .into_iter()
+        .filter_map(|(period, start, cost, limit)| {
             let limit = limit?;
-            (cost >= limit).then(|| (period, start,
-                format!("{period} budget reached (${cost:.4} of ${limit:.4}); automatic launches paused")))
+            (cost >= limit).then_some((period, start, cost, limit))
         })
     }
 }
@@ -165,13 +169,25 @@ impl Tracker {
     }
 
     pub(super) fn block(&self, task: &Task, now: DateTime<Utc>) -> Option<Block> {
-        let account = self.0.get(&task.id)?;
+        self.check(&task.id, now, None)
+    }
+
+    /// Admission considers either limit. A retry must still exceed the same
+    /// limit for the same local day or week that raised the original alert.
+    pub(super) fn check(
+        &self,
+        task: &str,
+        now: DateTime<Utc>,
+        only: Option<(&str, NaiveDate)>,
+    ) -> Option<Block> {
+        let account = self.0.get(task)?;
         match &account.current {
             Some(totals) if totals.day == now.with_timezone(&account.timezone).date_naive() => {
-                totals
-                    .exceeded(account.limits)
-                    .next()
-                    .map(|(_, _, why)| Block::Exceeded(why))
+                totals.exceeded(account.limits)
+                    .find(|(period, start, ..)| only.is_none_or(|key| key == (*period, *start)))
+                    .map(|(period, _, cost, limit)| Block::Exceeded(format!(
+                        "{period} budget reached (${cost:.4} of ${limit:.4}); automatic launches paused"
+                    )))
             }
             _ => Some(Block::Checking),
         }
@@ -198,7 +214,6 @@ impl Tracker {
 
 impl Engine {
     pub(super) async fn refresh_budgets(&mut self, now: DateTime<Utc>) -> Result<()> {
-        let mut alerts = Vec::new();
         for (id, account) in &mut self.budgets.0 {
             if let Some(worker) = &account.pending {
                 if !worker.is_finished() {
@@ -207,10 +222,8 @@ impl Engine {
                 let (cache, totals) = account.pending.take().unwrap().await?;
                 account.cache = cache;
                 if totals.day == now.with_timezone(&account.timezone).date_naive() {
-                    for (period, start, reason) in totals.exceeded(account.limits) {
-                        if self.store.mark_budget_alert(id, period, start)? {
-                            alerts.push(format!("reveil {id}: {reason}"));
-                        }
+                    for (period, start, ..) in totals.exceeded(account.limits) {
+                        self.store.mark_budget_alert(id, period, start)?;
                     }
                     account.current = Some(totals);
                 }
@@ -235,9 +248,6 @@ impl Engine {
             account.pending = Some(tokio::task::spawn_blocking(move || {
                 scan(timezone, totals, sessions, cache)
             }));
-        }
-        for alert in alerts {
-            self.send_notification(alert);
         }
         Ok(())
     }

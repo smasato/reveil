@@ -31,17 +31,29 @@ impl Store {
 
     /// One durable marker per task and limit, not one row per day.
     pub(crate) fn mark_budget_alert(
-        &self,
+        &mut self,
         task: &str,
         period: &str,
         start: chrono::NaiveDate,
-    ) -> Result<bool> {
-        let changed = self.conn.execute(
+    ) -> Result<()> {
+        let tx = self.conn.savepoint()?;
+        let changed = tx.execute(
             "INSERT INTO budget_alerts (task_id, period, start) VALUES (?1, ?2, ?3) \
              ON CONFLICT(task_id, period) DO UPDATE SET start = excluded.start \
              WHERE budget_alerts.start <> excluded.start",
             params![task, period, start.to_string()],
         )?;
-        Ok(changed != 0)
+        if changed != 0 {
+            super::outbox::enqueue(
+                &tx,
+                &super::outbox::Notice::Budget {
+                    task: task.to_owned(),
+                    period: period.to_owned(),
+                    start,
+                },
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 }

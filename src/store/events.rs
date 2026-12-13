@@ -1,7 +1,7 @@
 //! Machine-readable decisions live alongside the human reason in v8 event JSON.
 //! Only events written before `kind` existed are identified by their old text.
 
-use super::{Store, encode_time, run_from_row, run_projection};
+use super::{Store, encode_time, run_from_row};
 use crate::model::{RunRecord, RunStatus, RunTrigger};
 use crate::usage;
 use chrono::{DateTime, Utc};
@@ -231,7 +231,7 @@ impl Store {
                         ELSE json_extract(data, '$.version') = 1 \
                             AND json_extract(data, '$.kind') = 'prompt_submission_intent' END) \
                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                    run_projection()
+                    self.run_projection()
                 ),
                 params![task_id, encode_time(since)],
                 run_from_row,
