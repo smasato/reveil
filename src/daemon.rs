@@ -27,6 +27,7 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
+mod capacity;
 mod merged_pr;
 
 const MAX_FRAME: u64 = 1024 * 1024;
@@ -1250,52 +1251,42 @@ impl Engine {
             if available == 0 || self.dispatch_suspended.is_some() {
                 break;
             }
-            let task = config
-                .tasks
-                .get(&run.task_id)
-                .filter(|task| task.enabled || run.manual);
-            let Some(task) = task else {
-                run.status = RunStatus::Cancelled;
-                run.released = true;
-                run.summary =
-                    Some("task removed or automatic scheduling disabled before dispatch".into());
-                run.finished_at = Some(Utc::now());
-                self.persist(&mut run, "queued task no longer eligible")?;
-                continue;
-            };
-            if let Some(blocker) = self.store.blocking(&run.task_id, Some(&run.id))? {
-                run.status = RunStatus::Skipped;
-                run.released = true;
-                run.finished_at = Some(Utc::now());
-                run.summary = Some(format!(
-                    "another run acquired the task lock while queued: {}",
-                    blocker.id
-                ));
-                self.persist(
-                    &mut run,
-                    "queued occurrence skipped after native resume acquired task lock",
-                )?;
-                continue;
-            }
-            // A resource without room keeps the run queued; the runs behind
-            // it that do not need the resource may start first.
-            if let Some((name, limit)) = resources.full(task) {
-                let waiting = format!("waiting for resource '{name}' (limit {limit} reached)");
-                if run.summary.as_deref() != Some(waiting.as_str()) {
-                    run.summary = Some(waiting);
-                    self.persist(&mut run, "queued run waits for a resource")?;
+            let task = match self.admission(&run, &config, &resources, Utc::now())? {
+                Admission::Start(task) => task,
+                Admission::Ineligible => {
+                    run.status = RunStatus::Cancelled;
+                    run.released = true;
+                    run.summary = Some(
+                        "task removed or automatic scheduling disabled before dispatch".into(),
+                    );
+                    run.finished_at = Some(Utc::now());
+                    self.persist(&mut run, "queued task no longer eligible")?;
+                    continue;
                 }
-                continue;
-            }
-            // A low window drops an early run instead of deferring the
-            // task.
-            let pulled = self
-                .store
-                .run_has_event(&run.id, usage::PULL_REASON_PREFIX)?;
-            if !run.manual
-                && let Some(block) = self.usage_block(task, Utc::now())
-            {
-                if pulled {
+                Admission::Locked(blocker) => {
+                    run.status = RunStatus::Skipped;
+                    run.released = true;
+                    run.finished_at = Some(Utc::now());
+                    run.summary = Some(format!(
+                        "another run acquired the task lock while queued: {blocker}"
+                    ));
+                    self.persist(
+                        &mut run,
+                        "queued occurrence skipped after native resume acquired task lock",
+                    )?;
+                    continue;
+                }
+                // The runs behind it that do not need the resource may
+                // start first.
+                Admission::Full(name, limit) => {
+                    let waiting = format!("waiting for resource '{name}' (limit {limit} reached)");
+                    if run.summary.as_deref() != Some(waiting.as_str()) {
+                        run.summary = Some(waiting);
+                        self.persist(&mut run, "queued run waits for a resource")?;
+                    }
+                    continue;
+                }
+                Admission::Dropped(block) => {
                     run.status = RunStatus::Skipped;
                     run.released = true;
                     run.finished_at = Some(Utc::now());
@@ -1303,11 +1294,11 @@ impl Engine {
                     self.persist(&mut run, "early run dropped for usage")?;
                     continue;
                 }
-                if task.usage_defer {
+                Admission::Deferred(task, block) => {
                     self.defer(run, task, block)?;
                     continue;
                 }
-            }
+            };
             run.repo = task.repo.clone();
             run.timeout_secs = task.timeout_secs;
             // Whatever the run waited for in the queue is over.
@@ -1329,6 +1320,47 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// What dispatch does with the queued `run` once an execution slot is
+    /// free for it, given the resources the runs before it hold. `status`
+    /// reports the same decision as the reason a run waits.
+    fn admission<'a>(
+        &self,
+        run: &RunRecord,
+        config: &'a Config,
+        resources: &ResourceUse<'a>,
+        now: DateTime<Utc>,
+    ) -> Result<Admission<'a>> {
+        let task = config
+            .tasks
+            .get(&run.task_id)
+            .filter(|task| task.enabled || run.manual);
+        let Some(task) = task else {
+            return Ok(Admission::Ineligible);
+        };
+        if let Some(blocker) = self.store.blocking(&run.task_id, Some(&run.id))? {
+            return Ok(Admission::Locked(blocker.id));
+        }
+        if let Some((name, limit)) = resources.full(task) {
+            return Ok(Admission::Full(name, limit));
+        }
+        if !run.manual
+            && let Some(block) = self.usage_block(task, now)
+        {
+            // A low window drops an early run instead of deferring the
+            // task.
+            if self
+                .store
+                .run_has_event(&run.id, usage::PULL_REASON_PREFIX)?
+            {
+                return Ok(Admission::Dropped(block));
+            }
+            if task.usage_defer {
+                return Ok(Admission::Deferred(task, block));
+            }
+        }
+        Ok(Admission::Start(task))
     }
 
     fn prepare_files(&self, run: &RunRecord, advisor_model: Option<&str>) -> Result<PathBuf> {
@@ -2317,14 +2349,15 @@ impl Engine {
 
     async fn command(&mut self, command: Command) -> Result<Value> {
         match command {
-            Command::Status => Ok(
-                json!({"pid":std::process::id(),"config":self.paths.config,"state_dir":self.paths.state_dir,"config_error":self.config_error,"max_concurrent":self.config.settings.max_concurrent,"occupied_slots":self.slots()?,"backend_uncertain":self.backend_uncertain,"dispatch_suspended":self.dispatch_suspended,"usage":self.usage_status(),"overrides":self.store.overrides()?,"runs":self.store.tracked()?}),
-            ),
-            Command::History { task_id, limit } => Ok(serde_json::to_value(
-                self.store.history(task_id.as_deref(), limit)?,
-            )?),
+            Command::Status => self.status(),
+            Command::History { task_id, limit } => {
+                let runs = self.store.history(task_id.as_deref(), limit)?;
+                let runs: Vec<_> = runs.iter().map(|run| self.flagged(run)).collect();
+                Ok(serde_json::to_value(runs)?)
+            }
             Command::Show { run_id } => {
-                Ok(json!({"run":self.record(&run_id)?,"events":self.store.events(&run_id)?}))
+                let run = self.record(&run_id)?;
+                Ok(json!({"run":self.flagged(&run),"events":self.store.events(&run_id)?}))
             }
             Command::Reload => {
                 self.reload(true)?;
@@ -2584,6 +2617,22 @@ fn advisor_followup(session: &NativeSession, since: DateTime<Utc>) -> bool {
 /// its interruption has not settled.
 fn occupies_slot(run: &RunRecord) -> bool {
     run.status.holds_slot() || run.awaiting_stop
+}
+
+/// What dispatch does with a queued run that an execution slot is free for.
+enum Admission<'a> {
+    /// Its task was removed, or disabled for a scheduled run: cancelled.
+    Ineligible,
+    /// The run with this ID took the task lock meanwhile: skipped.
+    Locked(String),
+    /// This resource of its task is at its limit: the run stays queued.
+    Full(&'a str, usize),
+    /// An early run while usage is low: skipped.
+    Dropped(usage::Block),
+    /// A scheduled run while usage is low: its task runs after the block.
+    Deferred(&'a Task, usage::Block),
+    /// It starts.
+    Start(&'a Task),
 }
 
 /// How many runs hold each resource of `[settings.resource_limits]`. A run

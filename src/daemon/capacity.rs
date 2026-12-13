@@ -1,0 +1,294 @@
+//! What `status` says about capacity: who holds the execution slots and the
+//! resources of `[settings.resource_limits]`, and what keeps each queued
+//! run from starting.
+
+use super::*;
+use serde::Serialize;
+
+/// One thing that keeps a queued run from starting.
+#[derive(Clone, Serialize)]
+struct Wait<'a> {
+    /// `config`, `paused`, `tern`, `global`, `resource`, `task_lock`,
+    /// `task` or `usage`.
+    kind: &'static str,
+    reason: String,
+    /// The resource without room, for `resource`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resource: Option<&'a str>,
+    /// The runs that hold what this one waits for: the holders, then the
+    /// queued runs ahead of it that take the room left.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    blockers: Vec<&'a str>,
+}
+
+impl Wait<'_> {
+    fn new(kind: &'static str, reason: String) -> Self {
+        Self {
+            kind,
+            reason,
+            resource: None,
+            blockers: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct RunRef<'a> {
+    run: &'a str,
+    task: &'a str,
+}
+
+/// The use of one resource.
+struct Pool<'a> {
+    limit: usize,
+    holders: Vec<RunRef<'a>>,
+    /// Queued runs that take room before the runs behind them.
+    ahead: Vec<&'a str>,
+    /// Queued runs this resource keeps from starting.
+    waiting: Vec<RunRef<'a>>,
+}
+
+/// A run as `status`, `history` and `show` reply with it.
+#[derive(Serialize)]
+pub(super) struct Flagged<'a> {
+    #[serde(flatten)]
+    run: &'a RunRecord,
+    /// The daemon releases the run once it verifies that its pull request
+    /// was merged.
+    auto_clear_candidate: bool,
+}
+
+/// A tracked run as `status` shows it.
+#[derive(Serialize)]
+struct StatusRun<'a> {
+    #[serde(flatten)]
+    run: Flagged<'a>,
+    holds_slot: bool,
+    /// Present for a queued run; empty when the next dispatch starts it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waiting: Option<Vec<Wait<'a>>>,
+}
+
+/// The resources the task of `run` names.
+fn resources_of<'a>(
+    config: &'a Config,
+    run: &RunRecord,
+) -> impl Iterator<Item = &'a str> + use<'a> {
+    config
+        .tasks
+        .get(&run.task_id)
+        .into_iter()
+        .flat_map(|task| task.resources.iter().map(String::as_str))
+}
+
+impl Engine {
+    /// `run` with whether it waits for a human only until its pull request
+    /// is merged, judged from the saved run alone.
+    pub(super) fn flagged<'a>(&self, run: &'a RunRecord) -> Flagged<'a> {
+        Flagged {
+            run,
+            // Nothing is released while the configuration is rejected.
+            auto_clear_candidate: self.config_error.is_none() && self.pending_pr(run).is_some(),
+        }
+    }
+
+    /// What stops every queued run, whatever room there is.
+    fn gates<'a>(&self) -> Vec<Wait<'a>> {
+        let mut gates = Vec::new();
+        if let Some(error) = &self.config_error {
+            gates.push(Wait::new(
+                "config",
+                format!("configuration rejected: {error}"),
+            ));
+        }
+        if let Some(reason) = &self.dispatch_suspended {
+            gates.push(Wait::new(
+                "paused",
+                format!(
+                    "dispatch suspended ({reason}); fix the cause, then run `reveil daemon resume`"
+                ),
+            ));
+        }
+        if self.backend_uncertain {
+            gates.push(Wait::new(
+                "tern",
+                "Tern does not answer; the queue waits until it does".into(),
+            ));
+        }
+        gates
+    }
+
+    /// The reply to `status`. Each queued run carries what `dispatch` would
+    /// do with it now: the queue is walked in dispatch order, and a run
+    /// that would start takes its slot and resources from the runs behind
+    /// it, also while a gate holds the whole queue.
+    pub(super) fn status(&self) -> Result<Value> {
+        let tracked = self.store.tracked()?;
+        let config = &*self.config;
+        let max = config.settings.max_concurrent;
+        let now = Utc::now();
+        let mut pools: BTreeMap<&str, Pool> = config
+            .settings
+            .resource_limits
+            .iter()
+            .map(|(name, &limit)| {
+                let pool = Pool {
+                    limit,
+                    holders: Vec::new(),
+                    ahead: Vec::new(),
+                    waiting: Vec::new(),
+                };
+                (name.as_str(), pool)
+            })
+            .collect();
+        // The runs that hold a slot, then the queued runs that take the
+        // free ones.
+        let mut slots = Vec::new();
+        for run in tracked.iter().filter(|run| occupies_slot(run)) {
+            slots.push(run.id.as_str());
+            for name in resources_of(config, run) {
+                if let Some(pool) = pools.get_mut(name) {
+                    pool.holders.push(RunRef {
+                        run: &run.id,
+                        task: &run.task_id,
+                    });
+                }
+            }
+        }
+        let occupied = slots.len();
+        let mut resources =
+            ResourceUse::new(config, tracked.iter().filter(|run| occupies_slot(run)));
+        let gates = self.gates();
+        let mut runs = Vec::with_capacity(tracked.len());
+        for run in &tracked {
+            let queued = run.status == RunStatus::Queued && !run.released;
+            let waiting = if queued {
+                let mut waits = gates.clone();
+                // Dispatch looks at no run once the slots are gone.
+                let room = slots.len() < max;
+                if !room {
+                    let reason = if occupied >= max {
+                        format!("all {max} execution slots are in use")
+                    } else {
+                        format!(
+                            "runs ahead in the queue take the free execution slots (limit {max})"
+                        )
+                    };
+                    waits.push(Wait {
+                        blockers: slots.clone(),
+                        ..Wait::new("global", reason)
+                    });
+                }
+                match self.admission(run, config, &resources, now)? {
+                    Admission::Start(task) => {
+                        if room {
+                            slots.push(run.id.as_str());
+                            resources.hold(task);
+                            for name in &task.resources {
+                                if let Some(pool) = pools.get_mut(name.as_str()) {
+                                    pool.ahead.push(&run.id);
+                                }
+                            }
+                        }
+                    }
+                    Admission::Ineligible => waits.push(Wait::new(
+                        "task",
+                        "task removed or automatic scheduling disabled; \
+                         the run is cancelled at dispatch"
+                            .into(),
+                    )),
+                    Admission::Locked(blocker) => {
+                        let reason = format!(
+                            "run {blocker} of this task holds its lock; \
+                             this run is skipped at dispatch"
+                        );
+                        // A run that blocks its task is tracked.
+                        let blockers = tracked
+                            .iter()
+                            .filter(|other| other.id == blocker)
+                            .map(|other| other.id.as_str())
+                            .collect();
+                        waits.push(Wait {
+                            blockers,
+                            ..Wait::new("task_lock", reason)
+                        });
+                    }
+                    Admission::Full(name, limit) => {
+                        let mut held = 0;
+                        let mut blockers = Vec::new();
+                        if let Some(pool) = pools.get_mut(name) {
+                            held = pool.holders.len();
+                            blockers.extend(pool.holders.iter().map(|holder| holder.run));
+                            blockers.extend(&pool.ahead);
+                            pool.waiting.push(RunRef {
+                                run: &run.id,
+                                task: &run.task_id,
+                            });
+                        }
+                        let reason = if held >= limit {
+                            format!("resource '{name}' is at its limit of {limit}")
+                        } else {
+                            format!(
+                                "runs ahead in the queue take the room left in resource \
+                                 '{name}' (limit {limit})"
+                            )
+                        };
+                        waits.push(Wait {
+                            resource: Some(name),
+                            blockers,
+                            ..Wait::new("resource", reason)
+                        });
+                    }
+                    Admission::Dropped(block) => waits.push(Wait::new(
+                        "usage",
+                        format!(
+                            "usage is low ({}); this early run is dropped at dispatch",
+                            block.why
+                        ),
+                    )),
+                    Admission::Deferred(_, block) => waits.push(Wait::new(
+                        "usage",
+                        format!(
+                            "usage is low ({}); the run is deferred at dispatch until after {}",
+                            block.why, block.until
+                        ),
+                    )),
+                }
+                Some(waits)
+            } else {
+                None
+            };
+            runs.push(StatusRun {
+                run: self.flagged(run),
+                holds_slot: occupies_slot(run),
+                waiting,
+            });
+        }
+        let resources: Vec<_> = pools
+            .iter()
+            .map(|(name, pool)| {
+                json!({
+                    "name": name,
+                    "limit": pool.limit,
+                    "held": pool.holders.len(),
+                    "holders": pool.holders,
+                    "waiting": pool.waiting,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "pid": std::process::id(),
+            "config": self.paths.config,
+            "state_dir": self.paths.state_dir,
+            "config_error": self.config_error,
+            "max_concurrent": max,
+            "occupied_slots": occupied,
+            "backend_uncertain": self.backend_uncertain,
+            "dispatch_suspended": self.dispatch_suspended,
+            "usage": self.usage_status(),
+            "overrides": self.store.overrides()?,
+            "resources": resources,
+            "runs": runs,
+        }))
+    }
+}

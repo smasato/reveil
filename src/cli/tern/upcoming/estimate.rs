@@ -1,0 +1,202 @@
+//! What an occurrence is expected to cost, judged by its task's recent runs.
+
+use crate::paths::Paths;
+use crate::store::{Store, timeline::LaunchHistory};
+use chrono::{DateTime, TimeDelta, Utc};
+use eyre::Result;
+use std::collections::HashMap;
+use std::time::Duration;
+
+/// Scheduled occurrences sampled per task, newest first.
+pub(super) const SAMPLE: usize = 50;
+/// How far back the sample reaches.
+pub(super) const WINDOW_DAYS: i64 = 30;
+/// History moves slowly next to the dashboard's refresh.
+const MAX_AGE: TimeDelta = TimeDelta::minutes(1);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Estimate {
+    /// Settled occurrences in the sample.
+    pub occurrences: u32,
+    /// Runs in the sample that started omp.
+    pub launched: u32,
+    /// Chance that an occurrence starts omp.
+    pub rate: f64,
+    /// Mean seconds a started run kept its slot; 0 when none started.
+    pub run_secs: f64,
+}
+
+impl Estimate {
+    /// `None` without a sample, and when runs started omp but none of them
+    /// has ended: then the chance is known and the cost is not.
+    pub fn new(history: LaunchHistory) -> Option<Self> {
+        let (rate, run_secs) = if history.launched == 0 {
+            if history.occurrences == 0 {
+                return None;
+            }
+            (0.0, 0.0)
+        } else if history.timed == 0 {
+            return None;
+        } else {
+            (
+                // An early run is no occurrence of its own, so launches can
+                // outnumber the occurrences they covered.
+                (f64::from(history.launched) / f64::from(history.occurrences)).min(1.0),
+                history.busy.as_seconds_f64() / f64::from(history.timed),
+            )
+        };
+        Some(Self {
+            occurrences: history.occurrences,
+            launched: history.launched,
+            rate,
+            run_secs,
+        })
+    }
+
+    /// Expected seconds of omp time per occurrence.
+    pub fn load_secs(&self) -> f64 {
+        self.rate * self.run_secs
+    }
+}
+
+/// A length of omp time, to the minute once it reaches one.
+pub(super) fn span(secs: f64) -> String {
+    let secs = secs.round() as u64;
+    let shown = if secs < 60 {
+        secs
+    } else {
+        (secs + 30) / 60 * 60
+    };
+    humantime::format_duration(Duration::from_secs(shown)).to_string()
+}
+
+/// Estimates by task, read from the store at most once per [`MAX_AGE`].
+#[derive(Default)]
+pub(super) struct Estimates {
+    by_task: HashMap<String, Estimate>,
+    read_at: Option<DateTime<Utc>>,
+}
+
+impl Estimates {
+    /// Read the history of `tasks` again unless the last reading is recent.
+    /// A failed reading leaves no estimates rather than outdated ones.
+    pub fn refresh<'a>(
+        &mut self,
+        paths: &Paths,
+        tasks: impl IntoIterator<Item = &'a str>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        if self.read_at.is_some_and(|at| (now - at).abs() < MAX_AGE) {
+            return Ok(());
+        }
+        self.by_task.clear();
+        self.read_at = None;
+        // The schedule is useful before the daemon ever ran.
+        if paths.database.try_exists()? {
+            let history = Store::open_readonly(&paths.database)?.launch_history(
+                tasks,
+                now - TimeDelta::days(WINDOW_DAYS),
+                SAMPLE,
+            )?;
+            self.by_task.extend(
+                history
+                    .into_iter()
+                    .filter_map(|(task, history)| Some((task, Estimate::new(history)?))),
+            );
+        }
+        self.read_at = Some(now);
+        Ok(())
+    }
+
+    pub fn get(&self, task: &str) -> Option<Estimate> {
+        self.by_task.get(task).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::timeline::testing::launched;
+
+    fn history(occurrences: u32, launched: u32, timed: u32, busy_secs: i64) -> LaunchHistory {
+        LaunchHistory {
+            occurrences,
+            launched,
+            timed,
+            busy: TimeDelta::seconds(busy_secs),
+        }
+    }
+
+    #[test]
+    fn a_task_that_never_starts_omp_costs_nothing_but_an_untimed_start_is_unknown() {
+        let idle = Estimate::new(history(40, 0, 0, 0)).unwrap();
+        assert_eq!((idle.rate, idle.load_secs()), (0.0, 0.0));
+        // Started, still running or blocked: a zero cost would be a guess.
+        assert_eq!(Estimate::new(history(3, 1, 0, 0)), None);
+        assert_eq!(Estimate::new(LaunchHistory::default()), None);
+    }
+
+    #[test]
+    fn load_is_the_launch_rate_times_the_mean_timed_run() {
+        // 10 of 40 started; the 8 that ended took 80 minutes together.
+        let estimate = Estimate::new(history(40, 10, 8, 4800)).unwrap();
+        assert_eq!(estimate.rate, 0.25);
+        assert_eq!(estimate.run_secs, 600.0);
+        assert_eq!(estimate.load_secs(), 150.0);
+    }
+
+    #[test]
+    fn early_runs_cannot_push_the_rate_past_certainty() {
+        let only_early = Estimate::new(history(0, 2, 2, 120)).unwrap();
+        assert_eq!((only_early.rate, only_early.run_secs), (1.0, 60.0));
+        let more_starts = Estimate::new(history(3, 5, 5, 500)).unwrap();
+        assert_eq!(more_starts.rate, 1.0);
+    }
+
+    #[test]
+    fn spans_round_to_the_minute_but_keep_seconds_below_one() {
+        assert_eq!(span(0.0), "0s");
+        assert_eq!(span(59.4), "59s");
+        assert_eq!(span(59.6), "1m");
+        assert_eq!(span(89.0), "1m");
+        assert_eq!(span(90.0), "2m");
+        assert_eq!(span(3570.0), "1h");
+        assert_eq!(span(11_820.0), "3h 17m");
+        assert_eq!(span(93_600.0), "1day 2h");
+    }
+
+    #[test]
+    fn a_reading_is_kept_for_a_minute_and_dropped_when_the_next_one_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: dir.path().join("config.toml"),
+            state_dir: dir.path().to_owned(),
+            socket: dir.path().join("daemon.sock"),
+            database: dir.path().join("state.sqlite3"),
+            runs_dir: dir.path().join("runs"),
+        };
+        let now: DateTime<Utc> = "2026-12-13T00:00:00Z".parse().unwrap();
+        let mut estimates = Estimates::default();
+        // No store yet: no history, and no error either.
+        estimates.refresh(&paths, ["job"], now).unwrap();
+        assert_eq!(estimates.get("job"), None);
+
+        let mut store = Store::open(&paths.database).unwrap();
+        let hour = launched("r1", "job", now - TimeDelta::hours(2), 3600);
+        store.save(&hour, "finished").unwrap();
+        drop(store);
+        estimates
+            .refresh(&paths, ["job"], now + TimeDelta::seconds(59))
+            .unwrap();
+        assert_eq!(estimates.get("job"), None);
+        estimates
+            .refresh(&paths, ["job"], now + TimeDelta::seconds(60))
+            .unwrap();
+        assert_eq!(estimates.get("job").unwrap().load_secs(), 3600.0);
+
+        std::fs::write(&paths.database, "not a database").unwrap();
+        let later = now + TimeDelta::minutes(5);
+        assert!(estimates.refresh(&paths, ["job"], later).is_err());
+        assert_eq!(estimates.get("job"), None);
+    }
+}

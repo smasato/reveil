@@ -1,13 +1,18 @@
 mod actions;
+mod attention;
 pub(super) mod dashboard;
 pub(super) mod detail;
 mod filters;
+mod insights;
 mod lists;
+mod overview;
+mod resources;
 mod run_detail;
 pub(super) mod tasks;
 mod upcoming;
 
 use super::scalar_text;
+use attention::needs_action;
 use chrono::{DateTime, Local, Utc};
 use eyre::Result;
 use filters::Filters;
@@ -63,17 +68,6 @@ fn status_label(status: &str) -> String {
         first.make_ascii_uppercase();
     }
     label
-}
-
-// A retained terminal is still tracked after release. Neither a released run
-// nor an interruption still settling calls for another recovery action.
-fn needs_action(run: &Value) -> bool {
-    run["released"] != true
-        && run["awaiting_stop"] != true
-        && matches!(
-            run["status"].as_str(),
-            Some("attention" | "failed" | "timed_out" | "interrupted" | "unknown")
-        )
 }
 
 fn run_tone(status: &str) -> Tone {
@@ -158,5 +152,5 @@ pub(super) fn status(value: &Value) -> View {
 }
 
 pub(super) fn show(value: &Value) -> View {
-    run_detail::page(ui::col(), value)
+    run_detail::view(value)
 }

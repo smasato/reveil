@@ -4,7 +4,7 @@ use crate::{
     model::{Command, RunStatus},
     paths::Paths,
 };
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use eyre::{Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
@@ -16,6 +16,8 @@ enum Kind {
     Enable,
     Disable,
     Delay(i64),
+    /// A next run at an instant picked in the task's details.
+    At(DateTime<Utc>),
     Restore,
     Resume,
     Cancel,
@@ -32,6 +34,7 @@ impl Kind {
             Self::Delay(30) => "In 30m",
             Self::Delay(60) => "In 1h",
             Self::Delay(_) => "In 1d",
+            Self::At(_) => "Set next run",
             Self::Restore => "Restore schedule",
             Self::Resume => "Resume",
             Self::Cancel => "Cancel run",
@@ -126,6 +129,23 @@ pub(super) fn run_buttons(run: &Value, online: bool) -> Node<()> {
 }
 
 impl Action {
+    /// Replacing `task`'s next run by one at `at`, allowed wherever a fixed
+    /// delay is. The instant comes from a form, so no list can hold it.
+    pub(super) fn at(task: &Value, at: DateTime<Utc>, online: bool) -> Option<Self> {
+        let kind = Kind::At(at);
+        let delayable = task_kinds(task, false)
+            .iter()
+            .any(|kind| matches!(kind, Kind::Delay(_)));
+        if !delayable || !kind.available(online) {
+            return None;
+        }
+        Some(Self {
+            kind,
+            id: task["id"].as_str()?.into(),
+            segment: None,
+        })
+    }
+
     pub(super) fn from_event(
         key: &str,
         task: Option<&Value>,
@@ -166,6 +186,11 @@ impl Action {
                 "Run {id} in {}? Earlier scheduled occurrences will be skipped.",
                 humantime::format_duration(std::time::Duration::from_secs(minutes as u64 * 60))
             ),
+            Kind::At(at) => format!(
+                "Run {id} next at {} ({})? Earlier scheduled occurrences will be skipped.",
+                super::local_time(at),
+                super::relative(at, Utc::now())
+            ),
             Kind::Restore => format!("Remove the next-run override for {id}?"),
             Kind::Resume => format!("Resume {id} with a new time budget?"),
             Kind::Cancel => format!("Cancel queued run {id}?"),
@@ -201,11 +226,12 @@ impl Action {
                 });
             }
             Kind::Run => Command::Run { task_id: id },
-            Kind::Delay(_) | Kind::Restore => Command::Reschedule {
+            Kind::Delay(_) | Kind::At(_) | Kind::Restore => Command::Reschedule {
                 task_id: id,
                 reason: None,
                 due_at: match self.kind {
                     Kind::Delay(minutes) => Some(Utc::now() + TimeDelta::minutes(minutes)),
+                    Kind::At(at) => Some(at),
                     _ => None,
                 },
             },
@@ -233,6 +259,11 @@ impl Action {
         let message = match self.kind {
             Kind::Run => format!("Queued run {}", super::field(&result, "id")),
             Kind::Delay(_) => format!("Rescheduled next run for {}", super::field(&result, "task")),
+            Kind::At(at) => format!(
+                "Next run for {} set to {}",
+                super::field(&result, "task"),
+                super::local_time(at)
+            ),
             Kind::Restore if result["cleared"] != true => {
                 return Ok((
                     Warning,
@@ -331,6 +362,29 @@ mod tests {
         assert!(
             Action::from_event("Restore-schedule", Some(&disabled), None, true, true).is_none()
         );
+    }
+
+    #[test]
+    fn a_picked_time_is_allowed_where_a_delay_is_and_never_from_a_button() {
+        let enabled = json!({"id": "job", "enabled": true});
+        let disabled = json!({"id": "job", "enabled": false});
+        let at = Utc::now() + TimeDelta::days(2);
+
+        assert!(Action::at(&disabled, at, true).is_none());
+        assert!(Action::at(&enabled, at, false).is_none());
+        assert!(Action::at(&json!({"enabled": true}), at, true).is_none());
+        let action = Action::at(&enabled, at, true).unwrap();
+        assert!(!action.dangerous());
+        let prompt = action.prompt();
+        assert!(prompt.starts_with(&format!(
+            "Run job next at {} (in ",
+            super::super::local_time(at)
+        )));
+        assert!(prompt.ends_with("? Earlier scheduled occurrences will be skipped."));
+        // A different instant is a different action, even for the same task.
+        assert!(action != Action::at(&enabled, at + TimeDelta::minutes(1), true).unwrap());
+        // Its label is no key of the lists that buttons and shortcuts share.
+        assert!(Action::from_event("Set-next-run", Some(&enabled), None, true, true).is_none());
     }
 
     #[test]

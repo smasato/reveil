@@ -1,0 +1,247 @@
+//! Clock-aligned time buckets over a schedule range.
+
+use chrono::{DateTime, NaiveDate, TimeDelta, TimeZone, Timelike, Utc};
+use std::fmt::Display;
+
+const HOUR: i64 = 3600;
+const DAY: i64 = 24 * HOUR;
+
+pub(super) struct Bucket {
+    /// Stable while the bucket stays in the range: an hour's start as a Unix
+    /// time, or a day's date.
+    pub id: String,
+    pub label: String,
+    pub title: String,
+}
+
+#[derive(Default)]
+enum Grid {
+    #[default]
+    None,
+    /// Hours counted from this instant.
+    Hours(DateTime<Utc>),
+    /// Calendar days counted from this date.
+    Days(NaiveDate),
+}
+
+#[derive(Default)]
+pub(super) struct Buckets {
+    grid: Grid,
+    pub list: Vec<Bucket>,
+}
+
+impl Buckets {
+    /// Clock hours of `tz` from the one holding `now` through the one
+    /// holding `until`. Hours are counted on the UTC timeline from the start
+    /// of the current clock hour, so a clock change inside the range repeats
+    /// or skips a label instead of merging or losing an hour.
+    pub fn hourly<Tz: TimeZone>(now: DateTime<Utc>, until: DateTime<Utc>, tz: &Tz) -> Self
+    where
+        Tz::Offset: Display,
+    {
+        let local = now.with_timezone(tz);
+        let first = now
+            - TimeDelta::seconds(i64::from(local.minute() * 60 + local.second()))
+            - TimeDelta::nanoseconds(i64::from(now.timestamp_subsec_nanos()));
+        let count = (until - first).num_seconds().div_euclid(HOUR) + 1;
+        let list = (0..count)
+            .map(|hour| {
+                let start = first + TimeDelta::seconds(hour * HOUR);
+                let end = start + TimeDelta::seconds(HOUR);
+                let shown = start.with_timezone(tz);
+                Bucket {
+                    id: start.timestamp().to_string(),
+                    label: shown.format("%a %H:%M").to_string(),
+                    title: format!(
+                        "{} – {}",
+                        shown.format("%Y-%m-%d %H:%M"),
+                        end.with_timezone(tz).format("%H:%M")
+                    ),
+                }
+            })
+            .collect();
+        Self {
+            grid: Grid::Hours(first),
+            list,
+        }
+    }
+
+    /// Calendar days of `tz` from the one holding `now` through the one
+    /// holding `until`.
+    pub fn daily<Tz: TimeZone>(now: DateTime<Utc>, until: DateTime<Utc>, tz: &Tz) -> Self {
+        let today = now.with_timezone(tz).date_naive();
+        let last = (until.with_timezone(tz).date_naive() - today).num_days();
+        let list = (0..=last)
+            .map(|day| {
+                let date = today + TimeDelta::days(day);
+                Bucket {
+                    id: date.to_string(),
+                    label: date.format("%a %m/%d").to_string(),
+                    title: date.format("%A %Y-%m-%d").to_string(),
+                }
+            })
+            .collect();
+        Self {
+            grid: Grid::Days(today),
+            list,
+        }
+    }
+
+    /// The bucket holding `at`. An instant before the range belongs to the
+    /// first bucket: an overdue run is due now.
+    pub fn index<Tz: TimeZone>(&self, at: DateTime<Utc>, tz: &Tz) -> usize {
+        let index = match self.grid {
+            Grid::None => 0,
+            Grid::Hours(first) => (at - first).num_seconds().div_euclid(HOUR),
+            Grid::Days(today) => (at.with_timezone(tz).date_naive() - today).num_days(),
+        };
+        usize::try_from(index)
+            .unwrap_or(0)
+            .min(self.list.len().saturating_sub(1))
+    }
+
+    pub fn position(&self, id: &str) -> Option<usize> {
+        self.list.iter().position(|bucket| bucket.id == id)
+    }
+
+    /// Seconds in a whole bucket. The first and last buckets of a range are
+    /// cut by its ends, and a day with a clock change still counts 24 hours.
+    pub fn secs(&self) -> i64 {
+        match self.grid {
+            Grid::None => 0,
+            Grid::Hours(_) => HOUR,
+            Grid::Days(_) => DAY,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono_tz::{America::New_York, Asia::Kolkata, Asia::Tokyo, Pacific::Apia};
+
+    fn at(text: &str) -> DateTime<Utc> {
+        text.parse().unwrap()
+    }
+
+    fn labels(buckets: &Buckets) -> Vec<&str> {
+        buckets.list.iter().map(|b| b.label.as_str()).collect()
+    }
+
+    #[test]
+    fn a_day_of_hours_starts_and_ends_inside_a_clock_hour() {
+        // 20:17:30 in Tokyo.
+        let now = at("2026-12-13T11:17:30.25Z");
+        let until = now + TimeDelta::hours(24);
+        let buckets = Buckets::hourly(now, until, &Tokyo);
+
+        assert_eq!(buckets.list.len(), 25);
+        assert_eq!(labels(&buckets)[..2], ["Sun 20:00", "Sun 21:00"]);
+        assert_eq!(buckets.list[24].label, "Mon 20:00");
+        assert_eq!(buckets.list[0].title, "2026-12-13 20:00 – 21:00");
+        assert_eq!(buckets.secs(), 3600);
+
+        // The first instant after now, both edges of an hour, and the end.
+        assert_eq!(buckets.index(now, &Tokyo), 0);
+        assert_eq!(buckets.index(at("2026-12-13T11:59:59Z"), &Tokyo), 0);
+        assert_eq!(buckets.index(at("2026-12-13T12:00:00Z"), &Tokyo), 1);
+        assert_eq!(buckets.index(until, &Tokyo), 24);
+        // Overdue or beyond the range: never out of bounds.
+        assert_eq!(buckets.index(now - TimeDelta::days(3), &Tokyo), 0);
+        assert_eq!(buckets.index(until + TimeDelta::days(3), &Tokyo), 24);
+        assert_eq!(buckets.position(&buckets.list[7].id), Some(7));
+        assert_eq!(buckets.position("2026-12-13"), None);
+    }
+
+    #[test]
+    fn now_on_the_hour_still_leaves_a_bucket_for_the_inclusive_end() {
+        let now = at("2026-12-13T11:00:00Z");
+        let until = now + TimeDelta::hours(24);
+        let buckets = Buckets::hourly(now, until, &Tokyo);
+        assert_eq!(buckets.list.len(), 25);
+        assert_eq!(buckets.index(until - TimeDelta::seconds(1), &Tokyo), 23);
+        assert_eq!(buckets.index(until, &Tokyo), 24);
+    }
+
+    #[test]
+    fn clock_changes_repeat_or_skip_a_label_without_merging_hours() {
+        // New York falls back at 06:00 UTC: 01:00 EDT is followed by 01:00 EST.
+        let now = at("2026-11-01T04:30:00Z");
+        let back = Buckets::hourly(now, now + TimeDelta::hours(24), &New_York);
+        assert_eq!(
+            labels(&back)[..4],
+            ["Sun 00:00", "Sun 01:00", "Sun 01:00", "Sun 02:00"]
+        );
+        assert_ne!(back.list[1].id, back.list[2].id);
+        assert_eq!(back.index(at("2026-11-01T05:45:00Z"), &New_York), 1);
+        assert_eq!(back.index(at("2026-11-01T06:15:00Z"), &New_York), 2);
+        assert_eq!(back.list.len(), 25);
+
+        // It springs forward at 07:00 UTC: 02:00 never shows on the clock.
+        let now = at("2026-03-08T05:30:00Z");
+        let forward = Buckets::hourly(now, now + TimeDelta::hours(24), &New_York);
+        assert_eq!(
+            labels(&forward)[..4],
+            ["Sun 00:00", "Sun 01:00", "Sun 03:00", "Sun 04:00"]
+        );
+        assert_eq!(forward.list.len(), 25);
+    }
+
+    #[test]
+    fn hours_follow_the_local_clock_where_the_offset_is_not_whole() {
+        // 16:50 in Kolkata (+05:30): the clock hour starts at 10:30 UTC.
+        let now = at("2026-12-13T11:20:00Z");
+        let buckets = Buckets::hourly(now, now + TimeDelta::hours(24), &Kolkata);
+        assert_eq!(buckets.list[0].label, "Sun 16:00");
+        assert_eq!(
+            buckets.list[0].id,
+            at("2026-12-13T10:30:00Z").timestamp().to_string()
+        );
+        assert_eq!(buckets.index(at("2026-12-13T11:29:59Z"), &Kolkata), 0);
+        assert_eq!(buckets.index(at("2026-12-13T11:30:00Z"), &Kolkata), 1);
+    }
+
+    #[test]
+    fn a_week_of_days_assigns_by_local_date() {
+        // Sunday 20:17 in Tokyo.
+        let now = at("2026-12-13T11:17:00Z");
+        let until = now + TimeDelta::days(7);
+        let buckets = Buckets::daily(now, until, &Tokyo);
+
+        assert_eq!(buckets.list.len(), 8);
+        assert_eq!(labels(&buckets)[..2], ["Sun 12/13", "Mon 12/14"]);
+        assert_eq!(buckets.list[7].label, "Sun 12/20");
+        assert_eq!(buckets.list[7].id, "2026-12-20");
+        assert_eq!(buckets.list[1].title, "Monday 2026-12-14");
+        assert_eq!(buckets.secs(), 86_400);
+
+        // 23:59:59 and 00:00:00 in Tokyo are different days, not one UTC day.
+        assert_eq!(buckets.index(at("2026-12-13T14:59:59Z"), &Tokyo), 0);
+        assert_eq!(buckets.index(at("2026-12-13T15:00:00Z"), &Tokyo), 1);
+        assert_eq!(buckets.index(until, &Tokyo), 7);
+        assert_eq!(buckets.index(now - TimeDelta::days(2), &Tokyo), 0);
+        assert_eq!(buckets.position("2026-12-15"), Some(2));
+    }
+
+    #[test]
+    fn a_skipped_calendar_day_keeps_an_empty_bucket_for_its_date() {
+        // Samoa crossed the date line: Thursday 2011-12-29 ran into Saturday.
+        let now = at("2011-12-29T22:00:00Z");
+        let buckets = Buckets::daily(now, now + TimeDelta::days(2), &Apia);
+        assert_eq!(
+            labels(&buckets),
+            ["Thu 12/29", "Fri 12/30", "Sat 12/31", "Sun 01/01"]
+        );
+        // One second after the 29th's last second is already the 31st.
+        assert_eq!(buckets.index(at("2011-12-30T09:59:59Z"), &Apia), 0);
+        assert_eq!(buckets.index(at("2011-12-30T10:00:00Z"), &Apia), 2);
+    }
+
+    #[test]
+    fn without_a_grid_every_occurrence_is_in_bucket_zero() {
+        let buckets = Buckets::default();
+        assert!(buckets.list.is_empty());
+        assert_eq!(buckets.secs(), 0);
+        assert_eq!(buckets.index(at("2026-12-13T11:17:00Z"), &Tokyo), 0);
+    }
+}

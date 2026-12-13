@@ -1,17 +1,17 @@
 //! One task: schedule, recent runs and effective configuration.
 
 use super::{
-    EMPTY, OMP_DEFAULT, field, items, local_time, model_name, relative, run_table, run_tone,
-    status_label, timestamp,
+    EMPTY, OMP_DEFAULT, actions::Action, field, items, local_time, model_name, relative, run_table,
+    run_tone, status_label, timestamp, upcoming::Origin,
 };
 use crate::cli::{load_history, plural, task_data, task_json, task_next};
 use crate::paths::Paths;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, NaiveDate, TimeZone, Timelike, Utc};
 use eyre::{Result, bail};
 use serde_json::{Value, json};
 use std::time::Duration;
-use tern_sdk::View;
-use tern_sdk::ui::{self, StatItem, Tone};
+use tern_sdk::ui::{self, SelectOption, StatItem, Tone};
+use tern_sdk::{Event, View};
 
 /// Runs listed under a task.
 const HISTORY_LIMIT: usize = 10;
@@ -46,6 +46,172 @@ fn duration(secs: u64) -> String {
     humantime::format_duration(Duration::from_secs(secs)).to_string()
 }
 
+/// Who set the override `value`, the `override` of a `next_run`.
+fn origin(value: &Value) -> Origin {
+    Origin::of(value["source_run"].as_str(), value["reason"].as_str())
+}
+
+/// What the dashboard does after the next-run form took an event.
+pub(super) enum Step {
+    /// Not the form's event.
+    Ignored,
+    /// A field or the form's error changed.
+    Edited,
+    /// A time that lies ahead was submitted: confirm, then run this.
+    Confirm(Action),
+}
+
+/// The fields that set a task's next run to any minute. A part nobody
+/// picked follows the task's current next run.
+#[derive(Default)]
+pub(super) struct NextRun {
+    day: Option<NaiveDate>,
+    hour: Option<u32>,
+    minute: Option<u32>,
+    /// Why the last submission was refused.
+    error: Option<&'static str>,
+}
+
+/// A menu of the two-digit numbers below `count`.
+fn clock(key: &str, placeholder: &str, value: Option<u32>, count: u32) -> ui::Select<()> {
+    let select = ui::select().key(key).placeholder(placeholder).options(
+        (0..count)
+            .map(|number| SelectOption::from(format!("{number:02}")))
+            .collect::<Vec<_>>(),
+    );
+    match value {
+        Some(value) => select.value(format!("{value:02}")),
+        None => select,
+    }
+}
+
+impl NextRun {
+    /// The fields as shown on `tz`'s clock.
+    fn parts<Tz: TimeZone>(
+        &self,
+        next: &Value,
+        tz: &Tz,
+    ) -> (Option<NaiveDate>, Option<u32>, Option<u32>) {
+        let current = timestamp(&next["at"]).map(|at| at.with_timezone(tz));
+        let current = current.as_ref();
+        (
+            self.day.or_else(|| current.map(|at| at.date_naive())),
+            self.hour.or_else(|| current.map(|at| at.hour())),
+            self.minute.or_else(|| current.map(|at| at.minute())),
+        )
+    }
+
+    /// The instant the fields name on `tz`'s clock, if it lies ahead.
+    fn due<Tz: TimeZone>(
+        &self,
+        next: &Value,
+        now: DateTime<Utc>,
+        tz: &Tz,
+    ) -> Result<DateTime<Utc>, &'static str> {
+        let (Some(day), Some(hour), Some(minute)) = self.parts(next, tz) else {
+            return Err("Pick a date, an hour and a minute.");
+        };
+        let at = day
+            .and_hms_opt(hour, minute, 0)
+            // A time the clock shows twice means its first showing.
+            .and_then(|local| tz.from_local_datetime(&local).earliest())
+            .ok_or("The clock skips that time on that day.")?
+            .with_timezone(&Utc);
+        if at <= now {
+            return Err("Pick a time in the future.");
+        }
+        Ok(at)
+    }
+
+    fn form(&self, task: &Value, next: &Value, online: bool, now: DateTime<Utc>) -> ui::Field<()> {
+        let (day, hour, minute) = self.parts(next, &Local);
+        let mut date = ui::date()
+            .key("next-day")
+            .placeholder("Date")
+            .min(now.with_timezone(&Local).date_naive().to_string());
+        if let Some(day) = day {
+            date = date.value(day.to_string());
+        }
+        let button = ui::button("Set next run").key("Set-next-run");
+        let button = if task["enabled"] != true {
+            button.disabled("Enable the task to set its next run.")
+        } else if online {
+            button.on_click(())
+        } else {
+            button.disabled("Start the daemon to use this action.")
+        };
+        let form = ui::field("Next run at")
+            .key("next-run")
+            .hint(
+                "Local time. Replaces the next run once; \
+                 earlier scheduled occurrences are skipped.",
+            )
+            .child(
+                ui::row()
+                    .gap("sm")
+                    .align("center")
+                    .wrap(true)
+                    .child(date)
+                    .child(clock("next-hour", "Hour", hour, 24))
+                    .child(ui::text(":"))
+                    .child(clock("next-minute", "Minute", minute, 60))
+                    .child(button),
+            );
+        match self.error {
+            Some(error) => form.error(error),
+            None => form,
+        }
+    }
+
+    /// Take an event of the form's controls. Only a submitted time that lies
+    /// ahead, for a task and a daemon that can take it, asks to be confirmed.
+    pub fn event(
+        &mut self,
+        event: &Event,
+        value: &Value,
+        online: bool,
+        now: DateTime<Utc>,
+    ) -> Step {
+        match event {
+            Event::Change(change) => {
+                let Some(text) = change.value.as_str() else {
+                    return Step::Ignored;
+                };
+                match change.id.rsplit('.').next() {
+                    Some("next-day") => match NaiveDate::parse_from_str(text, "%Y-%m-%d") {
+                        Ok(day) => self.day = Some(day),
+                        Err(_) => return Step::Ignored,
+                    },
+                    Some("next-hour") => match text.parse::<u32>() {
+                        Ok(hour) if hour < 24 => self.hour = Some(hour),
+                        _ => return Step::Ignored,
+                    },
+                    Some("next-minute") => match text.parse::<u32>() {
+                        Ok(minute) if minute < 60 => self.minute = Some(minute),
+                        _ => return Step::Ignored,
+                    },
+                    _ => return Step::Ignored,
+                }
+                self.error = None;
+                Step::Edited
+            }
+            Event::Action(click) if click.act == "click" && click.id.ends_with(".Set-next-run") => {
+                self.error = None;
+                match self.due(&value["next_run"], now, &Local) {
+                    Ok(at) => {
+                        Action::at(&value["task"], at, online).map_or(Step::Ignored, Step::Confirm)
+                    }
+                    Err(error) => {
+                        self.error = Some(error);
+                        Step::Edited
+                    }
+                }
+            }
+            _ => Step::Ignored,
+        }
+    }
+}
+
 fn effort_label(model: &str, thinking: Option<&str>) -> String {
     if let Some(level) = thinking {
         return level.to_owned();
@@ -74,7 +240,7 @@ fn next_stat(next: &Value, now: DateTime<Utc>) -> StatItem {
     let stat = StatItem::new("Next run", local_time(at));
     let wait = relative(at, now);
     if next["rescheduled"] == true {
-        stat.sub(format!("{wait} · Rescheduled"))
+        stat.sub(format!("{wait} · {}", origin(&next["override"]).label()))
             .tone(Tone::Warning)
     } else {
         stat.sub(wait)
@@ -145,15 +311,21 @@ fn schedule(task: &Value, next: &Value) -> ui::Kv<()> {
     let mut schedule = ui::kv();
     let rescheduled = &next["override"];
     if rescheduled.is_object() {
+        let by = origin(rescheduled);
         schedule = schedule.item(
-            "Rescheduled by",
+            "Rescheduled",
             match rescheduled["source_run"].as_str() {
-                Some(run) => format!("Run {run}"),
-                None => "Manual request".to_owned(),
+                Some(run) => format!("{} · Run {run}", by.label()),
+                None => by.label().to_owned(),
             },
         );
         if let Some(reason) = rescheduled["reason"].as_str() {
-            schedule = schedule.item("Reason", reason);
+            // The daemon's marker says who deferred the run, not why.
+            let why = reason
+                .strip_prefix(Origin::USAGE_REASON)
+                .filter(|_| by == Origin::Usage)
+                .unwrap_or(reason);
+            schedule = schedule.item("Reason", why);
         }
         if let Some(at) = timestamp(&rescheduled["created_at"]) {
             schedule = schedule.item("Rescheduled at", local_time(at));
@@ -225,7 +397,7 @@ fn recent_runs(
 }
 
 pub(crate) fn view(value: &Value, selected: Option<&str>) -> View {
-    render(ui::col(), value, selected, None, false)
+    render(ui::col(), value, selected, None, None)
 }
 
 pub(super) fn page(
@@ -233,17 +405,22 @@ pub(super) fn page(
     value: &Value,
     selected: Option<&str>,
     occurrence: Option<DateTime<Utc>>,
+    next_run: &NextRun,
+    online: bool,
 ) -> View {
-    render(page, value, selected, occurrence, true)
+    render(page, value, selected, occurrence, Some((next_run, online)))
 }
 
+/// `form` is the next-run form and whether the daemon is online; a page
+/// without one is a printout that takes no input.
 fn render(
     page: ui::Col<()>,
     value: &Value,
     selected: Option<&str>,
     occurrence: Option<DateTime<Utc>>,
-    interactive: bool,
+    form: Option<(&NextRun, bool)>,
 ) -> View {
+    let interactive = form.is_some();
     let task = &value["task"];
     let next = &value["next_run"];
     let runs = items(&value["history"]);
@@ -272,7 +449,13 @@ fn render(
             now,
         ))
         .child(recent_runs(runs, history_error, selected, interactive))
-        .child(ui::card().head("Schedule").child(schedule(task, next)))
+        .child(
+            ui::card()
+                .key("schedule")
+                .head("Schedule")
+                .child(schedule(task, next))
+                .children(form.map(|(form, online)| form.form(task, next, online, now))),
+        )
         .child(
             ui::card()
                 .head("Config")
@@ -287,6 +470,33 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeDelta;
+    use chrono_tz::{America::New_York, Asia::Tokyo};
+    use tern_sdk::wire::Change;
+
+    fn at(text: &str) -> DateTime<Utc> {
+        text.parse().unwrap()
+    }
+
+    fn day(year: i32, month: u32, day: u32) -> Option<NaiveDate> {
+        NaiveDate::from_ymd_opt(year, month, day)
+    }
+
+    fn change(key: &str, value: Value) -> Event {
+        Event::Change(Change {
+            id: format!("main.schedule.next-run.0.{key}"),
+            value,
+            ..Default::default()
+        })
+    }
+
+    fn submit() -> Event {
+        Event::Action(tern_sdk::wire::Action {
+            id: "main.schedule.next-run.0.Set-next-run".to_owned(),
+            act: "click".to_owned(),
+            ..Default::default()
+        })
+    }
 
     #[test]
     fn model_tags_are_not_effort_and_missing_overrides_inherit_omp_settings() {
@@ -322,17 +532,233 @@ mod tests {
         let selected: DateTime<Utc> = "2030-04-09T11:00:00Z".parse().unwrap();
         let value = json!({
             "task": {"id": "report", "enabled": true},
-            "next_run": {"at": next, "rescheduled": true},
+            "next_run": {
+                "at": next,
+                "rescheduled": true,
+                "override": {"source_run": null, "reason": null},
+            },
         });
-        let text = page(ui::col(), &value, None, Some(selected)).plain(240);
+        let form = NextRun::default();
+        let text = page(ui::col(), &value, None, Some(selected), &form, true).plain(240);
 
         assert!(text.contains("[Enabled]"));
         assert!(!text.contains("[Rescheduled]"));
         assert!(text.contains(&format!("Selected occurrence: {}", local_time(selected))));
         let next_stat = text.split_once("Next run: ").unwrap().1;
         assert!(next_stat.starts_with(&local_time(next)));
-        assert!(next_stat.contains(" · Rescheduled)"));
+        assert!(next_stat.contains(" · Manual change)"));
         assert!(text.find("Recent runs").unwrap() < text.find("Schedule\n").unwrap());
+    }
+
+    #[test]
+    fn the_schedule_names_who_moved_the_next_run() {
+        let usage = json!({
+            "task": {"id": "report", "enabled": true},
+            "next_run": {
+                "at": "2030-04-07T09:03:12Z",
+                "rescheduled": true,
+                "override": {
+                    "source_run": null,
+                    "reason": "usage: anthropic/5h 3% left < 10%",
+                },
+            },
+        });
+        let text = view(&usage, None).plain(240);
+        let row = |text: &str, key: &str, value: &str| {
+            text.lines()
+                .any(|line| line.trim_start().starts_with(key) && line.ends_with(value))
+        };
+        assert!(text.contains(" · Usage deferral)"));
+        assert!(row(&text, "Rescheduled ", "Usage deferral"));
+        // The marker told who deferred the run; what is left tells why.
+        assert!(row(&text, "Reason", "  anthropic/5h 3% left < 10%"));
+
+        let mut asked = usage;
+        asked["next_run"]["override"]["source_run"] = json!("r9");
+        let text = view(&asked, None).plain(240);
+        assert!(text.contains(" · Agent request)"));
+        assert!(row(&text, "Rescheduled ", "Agent request · Run r9"));
+        // A run's own words are not the daemon's marker.
+        assert!(row(&text, "Reason", "usage: anthropic/5h 3% left < 10%"));
+    }
+
+    #[test]
+    fn the_form_shows_the_current_next_run_until_a_part_is_picked() {
+        let next = json!({"at": "2030-04-07T09:03:12Z"});
+        let mut form = NextRun::default();
+        assert_eq!(
+            form.parts(&next, &Tokyo),
+            (day(2030, 4, 7), Some(18), Some(3))
+        );
+        // The same instant is early morning in New York.
+        assert_eq!(
+            form.parts(&next, &New_York),
+            (day(2030, 4, 7), Some(5), Some(3))
+        );
+        form.hour = Some(0);
+        assert_eq!(
+            form.parts(&next, &Tokyo),
+            (day(2030, 4, 7), Some(0), Some(3))
+        );
+        // Without a next run there is nothing to start from.
+        let never = json!({"at": null, "label": "never"});
+        assert_eq!(form.parts(&never, &Tokyo), (None, Some(0), None));
+        assert_eq!(
+            form.due(&never, at("2026-01-01T00:00:00Z"), &Tokyo),
+            Err("Pick a date, an hour and a minute.")
+        );
+    }
+
+    #[test]
+    fn a_picked_time_is_read_on_the_local_clock_and_must_lie_ahead() {
+        // 20:17 in Tokyo; the task runs next at 09:00 there.
+        let now = at("2026-12-13T11:17:00Z");
+        let next = json!({"at": "2026-12-14T00:00:30Z"});
+        let mut form = NextRun::default();
+        // Untouched, the form names the minute of the current next run.
+        assert_eq!(form.due(&next, now, &Tokyo), Ok(at("2026-12-14T00:00:00Z")));
+
+        form.day = day(2026, 12, 13);
+        form.hour = Some(20);
+        form.minute = Some(17);
+        assert_eq!(
+            form.due(&next, now, &Tokyo),
+            Err("Pick a time in the future.")
+        );
+        form.minute = Some(18);
+        assert_eq!(form.due(&next, now, &Tokyo), Ok(at("2026-12-13T11:18:00Z")));
+        // The same fields mean another instant on another clock.
+        assert_eq!(
+            form.due(&next, now, &New_York),
+            Ok(at("2026-12-14T01:18:00Z"))
+        );
+    }
+
+    #[test]
+    fn a_time_the_clock_skips_is_refused_and_one_it_repeats_means_the_first() {
+        let now = at("2026-01-01T00:00:00Z");
+        let none = json!({});
+        // New York springs forward from 02:00 to 03:00 on 2026-03-08.
+        let mut form = NextRun {
+            day: day(2026, 3, 8),
+            hour: Some(2),
+            minute: Some(30),
+            error: None,
+        };
+        assert_eq!(
+            form.due(&none, now, &New_York),
+            Err("The clock skips that time on that day.")
+        );
+        form.hour = Some(3);
+        assert_eq!(
+            form.due(&none, now, &New_York),
+            Ok(at("2026-03-08T07:30:00Z"))
+        );
+        // It falls back on 2026-11-01: 01:30 comes at 05:30 and at 06:30 UTC.
+        form.day = day(2026, 11, 1);
+        form.hour = Some(1);
+        assert_eq!(
+            form.due(&none, now, &New_York),
+            Ok(at("2026-11-01T05:30:00Z"))
+        );
+    }
+
+    #[test]
+    fn only_a_valid_submission_asks_for_confirmation() {
+        let now = Utc::now();
+        let value = json!({
+            "task": {"id": "report", "enabled": true},
+            "next_run": {"at": now + TimeDelta::days(3)},
+        });
+        let mut form = NextRun::default();
+
+        // Other controls' events, and values no field can hold, are not taken.
+        for event in [
+            change("status", json!("Enabled")),
+            change("next-day", json!("tomorrow")),
+            change("next-day", json!(20300407)),
+            change("next-hour", json!("24")),
+            change("next-minute", json!("60")),
+            change("next-minute", json!("-1")),
+        ] {
+            assert!(matches!(
+                form.event(&event, &value, true, now),
+                Step::Ignored
+            ));
+        }
+        assert!(form.day.is_none() && form.hour.is_none() && form.minute.is_none());
+
+        // Untouched, the form re-submits the current next run.
+        let Step::Confirm(action) = form.event(&submit(), &value, true, now) else {
+            panic!("a future next run must ask for confirmation");
+        };
+        assert!(action.prompt().starts_with("Run report next at "));
+        // Nothing can run it while the daemon is away or the task is off.
+        assert!(matches!(
+            form.event(&submit(), &value, false, now),
+            Step::Ignored
+        ));
+        let mut disabled = value.clone();
+        disabled["task"]["enabled"] = json!(false);
+        assert!(matches!(
+            form.event(&submit(), &disabled, true, now),
+            Step::Ignored
+        ));
+
+        // A past day is refused where the user picked it, until they pick again.
+        assert!(matches!(
+            form.event(&change("next-day", json!("2001-06-15")), &value, true, now),
+            Step::Edited
+        ));
+        assert!(matches!(
+            form.event(&submit(), &value, true, now),
+            Step::Edited
+        ));
+        let text = page(ui::col(), &value, None, None, &form, true).plain(240);
+        assert!(text.contains("Pick a time in the future."));
+        assert!(text.contains("2001-06-15"));
+        assert!(matches!(
+            form.event(&change("next-hour", json!("07")), &value, true, now),
+            Step::Edited
+        ));
+        assert_eq!(form.hour, Some(7));
+        let text = page(ui::col(), &value, None, None, &form, true).plain(240);
+        assert!(!text.contains("Pick a time in the future."));
+    }
+
+    #[test]
+    fn the_form_belongs_to_the_interactive_page_and_starts_at_the_next_run() {
+        let next = at("2030-04-07T09:03:12Z");
+        let value = json!({
+            "task": {"id": "report", "enabled": true},
+            "next_run": {"at": next},
+        });
+        let shown = next.with_timezone(&Local);
+        let fields = format!(
+            "{} {} : {} [Set next run]",
+            shown.format("%Y-%m-%d"),
+            shown.format("%H"),
+            shown.format("%M")
+        );
+        let form = NextRun::default();
+        let text = page(ui::col(), &value, None, None, &form, true).plain(240);
+        assert!(text.contains("Next run at"));
+        assert!(text.lines().any(|line| line.trim() == fields));
+
+        // A printed task takes no input.
+        let printed = view(&value, None).plain(240);
+        assert!(!printed.contains("Set next run"));
+
+        // Without a next run the fields wait to be picked.
+        let never = json!({
+            "task": {"id": "report", "enabled": true},
+            "next_run": {"at": null, "label": "never"},
+        });
+        let text = page(ui::col(), &never, None, None, &form, true).plain(240);
+        assert!(
+            text.lines()
+                .any(|line| line.trim() == "Date Hour : Minute [Set next run]")
+        );
     }
 
     #[test]

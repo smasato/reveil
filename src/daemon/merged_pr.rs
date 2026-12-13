@@ -37,7 +37,9 @@ impl PullRequest {
 type Check = (String, DateTime<Utc>, Result<PullRequest>);
 
 impl Engine {
-    fn pending_pr<'a>(&self, run: &'a RunRecord) -> Option<(&'a str, u64)> {
+    /// The pull request whose merge releases `run`, with its number, when
+    /// the run is one this module watches.
+    pub(super) fn pending_pr<'a>(&self, run: &'a RunRecord) -> Option<(&'a str, u64)> {
         let task = self.config.tasks.get(&run.task_id)?;
         if !task.auto_clear_merged_pr
             || task.repo != run.repo

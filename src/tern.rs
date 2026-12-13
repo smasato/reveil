@@ -14,8 +14,9 @@
 //! - The agent starts only through the launch guard, so a command line Tern
 //!   runs again on its own (after its daemon restarts, or for `/fork`) is
 //!   refused instead of resuming or copying the run's conversation.
-//! - A pane receives input or is closed only when it is the pane the guard
-//!   recorded and its command line still names the launch directory.
+//! - A pane receives input, is shown or is closed only when it is the pane
+//!   the guard recorded and its command line still names the launch
+//!   directory.
 //! - A conversation other than the launch's own, whether the extension saw
 //!   the switch or a second transcript appeared, is a changed identity.
 
@@ -644,6 +645,26 @@ impl Tern {
     ) -> Result<()> {
         let pane = self.live_pane(target, expected).await?.to_string();
         self.mutate(&["send", "--window", &target.window, &pane, "keys", "Escape"])
+            .await?;
+        Ok(())
+    }
+
+    /// Show the run's tab in its window, after identity checks. Nothing is
+    /// sent to the pane. A pane whose agent exited is still the run's: its
+    /// tab stays for a human to read.
+    pub async fn focus(&self, target: &TernTarget, expected: Option<&NativeSession>) -> Result<()> {
+        let pane = match self.located(target).await? {
+            None | Some((_, Seat::Gone)) => bail!("the run tab is gone"),
+            Some((_, Seat::Foreign)) => bail!("the run tab's pane runs another command"),
+            Some((pane, Seat::Exited(_))) => pane,
+            Some((pane, Seat::Alive)) => match observation(target, expected)? {
+                Observation::IdentityChanged => {
+                    bail!("omp runs another conversation than the run's")
+                }
+                _ => pane,
+            },
+        };
+        self.mutate(&["focus", "--window", &target.window, &pane.to_string()])
             .await?;
         Ok(())
     }

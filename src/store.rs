@@ -3,6 +3,9 @@
 //! Run state, its audit event and scheduler cursors are stored durably.
 //! Unsupported schemas and corruption are errors, never empty history.
 
+pub(crate) mod insights;
+pub(crate) mod timeline;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -593,6 +596,23 @@ impl Store {
         mapped
             .collect::<rusqlite::Result<Vec<_>>>()
             .wrap_err("read run history")
+    }
+
+    /// Count each run once, even if it resumed or produced several events.
+    pub(crate) fn outcome_counts(
+        &self,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<HashMap<String, i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT status, COUNT(*) FROM runs \
+             WHERE created_at >= ?1 AND created_at < ?2 GROUP BY status",
+        )?;
+        stmt.query_map(params![encode_time(since), encode_time(until)], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()
+        .wrap_err("count recent runs")
     }
 
     /// The first history entry for each requested task that has a run.
@@ -1241,6 +1261,12 @@ mod tests {
             .collect();
         assert_eq!(one, ["h3", "h2"]);
         assert!(store.history(Some("nightly"), 0).unwrap().is_empty());
+        assert_eq!(
+            store
+                .outcome_counts(base(), base() + ChronoDuration::seconds(2))
+                .unwrap(),
+            HashMap::from([("success".to_owned(), 2)])
+        );
     }
 
     #[test]

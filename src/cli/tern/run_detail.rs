@@ -1,13 +1,26 @@
 //! A run's outcome, recovery context and audit history.
 
 use super::{
-    EMPTY, field, items, local_time, needs_action, run_field, run_tone, status_label, timestamp,
+    EMPTY, attention::Category, field, items, local_time, run_field, run_tone, status_label,
+    timestamp,
 };
+use crate::{
+    cli,
+    model::{NativeSession, TernTarget},
+    paths::Paths,
+    tern::Tern,
+};
+use eyre::{Result, bail};
+use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::time::Duration;
 use tern_sdk::View;
 use tern_sdk::ui::{self, Span, Text, Tone, TreeItem};
+
+/// Key of the button that shows the run's Tern tab; the dashboard answers
+/// its click, and the `o` key, with [`open_tab`].
+const OPEN_TAB: &str = "open-tab";
 
 const RUN_DETAILS: &[(&str, &str)] = &[
     ("scheduled_at", "Scheduled"),
@@ -30,6 +43,10 @@ const EXECUTION_DETAILS: &[(&str, &str)] = &[
     ("prompt_submitted", "Prompt submitted"),
     ("saw_activity", "Agent activity observed"),
     ("tab_closed", "Tern tab closed"),
+    (
+        "auto_clear_candidate",
+        "Auto-release candidate after a verified merge",
+    ),
     ("result_path", "Result file"),
 ];
 const TARGET_DETAILS: &[(&str, &str)] = &[
@@ -156,7 +173,33 @@ fn event_item(index: usize, event: &Value) -> TreeItem {
         )
 }
 
-fn outcome(run: &Value) -> ui::Card<()> {
+/// Whether the run still has a tab to show.
+pub(super) fn has_tab(run: &Value) -> bool {
+    run["target"].is_object() && run["tab_closed"] != true
+}
+
+/// What the run waits for, when it waits for a human or for a merge.
+fn notice(run: &Value) -> Option<ui::TextNode<()>> {
+    if run["awaiting_stop"] == true {
+        return Some(
+            ui::text("Waiting for the agent to stop. The task cannot run again until it stops.")
+                .tone(Tone::Warning),
+        );
+    }
+    let category = Category::of(run)?;
+    let next = match category {
+        // The badge already says it.
+        Category::Released => return None,
+        Category::WaitingForMerge => "",
+        Category::NeedsReply if run["tab_closed"] != true => {
+            " Respond in the run's Tern tab to continue."
+        }
+        _ => " Review the run before unblocking it.",
+    };
+    Some(ui::text(format!("{}: {}{next}", category.label(), category.hint())).tone(category.tone()))
+}
+
+fn outcome(run: &Value, interactive: bool) -> ui::Card<()> {
     let status = nonblank(&run["status"]).unwrap_or(EMPTY);
     let card = ui::card().head(field(run, "task_id"));
     let status_badge = ui::badge(status_label(status)).tone(run_tone(status));
@@ -174,24 +217,66 @@ fn outcome(run: &Value) -> ui::Card<()> {
     if let Some(summary) = nonblank(&run["summary"]) {
         card = card.child(ui::text(summary));
     }
-    let notice = if run["awaiting_stop"] == true {
-        Some("Waiting for the agent to stop. The task cannot run again until it stops.")
-    } else if !needs_action(run) {
-        None
-    } else if status == "attention" && run["finished_at"].is_null() && run["tab_closed"] != true {
-        Some("Needs action: Respond in the run's Tern tab to continue.")
-    } else {
-        Some("Needs action: This run blocks the task. Review the run before unblocking it.")
-    };
-    if let Some(notice) = notice {
-        card = card.child(ui::text(notice).tone(Tone::Warning));
+    if let Some(notice) = notice(run) {
+        card = card.child(notice);
+    }
+    if interactive && has_tab(run) {
+        card = card.child(
+            ui::row().child(
+                ui::button("Open Tern tab")
+                    .key(OPEN_TAB)
+                    .keys(["o"])
+                    .on_click(()),
+            ),
+        );
     }
     card
 }
 
+/// The tab and conversation Tern has to hold before the run's tab is shown.
+fn tab(run: &Value) -> Result<(TernTarget, Option<NativeSession>)> {
+    if !has_tab(run) {
+        bail!("the run has no open Tern tab");
+    }
+    Ok((
+        TernTarget::deserialize(&run["target"])?,
+        Option::deserialize(&run["native_session"])?,
+    ))
+}
+
+async fn focus_tab(paths: &Paths, run: &Value) -> Result<()> {
+    // The page may be older than a resume that moved the run to a new tab.
+    let shown = cli::load_run(&field(run, "id"), paths).await?;
+    let (target, session) = tab(&shown["run"])?;
+    Tern::new(&target.session, &paths.runs_dir)?
+        .focus(&target, session.as_ref())
+        .await
+}
+
+/// Show the run's Tern tab in its window, and say how that went.
+pub(super) async fn open_tab(paths: &Paths, run: &Value) -> (Tone, String) {
+    match focus_tab(paths, run).await {
+        Ok(()) => (
+            Tone::Success,
+            format!("Opened the Tern tab of {}", field(run, "task_id")),
+        ),
+        Err(error) => (Tone::Error, format!("Cannot open the Tern tab: {error:#}")),
+    }
+}
+
+/// The run as `reveil show` prints it: nothing in it answers a click.
+pub(super) fn view(value: &Value) -> View {
+    render(ui::col(), value, false)
+}
+
+/// The run inside the dashboard.
 pub(super) fn page(page: ui::Col<()>, value: &Value) -> View {
+    render(page, value, true)
+}
+
+fn render(page: ui::Col<()>, value: &Value, interactive: bool) -> View {
     let run = &value["run"];
-    let mut page = page.child(outcome(run));
+    let mut page = page.child(outcome(run, interactive));
     let mut artifacts = artifacts(run).peekable();
     if artifacts.peek().is_some() {
         let card = artifacts.fold(ui::card().head("Artifacts"), |card, artifact| {
@@ -236,10 +321,22 @@ pub(super) fn page(page: ui::Col<()>, value: &Value) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{model::RunRecord, store::Store};
     use serde_json::json;
+
+    const BUTTON: &str = "[Open Tern tab]";
 
     fn render(run: Value) -> String {
         page(ui::col(), &json!({"run": run})).plain(180)
+    }
+
+    fn target() -> Value {
+        json!({
+            "window": "",
+            "session": "reveil",
+            "launch_id": "01j",
+            "launch_dir": "/runs/r1/launches/01j",
+        })
     }
 
     #[test]
@@ -250,7 +347,8 @@ mod tests {
         assert!(text.contains("[Timed out]"));
         assert!(text.contains(id));
         assert!(!text.contains("[Released]"));
-        assert!(text.contains("Needs action: This run blocks the task"));
+        assert!(text.contains("Needs recovery: The run did not finish cleanly"));
+        assert!(text.contains("Review the run before unblocking it"));
 
         for unreleased in [json!(false), json!("true")] {
             value["run"]["released"] = unreleased;
@@ -259,17 +357,161 @@ mod tests {
         value["run"]["released"] = json!(true);
         let text = page(ui::col(), &value).plain(180);
         assert!(text.contains("[Released]"));
-        assert!(!text.contains("Needs action:"));
+        assert!(!text.contains("Needs recovery:"));
+        assert!(!text.contains("unblocking"));
     }
 
     #[test]
     fn live_attention_and_a_pending_stop_explain_different_next_steps() {
         let waiting_for_input = render(json!({"status": "attention", "finished_at": null}));
+        assert!(waiting_for_input.contains("Needs reply:"));
         assert!(waiting_for_input.contains("Respond in the run's Tern tab"));
 
         let stopping = render(json!({"status": "interrupted", "awaiting_stop": true}));
         assert!(stopping.contains("Waiting for the agent to stop"));
-        assert!(!stopping.contains("Needs action:"));
+        assert!(!stopping.contains("Needs recovery:"));
+    }
+
+    #[test]
+    fn a_merge_wait_asks_for_nothing_and_an_unconfirmed_one_says_so() {
+        let mut run = json!({
+            "status": "attention",
+            "finished_at": "2030-04-07T09:03:12Z",
+            "artifacts": ["https://github.com/acme/app/pull/12"],
+            "auto_clear_candidate": true,
+        });
+        let waiting = render(run.clone());
+        assert!(waiting.contains("Waiting for merge: PR state unverified here."));
+        assert!(waiting.contains("verifying a qualifying merge"));
+        assert!(!waiting.contains("Respond in the run's Tern tab"));
+        assert!(!waiting.contains("unblocking"));
+
+        run["auto_clear_candidate"] = json!(false);
+        let reply = render(run.clone());
+        assert!(reply.contains("Needs reply:"));
+        assert!(reply.contains("Respond in the run's Tern tab"));
+
+        // Nothing is left to answer in.
+        run["tab_closed"] = json!(true);
+        let closed = render(run.clone());
+        assert!(closed.contains("Needs reply:"));
+        assert!(closed.contains("Review the run before unblocking it"));
+        assert!(!closed.contains("Respond in the run's Tern tab"));
+
+        let run = run.as_object_mut().unwrap();
+        run.remove("auto_clear_candidate");
+        run.remove("tab_closed");
+        let unknown = render(Value::Object(run.clone()));
+        assert!(unknown.contains("Unclassified:"));
+        assert!(unknown.contains("only a running daemon can tell which"));
+        assert!(!unknown.contains("Respond in the run's Tern tab"));
+    }
+
+    #[test]
+    fn the_tab_button_needs_an_open_tab_and_a_surface_that_listens() {
+        let mut value = json!({"run": {"status": "working", "target": target()}});
+        assert!(has_tab(&value["run"]));
+        assert!(page(ui::col(), &value).plain(180).contains(BUTTON));
+        assert!(!view(&value).plain(180).contains(BUTTON));
+
+        value["run"]["tab_closed"] = json!(true);
+        assert!(!has_tab(&value["run"]));
+        assert!(!page(ui::col(), &value).plain(180).contains(BUTTON));
+
+        // Queued: no tab exists yet.
+        let queued = json!({"run": {"status": "queued", "target": null}});
+        assert!(!has_tab(&queued["run"]));
+        assert!(!page(ui::col(), &queued).plain(180).contains(BUTTON));
+    }
+
+    #[test]
+    fn only_a_recorded_open_tab_and_a_readable_conversation_reach_tern() {
+        let mut run = json!({"target": target(), "native_session": null});
+        let (found, session) = tab(&run).unwrap();
+        assert_eq!(found.session, "reveil");
+        assert_eq!(found.launch_id, "01j");
+        assert_eq!(
+            found.launch_dir,
+            std::path::Path::new("/runs/r1/launches/01j")
+        );
+        assert_eq!(session, None);
+
+        run["native_session"] = json!({
+            "source": "reveil:omp",
+            "agent": "omp",
+            "kind": "path",
+            "value": "/runs/r1/sessions/a.jsonl",
+        });
+        let (_, session) = tab(&run).unwrap();
+        assert_eq!(session.unwrap().value, "/runs/r1/sessions/a.jsonl");
+
+        // An unreadable conversation must not turn into "any conversation".
+        run["native_session"] = json!({"agent": "omp"});
+        assert!(tab(&run).is_err());
+        run["native_session"] = json!(null);
+
+        run["tab_closed"] = json!(true);
+        let closed = tab(&run).unwrap_err().to_string();
+        assert!(closed.contains("no open Tern tab"), "{closed}");
+        run["tab_closed"] = json!(false);
+        run["target"] = json!({"session": "reveil"});
+        assert!(tab(&run).is_err());
+        run["target"] = json!(null);
+        assert!(tab(&run).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_page_older_than_the_tabs_close_opens_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config: dir.path().join("config.toml"),
+            state_dir: dir.path().to_path_buf(),
+            socket: dir.path().join("daemon.sock"),
+            database: dir.path().join("state.sqlite3"),
+            runs_dir: dir.path().join("runs"),
+        };
+        // The page still shows the tab the run had when it was loaded.
+        let shown = json!({"id": "r1", "task_id": "report", "target": target()});
+        assert!(has_tab(&shown));
+
+        let (tone, message) = open_tab(&paths, &shown).await;
+        assert_eq!(tone, Tone::Error);
+        assert!(
+            message.starts_with("Cannot open the Tern tab: "),
+            "{message}"
+        );
+
+        let closed: RunRecord = serde_json::from_value(json!({
+            "id": "r1",
+            "task_id": "report",
+            "scheduled_at": "2030-04-07T09:00:00Z",
+            "created_at": "2030-04-07T09:00:00Z",
+            "updated_at": "2030-04-07T09:03:12Z",
+            "status": "interrupted",
+            "repo": "/repo",
+            "timeout_secs": 60,
+            "branch": "",
+            "result_path": "/runs/r1/result.json",
+            "target": target(),
+            "artifacts": [],
+            "released": false,
+            "prompt_submitted": true,
+            "saw_activity": true,
+            "tab_closed": true,
+            "segment": 0,
+            "awaiting_stop": false,
+            "interrupt_sent": false,
+            "manual": false,
+        }))
+        .unwrap();
+        Store::open(&paths.database)
+            .unwrap()
+            .save(&closed, "owned target no longer available")
+            .unwrap();
+
+        let (tone, message) = open_tab(&paths, &shown).await;
+        assert_eq!(tone, Tone::Error);
+        assert!(message.contains("no open Tern tab"), "{message}");
     }
 
     #[test]

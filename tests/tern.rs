@@ -433,11 +433,15 @@ async fn a_direct_restore_blocks_a_second_writer_without_closing_the_restored_pa
     let pane = world.pane(&target);
     record.target = Some(target.clone());
     record.native_session = Some(native.clone());
+    world.tern.focus(&target, Some(&native)).await.unwrap();
+    assert_eq!(world.read("focused").trim(), pane);
     let restore = world.state().join("panes").join(&pane).join("restore");
     std::fs::write(restore, &native.value).unwrap();
     world
         .reaches(&target, Some(&native), "identity changed")
         .await;
+    assert!(world.tern.focus(&target, Some(&native)).await.is_err());
+    assert_eq!(world.calls("focus").len(), 1);
     let error = world.tern.resume_target(&record).await.unwrap_err();
     assert!(error.to_string().contains("open in Tern pane"));
     assert_eq!(world.calls("new").len(), 1);

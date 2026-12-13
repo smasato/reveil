@@ -168,6 +168,10 @@ new)
 	echo "{\"session\":1,\"tab\":$id,\"block\":$id}"
 	;;
 rename) ;;
+focus)
+	[ -e "$state/panes/$3/argv" ] || fail "no block is called \`$3\`"
+	printf '%s\n' "$3" >"$state/focused"
+	;;
 send)
 	pane="$state/panes/$3"
 	[ -e "$pane/argv" ] && [ ! -e "$pane/exited" ] || fail "no block is called \`$3\`"

@@ -91,7 +91,7 @@ struct Cli {
 
 #[derive(Debug, Subcommands)]
 enum Commands {
-    /// Browse tasks, upcoming schedules, runs, history and locks in a live Tern dashboard.
+    /// Monitor tasks, schedules, runs, resources and costs in a live Tern dashboard.
     Ui,
     /// Inspect and edit the TOML config.
     Config(ConfigCmd),
@@ -475,7 +475,7 @@ pub async fn run() -> Result<()> {
                     "`ui` requires an interactive Tern session; use --json status or --json task list"
                 );
             }
-            tern::dashboard::open(&paths, None).await
+            tern::dashboard::open(&paths, tern::dashboard::Start::Overview).await
         }
         Some(Commands::Config(command)) => config_command(command, &paths, json).await,
         Some(Commands::Task(command)) => task_command(command, &paths, json).await,
@@ -758,7 +758,7 @@ async fn task_command(command: TaskCmd, paths: &Paths, json: bool) -> Result<()>
     match command.command {
         None => Ok(()),
         Some(TaskSub::List(cmd)) if cmd.interactive && !json => {
-            tern::dashboard::open(paths, None).await
+            tern::dashboard::open(paths, tern::dashboard::Start::Tasks).await
         }
         Some(TaskSub::List(_)) => task_list(paths, json),
         Some(TaskSub::Show(cmd)) => {
@@ -1133,7 +1133,7 @@ fn saved_overrides(paths: &Paths) -> Vec<crate::model::Override> {
 
 async fn history(command: HistoryCmd, paths: &Paths, json: bool) -> Result<()> {
     if command.interactive && !json {
-        return tern::dashboard::open(paths, Some(command)).await;
+        return tern::dashboard::open(paths, tern::dashboard::Start::History(command)).await;
     }
     let value = history_data(paths, command.task.as_deref(), command.limit, false).await?;
     tern::emit(json, &value, tern::history)
