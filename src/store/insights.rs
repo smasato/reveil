@@ -6,8 +6,9 @@ use chrono::{DateTime, Utc};
 use eyre::{Context, Result};
 use rusqlite::Statement;
 
+use super::events::{KIND, RunEvent};
 use super::{Store, decode_json, decode_opt_time, decode_status, decode_time, encode_time};
-use crate::model::{NativeSession, RunStatus};
+use crate::model::{NativeSession, RunStatus, RunTrigger};
 
 /// The reasons Insights breaks out of the no-change and skipped outcomes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,7 +203,7 @@ struct History {
     waits: Waits,
     block_since: Option<DateTime<Utc>>,
     reason: Option<OutcomeReason>,
-    follow_up: bool,
+    trigger: Option<RunTrigger>,
     resolved: bool,
 }
 
@@ -221,8 +222,15 @@ impl History {
         let mut reported = false;
         while let Some(row) = rows.next()? {
             let kind = row.get_ref(1)?.as_str_or_null()?;
+            history.trigger = history
+                .trigger
+                .or_else(|| RunEvent::trigger_from_kind(kind));
             let Some(event_status) = row.get_ref(2)?.as_str_or_null()? else {
-                if history.follow_up && reported && kind == Some("note") && row.get::<_, bool>(7)? {
+                if history.trigger == Some(RunTrigger::FollowUp)
+                    && reported
+                    && kind == Some("note")
+                    && row.get::<_, bool>(7)?
+                {
                     history.resolved = true;
                 }
                 continue;
@@ -255,7 +263,6 @@ impl History {
             } else {
                 history.block_since = None;
             }
-            history.follow_up |= event.status == "queued" && event.kind == Some("follow_up_queued");
 
             // The first event of the current outcome gives its reason. Later
             // cleanup snapshots do not. A new result needs its own resolution
@@ -297,7 +304,7 @@ impl Store {
         // One pass over each candidate's indexed event stream. Project only
         // the snapshot fields needed here, not its full serialized RunRecord.
         let mut history_stmt = self.conn.prepare(&format!(
-            "SELECT at, {kind}, json_extract(data, '$.status'), json_extract(data, '$.run.released'), \
+            "SELECT at, {KIND}, json_extract(data, '$.status'), json_extract(data, '$.run.released'), \
              json_extract(data, '$.run.segment'), json_extract(data, '$.run.report_stamp'), \
              CASE WHEN json_extract(data, '$.status') = 'attention' \
                        AND (json_extract(data, '$.run.finished_at') IS NOT NULL OR \
@@ -305,8 +312,7 @@ impl Store {
                        AND json_array_length(data, '$.run.artifacts') = 1 \
                   THEN json_extract(data, '$.run.artifacts[0]') END, \
              json_type(data, '$.data.follow_up_resolved') IS 'true' \
-             FROM events WHERE run_id = ?1 ORDER BY id",
-            kind = super::events::KIND,
+             FROM events WHERE run_id = ?1 ORDER BY id"
         )).wrap_err("prepare insights events query")?;
         let mut rows = stmt
             .query([encode_time(since)])
@@ -364,7 +370,8 @@ impl Store {
                     .map(|session| PathBuf::from(session.value)),
                 waits: history.waits.closed,
                 review_block,
-                follow_up: (history.follow_up && completed).then_some(history.resolved),
+                follow_up: (history.trigger == Some(RunTrigger::FollowUp) && completed)
+                    .then_some(history.resolved),
             });
         }
         Ok(facts)
@@ -375,7 +382,6 @@ impl Store {
 mod tests {
     use super::*;
     use crate::model::RunRecord;
-    use crate::store::RunEvent;
     use chrono::TimeDelta;
     use std::collections::BTreeMap;
 

@@ -132,6 +132,9 @@ fn run_completion_filters_by_command_and_lock_owner() {
     for (line, expected) in [
         ("reveil show do", vec!["done"]),
         ("reveil resume ", vec!["xyz"]),
+        ("reveil clear --if-status failed ", vec!["abc"]),
+        ("reveil interrupt --if-status queued ", vec!["pending"]),
+        ("reveil resume --if-segment 0 ", vec![]),
         (
             "reveil interrupt ",
             vec!["active", "live", "pending", "starting"],
@@ -357,6 +360,15 @@ fn clear_only_offers_current_overrides_from_the_selected_store_and_config() {
     );
     assert_choices(&path.join("missing"), &line, &["nightly"]);
     assert_choices(path, "reveil task reschedule --clear b", &[]);
+    let mut elapsed = store
+        .overrides()
+        .unwrap()
+        .into_iter()
+        .find(|v| v.task_id == "nightly")
+        .unwrap();
+    elapsed.due_at = now - chrono::TimeDelta::minutes(1);
+    store.put_override(&elapsed).unwrap();
+    assert_choices(path, "reveil task reschedule --clear ", &[]);
     assert_eq!(store.overrides().unwrap().len(), 4);
 }
 

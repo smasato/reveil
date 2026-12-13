@@ -1495,7 +1495,7 @@ fn human_override(task: &Task, due_at: DateTime<Utc>) -> Override {
 #[tokio::test]
 async fn next_run_in_a_report_replaces_the_next_occurrence() {
     let (_root, mut engine, task) = fixture();
-    opt_in(&mut engine, &task);
+    let task = opt_in(&mut engine, &task);
     let run = active_run(&mut engine, &task);
     let done = report(
         &mut engine,
@@ -1519,7 +1519,7 @@ async fn next_run_in_a_report_replaces_the_next_occurrence() {
 #[tokio::test]
 async fn a_run_cannot_replace_a_manual_override_even_after_restart() {
     let (root, mut engine, task) = fixture();
-    opt_in(&mut engine, &task);
+    let task = opt_in(&mut engine, &task);
     let (run, _) = finished_tern_run(&mut engine, &task, root.path(), &[]);
     let mut manual = human_override(&task, Utc::now() + TimeDelta::days(1));
     manual.reason = Some("usage: a human typed this".into());
@@ -1580,7 +1580,7 @@ fn an_override_suppresses_regular_occurrences_and_fires_once() {
 #[tokio::test]
 async fn next_run_is_kept_within_the_task_bounds() {
     let (_root, mut engine, task) = fixture();
-    opt_in(&mut engine, &task);
+    let task = opt_in(&mut engine, &task);
     let run = active_run(&mut engine, &task);
     let done = report(
         &mut engine,
@@ -1620,7 +1620,7 @@ async fn a_bad_or_unallowed_next_run_never_costs_the_outcome() {
             .contains(&"next_run ignored: task does not set reschedule = true".to_owned())
     );
 
-    opt_in(&mut engine, &task);
+    let task = opt_in(&mut engine, &task);
     for body in [
         r#"{"outcome":"no_changes","summary":"nothing","artifacts":[],"next_run":{"after":"soon"}}"#,
         r#"{"outcome":"no_changes","summary":"nothing","artifacts":[],"next_run":{"after":"1h","when":"later"}}"#,
@@ -1645,7 +1645,7 @@ async fn a_bad_or_unallowed_next_run_never_costs_the_outcome() {
 #[tokio::test]
 async fn a_requesting_run_that_later_needs_a_human_discards_its_next_run() {
     let (_root, mut engine, task) = fixture();
-    opt_in(&mut engine, &task);
+    let task = opt_in(&mut engine, &task);
     let run = active_run(&mut engine, &task);
     report(
         &mut engine,
@@ -1736,6 +1736,113 @@ async fn a_rescheduled_run_looks_again_despite_an_unchanged_key() {
     begin_segment(&mut second, Utc::now()).unwrap();
     engine.persist(&mut second, "test setup started").unwrap();
     assert_eq!(report_key(&mut engine, &second, "same").await, None);
+}
+
+#[tokio::test]
+async fn commands_without_guards_cannot_overwrite_completed_runs() {
+    let (_root, mut engine, task) = fixture();
+    let queued = engine.enqueue(&task, fixed_time(), false).unwrap();
+    let cancel = Command::Interrupt {
+        run_id: queued.id.clone(),
+        expected: None,
+    };
+    assert_eq!(
+        engine.command(cancel.clone()).await.unwrap()["status"],
+        "cancelled"
+    );
+    let cancelled = engine.record(&queued.id).unwrap();
+    let error = engine.command(cancel).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<CommandError>().unwrap().code,
+        ErrorCode::DaemonRejected
+    ));
+    let saved = engine.record(&queued.id).unwrap();
+    assert_eq!(saved.status, RunStatus::Cancelled);
+    assert_eq!(saved.finished_at, cancelled.finished_at);
+    assert_eq!(saved.summary, cancelled.summary);
+
+    let mut run = active_run(&mut engine, &task);
+    run.worktree = Some(engine.paths.state_dir.join("already-removed"));
+    engine.persist(&mut run, "worktree assigned").unwrap();
+    let done = report(
+        &mut engine,
+        &run,
+        r#"{"outcome":"success","summary":"done"}"#,
+    )
+    .await;
+    for action in [
+        Command::Interrupt {
+            run_id: run.id.clone(),
+            expected: None,
+        },
+        Command::Resume {
+            run_id: run.id.clone(),
+            expected: None,
+        },
+        Command::Clear {
+            run_id: run.id.clone(),
+            expected: None,
+        },
+    ] {
+        let error = engine.command(action).await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<CommandError>().unwrap().code,
+            ErrorCode::DaemonRejected
+        ));
+    }
+    assert_eq!(
+        serde_json::to_value(engine.record(&run.id).unwrap()).unwrap(),
+        serde_json::to_value(done).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn guarded_interrupt_observes_a_new_approval_before_sending_escape() {
+    let (root, mut engine, task) = fixture();
+    let mut run = active_run(&mut engine, &task);
+    let target = tern_tab(&engine, root.path(), &run, 1, &[]);
+    let path = target.launch_dir.join("state.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    state["phase"] = json!("working");
+    state["approvals"] = json!(["pending"]);
+    std::fs::write(path, state.to_string()).unwrap();
+    run.target = Some(target);
+    run.worktree = Some(task.repo);
+    engine.persist(&mut run, "working before approval").unwrap();
+
+    let error = engine
+        .command(Command::Interrupt {
+            run_id: run.id.clone(),
+            expected: Some(RunGuard(Some(RunStatus::Working), Some(run.segment))),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<CommandError>().unwrap().code,
+        ErrorCode::StateChanged
+    ));
+    assert_eq!(status(&engine, &run), RunStatus::Attention);
+    for command in [
+        Command::Clear {
+            run_id: run.id.clone(),
+            expected: None,
+        },
+        Command::Resume {
+            run_id: run.id.clone(),
+            expected: None,
+        },
+    ] {
+        let error = engine.command(command).await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<CommandError>().unwrap().code,
+            ErrorCode::DaemonRejected
+        ));
+    }
+    let saved = engine.record(&run.id).unwrap();
+    assert!(!saved.released && !saved.awaiting_stop && !saved.interrupt_sent);
+    let calls = std::fs::read_to_string(tern_state(root.path()).join("calls.log")).unwrap();
+    assert!(!calls.contains("keys Escape"), "{calls}");
+    engine.stop_notifications().await;
 }
 
 #[tokio::test]
@@ -1832,7 +1939,7 @@ fn allow_inserts(engine: &Engine, table: &str) {
 #[tokio::test]
 async fn a_report_is_not_kept_without_the_next_run_it_requests() {
     let (_root, mut engine, task) = fixture();
-    opt_in(&mut engine, &task);
+    let task = opt_in(&mut engine, &task);
     let run = active_run(&mut engine, &task);
     std::fs::write(
         &run.result_path,
@@ -1999,7 +2106,7 @@ async fn usage_deferral_respects_manual_overrides_but_is_not_one_itself() {
     task.model = Some("anthropic/claude-opus-5-5".into());
     let reset = Utc::now() + TimeDelta::hours(1);
     with_usage(&mut engine, &[&task], 10.0, reset);
-    opt_in(&mut engine, &task);
+    let task = opt_in(&mut engine, &task);
     let queued = engine.enqueue(&task, fixed_time(), false).unwrap();
     let due = reset + TimeDelta::days(1);
     engine.set_override(human_override(&task, due)).unwrap();
@@ -2290,6 +2397,7 @@ async fn an_early_run_cannot_move_the_regular_schedule_with_next_run() {
     engine.next_due.insert(task.id.clone(), Some(regular));
     engine.pull_forward(now).unwrap();
     let mut early = queued(&engine).remove(0);
+    engine.reserve_slot(&mut early, &task, now).unwrap();
     early.status = RunStatus::NoChanges;
     early.released = true;
     early.finished_at = Some(now);
@@ -2301,7 +2409,7 @@ async fn an_early_run_cannot_move_the_regular_schedule_with_next_run() {
             reason: None,
         }))
     };
-    engine.apply_next_run(&early, request(), false).unwrap();
+    engine.apply_context(&early, request(), None, None).unwrap();
     assert!(engine.overrides.is_empty());
     assert_eq!(
         engine.next_due[&task.id],
@@ -2319,11 +2427,14 @@ async fn an_early_run_cannot_move_the_regular_schedule_with_next_run() {
 
     // A regular run's request still moves the schedule.
     let mut scheduled = engine.enqueue(&task, now, false).unwrap();
+    engine.reserve_slot(&mut scheduled, &task, now).unwrap();
     scheduled.status = RunStatus::NoChanges;
     scheduled.released = true;
     scheduled.finished_at = Some(now);
     engine.persist(&mut scheduled, "test run finished").unwrap();
-    engine.apply_next_run(&scheduled, request(), false).unwrap();
+    engine
+        .apply_context(&scheduled, request(), None, None)
+        .unwrap();
     assert_eq!(engine.overrides[&task.id].due_at, now + TimeDelta::hours(2));
 }
 

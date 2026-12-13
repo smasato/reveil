@@ -88,7 +88,7 @@ pub(super) fn tasks(paths: &Paths, cmd: ListCmd) -> Result<Value> {
         } else {
             task_json(task, &config, paths)
         };
-        let scheduled = overrides.get(id);
+        let scheduled = overrides.get(id).filter(|value| value.is_future_at(now));
         if next {
             value["next_run"] = json!(task_next(task, scheduled, now).0);
         }

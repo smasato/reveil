@@ -412,15 +412,19 @@ impl Upcoming {
                     ControlFlow::Continue(())
                 }
             };
-            let mut after = now;
-            if let Some(replacement) = overrides.get(&task.id) {
+            let after = if let Some(replacement) = overrides
+                .get(&task.id)
+                .filter(|value| value.is_future_at(now))
+            {
                 if insert(replacement.due_at, true).is_break() {
                     continue;
                 }
-                // An override replaces all regular occurrences through its
-                // due time. An overdue one does not replay missed ticks.
-                after = now.max(replacement.due_at);
-            }
+                // A future override replaces all regular occurrences through
+                // its due time.
+                replacement.due_at
+            } else {
+                now
+            };
             if let Err(error) = schedule::scan_after(task, after, |at| insert(at, false)) {
                 failed.push((task.id.as_str(), format!("{error:#}")));
             }
@@ -947,7 +951,7 @@ fn local(at: DateTime<Utc>) -> String {
         .to_rfc3339_opts(SecondsFormat::Secs, false)
 }
 
-/// `reveil schedule` as data: the occurrences of the enabled tasks from now
+/// `reveil schedule` as data: occurrences of enabled tasks strictly after now
 /// through `next` ahead, each with who set its time. With `group_by`
 /// (`hour` or `day`) they are counted in every local clock hour or calendar
 /// day of that window instead. `estimate_load` adds what each task's recent
@@ -973,7 +977,7 @@ pub(in crate::cli) fn schedule_json(
     )
 }
 
-/// The timeline from `now` through `until` as data. Unlike the dashboard's
+/// The timeline after `now` through `until` as data. Unlike the dashboard's
 /// list it holds every occurrence of the window, and a task whose schedule
 /// cannot be read to the end is left out whole and named in `errors`: no
 /// part of a schedule passes for all of it.
@@ -1289,8 +1293,9 @@ rrule = "FREQ=HOURLY"
         let overrides = BTreeMap::from([
             // Past the range: it hides the task's regular dates inside it.
             replacement(&config, "moved", now + TimeDelta::hours(30), None, None),
-            // Not started yet: it is due now, and replays nothing.
+            // Neither an elapsed override nor one due exactly now is upcoming.
             replacement(&config, "overdue", now - TimeDelta::hours(2), None, None),
+            replacement(&config, "daily", now, None, None),
         ]);
         let dir = tempfile::tempdir().unwrap();
         let paths = paths(dir.path());
@@ -1298,6 +1303,7 @@ rrule = "FREQ=HOURLY"
 
         let mut schedule = Upcoming::new(&config, &overrides, now);
         assert_eq!(schedule.rows.len(), LIMIT);
+        assert!(schedule.rows.iter().all(|row| row.at > now));
         assert_eq!(
             schedule.event(&select("timeline.range", "next")),
             Effect::None
@@ -1313,13 +1319,18 @@ rrule = "FREQ=HOURLY"
         schedule.reload(&paths, &config, &overrides, now);
         assert!(schedule.errors.is_empty());
 
-        // 24 hourly, the daily one, the edge, and the overdue task twice.
-        assert_eq!(schedule.rows.len(), 28);
-        let (first, last) = (&schedule.rows[0], &schedule.rows[27]);
+        // 24 hourly, the daily one, the edge, and the overdue task's RRULE.
+        assert_eq!(schedule.rows.len(), 27);
+        let (first, last) = (&schedule.rows[0], schedule.rows.last().unwrap());
         assert_eq!(
             (first.task.as_str(), first.origin),
-            ("overdue", Origin::Manual)
+            ("hourly", Origin::Regular)
         );
+        assert!(schedule.rows.iter().any(|row| {
+            row.task == "overdue"
+                && row.at == now + TimeDelta::hours(12)
+                && row.origin == Origin::Regular
+        }));
         assert_eq!((last.task.as_str(), last.at), ("edge", until));
         assert_eq!(
             (first.bucket, last.bucket),
@@ -1328,27 +1339,25 @@ rrule = "FREQ=HOURLY"
 
         let now_bucket = &schedule.buckets.list[0];
         let text = plain(&schedule, &all, now);
-        assert!(text.contains("Scheduled: 28 (Next 24 hours · Local time)"));
-        assert!(text.contains("Rescheduled: 1 (1 manual)"));
-        assert!(text.contains(&format!("Peak: {} (3 runs)", now_bucket.label)));
+        assert!(text.contains("Scheduled: 27 (Next 24 hours · Local time)"));
+        assert!(text.contains("Rescheduled: 0"));
+        assert!(text.contains(&format!("Peak: {} (2 runs)", now_bucket.label)));
         assert!(text.contains("Next 20  [Next 24 hours]  Next 7 days [Count]  Estimated load"));
         assert!(text.lines().any(|line| {
-            line.starts_with(now_bucket.label.as_str())
-                && line.contains("[##########] 100%")
-                && line.ends_with("1 manual")
+            line.starts_with(now_bucket.label.as_str()) && line.contains("[##########] 100%")
         }));
-        assert!(text.contains("28 / 28"));
+        assert!(text.contains("27 / 27"));
 
         let (now_id, end_id) = (
             now_bucket.id.clone(),
             schedule.buckets.list.last().unwrap().id.clone(),
         );
         assert_eq!(schedule.event(&select("buckets", &now_id)), Effect::Redraw);
-        assert_eq!(tasks(&schedule, &all), ["overdue", "hourly", "daily"]);
-        assert!(plain(&schedule, &all, now).contains("3 / 28"));
+        assert_eq!(tasks(&schedule, &all), ["hourly", "daily"]);
+        assert!(plain(&schedule, &all, now).contains("2 / 27"));
         // Choosing the chosen row again lists every bucket.
         assert_eq!(schedule.event(&select("buckets", &now_id)), Effect::Redraw);
-        assert_eq!(schedule.visible(&all).count(), 28);
+        assert_eq!(schedule.visible(&all).count(), 27);
         // The menu sets its value instead: twice is still that bucket.
         assert_eq!(schedule.event(&pick(&end_id)), Effect::Redraw);
         assert_eq!(schedule.event(&pick(&end_id)), Effect::Redraw);
@@ -1361,7 +1370,7 @@ rrule = "FREQ=HOURLY"
         assert_eq!(schedule.event(&pick("2026-01-01")), Effect::None);
         assert_eq!(tasks(&schedule, &all), ["edge"]);
         assert_eq!(schedule.event(&pick("")), Effect::Redraw);
-        assert_eq!(schedule.visible(&all).count(), 28);
+        assert_eq!(schedule.visible(&all).count(), 27);
 
         // Two hours on, the chosen hour has left the range.
         assert_eq!(schedule.event(&select("buckets", &now_id)), Effect::Redraw);
@@ -1651,7 +1660,7 @@ rrule = "FREQ=HOURLY"
         let overrides = BTreeMap::from([
             // Past the window: it hides the task's regular dates inside it.
             replacement(&config, "moved", hours(30), None, None),
-            // Already due: listed at its time, replaying nothing.
+            // At or before now: use the RRULE instead.
             replacement(
                 &config,
                 "overdue",
@@ -1659,6 +1668,7 @@ rrule = "FREQ=HOURLY"
                 None,
                 Some("back from holiday"),
             ),
+            replacement(&config, "edge", now, None, None),
             {
                 let (id, mut value) =
                     replacement(&config, "throttled", hours(2), None, Some(usage));
@@ -1672,11 +1682,11 @@ rrule = "FREQ=HOURLY"
 
         // More rows than the dashboard lists at once, and none is cut.
         let rows = value["occurrences"].as_array().unwrap();
-        assert_eq!(rows.len(), 295);
+        assert_eq!(rows.len(), 294);
         assert!(rows.len() > LISTED);
         assert_eq!(
             value["total"],
-            json!({"count": 295, "regular": 292, "manual": 1, "usage": 1, "agent": 1})
+            json!({"count": 294, "regular": 292, "manual": 0, "usage": 1, "agent": 1})
         );
         assert_eq!(value["now"], "2026-01-01T00:00:00Z");
         assert_eq!(value["until"], "2026-01-02T00:00:00Z");
@@ -1685,17 +1695,6 @@ rrule = "FREQ=HOURLY"
             assert_eq!(value.get(absent), None, "{absent}");
         }
 
-        // An override that is already due keeps its time, before now.
-        assert_eq!(
-            rows[0],
-            json!({
-                "task": "overdue",
-                "at": "2025-12-31T22:00:00Z",
-                "local": rows[0]["local"],
-                "kind": "manual",
-                "reason": "back from holiday",
-            })
-        );
         // The window's last instant is inside it, and the next second is not.
         let last: Vec<_> = rows
             .iter()
@@ -1710,10 +1709,11 @@ rrule = "FREQ=HOURLY"
                 .collect::<Vec<_>>()
         };
         assert!(kinds("beyond").is_empty() && kinds("moved").is_empty());
-        assert_eq!(kinds("overdue"), ["manual", "regular"]);
+        assert_eq!(kinds("overdue"), ["regular"]);
         assert_eq!(kinds("throttled"), ["usage", "regular"]);
         assert_eq!(kinds("asked"), ["agent", "regular"]);
         let first = |task: &str| rows.iter().find(|row| row["task"] == task).unwrap();
+        assert_eq!(first("overdue")["at"], "2026-01-01T12:00:00Z");
         assert_eq!(first("throttled")["reason"], usage);
         assert_eq!(first("throttled").get("source_run"), None);
         // An agent's request names its run, and gave no reason here.
@@ -1722,6 +1722,7 @@ rrule = "FREQ=HOURLY"
         for row in rows {
             // The local time is the same instant on this machine's clock.
             let local = DateTime::parse_from_rfc3339(row["local"].as_str().unwrap()).unwrap();
+            assert!(local > now);
             assert_eq!(json!(local.with_timezone(&Utc)), row["at"]);
             if row["kind"] == "regular" {
                 assert_eq!(row.as_object().unwrap().len(), 4);
@@ -1756,12 +1757,12 @@ rrule = "FREQ=HOURLY"
         let hourly = day_ahead(&paths, &config, &overrides, now, Some("hour"), false);
         assert_eq!(hourly["group_by"], "hour");
         assert_eq!(hourly.get("occurrences"), None);
-        assert_eq!(hourly["total"]["count"], 4);
-        assert_eq!(sum(&hourly), 4);
+        assert_eq!(hourly["total"]["count"], 3);
+        assert_eq!(sum(&hourly), 3);
         // Hours without a run stay: the grid shows where the window is free.
         let hours = hourly["buckets"].as_array().unwrap();
         assert_eq!(hours.len(), 25);
-        assert_eq!(hours.iter().filter(|hour| hour["count"] == 0).count(), 22);
+        assert_eq!(hours.iter().filter(|hour| hour["count"] == 0).count(), 23);
         let start = |hour: &Value| at(hour["start"].as_str().unwrap());
         assert!(start(&hours[0]) <= now && now < start(&hours[1]));
         assert!(
@@ -1773,15 +1774,15 @@ rrule = "FREQ=HOURLY"
             let local = DateTime::parse_from_rfc3339(hour["local"].as_str().unwrap()).unwrap();
             assert_eq!(local.with_timezone(&Utc), start(hour));
         }
-        // An overdue run is due now: it counts in the hour that holds now.
+        // The expired override does not add anything to the current hour.
         assert_eq!(
             hours[0],
             json!({
                 "start": hours[0]["start"],
                 "local": hours[0]["local"],
-                "count": 1,
+                "count": 0,
                 "regular": 0,
-                "manual": 1,
+                "manual": 0,
                 "usage": 0,
                 "agent": 0,
             })
@@ -1800,8 +1801,8 @@ rrule = "FREQ=HOURLY"
             .collect();
         assert_eq!(dates, [date(now), date(now + TimeDelta::hours(24))]);
         assert!(days.iter().all(|day| day.get("start").is_none()));
-        assert_eq!(days[0]["manual"], 1);
-        assert_eq!(sum(&daily), 4);
+        assert!(days.iter().all(|day| day["manual"] == 0));
+        assert_eq!(sum(&daily), 3);
     }
 
     #[test]
@@ -1858,7 +1859,9 @@ rrule = "FREQ=HOURLY"
         drop(store);
 
         // busy 12 × 15m and heavy 2h; idle never starts omp.
-        let value = day_ahead(&paths, &config, &none, now, Some("hour"), true);
+        // An expired replacement must not add to the estimated load.
+        let overrides = BTreeMap::from([replacement(&config, "busy", ago(1), None, None)]);
+        let value = day_ahead(&paths, &config, &overrides, now, Some("hour"), true);
         assert_eq!(
             value["total"],
             json!({

@@ -298,6 +298,44 @@ fn offline_wait_distinguishes_result_attention_failure_and_timeout() {
 }
 
 #[test]
+fn config_previews_distinguish_unreadable_context_from_empty_v8_state() {
+    let fixture = Fixture::new();
+    let set = [
+        "task",
+        "set",
+        "review",
+        "prompt",
+        "Other prompt",
+        "--dry-run",
+    ];
+    assert_eq!(fixture.json(&set, 0)["lost_context"], json!([]));
+
+    drop(Store::open(&fixture.paths.database).unwrap());
+    let conn = rusqlite::Connection::open(&fixture.paths.database).unwrap();
+    conn.execute_batch("DROP TABLE follow_ups; DROP TABLE task_memory;")
+        .unwrap();
+    assert_eq!(fixture.json(&set, 0)["lost_context"], json!([]));
+
+    conn.execute_batch(
+        "CREATE TABLE task_memory(task_id TEXT PRIMARY KEY);
+         CREATE TABLE follow_ups(task_id TEXT NOT NULL);",
+    )
+    .unwrap();
+    drop(conn);
+    let candidate = fixture._root.path().join("candidate.toml");
+    std::fs::write(&candidate, "[tasks]\n").unwrap();
+    let diff = ["config", "diff", "--against", candidate.to_str().unwrap()];
+    for args in [&set[..], &diff[..]] {
+        let report = fixture.json(args, 0);
+        assert_eq!(report.get("lost_context"), Some(&Value::Null));
+        let human = fixture.cli().args(args).output().unwrap();
+        assert!(human.status.success(), "{human:?}");
+        let text = String::from_utf8(human.stdout).unwrap();
+        assert!(text.contains("lost_context: unavailable"), "{text}");
+    }
+}
+
+#[test]
 fn machine_clients_can_tell_a_persisted_change_from_an_impossible_operation() {
     let fixture = Fixture::new();
     for args in [

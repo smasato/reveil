@@ -455,7 +455,9 @@ impl Dashboard {
             let danger = action.dangerous();
             return view.dock(
                 ui::card()
-                    .child(ui::text(action.prompt()))
+                    .child(ui::text(
+                        action.prompt(self.task.as_ref().map(|task| &task.value)),
+                    ))
                     .tone(if danger { Tone::Warning } else { Tone::Neutral })
                     .child(
                         ui::row()
@@ -878,6 +880,39 @@ rrule = "FREQ=DAILY"
         let detail = app.task.unwrap();
         assert_eq!(detail.value["task"]["id"], "daily");
         assert_eq!(detail.occurrence, Some(occurrence));
+    }
+
+    #[tokio::test]
+    async fn disabling_lists_cancelled_checks_but_keeps_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(
+            Some(dir.path().join("config.toml")),
+            Some(dir.path().into()),
+        )
+        .unwrap();
+        let mut app = Dashboard {
+            task: Some(TaskDetail {
+                value: json!({
+                    "task": {"id": "report", "enabled": true},
+                    "memory": {"source_run": "report-1", "decision": "Keep v2"},
+                    "follow_ups": [{"key":"ci:42"}, {"key":"issue:17"}],
+                }),
+                next_run: detail::NextRun::default(),
+                occurrence: None,
+                selected: String::new(),
+            }),
+            ..Default::default()
+        };
+        app.handle(&paths, Input::Key(Key::named("e")))
+            .await
+            .unwrap();
+        let text = app.view(200).plain(200);
+        assert!(text.contains("Disable report?") && text.contains("Task memory is kept"));
+        assert!(text.contains("Follow-ups: ci:42, issue:17"));
+        app.handle(&paths, Input::Key(Key::named("escape")))
+            .await
+            .unwrap();
+        assert!(!app.view(200).plain(200).contains("[Confirm]"));
     }
 
     #[tokio::test]

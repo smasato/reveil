@@ -87,8 +87,7 @@ impl Buckets {
         }
     }
 
-    /// The bucket holding `at`. An instant before the range belongs to the
-    /// first bucket: an overdue run is due now.
+    /// The bucket holding `at`, clamped to the range's first or last bucket.
     pub fn index<Tz: TimeZone>(&self, at: DateTime<Utc>, tz: &Tz) -> usize {
         let index = match self.grid {
             Grid::None => 0,
@@ -158,7 +157,7 @@ mod tests {
         assert_eq!(buckets.index(at("2026-12-13T11:59:59Z"), &Tokyo), 0);
         assert_eq!(buckets.index(at("2026-12-13T12:00:00Z"), &Tokyo), 1);
         assert_eq!(buckets.index(until, &Tokyo), 24);
-        // Overdue or beyond the range: never out of bounds.
+        // Before or after the range: never out of bounds.
         assert_eq!(buckets.index(now - TimeDelta::days(3), &Tokyo), 0);
         assert_eq!(buckets.index(until + TimeDelta::days(3), &Tokyo), 24);
         assert_eq!(buckets.position(&buckets.list[7].id), Some(7));

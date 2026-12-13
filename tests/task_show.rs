@@ -1,3 +1,5 @@
+use chrono::{DateTime, TimeDelta, Utc};
+use reveil::{config, model::Override, store::Store};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Command;
@@ -96,6 +98,116 @@ dtstart = "2026-01-01T00:00:00"
         assert!(String::from_utf8_lossy(&out.stderr).contains("daemon is not running"));
     }
     assert!(!state.exists());
+}
+
+#[test]
+fn expired_override_is_hidden_without_removing_it_from_saved_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let state = dir.path();
+    let today = Utc::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc();
+    let regular = today + TimeDelta::days(4);
+    let expired = today - TimeDelta::days(1);
+    let future = today + TimeDelta::days(2);
+    let dtstart = regular.naive_utc().format("%Y-%m-%dT%H:%M:%S");
+    std::fs::write(
+        &config,
+        format!(
+            r#"[defaults]
+repo = "/tmp"
+base_branch = "main"
+timezone = "UTC"
+
+[tasks.expired]
+enabled = true
+prompt = "Check the report"
+rrule = "FREQ=DAILY"
+dtstart = "{dtstart}"
+
+[tasks.future]
+enabled = true
+prompt = "Check the report"
+rrule = "FREQ=DAILY"
+dtstart = "{dtstart}"
+"#
+        ),
+    )
+    .unwrap();
+    let tasks = config::load(&config).unwrap().tasks;
+    let overrides = [("expired", expired), ("future", future)].map(|(id, due_at)| Override {
+        task_id: id.into(),
+        due_at,
+        source_run: None,
+        usage_deferred: false,
+        reason: Some("back from holiday".into()),
+        created_at: expired - TimeDelta::hours(1),
+        schedule: tasks[id].schedule_fingerprint(),
+    });
+    let mut store = Store::open(&state.join("state.sqlite3")).unwrap();
+    for replacement in &overrides {
+        store.put_override(replacement).unwrap();
+    }
+
+    let invoke = |args: &[&str]| {
+        let out = reveil(&config, state).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    let data = |args: &[&str]| serde_json::from_slice::<Value>(&invoke(args)).unwrap();
+
+    let show = data(&["--json", "task", "show", "expired"]);
+    assert_eq!(show["next_run"]["at"], json!(regular));
+    assert_eq!(show["next_run"]["rescheduled"], false);
+    assert_eq!(show["next_run"]["override"], Value::Null);
+    assert!(
+        !show["next_run"]["label"]
+            .as_str()
+            .unwrap()
+            .contains("rescheduled")
+    );
+
+    let show = data(&["--json", "task", "show", "future"]);
+    assert_eq!(show["next_run"]["at"], json!(future));
+    assert_eq!(show["next_run"]["rescheduled"], true);
+    assert_eq!(show["next_run"]["override"]["due_at"], json!(future));
+
+    let list = data(&["--json", "task", "list"]);
+    assert!(list["expired"].get("next_run_override").is_none());
+    assert_eq!(list["future"]["next_run_override"]["due_at"], json!(future));
+
+    let summary = data(&[
+        "--json",
+        "task",
+        "list",
+        "--fields",
+        "next_run,next_run_override",
+    ]);
+    assert_eq!(summary["expired"]["next_run"], json!(regular));
+    assert_eq!(summary["expired"]["next_run_override"], Value::Null);
+    assert_eq!(summary["future"]["next_run"], json!(future));
+    assert_eq!(
+        summary["future"]["next_run_override"]["due_at"],
+        json!(future)
+    );
+
+    let text = String::from_utf8(invoke(&["task", "list"])).unwrap();
+    let row = text
+        .lines()
+        .find(|line| line.starts_with("expired "))
+        .unwrap();
+    let next = DateTime::parse_from_rfc3339(row.split_whitespace().nth(2).unwrap()).unwrap();
+    assert_eq!(next.with_timezone(&Utc), regular);
+    assert!(!row.contains("rescheduled"));
+
+    assert_eq!(store.overrides().unwrap(), overrides);
 }
 
 fn explain(config: &Path, state: &Path, task: &str, json: bool) -> Vec<u8> {

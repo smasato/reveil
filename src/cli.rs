@@ -925,6 +925,15 @@ fn report(json: bool, result: Value) -> Result<()> {
     emit(json, &result, || print_value(&result))
 }
 
+fn report_preview(json: bool, result: Value) -> Result<()> {
+    emit(json, &result, || {
+        print_value(&result);
+        if result["lost_context"].is_null() {
+            outln!("lost_context: unavailable (cannot read current task state)");
+        }
+    })
+}
+
 async fn config_command(command: ConfigCmd, paths: &Paths, json: bool) -> Result<()> {
     match command.command {
         None => Ok(()),
@@ -937,7 +946,7 @@ async fn config_command(command: ConfigCmd, paths: &Paths, json: bool) -> Result
                 || outln!("created {}", paths.config.display()),
             )
         }
-        Some(ConfigSub::Diff(cmd)) => report(
+        Some(ConfigSub::Diff(cmd)) => report_preview(
             json,
             preview::diff(paths, &cmd.against).map_err(config_error)?,
         ),
@@ -1155,7 +1164,7 @@ async fn task_command(command: TaskCmd, paths: &Paths, json: bool) -> Result<()>
                 dry_run,
             } = set;
             if dry_run {
-                return report(
+                return report_preview(
                     json,
                     preview::set(paths, &task, &field, &value).map_err(config_error)?,
                 );
@@ -1485,7 +1494,8 @@ fn task_store(paths: &Paths) -> Result<Option<Store>> {
 
 fn task_data(paths: &Paths) -> Result<(config::Config, BTreeMap<String, crate::model::Override>)> {
     let config = task_config(paths)?;
-    // Only overrides the daemon would still honor; it discards the rest.
+    // Check the saved configuration here; consumers decide what is future
+    // using the same reference time as their recurrence query.
     let overrides: BTreeMap<String, crate::model::Override> = saved_overrides(&task_store(paths))
         .into_iter()
         .filter(|value| {
@@ -1502,8 +1512,12 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
     let (config, overrides) = task_data(paths)?;
     if json {
         let mut tasks = tasks_json(&config, paths);
+        let now = chrono::Utc::now();
         if let Value::Object(map) = &mut tasks {
-            for (id, value) in &overrides {
+            for (id, value) in overrides
+                .iter()
+                .filter(|(_, value)| value.is_future_at(now))
+            {
                 if let Some(Value::Object(task)) = map.get_mut(id) {
                     task.insert("next_run_override".into(), serde_json::to_value(value)?);
                 }
@@ -1563,7 +1577,9 @@ fn task_rows(
     let mut rows = tasks
         .into_values()
         .map(|task| {
-            let scheduled = overrides.get(&task.id);
+            let scheduled = overrides
+                .get(&task.id)
+                .filter(|value| value.is_future_at(now));
             let (next, label) = task_next(&task, scheduled, now);
             TaskRow {
                 id: task.id,
@@ -1588,6 +1604,7 @@ fn task_rows(
     rows
 }
 
+/// `scheduled`, if present, applies to the task and is strictly after `now`.
 fn task_next(
     task: &crate::model::Task,
     scheduled: Option<&crate::model::Override>,
@@ -2183,6 +2200,7 @@ dtstart = "2026-01-01T00:00:00"
                             source_run: run_id,
                             attempt: 1,
                         },
+                        at,
                     )
                     .unwrap()
             );

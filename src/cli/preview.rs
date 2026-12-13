@@ -115,17 +115,20 @@ pub(super) fn affected(paths: &Paths, snippet: &str) -> Result<Value> {
 /// - `next_runs`: `{task, before, after}` for each of those tasks whose next
 ///   run differs, `null` on the side without the task;
 /// - `lost_overrides`: `{task, due_at, reason, because}` for each saved
-///   next-run override that applies now and that the daemon would discard.
+///   next-run override that applies now and that the daemon would discard;
+/// - `lost_context`: `{task, memory, follow_up_keys}` for each task whose
+///   current handoff or pending checks would be discarded, or `null` if
+///   that state could not be read.
 ///
 /// Fields carry the names and values of the effective JSON, as in
-/// `config show --json`. A task that is the same on both sides can lose
-/// neither its next run nor its override, so only the listed tasks are
-/// examined.
+/// `config show --json`. Only the listed tasks can lose state in the change.
 fn compare(paths: &Paths, before: &Config, after: &Config, mut report: Value) -> Result<Value> {
     let settings = changed_fields(&before.settings, &after.settings)?;
-    let overrides = LazyCell::new(|| saved_overrides(&task_store(paths)));
+    let store = LazyCell::new(|| task_store(paths));
+    let overrides = LazyCell::new(|| saved_overrides(&store));
     let now = Utc::now();
     let (mut tasks, mut next_runs, mut lost_overrides) = (Vec::new(), Vec::new(), Vec::new());
+    let mut lost_context = Some(Vec::new());
     let ids: BTreeSet<&String> = before.tasks.keys().chain(after.tasks.keys()).collect();
     for id in ids {
         let (old, new) = (before.tasks.get(id), after.tasks.get(id));
@@ -159,12 +162,30 @@ fn compare(paths: &Paths, before: &Config, after: &Config, mut report: Value) ->
                 "because": because,
             }));
         }
+        if let (Some(old), Some(losses)) = (old, &mut lost_context) {
+            let loss = match &*store {
+                Ok(Some(store)) => store
+                    .context_loss(old, new, now)
+                    .inspect_err(|error| eprintln!("reveil: task context unavailable: {error:#}"))
+                    .ok(),
+                Ok(None) => Some((false, Vec::new())),
+                Err(_) => None, // The override read already reported the open error.
+            };
+            match loss {
+                Some((memory, keys)) if memory || !keys.is_empty() => {
+                    losses.push(json!({"task": id, "memory": memory, "follow_up_keys": keys}));
+                }
+                None => lost_context = None,
+                _ => {}
+            }
+        }
     }
     report["changed"] = (!settings.is_empty() || !tasks.is_empty()).into();
     report["settings"] = settings.into();
     report["tasks"] = tasks.into();
     report["next_runs"] = next_runs.into();
     report["lost_overrides"] = lost_overrides.into();
+    report["lost_context"] = lost_context.map_or(Value::Null, Value::Array);
     Ok(report)
 }
 
@@ -195,7 +216,8 @@ fn next_run(task: Option<&Task>, saved: Option<&Override>, now: DateTime<Utc>) -
     let Some(task) = task else {
         return Value::Null;
     };
-    let scheduled = saved.filter(|value| value.invalid_for(Some(task)).is_none());
+    let scheduled =
+        saved.filter(|value| value.is_future_at(now) && value.invalid_for(Some(task)).is_none());
     let (at, label) = task_next(task, scheduled, now);
     json!({"at": at, "label": label, "rescheduled": scheduled.is_some()})
 }
@@ -203,7 +225,9 @@ fn next_run(task: Option<&Task>, saved: Option<&Override>, now: DateTime<Utc>) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::Store;
+    use crate::model::{FollowUp, Memory, RunRecord, RunStatus, TaskMemory};
+    use crate::store::{RunEvent, Store};
+    use chrono::TimeDelta;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
@@ -327,18 +351,17 @@ mod tests {
         let paths = root(home.path(), &main, &[]);
         let due_at: DateTime<Utc> = "2999-01-01T00:00:00Z".parse().unwrap();
         let current = config::load(&paths.config).unwrap();
-        Store::open(&paths.database)
-            .unwrap()
-            .put_override(&Override {
-                task_id: "a".into(),
-                due_at,
-                source_run: None,
-                usage_deferred: false,
-                reason: Some("CI pending".into()),
-                created_at: due_at,
-                schedule: current.tasks["a"].schedule_fingerprint(),
-            })
-            .unwrap();
+        let mut store = Store::open(&paths.database).unwrap();
+        let mut saved = Override {
+            task_id: "a".into(),
+            due_at,
+            source_run: None,
+            usage_deferred: false,
+            reason: Some("CI pending".into()),
+            created_at: due_at,
+            schedule: current.tasks["a"].schedule_fingerprint(),
+        };
+        store.put_override(&saved).unwrap();
 
         let kept = set(&paths, "a", "description", "nightly").unwrap();
         assert_eq!(kept["changed"], true);
@@ -363,6 +386,155 @@ mod tests {
         let disabled = set(&paths, "a", "enabled", "false").unwrap();
         assert_eq!(disabled["lost_overrides"][0]["because"], "task disabled");
         assert_eq!(disabled["next_runs"][0]["after"]["label"], "disabled");
+
+        let now = Utc::now();
+        saved.due_at = now - TimeDelta::days(1);
+        saved.created_at = saved.due_at;
+        store.put_override(&saved).unwrap();
+        let disabled = set(&paths, "a", "enabled", "false").unwrap();
+        let before = &disabled["next_runs"][0]["before"];
+        let at: DateTime<Utc> = before["at"].as_str().unwrap().parse().unwrap();
+        assert!(at > now, "{before}");
+        assert_eq!(before["rescheduled"], false);
+        assert_eq!(disabled["lost_overrides"][0]["because"], "task disabled");
+    }
+
+    #[test]
+    fn previews_only_report_current_context_the_edit_would_discard() {
+        let home = tempfile::tempdir().unwrap();
+        let definition = |id: &str, prompt: &str, enabled: bool| {
+            format!(
+                "{}enabled = {enabled}\nfollow_up = true\n",
+                task(id, prompt)
+            )
+        };
+        let disabled = definition("disabled", "Keep watch.", true);
+        let kept = definition("kept", "Keep watch.", true);
+        let main = format!(
+            "{DEFAULTS}{disabled}{}{kept}{}",
+            definition("edited", "Old prompt.", true),
+            definition("removed", "Keep watch.", true),
+        );
+        let paths = root(home.path(), &main, &[]);
+        let candidate = root(
+            &home.path().join("candidate"),
+            &format!(
+                "{DEFAULTS}{}{}{kept}description = \"New description\"\n",
+                definition("disabled", "Keep watch.", false),
+                definition("edited", "New prompt.", true),
+            ),
+            &[],
+        );
+        let current = config::load(&paths.config).unwrap();
+        let now = Utc::now();
+        let mut store = Store::open(&paths.database).unwrap();
+        for (id, task) in &current.tasks {
+            let run: RunRecord = serde_json::from_value(json!({
+                "id": format!("{id}-run"), "task_id": id, "status": "no_changes",
+                "scheduled_at": now, "created_at": now, "updated_at": now, "finished_at": now,
+                "repo": task.repo, "timeout_secs": 60, "branch": "",
+                "result_path": home.path().join("result.json"), "artifacts": [], "released": true,
+                "prompt_submitted": true, "saw_activity": true, "tab_closed": true, "segment": 0,
+                "awaiting_stop": false, "interrupt_sent": false, "manual": false,
+            }))
+            .unwrap();
+            store.save(&run, "checks pending").unwrap();
+            store
+                .put_memory(
+                    task,
+                    &TaskMemory {
+                        memory: Memory {
+                            decision: "A private decision".into(),
+                            ..Memory::default()
+                        },
+                        source_run: run.id.clone(),
+                        updated_at: now,
+                    },
+                )
+                .unwrap();
+            let check = FollowUp {
+                task_id: id.clone(),
+                key: "ci".into(),
+                reason: "A private follow-up reason".into(),
+                reference: None,
+                due_at: now - TimeDelta::hours(2),
+                expires_at: now + TimeDelta::days(1),
+                source_run: run.id.clone(),
+                attempt: 1,
+            };
+            store.put_follow_up(task, &check, now).unwrap();
+            if id == "disabled" {
+                let future = FollowUp {
+                    key: "after-ci".into(),
+                    due_at: now + TimeDelta::hours(1),
+                    ..check.clone()
+                };
+                store.put_follow_up(task, &future, now).unwrap();
+                let expired = FollowUp {
+                    key: "expired".into(),
+                    expires_at: now - TimeDelta::hours(1),
+                    ..check.clone()
+                };
+                store
+                    .put_follow_up(task, &expired, now - TimeDelta::hours(2))
+                    .unwrap();
+                let started = FollowUp {
+                    key: "already-started".into(),
+                    ..check
+                };
+                store
+                    .save_event(
+                        &RunRecord {
+                            id: "started-check".into(),
+                            status: RunStatus::Starting,
+                            finished_at: None,
+                            released: false,
+                            ..run
+                        },
+                        "follow-up got a slot",
+                        RunEvent::FollowUpQueued {
+                            follow_up: &started,
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+
+        let preview = set(&paths, "disabled", "enabled", "false").unwrap();
+        assert_eq!(
+            preview["lost_context"],
+            json!([{"task": "disabled", "memory": false, "follow_up_keys": ["after-ci", "ci"]}])
+        );
+        let preview = diff(&paths, &candidate.config).unwrap();
+        assert_eq!(
+            preview["lost_context"],
+            json!([
+                {"task": "disabled", "memory": false, "follow_up_keys": ["after-ci", "ci"]},
+                {"task": "edited", "memory": true, "follow_up_keys": ["ci"]},
+                {"task": "removed", "memory": true, "follow_up_keys": ["ci"]},
+            ])
+        );
+        assert!(!preview.to_string().contains("A private"));
+        for task in current.tasks.values() {
+            assert!(store.task_memory(task).unwrap().is_some());
+            assert_eq!(store.follow_ups(task).unwrap()[0].key, "ci");
+        }
+
+        let after = config::load(&candidate.config).unwrap();
+        store.reconcile_context(&after.tasks).unwrap();
+        for (id, task) in &current.tasks {
+            assert_eq!(
+                store.task_memory(task).unwrap().is_some(),
+                matches!(id.as_str(), "disabled" | "kept"),
+                "{id}"
+            );
+            assert_eq!(
+                !store.follow_ups(task).unwrap().is_empty(),
+                id == "kept",
+                "{id}"
+            );
+        }
+        assert!(store.run_follow_up("started-check").unwrap().is_some());
     }
 
     #[test]

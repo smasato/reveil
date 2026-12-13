@@ -2,7 +2,7 @@
 
 use super::{Cli, read_task_state};
 use crate::config;
-use crate::model::{LockRecord, Task};
+use crate::model::{LockRecord, RunAction, RunGuard, Task};
 use crate::paths::Paths;
 use crate::store::{RunSelection, Store};
 use std::ffi::{OsStr, OsString};
@@ -96,6 +96,7 @@ struct Input<'a> {
     task: &'a str,
     lock: &'a str,
     run: Option<&'a str>,
+    guard: RunGuard,
     clear: bool,
 }
 
@@ -116,6 +117,12 @@ impl<'a> Input<'a> {
                         Some("config") => input.config = value,
                         Some("state-dir") => input.state_dir = value,
                         Some("run") => input.run = value,
+                        Some("if-status") => {
+                            input.guard.0 = value.and_then(|s| {
+                                serde_json::from_value(serde_json::Value::String(s.into())).ok()
+                            })
+                        }
+                        Some("if-segment") => input.guard.1 = value.and_then(|s| s.parse().ok()),
                         Some("clear") => input.clear = true,
                         _ => {}
                     }
@@ -196,11 +203,12 @@ pub(super) fn tasks<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
         .unwrap_or_default();
     let command = command(ctx);
     if command == "reschedule" && input.clear {
+        let now = chrono::Utc::now();
         return Store::open_readonly(&paths.database)
             .and_then(|store| store.overrides())
             .unwrap_or_default()
             .into_iter()
-            .filter(|item| item.task_id.starts_with(ctx.prefix))
+            .filter(|item| item.task_id.starts_with(ctx.prefix) && item.is_future_at(now))
             .filter_map(|item| {
                 let task = tasks.remove(&item.task_id)?;
                 if item.invalid_for(Some(&task)).is_some() {
@@ -251,15 +259,16 @@ pub(super) fn follow_up_keys<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
 }
 
 pub(super) fn runs<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
+    let input = Input::at(ctx);
     let selection = match command(ctx) {
         "show" | "wait" => RunSelection::History,
-        "resume" => RunSelection::Resumable,
-        "interrupt" => RunSelection::Interruptible,
-        "clear" => RunSelection::Clearable,
+        "resume" => RunSelection::Action(RunAction::Resume, input.guard),
+        "interrupt" => RunSelection::Action(RunAction::Interrupt, input.guard),
+        "clear" => RunSelection::Action(RunAction::Clear, input.guard),
         "acquire" => RunSelection::Running,
         _ => return Vec::new(),
     };
-    let Some(paths) = Input::at(ctx).paths() else {
+    let Some(paths) = input.paths() else {
         return Vec::new();
     };
     Store::open_readonly(&paths.database)

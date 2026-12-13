@@ -20,7 +20,10 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{LockRecord, NativeSession, Override, RunRecord, RunStatus, TernTarget};
+use crate::model::{
+    LockRecord, NativeSession, Override, RunAction, RunControls, RunGuard, RunRecord, RunStatus,
+    TernTarget,
+};
 
 /// Opening an unsupported schema is a hard error, never a reset.
 const SCHEMA_VERSION: u32 = 8;
@@ -40,9 +43,7 @@ pub(crate) struct LatestRun {
 
 pub(crate) enum RunSelection {
     History,
-    Resumable,
-    Interruptible,
-    Clearable,
+    Action(RunAction, RunGuard),
     Running,
 }
 
@@ -524,9 +525,12 @@ impl Store {
             params![run.id, encode_time(run.updated_at), reason, event],
         )
         .wrap_err("insert run event")?;
-        // A resumed run can withdraw an earlier success. Never delete context
-        // from a different, newer run of the same task.
-        if run.segment > 0 && !run.status.is_success() {
+        // An interrupt records intent before delivery. Withdraw this run's
+        // earlier success only once the agent has actually stopped.
+        if run.segment > 0
+            && !run.awaiting_stop
+            && run.status.needs_recovery(run.finished_at.is_some())
+        {
             tx.execute(
                 "DELETE FROM task_memory WHERE task_id=?1 AND source_run=?2",
                 params![run.task_id, run.id],
@@ -593,36 +597,37 @@ impl Store {
             RunSelection::History => "created_at DESC, rowid DESC",
             _ => "scheduled_at ASC, rowid ASC",
         };
-        let condition = match selection {
-            RunSelection::History => "1",
-            RunSelection::Resumable => {
-                "native_session IS NOT NULL AND worktree IS NOT NULL AND awaiting_stop = 0
-                 AND (status IN ('failed','interrupted','timed_out','unknown')
-                      OR (status = 'attention' AND finished_at IS NOT NULL))"
-            }
-            RunSelection::Interruptible => {
-                "awaiting_stop = 0 AND (status = 'queued' OR
-                 (status IN ('starting','working','attention') AND finished_at IS NULL AND tab_closed = 0))"
-            }
-            RunSelection::Clearable => {
-                "blocked = 1 AND released = 0 AND awaiting_stop = 0
-                 AND status NOT IN ('queued','starting','working')
-                 AND (status != 'attention' OR finished_at IS NOT NULL)"
-            }
-            RunSelection::Running => "status IN ('starting','working')",
+        let (condition, fields) = match selection {
+            RunSelection::History => ("1", ""),
+            RunSelection::Action(..) => (
+                "blocked = 1",
+                ", segment, finished_at IS NOT NULL, awaiting_stop, tab_closed, released, \
+                 native_session IS NOT NULL AND worktree IS NOT NULL",
+            ),
+            RunSelection::Running => ("status IN ('starting','working')", ""),
         };
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT id, task_id, status FROM runs WHERE ({condition})
+            "SELECT id, task_id, status{fields} FROM runs WHERE ({condition})
              AND (?1 = '' OR instr(id, ?1) = 1) ORDER BY {order}"
         ))?;
         let mut rows = stmt.query([prefix])?;
         let mut choices = Vec::new();
         while let Some(row) = rows.next()? {
-            choices.push((
-                row.get(0)?,
-                row.get(1)?,
-                decode_status(row.get_ref(2)?.as_str()?)?,
-            ));
+            let status = decode_status(row.get_ref(2)?.as_str()?)?;
+            if let RunSelection::Action(action, guard) = selection {
+                let controls = RunControls {
+                    status,
+                    finished: row.get(4)?,
+                    awaiting_stop: row.get(5)?,
+                    tab_closed: row.get(6)?,
+                    released: row.get(7)?,
+                    has_conversation_and_worktree: row.get(8)?,
+                };
+                if !guard.matches(status, row.get(3)?) || !controls.allows(action) {
+                    continue;
+                }
+            }
+            choices.push((row.get(0)?, row.get(1)?, status));
         }
         Ok(choices)
     }

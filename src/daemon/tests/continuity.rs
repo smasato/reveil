@@ -91,6 +91,7 @@ async fn memory_survives_restart_and_ignores_bad_reports_but_not_a_clear() {
 #[tokio::test]
 async fn changing_inputs_invalidates_old_and_in_flight_handoffs() {
     let (_root, mut engine, task) = fixture();
+    opt_in(&mut engine, &task);
     let task = enable(&mut engine, &task);
     let first = active_run(&mut engine, &task);
     report(&mut engine, &first, HANDOFF).await;
@@ -105,8 +106,16 @@ async fn changing_inputs_invalidates_old_and_in_flight_handoffs() {
         .store
         .reconcile_context(&engine.config.tasks)
         .unwrap();
-    let done = report(&mut engine, &next, HANDOFF).await;
+    let mut body: Value = serde_json::from_str(HANDOFF).unwrap();
+    body["next_run"] = json!({"after":"2h"});
+    let done = report(&mut engine, &next, &body.to_string()).await;
     assert_eq!(done.status, RunStatus::NoChanges);
+    assert!(engine.store.overrides().unwrap().is_empty());
+    assert!(
+        event_reasons(&engine, &next)
+            .iter()
+            .any(|reason| reason.starts_with("next_run ignored: task definition changed"))
+    );
     let edited = &engine.config.tasks[&task.id];
     for definition in [&task, edited] {
         assert!(engine.store.task_memory(definition).unwrap().is_none());
@@ -117,6 +126,155 @@ async fn changing_inputs_invalidates_old_and_in_flight_handoffs() {
             .iter()
             .any(|reason| reason.contains("task definition changed"))
     );
+}
+
+#[tokio::test]
+async fn resuming_keeps_context_until_a_new_outcome_withdraws_it() {
+    let (_root, mut engine, task) = fixture();
+    let task = enable(&mut engine, &task);
+    let run = active_run(&mut engine, &task);
+    report(&mut engine, &run, HANDOFF).await;
+    let check = pending(&engine, &task);
+    for state in ["working", "blocked", "working"] {
+        engine
+            .apply_observation(&run.id, native(state))
+            .await
+            .unwrap();
+        assert_eq!(pending(&engine, &task), check);
+        assert_eq!(
+            engine.store.task_memory(&task).unwrap().unwrap().source_run,
+            run.id
+        );
+    }
+    report(
+        &mut engine,
+        &run,
+        r#"{"outcome":"success","summary":"verified"}"#,
+    )
+    .await;
+    assert_eq!(pending(&engine, &task), check);
+    assert_eq!(
+        engine
+            .store
+            .task_memory(&task)
+            .unwrap()
+            .unwrap()
+            .memory
+            .decision,
+        "Keep v2"
+    );
+    engine
+        .apply_observation(&run.id, native("working"))
+        .await
+        .unwrap();
+    report(
+        &mut engine,
+        &run,
+        r#"{"outcome":"failed","summary":"no longer supported"}"#,
+    )
+    .await;
+    assert!(engine.store.task_memory(&task).unwrap().is_none());
+    assert!(engine.store.follow_ups(&task).unwrap().is_empty());
+    engine.stop_notifications().await;
+}
+
+#[tokio::test]
+async fn failed_interrupt_delivery_keeps_context_until_stop_is_confirmed() {
+    for timed_out in [false, true] {
+        let (root, mut engine, task) = fixture();
+        let task = enable(&mut engine, &task);
+        let run = active_run(&mut engine, &task);
+        report(&mut engine, &run, HANDOFF).await;
+        let check = pending(&engine, &task);
+        engine
+            .apply_observation(&run.id, native("working"))
+            .await
+            .unwrap();
+        let mut resumed = engine.record(&run.id).unwrap();
+        resumed.target = Some(tern_tab(&engine, root.path(), &resumed, 1, &[]));
+        let down = tern_state(root.path()).join("down");
+        std::fs::write(&down, "").unwrap();
+        engine.interrupt_run(resumed, timed_out).await.unwrap();
+        let stopping = engine.record(&run.id).unwrap();
+        assert!(stopping.awaiting_stop && !stopping.interrupt_sent);
+        assert_eq!(
+            stopping.status,
+            if timed_out {
+                RunStatus::TimedOut
+            } else {
+                RunStatus::Interrupted
+            }
+        );
+        assert_eq!(pending(&engine, &task), check);
+        assert_eq!(
+            engine.store.task_memory(&task).unwrap().unwrap().source_run,
+            run.id
+        );
+
+        std::fs::remove_file(down).unwrap();
+        engine
+            .apply_observation(&run.id, native("blocked"))
+            .await
+            .unwrap();
+        assert!(engine.record(&run.id).unwrap().awaiting_stop);
+        assert_eq!(engine.slots().unwrap(), 1);
+        assert!(!tern_state(root.path()).join("panes/101/input").exists());
+        assert_eq!(pending(&engine, &task), check);
+        assert_eq!(
+            engine.store.task_memory(&task).unwrap().unwrap().source_run,
+            run.id
+        );
+
+        engine
+            .apply_observation(&run.id, native("idle"))
+            .await
+            .unwrap();
+        assert!(!engine.record(&run.id).unwrap().awaiting_stop);
+        assert!(engine.store.task_memory(&task).unwrap().is_none());
+        assert!(engine.store.follow_ups(&task).unwrap().is_empty());
+        engine.stop_notifications().await;
+    }
+}
+
+#[tokio::test]
+async fn recovery_consumes_missed_and_expired_plans_before_replacing_them() {
+    let (root, mut engine, task) = fixture();
+    opt_in(&mut engine, &task);
+    let task = enable(&mut engine, &task);
+    let old = active_run(&mut engine, &task);
+    report(&mut engine, &old, HANDOFF).await;
+    let mut check = pending(&engine, &task);
+    let now = Utc::now();
+    let due = now - TimeDelta::hours(1);
+    engine.store.delete_follow_up(&task.id, &check.key).unwrap();
+    check.due_at = due - TimeDelta::days(1);
+    check.expires_at = due;
+    engine
+        .store
+        .put_follow_up(&task, &check, check.due_at)
+        .unwrap();
+    engine.store.set_cursor(&task.id, check.due_at).unwrap();
+    engine.set_override(human_override(&task, due)).unwrap();
+    let (run, _) = finished_tern_run(&mut engine, &task, root.path(), &[]);
+    let mut body: Value = serde_json::from_str(HANDOFF).unwrap();
+    body["next_run"] = json!({"after":"3h"});
+    std::fs::write(&run.result_path, body.to_string()).unwrap();
+
+    let mut restarted = engine_for(engine.paths.clone(), (*engine.config).clone());
+    restarted.recover().await.unwrap();
+    assert_eq!(pending(&restarted, &task).source_run, run.id);
+    assert!(
+        event_reasons(&restarted, &old)
+            .iter()
+            .any(|s| s == "follow-up expired")
+    );
+    let saved = &restarted.overrides[&task.id];
+    assert_eq!(saved.source_run.as_deref(), Some(run.id.as_str()));
+    assert_eq!(restarted.next_due[&task.id], Some(saved.due_at));
+    let history = restarted.store.history(Some(&task.id), 10).unwrap();
+    assert!(history.iter().any(|r| r.rescheduled
+        && r.status == RunStatus::Missed
+        && r.scheduled_at.timestamp_micros() == due.timestamp_micros()));
 }
 
 #[tokio::test]
@@ -235,7 +393,10 @@ async fn a_check_cannot_change_its_key_renew_its_lifetime_or_replace_the_schedul
             // The first request is already several days old.
             engine.store.delete_follow_up(&task.id, &check.key).unwrap();
             check.expires_at = Utc::now() + TimeDelta::days(2);
-            engine.store.put_follow_up(&task, &check).unwrap();
+            engine
+                .store
+                .put_follow_up(&task, &check, Utc::now())
+                .unwrap();
         }
         let run = engine.start_check(&task, &check, check.due_at).unwrap();
         let run = working_run(&mut engine, run);
@@ -361,7 +522,7 @@ async fn low_usage_and_busy_resources_delay_a_check_without_deferring_the_regula
         reason: "Check CI".into(),
         reference: None,
     };
-    engine.store.put_follow_up(&task, &check).unwrap();
+    engine.store.put_follow_up(&task, &check, now).unwrap();
     engine.dispatch().await.unwrap();
     assert_eq!(pending(&engine, &task), check);
     assert!(engine.overrides.is_empty());
@@ -374,7 +535,7 @@ async fn low_usage_and_busy_resources_delay_a_check_without_deferring_the_regula
     let expired = check.expires_at;
     check.key = "docs".into();
     check.expires_at = now - TimeDelta::minutes(1);
-    engine.store.put_follow_up(&task, &check).unwrap();
+    engine.store.put_follow_up(&task, &check, now).unwrap();
     engine.dispatch().await.unwrap();
     let launched = engine.store.blocking(&task.id, None).unwrap().unwrap();
     assert_eq!(launched.status, RunStatus::Starting);

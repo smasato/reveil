@@ -18,7 +18,6 @@ impl Engine {
     ) -> Result<()> {
         let at = run.finished_at.expect("committed report has a timestamp");
         let origin = self.store.run_follow_up(&run.id)?;
-        self.apply_next_run(run, next_run, origin.is_some())?;
         if origin.is_some() && run.status.is_success() && request.is_none() {
             self.store.note(
                 &run.id,
@@ -27,27 +26,41 @@ impl Engine {
                 json!({"follow_up_resolved":true}),
             )?;
         }
-        if memory.is_none() && request.is_none() {
+        if next_run.is_none() && memory.is_none() && request.is_none() {
             return Ok(());
         }
+        // All three fields affect future runs. Only the definition that
+        // actually launched this run may receive those effects.
         let config = Arc::clone(&self.config);
-        let task = config.tasks.get(&run.task_id);
-        let current = match task {
-            Some(task) if self.config_error.is_none() && run.status.is_success() => self
-                .store
-                .launched_with(&run.id, &task.execution_fingerprint())?,
-            _ => false,
-        };
-        let task = task.filter(|_| current).ok_or_else(|| {
-            if run.status.is_success() {
-                "task definition changed or is unavailable".to_string()
-            } else {
-                "only success and no_changes may update task state".to_string()
+        let task = match config.tasks.get(&run.task_id) {
+            _ if !run.status.is_success() => {
+                Err("only success and no_changes may update task state")
             }
-        });
+            Some(task)
+                if self.config_error.is_none()
+                    && self
+                        .store
+                        .launched_with(&run.id, &task.execution_fingerprint())? =>
+            {
+                Ok(task)
+            }
+            _ => Err("task definition changed or is unavailable"),
+        };
+        let pulled = (next_run.is_some() || request.is_some()) && self.store.was_pulled(&run.id)?;
+        let trigger = RunTrigger::from_launch(run, pulled, origin.is_some());
+        if let Some(next) = next_run {
+            let scheduled_task = match trigger {
+                RunTrigger::PulledForward => {
+                    Err("the run was pulled forward for usage; the task keeps its schedule")
+                }
+                RunTrigger::FollowUp => Err("a follow-up cannot replace the regular schedule"),
+                _ => task,
+            };
+            self.apply_next_run(run, scheduled_task, next)?;
+        }
         if let Some(memory) = memory {
             match task
-                .clone()
+                .map_err(str::to_owned)
                 .and_then(|task| memory.map(|memory| (task, memory)))
             {
                 Ok((task, memory)) => {
@@ -71,13 +84,12 @@ impl Engine {
         let Some(request) = request else {
             return Ok(());
         };
-        let pulled = self.store.was_pulled(&run.id)?;
         let planned = (|| {
             let task = task?;
             if !task.follow_up || !task.enabled {
                 return Err("task must be enabled with follow_up = true".into());
             }
-            if pulled {
+            if trigger == RunTrigger::PulledForward {
                 return Err("an early run cannot schedule extra checks".into());
             }
             let request = request?;
@@ -113,7 +125,7 @@ impl Engine {
         })();
         let why = match planned {
             Ok((task, check)) => {
-                if self.store.put_follow_up(task, &check)? {
+                if self.store.put_follow_up(task, &check, at)? {
                     return self.store.note(
                         &run.id,
                         at,
@@ -136,13 +148,9 @@ impl Engine {
         for check in self.store.due_follow_ups(now)? {
             if check.expires_at <= now {
                 self.atomically(|engine| {
-                    engine.store.delete_follow_up(&check.task_id, &check.key)?;
-                    engine.store.note(
-                        &check.source_run,
-                        now,
-                        "follow-up expired",
-                        json!({"key":check.key}),
-                    )
+                    engine
+                        .store
+                        .expire_follow_up(&check.task_id, &check.key, now)
                 })?;
                 continue;
             }

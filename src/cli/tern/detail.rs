@@ -35,10 +35,12 @@ fn task_snapshot(paths: &Paths, id: &str) -> Result<Value> {
     let config = task_config(paths)?;
     let task = configured_task(&config, id)?;
     let store = task_store(paths);
-    let scheduled = saved_overrides(&store)
-        .into_iter()
-        .find(|value| value.task_id == id && value.invalid_for(Some(task)).is_none());
-    let (next, label) = task_next(task, scheduled.as_ref(), Utc::now());
+    let overrides = saved_overrides(&store);
+    let now = Utc::now();
+    let scheduled = overrides.into_iter().find(|value| {
+        value.task_id == id && value.is_future_at(now) && value.invalid_for(Some(task)).is_none()
+    });
+    let (next, label) = task_next(task, scheduled.as_ref(), now);
     let mut value = json!({
         "task": task_json(task, &config, paths),
         "next_run": {
@@ -794,7 +796,7 @@ mod tests {
         let Step::Confirm(action) = form.event(&submit(), &value, true, now) else {
             panic!("a future next run must ask for confirmation");
         };
-        assert!(action.prompt().starts_with("Run report next at "));
+        assert!(action.prompt(None).starts_with("Run report next at "));
         // Nothing can run it while the daemon is away or the task is off.
         assert!(matches!(
             form.event(&submit(), &value, false, now),

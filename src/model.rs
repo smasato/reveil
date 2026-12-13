@@ -145,6 +145,12 @@ pub struct Override {
 }
 
 impl Override {
+    /// Whether the override is still ahead of a forecast's reference time.
+    /// An elapsed override can still be needed by the daemon to record a miss.
+    pub(crate) fn is_future_at(&self, now: DateTime<Utc>) -> bool {
+        self.due_at > now
+    }
+
     /// Why this override no longer applies to `task`, if it does not.
     pub fn invalid_for(&self, task: Option<&Task>) -> Option<&'static str> {
         let Some(task) = task else {
@@ -291,6 +297,40 @@ fn tern_session_default() -> String {
     "reveil".into()
 }
 
+/// What caused a run to be queued, independent of its current segment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RunTrigger {
+    Regular,
+    Manual,
+    Rescheduled,
+    PulledForward,
+    FollowUp,
+}
+
+impl RunTrigger {
+    /// `pulled` comes from the run's audit history; `follow_up` from its bound check.
+    pub(crate) fn from_launch(run: &RunRecord, pulled: bool, follow_up: bool) -> Self {
+        if pulled {
+            Self::PulledForward
+        } else if follow_up {
+            Self::FollowUp
+        } else {
+            Self::from_run_flags(run.manual, run.rescheduled)
+        }
+    }
+
+    /// Ordinary origins are saved on the run, not in a dedicated queue event.
+    pub(crate) fn from_run_flags(manual: bool, rescheduled: bool) -> Self {
+        if manual {
+            Self::Manual
+        } else if rescheduled {
+            Self::Rescheduled
+        } else {
+            Self::Regular
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunRecord {
     pub id: String,
@@ -391,23 +431,84 @@ pub struct LockRecord {
 }
 
 /// A pair on the wire, preserving the dashboard's status/segment guard.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RunGuard(pub Option<RunStatus>, pub Option<u32>);
 
 impl RunGuard {
-    pub(crate) fn check(self, run: &RunRecord, action: &str) -> eyre::Result<()> {
-        if self.0.is_some_and(|status| status != run.status)
-            || self.1.is_some_and(|segment| segment != run.segment)
-            || run.awaiting_stop
-            || (action == "interrupt" && run.finished_at.is_some())
-        {
-            return Err(CommandError::new(
-                ErrorCode::StateChanged,
-                format!("run {} changed; {action} cancelled", run.id),
-            )
-            .into());
+    pub(crate) fn matches(self, status: RunStatus, segment: u32) -> bool {
+        self.0.is_none_or(|s| s == status) && self.1.is_none_or(|n| n == segment)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum RunAction {
+    Resume,
+    Interrupt,
+    Clear,
+}
+
+impl RunAction {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Resume => "resume",
+            Self::Interrupt => "interrupt",
+            Self::Clear => "clear",
         }
-        Ok(())
+    }
+}
+
+/// The same eligibility rules apply to commands, Tern snapshots and completion
+/// rows. A caller's optional guard can restrict these rules, never bypass them.
+pub(crate) struct RunControls {
+    pub status: RunStatus,
+    pub finished: bool,
+    pub awaiting_stop: bool,
+    pub tab_closed: bool,
+    pub released: bool,
+    pub has_conversation_and_worktree: bool,
+}
+
+impl RunControls {
+    pub(crate) fn allows(&self, action: RunAction) -> bool {
+        use RunStatus::*;
+        if self.awaiting_stop {
+            return false;
+        }
+        match action {
+            RunAction::Interrupt => {
+                !self.finished
+                    && (self.status == Queued
+                        || (!self.tab_closed
+                            && matches!(self.status, Starting | Working | Attention)))
+            }
+            RunAction::Resume => {
+                self.status.needs_recovery(self.finished) && self.has_conversation_and_worktree
+            }
+            RunAction::Clear => self.status.needs_recovery(self.finished) && !self.released,
+        }
+    }
+}
+
+impl RunStatus {
+    /// A live approval is not a completed needs_attention report.
+    pub(crate) fn needs_recovery(self, finished: bool) -> bool {
+        matches!(
+            self,
+            Self::Failed | Self::Interrupted | Self::TimedOut | Self::Unknown
+        ) || (self == Self::Attention && finished)
+    }
+}
+
+impl RunRecord {
+    pub(crate) fn controls(&self) -> RunControls {
+        RunControls {
+            status: self.status,
+            finished: self.finished_at.is_some(),
+            awaiting_stop: self.awaiting_stop,
+            tab_closed: self.tab_closed,
+            released: self.released,
+            has_conversation_and_worktree: self.native_session.is_some() && self.worktree.is_some(),
+        }
     }
 }
 

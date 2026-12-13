@@ -6,8 +6,9 @@ use super::{
 };
 use crate::{
     cli,
-    model::{NativeSession, TernTarget},
+    model::{NativeSession, RunTrigger, TernTarget},
     paths::Paths,
+    store::RunEvent,
     tern::Tern,
 };
 use eyre::{Result, bail};
@@ -122,18 +123,24 @@ fn facts<'a>(
     })
 }
 
-fn execution_details(run: &Value) -> ui::Kv<()> {
-    let trigger = if run["manual"] == true {
-        "Manual"
-    } else if run["rescheduled"] == true {
-        "Rescheduled"
-    } else {
-        "Regular schedule"
+fn execution_details(run: &Value, events: &[Value]) -> ui::Kv<()> {
+    let trigger = events
+        .iter()
+        .find_map(RunEvent::trigger_from_snapshot)
+        .unwrap_or_else(|| {
+            RunTrigger::from_run_flags(run["manual"] == true, run["rescheduled"] == true)
+        });
+    let label = match trigger {
+        RunTrigger::Regular => "Regular schedule",
+        RunTrigger::Manual => "Manual",
+        RunTrigger::Rescheduled => "Rescheduled",
+        RunTrigger::PulledForward => "Pulled forward",
+        RunTrigger::FollowUp => "Follow-up check",
     };
     facts(run, EXECUTION_DETAILS)
         .chain(facts(&run["target"], TARGET_DETAILS))
         .chain(facts(&run["native_session"], SESSION_DETAILS))
-        .fold(ui::kv().item("Trigger", trigger), |kv, (label, value)| {
+        .fold(ui::kv().item("Trigger", label), |kv, (label, value)| {
             kv.item(label, value.into_owned())
         })
 }
@@ -313,7 +320,7 @@ fn render(page: ui::Col<()>, value: &Value, interactive: bool) -> View {
                 .head("Execution details")
                 .collapsible(true)
                 .collapsed(true)
-                .child(execution_details(run)),
+                .child(execution_details(run, events)),
         ),
     )
 }
@@ -512,6 +519,52 @@ mod tests {
         let (tone, message) = open_tab(&paths, &shown).await;
         assert_eq!(tone, Tone::Error);
         assert!(message.contains("no open Tern tab"), "{message}");
+    }
+
+    #[test]
+    fn trigger_uses_queue_events_instead_of_the_latest_state() {
+        let old_pull = "run pulled forward for usage: provider/7d has 58% left and resets at 2030-04-07 10:00:00 UTC";
+        let cases = [
+            (
+                json!({"version": 1, "kind": "usage_pulled_forward", "reason": "surplus"}),
+                false,
+                false,
+                "Pulled forward",
+            ),
+            (
+                json!({"version": 1, "kind": "follow_up_queued", "reason": "CI results"}),
+                false,
+                false,
+                "Follow-up check",
+            ),
+            (json!({"reason": old_pull}), false, false, "Pulled forward"),
+            (
+                json!({"version": 1, "kind": "state", "reason": old_pull}),
+                false,
+                false,
+                "Regular schedule",
+            ),
+            (
+                json!({"version": 2, "kind": "usage_pulled_forward", "reason": old_pull}),
+                false,
+                false,
+                "Regular schedule",
+            ),
+            (json!({"reason": "queued"}), true, false, "Manual"),
+            (json!({"reason": "queued"}), false, true, "Rescheduled"),
+        ];
+        for (event, manual, rescheduled, expected) in cases {
+            let text = view(&json!({
+                "run": {"manual": manual, "rescheduled": rescheduled, "status": "success"},
+                "events": [event, {"version": 1, "kind": "state", "reason": "finished"}],
+            }))
+            .plain(180);
+            assert!(
+                text.lines()
+                    .any(|line| line.contains("Trigger") && line.contains(expected)),
+                "expected {expected:?} in {text}",
+            );
+        }
     }
 
     #[test]

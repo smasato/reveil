@@ -1,11 +1,11 @@
 //! The same list drives buttons, keyboard shortcuts and eligibility checks.
 use crate::{
     cli, ipc,
-    model::{Command, RunGuard, RunStatus},
+    model::{Command, RunAction, RunControls, RunGuard, RunStatus},
     paths::Paths,
 };
 use chrono::{DateTime, TimeDelta, Utc};
-use eyre::{Result, bail};
+use eyre::Result;
 use serde::Deserialize;
 use serde_json::Value;
 use tern_sdk::{Node, ui};
@@ -60,7 +60,7 @@ enum Operation {
     Control {
         kind: Kind,
         id: String,
-        segment: Option<u64>,
+        expected: Option<RunGuard>,
     },
     ClearMemory {
         task_id: String,
@@ -80,32 +80,33 @@ fn task_kinds(task: &Value, rescheduled: bool) -> &'static [Kind] {
 }
 
 fn run_kinds(run: &Value) -> &'static [Kind] {
-    use RunStatus::*;
-    if run["awaiting_stop"] == true {
-        return &[];
-    }
     let Ok(status) = RunStatus::deserialize(&run["status"]) else {
         return &[];
     };
-    match status {
-        Queued => &[Kind::Cancel],
-        Starting | Working | Attention if run["finished_at"].is_null() => {
-            if run["tab_closed"] == true {
-                &[]
-            } else {
-                &[Kind::Interrupt]
-            }
-        }
-        Failed | Interrupted | TimedOut | Unknown | Attention => match (
-            !run["native_session"].is_null() && !run["worktree"].is_null(),
-            run["released"] != true,
-        ) {
-            (true, true) => &[Kind::Resume, Kind::Unblock],
-            (true, false) => &[Kind::Resume],
-            (false, true) => &[Kind::Unblock],
-            (false, false) => &[],
-        },
-        _ => &[],
+    let controls = RunControls {
+        status,
+        finished: !run["finished_at"].is_null(),
+        awaiting_stop: run["awaiting_stop"] == true,
+        tab_closed: run["tab_closed"] == true,
+        released: run["released"] == true,
+        has_conversation_and_worktree: !run["native_session"].is_null()
+            && !run["worktree"].is_null(),
+    };
+    if controls.allows(RunAction::Interrupt) {
+        return if status == RunStatus::Queued {
+            &[Kind::Cancel]
+        } else {
+            &[Kind::Interrupt]
+        };
+    }
+    match (
+        controls.allows(RunAction::Resume),
+        controls.allows(RunAction::Clear),
+    ) {
+        (true, true) => &[Kind::Resume, Kind::Unblock],
+        (true, false) => &[Kind::Resume],
+        (false, true) => &[Kind::Unblock],
+        (false, false) => &[],
     }
 }
 
@@ -164,7 +165,7 @@ impl Action {
         Some(Self(Operation::Control {
             kind,
             id: task["id"].as_str()?.into(),
-            segment: None,
+            expected: None,
         }))
     }
 
@@ -198,7 +199,13 @@ impl Action {
         Some(Self(Operation::Control {
             kind,
             id: target["id"].as_str()?.into(),
-            segment: target["segment"].as_u64(),
+            expected: match run {
+                Some(run) => Some(RunGuard(
+                    Some(RunStatus::deserialize(&run["status"]).ok()?),
+                    Some(u32::deserialize(&run["segment"]).ok()?),
+                )),
+                None => None,
+            },
         }))
     }
 
@@ -209,7 +216,7 @@ impl Action {
         }
     }
 
-    pub(super) fn prompt(&self) -> String {
+    pub(super) fn prompt(&self, task_detail: Option<&Value>) -> String {
         let (kind, id) = match &self.0 {
             Operation::Control { kind, id, .. } => (*kind, id),
             Operation::ClearMemory { task_id, .. } => {
@@ -221,9 +228,24 @@ impl Action {
         match kind {
             Kind::Run => format!("Queue a manual run of {id} now?"),
             Kind::Enable => format!("Enable the schedule for {id}?"),
-            Kind::Disable => format!(
-                "Disable {id}? Queued scheduled runs and the next-run override will be cancelled."
-            ),
+            Kind::Disable => {
+                let mut text = format!(
+                    "Disable {id}? Queued scheduled runs, the next-run override and pending follow-ups will be cancelled. Task memory is kept."
+                );
+                if let Some(detail) = task_detail {
+                    if !detail["task_state_error"].is_null()
+                        || !detail["follow_ups_error"].is_null()
+                    {
+                        text.push_str(" Pending follow-ups could not be read.");
+                    } else {
+                        for (i, check) in super::items(&detail["follow_ups"]).iter().enumerate() {
+                            text.push_str(if i == 0 { " Follow-ups: " } else { ", " });
+                            text.push_str(check["key"].as_str().unwrap_or_default());
+                        }
+                    }
+                }
+                text
+            }
             Kind::Delay(minutes) => format!(
                 "Run {id} in {}? Earlier scheduled occurrences will be skipped.",
                 humantime::format_duration(std::time::Duration::from_secs(minutes as u64 * 60))
@@ -244,8 +266,8 @@ impl Action {
     pub(super) async fn execute(self, paths: &Paths) -> Result<(ui::Tone, String)> {
         use ui::Tone::{Success, Warning};
 
-        let (kind, id, segment) = match self.0 {
-            Operation::Control { kind, id, segment } => (kind, id, segment),
+        let (kind, id, expected) = match self.0 {
+            Operation::Control { kind, id, expected } => (kind, id, expected),
             Operation::ClearMemory {
                 task_id,
                 source_run,
@@ -303,32 +325,18 @@ impl Action {
                     _ => None,
                 },
             },
-            kind => {
-                // A queued cancellation must not become an interrupt if the run started while confirming.
-                let shown = ipc::call(paths, Command::Show { run_id: id.clone() }).await?;
-                let run = &shown["run"];
-                if run["segment"].as_u64() != segment || !run_kinds(run).contains(&kind) {
-                    bail!("Run {id} changed; action cancelled");
-                }
-                let expected = Some(RunGuard(
-                    Some(RunStatus::deserialize(&run["status"])?),
-                    Some(u32::deserialize(&run["segment"])?),
-                ));
-                match kind {
-                    Kind::Resume => Command::Resume {
-                        run_id: id,
-                        expected,
-                    },
-                    Kind::Unblock => Command::Clear {
-                        run_id: id,
-                        expected,
-                    },
-                    _ => Command::Interrupt {
-                        run_id: id,
-                        expected,
-                    },
-                }
-            }
+            Kind::Resume => Command::Resume {
+                run_id: id,
+                expected,
+            },
+            Kind::Unblock => Command::Clear {
+                run_id: id,
+                expected,
+            },
+            Kind::Cancel | Kind::Interrupt => Command::Interrupt {
+                run_id: id,
+                expected,
+            },
         };
         let result = ipc::call(paths, command).await?;
         let message = match kind {
@@ -450,7 +458,7 @@ mod tests {
         assert!(Action::at(&json!({"enabled": true}), at, true).is_none());
         let action = Action::at(&enabled, at, true).unwrap();
         assert!(!action.dangerous());
-        let prompt = action.prompt();
+        let prompt = action.prompt(None);
         assert!(prompt.starts_with(&format!(
             "Run job next at {} (in ",
             super::super::local_time(at)

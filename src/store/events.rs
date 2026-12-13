@@ -2,12 +2,13 @@
 //! Only events written before `kind` existed are identified by their old text.
 
 use super::{Store, encode_time, run_from_row, run_projection};
-use crate::model::{RunRecord, RunStatus};
+use crate::model::{RunRecord, RunStatus, RunTrigger};
 use crate::usage;
 use chrono::{DateTime, Utc};
 use eyre::{Context, Result};
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
+use serde_json::Value;
 
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -59,16 +60,39 @@ pub(super) struct Snapshot<'a> {
     pub event: RunEvent<'a>,
 }
 
-pub(super) const PULLED: &str = "CASE WHEN json_type(data, '$.kind') IS NULL \
-     THEN reason GLOB 'run pulled forward for usage: *' \
-     ELSE json_extract(data, '$.version') = 1 AND json_extract(data, '$.kind') = 'usage_pulled_forward' END";
+pub(super) const PULLED_KIND: &str = "usage_pulled_forward";
+pub(super) const FOLLOW_UP_KIND: &str = "follow_up_queued";
+
+impl RunEvent<'_> {
+    pub(super) fn trigger_from_kind(kind: Option<&str>) -> Option<RunTrigger> {
+        match kind {
+            Some(PULLED_KIND) => Some(RunTrigger::PulledForward),
+            Some(FOLLOW_UP_KIND) => Some(RunTrigger::FollowUp),
+            _ => None,
+        }
+    }
+
+    /// Like [`KIND`], only snapshots without a `kind` can use the old reason.
+    pub(crate) fn trigger_from_snapshot(event: &Value) -> Option<RunTrigger> {
+        match event.get("kind") {
+            Some(kind) if event["version"] == 1 => Self::trigger_from_kind(kind.as_str()),
+            None if event["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.starts_with("run pulled forward for usage: ")) =>
+            {
+                Some(RunTrigger::PulledForward)
+            }
+            _ => None,
+        }
+    }
+}
 
 /// Every `kind` an event carries: the [`RunEvent`] variants, and `note` for
 /// what [`Store::note`] appends.
 pub(super) const KINDS: [&str; 20] = [
     "state",
-    "usage_pulled_forward",
-    "follow_up_queued",
+    PULLED_KIND,
+    FOLLOW_UP_KIND,
     "launch",
     "task_locked",
     "merge_wait",
@@ -175,7 +199,10 @@ impl Store {
     pub(crate) fn was_pulled(&self, id: &str) -> Result<bool> {
         self.conn
             .query_row(
-                &format!("SELECT EXISTS (SELECT 1 FROM events WHERE run_id = ?1 AND {PULLED})"),
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM events \
+                     WHERE run_id = ?1 AND {KIND} = '{PULLED_KIND}')"
+                ),
                 [id],
                 |row| row.get(0),
             )
@@ -193,7 +220,7 @@ impl Store {
             .query_row(
                 &format!(
                     "SELECT {} FROM runs WHERE task_id = ?1 AND created_at >= ?2 \
-                AND EXISTS (SELECT 1 FROM events WHERE run_id = runs.id AND {PULLED}) \
+                AND EXISTS (SELECT 1 FROM events WHERE run_id = runs.id AND {KIND} = '{PULLED_KIND}') \
                 AND EXISTS (SELECT 1 FROM events WHERE run_id = runs.id AND \
                     CASE WHEN json_type(data, '$.kind') IS NULL \
                         THEN reason = 'prompt submission intent committed' \
@@ -216,7 +243,8 @@ impl Store {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT r.task_id, e.reason, json_extract(e.data, '$.kind'), \
                 json_extract(e.data, '$.window'), json_extract(e.data, '$.resets_at') \
-              FROM events e JOIN runs r ON r.id = e.run_id WHERE e.at >= ?1 AND {PULLED} ORDER BY e.id"
+              FROM events e JOIN runs r ON r.id = e.run_id \
+              WHERE e.at >= ?1 AND {KIND} = '{PULLED_KIND}' ORDER BY e.id"
         ))?;
         let mut rows = stmt.query([encode_time(since)])?;
         let mut marks = Vec::new();

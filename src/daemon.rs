@@ -265,6 +265,12 @@ pub async fn run(paths: Paths) -> Result<()> {
                 }
                 _ = ticks.tick() => {
                     engine.reload(false)?;
+                    // Consume missed overrides before a report written during sleep
+                    // can compete with them. Normal ticks still observe results first.
+                    let now = Utc::now();
+                    if now - engine.last_tick > TimeDelta::seconds(CLOCK_GAP_SECONDS) {
+                        engine.tick_at(now)?;
+                    }
                     engine.observe_all().await?;
                     engine.tick()?;
                     engine.refresh_usage();
@@ -580,32 +586,12 @@ impl Engine {
     fn apply_next_run(
         &mut self,
         run: &RunRecord,
-        request: Option<Result<NextRun, String>>,
-        is_follow_up: bool,
+        task: Result<&Task, &str>,
+        request: Result<NextRun, String>,
     ) -> Result<()> {
-        let Some(request) = request else {
-            return Ok(());
-        };
-        let at = run.finished_at.unwrap_or_else(Utc::now);
-        let config = Arc::clone(&self.config);
-        let task = config.tasks.get(&run.task_id);
-        // An early run must not move the task's schedule.
-        let pulled = self.store.was_pulled(&run.id)?;
-        let outcome = (|| {
-            if pulled {
-                return Err(
-                    "the run was pulled forward for usage; the task keeps its schedule".to_owned(),
-                );
-            }
-            if is_follow_up {
-                return Err("a follow-up cannot replace the regular schedule".into());
-            }
-            if !run.status.is_success() {
-                return Err(format!(
-                    "outcome is {:?}; only success and no_changes may set next_run",
-                    run.status
-                ));
-            }
+        let at = run.finished_at.expect("committed report has a timestamp");
+        let outcome = (|| -> Result<_, String> {
+            let task = task?;
             let next = request.map_err(|error| format!("invalid next_run: {error}"))?;
             let requested = humantime::parse_duration(next.after.trim())
                 .map_err(|_| {
@@ -615,7 +601,6 @@ impl Engine {
                     )
                 })?
                 .as_secs();
-            let task = task.ok_or("task no longer exists")?;
             if !task.enabled {
                 return Err("task is disabled".into());
             }
@@ -675,6 +660,69 @@ impl Engine {
         self.store
             .get(run_id)?
             .ok_or_else(|| CommandError::run_not_found(run_id).into())
+    }
+
+    /// Refresh before comparing the caller's snapshot. A guarded interrupt
+    /// needs only its own pane; cancelling a queue entry doesn't require Tern.
+    async fn checked_run(
+        &mut self,
+        id: &str,
+        action: RunAction,
+        expected: Option<RunGuard>,
+    ) -> Result<RunRecord> {
+        let name = action.name();
+        let unavailable = || {
+            CommandError::new(
+                ErrorCode::BackendUncertain,
+                format!("cannot {name} while Tern state is unverifiable"),
+            )
+        };
+        let run = if action == RunAction::Interrupt {
+            let mut run = self.record(id)?;
+            if expected.is_some()
+                && run.controls().allows(action)
+                && let Some(target) = &run.target
+                && (run.status != RunStatus::Starting || run.prompt_submitted)
+            {
+                let observation = self
+                    .tern()?
+                    .observe(target, run.native_session.as_ref())
+                    .await
+                    .wrap_err_with(unavailable)?;
+                if matches!(&observation, Observation::Live(o) if o.status == "unknown") {
+                    return Err(unavailable().into());
+                }
+                self.apply_observation(id, observation).await?;
+                run = self.record(id)?;
+            }
+            run
+        } else {
+            self.observe_all().await?;
+            if self.backend_uncertain {
+                return Err(unavailable().into());
+            }
+            self.record(id)?
+        };
+        if !run.controls().allows(action)
+            || expected.is_some_and(|guard| !guard.matches(run.status, run.segment))
+        {
+            let error = if expected.is_some() {
+                CommandError::new(
+                    ErrorCode::StateChanged,
+                    format!("run {id} changed; {name} cancelled"),
+                )
+            } else {
+                CommandError::new(
+                    ErrorCode::DaemonRejected,
+                    format!(
+                        "cannot {name} run {id} in its current state ({:?})",
+                        run.status
+                    ),
+                )
+            };
+            return Err(error.into());
+        }
+        Ok(run)
     }
 
     fn reload(&mut self, force: bool) -> Result<()> {
@@ -757,13 +805,17 @@ impl Engine {
                 self.persist(&mut run, "recover startup without repeating any mutation")?;
             }
         }
-        self.observe_all().await?;
+        // Settle the previous schedule first. A report recovered below may
+        // create a new override, but must not be rejected by a missed one.
         let now = Utc::now();
         let config = Arc::clone(&self.config);
         for task in config.tasks.values() {
             self.atomically(|engine| {
                 if task.enabled
-                    && let Some(cursor) = engine.store.cursor(&task.id)?
+                    && let Some(cursor) = engine
+                        .store
+                        .cursor(&task.id)?
+                        .or_else(|| engine.overrides.get(&task.id).map(|value| value.due_at))
                 {
                     engine.record_gap(task, cursor, now, "scheduler was not running")?;
                 }
@@ -774,7 +826,7 @@ impl Engine {
             })?;
         }
         self.last_tick = now;
-        Ok(())
+        self.observe_all().await
     }
 
     fn cancel_queue(&mut self, reason: &str) -> Result<()> {
@@ -1506,6 +1558,8 @@ impl Engine {
     ) -> Result<()> {
         let task = &config.tasks[&run.task_id];
         let memory = self.store.task_memory(task)?;
+        let pulled =
+            check.is_none() && !run.manual && !run.rescheduled && self.store.was_pulled(&run.id)?;
         let overlay = self.prepare_files(&run, task.advisor_model.as_deref())?;
         let directory = self.paths.run_dir(&run.id);
         let tern = self.tern()?;
@@ -1610,6 +1664,7 @@ impl Engine {
                         &prepared.path,
                         memory.as_ref(),
                         check.as_ref(),
+                        pulled,
                     );
                     let instructions = directory.join("initial-prompt.txt");
                     let mut payload = OpenOptions::new()
@@ -2152,10 +2207,9 @@ impl Engine {
                     {
                         self.signal_interrupt(&mut run).await?;
                     }
-                    if observation.status == "working"
-                        || observation.status == "unknown"
-                        || self.workers.contains_key(id)
-                    {
+                    // A blocked turn is still live. Never retry Escape on an
+                    // approval, but keep the slot and context until it settles.
+                    if observation.status != "idle" || self.workers.contains_key(id) {
                         return Ok(());
                     }
                     run.awaiting_stop = false;
@@ -2636,46 +2690,21 @@ impl Engine {
                 Ok(serde_json::to_value(run)?)
             }
             Command::Resume { run_id, expected } => {
-                self.observe_all().await?;
-                if self.backend_uncertain {
-                    return Err(CommandError::new(
-                        ErrorCode::BackendUncertain,
-                        "Tern state cannot be verified; resume is suspended",
-                    )
-                    .into());
-                }
-                let run = self.record(&run_id)?;
-                if let Some(guard) = expected {
-                    guard.check(&run, "resume")?;
-                }
+                let run = self
+                    .checked_run(&run_id, RunAction::Resume, expected)
+                    .await?;
                 Ok(serde_json::to_value(self.launch_resume(run).await?)?)
             }
             Command::Interrupt { run_id, expected } => {
-                let run = self.record(&run_id)?;
-                if let Some(guard) = expected {
-                    guard.check(&run, "interrupt")?;
-                }
-                if run.tab_closed && run.status != RunStatus::Queued {
-                    bail!("run has no live target");
-                }
+                let run = self
+                    .checked_run(&run_id, RunAction::Interrupt, expected)
+                    .await?;
                 Ok(serde_json::to_value(self.interrupt_run(run, false).await?)?)
             }
             Command::Clear { run_id, expected } => {
-                self.observe_all().await?;
-                if self.backend_uncertain {
-                    return Err(CommandError::new(
-                        ErrorCode::BackendUncertain,
-                        "cannot clear while Tern state is unverifiable",
-                    )
-                    .into());
-                }
-                let mut run = self.record(&run_id)?;
-                if let Some(guard) = expected {
-                    guard.check(&run, "clear")?;
-                }
-                if run.status.holds_slot() || run.awaiting_stop || run.status == RunStatus::Queued {
-                    bail!("run is active; interrupt or cancel it before releasing its lock");
-                }
+                let mut run = self
+                    .checked_run(&run_id, RunAction::Clear, expected)
+                    .await?;
                 run.released = true;
                 self.persist(
                     &mut run,

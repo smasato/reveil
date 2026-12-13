@@ -6,7 +6,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use eyre::{Context, Result};
 use rusqlite::params;
 
-use super::events::PULLED;
+use super::events::{FOLLOW_UP_KIND, KIND, PULLED_KIND};
 use super::{AGENT_STARTED, Store, encode_time};
 
 /// How a task's recent scheduled occurrences turned out.
@@ -25,8 +25,8 @@ pub(crate) struct LaunchHistory {
 
 impl Store {
     /// For each of `task_ids` with history, how its latest `limit` settled
-    /// scheduled occurrences since `since` turned out. Manual runs say
-    /// nothing about the schedule, a missed record stands for an interval
+    /// scheduled runs since `since` turned out. Manual runs and follow-ups
+    /// say nothing about the schedule, a missed record stands for an interval
     /// the scheduler did not observe rather than for one occurrence, and a
     /// resumed run is timed by its last segment only.
     pub(crate) fn launch_history<'a>(
@@ -42,12 +42,14 @@ impl Store {
                  COUNT(duration), COALESCE(SUM(duration), 0) FROM ( \
                  SELECT {AGENT_STARTED} AS launched, \
                  EXISTS (SELECT 1 FROM events WHERE run_id = runs.id \
-                  AND {PULLED}) AS pulled, \
+                  AND {KIND} = '{PULLED_KIND}') AS pulled, \
                  CASE WHEN {AGENT_STARTED} AND finished_at >= started_at \
                  THEN finished_at - started_at END AS duration \
                  FROM runs WHERE task_id = ?1 AND manual = 0 AND created_at >= ?2 \
                  AND status NOT IN ('queued', 'starting', 'working', 'missed') \
-                  ORDER BY created_at DESC, rowid DESC LIMIT ?3)"
+                 AND NOT EXISTS (SELECT 1 FROM events WHERE run_id = runs.id \
+                  AND {KIND} = '{FOLLOW_UP_KIND}') \
+                 ORDER BY created_at DESC, rowid DESC LIMIT ?3)"
             ))
             .wrap_err("prepare launch history query")?;
         let since = encode_time(since);
@@ -130,7 +132,8 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::{launched, run};
     use super::*;
-    use crate::model::RunStatus;
+    use crate::model::{FOLLOW_UP_LIFETIME, FollowUp, RunStatus};
+    use crate::store::RunEvent;
 
     fn base() -> DateTime<Utc> {
         "2026-10-11T00:00:00Z".parse().unwrap()
@@ -204,7 +207,7 @@ mod tests {
     fn an_early_run_adds_a_launch_without_adding_an_occurrence() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = store(&dir);
-        let pulled = || super::super::RunEvent::UsagePulledForward {
+        let pulled = || RunEvent::UsagePulledForward {
             window: "anthropic/7d",
             remaining: 58.0,
             resets_at: minute(90),
@@ -227,6 +230,52 @@ mod tests {
                 timed: 1,
                 busy: TimeDelta::seconds(300),
             }
+        );
+    }
+
+    #[test]
+    fn follow_ups_do_not_displace_scheduled_runs_in_the_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let regular = launched("regular", "job", minute(0), 100);
+        store.save(&regular, "finished").unwrap();
+        let mut rescheduled = launched("rescheduled", "job", minute(10), 200);
+        rescheduled.rescheduled = true;
+        store.save(&rescheduled, "finished").unwrap();
+
+        let check = FollowUp {
+            task_id: "job".into(),
+            key: "ci".into(),
+            reason: "Check CI".into(),
+            reference: None,
+            due_at: minute(20),
+            expires_at: base() + FOLLOW_UP_LIFETIME,
+            source_run: regular.id,
+            attempt: 1,
+        };
+        let queued = run("check", "job", check.due_at, RunStatus::Queued);
+        store
+            .save_event(
+                &queued,
+                "check due",
+                RunEvent::FollowUpQueued { follow_up: &check },
+            )
+            .unwrap();
+        let completed = launched("check", "job", check.due_at, 3600);
+        store.save(&completed, "finished").unwrap();
+
+        assert_eq!(
+            history(&store, "job", base(), 2),
+            LaunchHistory {
+                occurrences: 2,
+                launched: 2,
+                timed: 2,
+                busy: TimeDelta::seconds(300),
+            }
+        );
+        assert_eq!(
+            history(&store, "job", check.due_at, 2),
+            LaunchHistory::default()
         );
     }
 

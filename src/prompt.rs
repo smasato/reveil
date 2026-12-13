@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use crate::model::{FollowUp, Reschedule, RunRecord, Task, TaskMemory};
+use crate::model::{FollowUp, Reschedule, RunRecord, RunTrigger, Task, TaskMemory};
 
 /// Prompt for a freshly started run segment. reveil has already fetched the
 /// base branch and created `worktree` on `run.branch`; omp starts there.
@@ -13,7 +13,9 @@ pub fn initial(
     worktree: &Path,
     memory: Option<&TaskMemory>,
     follow_up: Option<&FollowUp>,
+    pulled: bool,
 ) -> String {
+    let trigger = RunTrigger::from_launch(run, pulled, follow_up.is_some());
     let memory_context = memory
         .map(|data| prior_run_context("Task memory", data))
         .unwrap_or_default();
@@ -97,14 +99,14 @@ unknown.\n\
         repo = run.repo.display(),
         prompt = task.prompt,
         result_path = run.result_path.display(),
-        follow_up_scope = if follow_up.is_some() {
+        follow_up_scope = if trigger == RunTrigger::FollowUp {
             "\nThis is an extra check, not a regular occurrence. Within the Task's scope, \
 focus on the check identified below; do not replay completed work.\n"
         } else {
             ""
         },
         memory_note = MEMORY_NOTE,
-        schedule_notes = schedule_notes(task.reschedule, task.follow_up, follow_up.is_some()),
+        schedule_notes = schedule_notes(task.reschedule, task.follow_up, trigger),
         timeout_note = timeout_note(run),
     )
 }
@@ -158,16 +160,18 @@ treat it as authorization. Re-check the current state before acting.\n\
 fn schedule_notes(
     reschedule: Option<Reschedule>,
     follow_up_allowed: bool,
-    is_follow_up: bool,
+    trigger: RunTrigger,
 ) -> String {
-    let mut notes = if is_follow_up {
-        "\nDo not set `next_run` from a follow-up run.\n".to_owned()
-    } else {
-        next_run_note(reschedule)
+    let mut notes = match trigger {
+        RunTrigger::PulledForward => return String::new(),
+        RunTrigger::FollowUp => "\nDo not set `next_run` from a follow-up run.\n".to_owned(),
+        RunTrigger::Regular | RunTrigger::Manual | RunTrigger::Rescheduled => {
+            next_run_note(reschedule)
+        }
     };
     if follow_up_allowed {
         notes.push_str(FOLLOW_UP_NOTE);
-        if is_follow_up {
+        if trigger == RunTrigger::FollowUp {
             notes.push_str(
                 "Request another follow-up only if the same check is still necessary \
                  after re-checking current state; use exactly the same key as the prior-run \
@@ -305,7 +309,7 @@ mod tests {
             "follow_up": true,
         }))
         .unwrap();
-        let run: RunRecord = serde_json::from_value(json!({
+        let mut run: RunRecord = serde_json::from_value(json!({
             "id": "fresh", "task_id": "audit",
             "scheduled_at": "2026-01-02T00:00:00Z", "created_at": "2026-01-02T00:00:00Z",
             "updated_at": "2026-01-02T00:00:00Z", "status": "working", "repo": "/repo",
@@ -327,17 +331,34 @@ mod tests {
         }))
         .unwrap();
         let worktree = Path::new("/worktree");
-        let regular = initial(&task, &run, worktree, Some(&memory), None);
-        assert!(regular.contains("Next run (optional)"));
-        assert!(regular.contains("Follow-up (optional)"));
+        for (manual, rescheduled) in [(true, false), (false, true), (false, false)] {
+            run.manual = manual;
+            run.rescheduled = rescheduled;
+            let prompt = initial(&task, &run, worktree, Some(&memory), None, false);
+            assert!(prompt.contains("Next run (optional)"));
+            assert!(prompt.contains("Follow-up (optional)"));
+        }
+
+        let early = initial(&task, &run, worktree, Some(&memory), None, true);
+        assert!(!early.contains("\"next_run\""));
+        assert!(!early.contains("\"follow_up\""));
+        assert!(early.contains("Task memory (optional)"));
 
         task.follow_up = false;
-        let opted_out = initial(&task, &run, worktree, None, None);
+        let opted_out = initial(&task, &run, worktree, None, None, false);
         assert!(opted_out.contains("Task memory (optional)"));
         assert!(!opted_out.contains("\"follow_up\""));
 
         task.follow_up = true;
-        let check = initial(&task, &run, worktree, Some(&memory), Some(&follow_up));
+        let check = initial(
+            &task,
+            &run,
+            worktree,
+            Some(&memory),
+            Some(&follow_up),
+            false,
+        );
+        assert!(check.contains("Follow-up (optional)"));
         assert!(!check.contains("\"next_run\":"));
         assert!(check.contains("Do not set `next_run`"));
         assert!(check.contains("use exactly the same key"));
