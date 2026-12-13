@@ -5,6 +5,7 @@
 
 mod budget;
 pub(crate) mod cleanup;
+pub(crate) mod compare;
 mod continuity;
 pub(crate) mod dispatch;
 mod events;

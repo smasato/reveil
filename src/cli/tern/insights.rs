@@ -200,7 +200,7 @@ fn tile(label: &str, value: String, notes: impl IntoIterator<Item = Option<Strin
 }
 
 /// What `spend` cost, as far as its requests have a price.
-fn cost_text(spend: &Spend) -> String {
+pub(super) fn cost_text(spend: &Spend) -> String {
     if spend.unpriced == 0 {
         money(spend.cost)
     } else if spend.cost > 0.0 {

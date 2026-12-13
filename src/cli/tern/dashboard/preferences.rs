@@ -1,6 +1,6 @@
 //! Named views store criteria, not the rows or the date on which a relative
 //! period was saved. Column layouts are independent of named views.
-use super::{Dashboard, Paths, Tab, button};
+use super::{Dashboard, Paths, TABS, Tab, button};
 use crate::cli::tern::{
     attention::ActionFilter,
     display::{Display, Editor},
@@ -19,6 +19,30 @@ use tern_sdk::{
 
 const FILE: &str = "dashboard.json";
 const NAME: &str = "layer.saved.name";
+
+fn tab_key(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Overview => "overview",
+        Tab::Tasks => "tasks",
+        Tab::Schedule => "schedule",
+        Tab::Runs => "runs",
+        Tab::History => "history",
+        Tab::Cleanup => "cleanup",
+        Tab::Locks => "locks",
+        Tab::Insights => "insights",
+    }
+}
+
+fn saved_screen(key: &str) -> Option<(Tab, &'static str)> {
+    match key {
+        "schedule" => Some((Tab::Schedule, "Schedule · List")),
+        "calendar" => Some((Tab::Schedule, "Schedule · Calendar")),
+        "capacity" => Some((Tab::Schedule, "Schedule · Capacity")),
+        "waits" => Some((Tab::Schedule, "Schedule · Waits")),
+        "insights" => Some((Tab::Insights, "Insights · Analytics")),
+        _ => TABS.into_iter().find(|(tab, _)| tab_key(*tab) == key),
+    }
+}
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -105,16 +129,50 @@ impl Dashboard {
 
     fn screen_key(&self) -> &'static str {
         match self.tab {
-            Tab::Overview => "overview",
-            Tab::Tasks => "tasks",
             Tab::Schedule => self.upcoming.mode_key(),
-            Tab::Runs => "runs",
-            Tab::History => "history",
-            Tab::Cleanup => "cleanup",
-            Tab::Locks => "locks",
-            Tab::Insights if self.insight_task.is_some() => "history",
-            Tab::Insights => "insights",
+            Tab::Insights if self.insight_task.is_some() => tab_key(Tab::History),
+            tab => tab_key(tab),
         }
+    }
+
+    pub(super) fn palette_views(&self) -> impl Iterator<Item = (&str, &str, &'static str)> {
+        self.settings.0.iter().flat_map(|(key, screen)| {
+            saved_screen(key).into_iter().flat_map(move |(_, label)| {
+                screen
+                    .views
+                    .keys()
+                    .map(move |name| (key.as_str(), name.as_str(), label))
+            })
+        })
+    }
+
+    pub(super) fn open_palette_view(
+        &mut self,
+        paths: &Paths,
+        screen: &str,
+        name: &str,
+    ) -> Result<()> {
+        let (tab, _) =
+            saved_screen(screen).ok_or_else(|| eyre!("Unknown saved view screen: {screen}"))?;
+        let view = self
+            .settings
+            .0
+            .get(screen)
+            .and_then(|screen| screen.views.get(name))
+            .ok_or_else(|| eyre!("Saved view not found: {name}"))?
+            .clone();
+        if screen == "calendar" && !self.upcoming.calendar_available() {
+            return Err(eyre!("Calendar is unavailable in this Tern session"));
+        }
+
+        self.navigate_to(tab);
+        if tab == Tab::Insights {
+            self.reports.show_analytics(paths);
+        }
+        let result = self.apply_view(screen, view);
+        self.move_by(0);
+        self.reload(paths);
+        result.wrap_err_with(|| format!("Cannot open saved view {name}"))
     }
 
     pub(super) fn prepare_screen(&mut self, cols: u32) {
@@ -181,7 +239,7 @@ impl Dashboard {
         view
     }
 
-    fn apply_view(&mut self, view: SavedView) -> Result<()> {
+    fn apply_view(&mut self, screen: &str, view: SavedView) -> Result<()> {
         let action =
             ActionFilter::from_key(&view.action).ok_or_else(|| eyre!("Unknown action filter"))?;
         match self.tab {
@@ -190,14 +248,13 @@ impl Dashboard {
                 self.tasks.column = view.column;
                 self.tasks.descending = view.descending;
             }
+            Tab::Schedule if screen == "calendar" => {
+                self.upcoming.apply_calendar_view_settings(&view.scope)?;
+            }
             Tab::Schedule => {
-                if let Some(calendar) = self.upcoming.calendar_mut() {
-                    calendar.apply_view_settings(&view.scope)?;
-                } else {
-                    self.upcoming.apply_view_settings(&view.scope)?;
-                    if !self.upcoming.searchable() {
-                        return Ok(());
-                    }
+                self.upcoming.apply_view_settings(&view.scope)?;
+                if !self.upcoming.searchable() {
+                    return Ok(());
                 }
             }
             Tab::History => {
@@ -388,7 +445,7 @@ impl Dashboard {
                                 .get(screen)
                                 .and_then(|s| s.views.values().nth(i))
                         {
-                            self.apply_view(view.clone())?;
+                            self.apply_view(screen, view.clone())?;
                             self.move_by(0);
                             self.reload(paths);
                             return Ok(());

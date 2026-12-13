@@ -12,7 +12,7 @@ use super::continuity::{EXPIRED, FollowUpReservation, SCHEDULED, read_reservatio
 use super::events::KIND;
 use super::periodic::WaitKind;
 use super::{Store, decode_json, decode_status, decode_time, encode_time};
-use crate::costs::{self, Spend, Stamp};
+use crate::costs::{CostCache, Spend};
 use crate::model::{CommandError, FollowUp, NativeSession, RunRecord, RunStatus};
 
 const SOURCE: &str = "json_extract(data, '$.follow_up.source_run')";
@@ -104,25 +104,6 @@ pub(crate) struct Cost {
     pub partial: bool,
     pub unpriced_requests: u64,
     pub unavailable: bool,
-}
-
-/// Only the open case needs these transcripts. Keep their sums, not the parsed requests.
-#[derive(Default)]
-pub(crate) struct CostCache(HashMap<PathBuf, (Vec<Stamp>, Spend)>);
-
-impl CostCache {
-    fn read(&mut self, path: &Path) -> Option<Spend> {
-        let files = costs::files(path).ok().flatten()?;
-        if let Some((old, spent)) = self.0.get(path)
-            && *old == files
-        {
-            return Some(*spent);
-        }
-        let mut spent = Spend::default();
-        costs::visit(path, &files, |_, _, _, _, usage| spent += usage).ok()?;
-        self.0.insert(path.to_owned(), (files, spent));
-        Some(spent)
-    }
 }
 
 impl Case {

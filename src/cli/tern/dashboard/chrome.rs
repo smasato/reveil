@@ -215,6 +215,13 @@ impl Dashboard {
             if self.insight_task.is_some() {
                 trail = trail.crumb(Crumb::new("drill", "History").icon(Icon::History));
             }
+            if let Some((id, run)) = self.trail.previous() {
+                trail = trail.crumb(Crumb::new("previous", id).icon(if run {
+                    Icon::Activity
+                } else {
+                    Icon::ListChecks
+                }));
+            }
             if let Some(task) = &self.task {
                 trail = trail.crumb(
                     Crumb::new("task", field(&task.value["task"], "id")).icon(Icon::ListChecks),
@@ -323,11 +330,24 @@ impl Dashboard {
             return row.child(hint("esc", "Close")).child(hint("q", "Quit"));
         }
         if let Some(action) = &self.pending {
+            if self.reads.checking() {
+                return row.child(hint("esc", "Keep editing"));
+            }
+            if action.model_subview() {
+                if action.model_focus().is_some() {
+                    row = row.child(hint("enter", "Save preset"));
+                }
+                return row.child(hint("esc", "Back"));
+            }
             row = row
                 .child(hint("ctrl+enter", action.label()))
                 .child(hint("esc", action.dismiss_label()));
             if action.editing_model() {
+                if self.online() && action.can_use_once() {
+                    row = row.child(hint("ctrl+o", "Use for one run"));
+                }
                 return row
+                    .child(hint("ctrl+p", "Presets & recents"))
                     .child(hint("↑↓", "Effort"))
                     .child(hint("ctrl+u", "Clear model"));
             }
@@ -363,6 +383,11 @@ impl Dashboard {
                 .child(hint("esc", "Keep search"));
         } else if let Some(run) = &self.run {
             row = row.child(hint("tab", "Section"));
+            if self.can_step_action() {
+                row = row
+                    .child(hint("n", "Next"))
+                    .child(hint("shift+n", "Previous"));
+            }
             if self.mutation.is_none() {
                 if run_detail::has_tab(&run["run"]) {
                     row = row.child(hint("o", "Open tab"));
@@ -376,19 +401,6 @@ impl Dashboard {
             row = row.child(hint("tab", "Section"));
             if task.next_run.shows_runs() && !task.selected.is_empty() {
                 row = row.child(hint("enter", "Open run"));
-            }
-            if self.mutation.is_none() {
-                if self.online() {
-                    row = row.child(hint("r", "Run now"));
-                }
-                row = row.child(hint("m", "Model & effort")).child(hint(
-                    "e",
-                    if task.value["task"]["enabled"] == true {
-                        "Disable"
-                    } else {
-                        "Enable"
-                    },
-                ));
             }
             row = row.child(hint("esc", "Back"));
         } else if self.reports_open() && self.reports.focus().is_some() {
@@ -458,6 +470,12 @@ impl Dashboard {
             if self.tab == Tab::Cleanup && self.cleanup.inspected().is_some() {
                 row = row.child(hint("esc", "Back to cleanup"));
             }
+            if self.can_step_action() {
+                row = row.child(hint("n", "Review pending"));
+                if full {
+                    row = row.child(hint("shift+n", "Review from last"));
+                }
+            }
             row = row.child(if self.insight_task.is_some() {
                 hint("esc", "Insights")
             } else {
@@ -467,9 +485,19 @@ impl Dashboard {
                 row = row.child(hint("esc", "Back"));
             }
         }
+        if self.mutation.is_none()
+            && let Some((_, enabled)) = self.active_task()
+        {
+            if self.online() {
+                row = row.child(hint("r", "Run now"));
+            }
+            row = row
+                .child(hint("m", "Model & effort"))
+                .child(hint("e", if enabled { "Disable" } else { "Enable" }));
+        }
         if full {
             row = row
-                .child(hint("ctrl+k", "Quick open"))
+                .child(hint("ctrl+k", "Quick open · > actions · @ views"))
                 .child(hint("ctrl+r", "Refresh"))
                 .child(hint(
                     "p",
@@ -535,6 +563,9 @@ impl Dashboard {
             );
         }
         let view = if let Some(value) = &self.run {
+            if let Some(triage) = &self.triage {
+                dock = dock.child(triage.controls());
+            }
             if self.mutation.is_none() {
                 dock = dock.child(actions::run_buttons(
                     &value["run"],
@@ -626,6 +657,21 @@ impl Dashboard {
         if !online && !self.browsing() && self.notice.is_none() {
             dock = dock.child(ui::text("Run controls require the daemon.").tone(Tone::Muted));
         }
+        if let Some(id) = &self.queued_run {
+            dock = dock.child(
+                layout::toolbar()
+                    .key("receipt")
+                    .child(ui::badge("Queued").tone(Tone::Success))
+                    .child(ui::text(id).grow(1.))
+                    .child(button("Open run", "open-queued").icon(Icon::Activity))
+                    .child(button("Copy ID", "copy-queued").icon(Icon::Clipboard))
+                    .child(
+                        button("", "dismiss-queued")
+                            .icon(Icon::X)
+                            .aria("Dismiss queued run"),
+                    ),
+            );
+        }
         if let Some((tone, message)) = &self.notice
             && *tone != Tone::Success
         {
@@ -676,7 +722,12 @@ impl Dashboard {
             .icon(if danger { Icon::Warn } else { Icon::Info })
             .tone(if danger { Tone::Warning } else { Tone::Neutral })
             .child(ui::text(
-                action.prompt(self.task.as_ref().map(|task| &task.value)),
+                action.prompt(
+                    self.task
+                        .as_ref()
+                        .map(|task| &task.value)
+                        .or_else(|| self.inspector.snapshot(action.target()?)),
+                ),
             ));
         if let Some(details) = action.context_details() {
             sheet = sheet.child(details);
@@ -684,7 +735,20 @@ impl Dashboard {
         if let Some(preview) = action.manual_preview() {
             sheet = sheet.size("lg").child(preview_details(preview));
         }
-        sheet = action.model_controls(sheet);
+        sheet = action.model_controls(sheet, self.online());
+        if action.model_subview() {
+            return sheet;
+        }
+        if self.reads.checking() {
+            return sheet.foot(
+                layout::toolbar()
+                    .child(ui::text("Checking this run…").grow(1.))
+                    .child(button("Keep editing", "cancel").keys(["esc"])),
+            );
+        }
+        if let Some((Tone::Error, message)) = &self.notice {
+            sheet = sheet.child(ui::text(message).tone(Tone::Error));
+        }
         if let Some(plan) = action.schedule() {
             sheet = sheet.child(schedule_details(plan));
             if action.accepts_reason() {

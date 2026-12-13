@@ -7,7 +7,7 @@ use super::{
 use crate::{
     config::Config,
     ipc,
-    model::{Command, CommandError, Override},
+    model::{Command, CommandError, ModelSettings, Override},
 };
 use chrono::{DateTime, Local, Utc};
 use eyre::{Result, eyre};
@@ -275,12 +275,17 @@ impl Page {
 pub(super) enum Open {
     Task(String, Option<DateTime<Utc>>),
     Run(String),
+    Adjacent(String),
     Cleanup(String),
 }
 
 enum Opened {
     Task(Value, Option<DateTime<Utc>>),
-    Run(Value, Box<run_detail::Timeline>),
+    Run {
+        value: Value,
+        timeline: Box<run_detail::Timeline>,
+        adjacent: bool,
+    },
     Cleanup(String, Value),
 }
 
@@ -378,10 +383,10 @@ impl Dashboard {
     }
 
     pub(super) fn begin_model_edit(&mut self, paths: &Paths) {
-        let Some(task) = self.task.as_ref() else {
+        let Some((id, _)) = self.active_task() else {
             return;
         };
-        let id = field(&task.value["task"], "id");
+        let id = id.to_owned();
         if self.start_confirmation() {
             self.reads
                 .start(paths, Kind::Preview, move |paths| async move {
@@ -392,6 +397,16 @@ impl Dashboard {
     }
 
     pub(super) fn begin_action(&mut self, paths: &Paths, action: Action) {
+        self.prepare_action(paths, action, None);
+    }
+
+    pub(super) fn run_with(&mut self, paths: &Paths, id: String, settings: ModelSettings) {
+        if self.online() {
+            self.prepare_action(paths, Action::manual_run(id), Some(settings));
+        }
+    }
+
+    fn prepare_action(&mut self, paths: &Paths, action: Action, initial: Option<ModelSettings>) {
         if !self.start_confirmation() {
             return;
         }
@@ -403,7 +418,12 @@ impl Dashboard {
             .start(paths, Kind::Preview, move |paths| async move {
                 let result = ipc::call(&paths, request).await;
                 let preview = match result.and_then(|value| action.reviewed(value)) {
-                    Ok(action) => Preview::Ready(action),
+                    Ok(mut action) => {
+                        if action.manual_preview().is_some() {
+                            action.prepare_models(&paths, initial);
+                        }
+                        Preview::Ready(action)
+                    }
                     Err(error) => {
                         let command = error.downcast_ref::<CommandError>();
                         let reason = command
@@ -429,14 +449,19 @@ impl Dashboard {
     pub(super) fn request_open(&mut self, paths: &Paths, open: Open, selected: Option<String>) {
         self.reads
             .start(paths, Kind::Open, move |paths| async move {
+                let adjacent = matches!(open, Open::Adjacent(_));
                 let opened = match open {
                     Open::Task(id, occurrence) => {
                         Opened::Task(detail::load_dashboard(&paths, &id).await?, occurrence)
                     }
-                    Open::Run(id) => {
+                    Open::Run(id) | Open::Adjacent(id) => {
                         let mut timeline = Box::<run_detail::Timeline>::default();
-                        let run = timeline.open(&paths, &id).await?;
-                        Opened::Run(run, timeline)
+                        let value = timeline.open(&paths, &id).await?;
+                        Opened::Run {
+                            value,
+                            timeline,
+                            adjacent,
+                        }
                     }
                     Open::Cleanup(id) => {
                         let row = cleanup::inspect(&paths, &id).await?;
@@ -455,6 +480,15 @@ impl Dashboard {
         match input {
             run_detail::TimelineInput::Ignored => return false,
             run_detail::TimelineInput::Changed => self.reads.cancel(),
+            run_detail::TimelineInput::Reuse(settings) => {
+                if let Some(id) = self
+                    .run
+                    .as_ref()
+                    .and_then(|shown| shown["run"]["task_id"].as_str())
+                {
+                    self.run_with(paths, id.to_owned(), settings);
+                }
+            }
             run_detail::TimelineInput::Read(read) => {
                 self.error = None;
                 self.reads
@@ -539,6 +573,7 @@ impl Dashboard {
             }
             Err(e) => self.refresh_error = Some(format!("Refresh failed: {e:#}")),
         }
+        self.refresh_triage();
     }
 
     // Where a view owns interactive state, install data into it rather than
@@ -580,12 +615,16 @@ impl Dashboard {
     }
 
     fn apply_open(&mut self, opened: Opened, selected: Option<String>) {
+        if let Some(selected) = selected {
+            if let Some(task) = &mut self.task {
+                task.selected = selected;
+            } else {
+                self.filter_mut().selected = selected;
+            }
+        }
         match opened {
             Opened::Task(value, occurrence) => {
-                if self.browsing() {
-                    self.list_updated = self.updated;
-                }
-                self.run = None;
+                self.leave_detail();
                 self.task = Some(TaskDetail {
                     value,
                     next_run: detail::NextRun::default(),
@@ -595,28 +634,33 @@ impl Dashboard {
                 self.move_by(0);
                 self.mark_updated();
             }
-            Opened::Run(run, timeline) => {
-                if self.browsing() {
-                    self.list_updated = self.updated;
-                } else if self.run.is_none() {
-                    self.task_updated = self.updated;
+            Opened::Run {
+                value,
+                timeline,
+                adjacent,
+            } => {
+                let run = &value["run"];
+                if self.queued_run.as_ref().is_some_and(|id| run["id"] == *id) {
+                    self.queued_run = None;
                 }
-                self.run = Some(run);
-                self.timeline.adopt_open(*timeline);
+                if adjacent {
+                    self.triage
+                        .as_mut()
+                        .expect("stepping within a review")
+                        .opened(run);
+                    self.filter_mut().selected = field(run, "id");
+                } else {
+                    let triage = self.start_triage(run);
+                    self.leave_detail();
+                    self.triage = triage;
+                }
+                self.run = Some(value);
+                self.timeline = *timeline;
                 self.mark_updated();
             }
             Opened::Cleanup(id, row) => {
                 self.filter_mut().selected.clone_from(&id);
                 self.cleanup.set_inspected(id, row);
-            }
-        }
-        if let Some(selected) = selected {
-            if self.run.is_some()
-                && let Some(task) = &mut self.task
-            {
-                task.selected = selected;
-            } else {
-                self.filter_mut().selected = selected;
             }
         }
         self.refresh_error = None;

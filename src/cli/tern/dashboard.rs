@@ -1,5 +1,6 @@
 mod chrome;
 mod cleanup;
+mod commands;
 mod history;
 mod inspector;
 mod mutations;
@@ -8,6 +9,7 @@ mod picker;
 mod preferences;
 mod refresh;
 mod reports;
+mod triage;
 
 use preferences::Dialog;
 
@@ -86,8 +88,8 @@ struct Dashboard {
     status_error: Option<String>,
     updated: Option<DateTime<Local>>,
     tab_updates: [Option<DateTime<Local>>; TABS.len()],
-    list_updated: Option<DateTime<Local>>,
-    task_updated: Option<DateTime<Local>>,
+    trail: navigation::Trail,
+    triage: Option<triage::Triage>,
     refresh_error: Option<String>,
     reads: refresh::Reads,
     paused_at: Option<DateTime<Utc>>,
@@ -114,6 +116,7 @@ struct Dashboard {
     mutation: Option<mutations::Mutation>,
     conflict: Option<Box<actions::Conflict>>,
     blocker: Option<String>,
+    queued_run: Option<String>,
     notice: Option<(Tone, String)>,
     clipboard: Option<String>,
     error: Option<String>,
@@ -334,6 +337,11 @@ impl Dashboard {
     }
 
     fn show_task(&mut self, paths: &Paths, task_id: &str, occurrence: Option<DateTime<Utc>>) {
+        if self.task.as_ref().is_some_and(|task| {
+            task.value["task"]["id"] == task_id && task.occurrence == occurrence
+        }) {
+            return;
+        }
         self.request_open(
             paths,
             refresh::Open::Task(task_id.to_owned(), occurrence),
@@ -342,7 +350,9 @@ impl Dashboard {
     }
 
     fn show_run(&mut self, paths: &Paths, id: &str) {
-        self.request_open(paths, refresh::Open::Run(id.to_owned()), None);
+        if self.run.as_ref().is_none_or(|run| run["run"]["id"] != id) {
+            self.request_open(paths, refresh::Open::Run(id.to_owned()), None);
+        }
     }
 
     fn take_clipboard(&mut self) -> Option<String> {
@@ -466,11 +476,9 @@ impl Dashboard {
         if let Some(dialog) = &self.dialog {
             dialog.focus()
         } else if let Some(action) = &self.pending {
-            if action.editing_model() {
-                Some(actions::MODEL_INPUT)
-            } else {
-                action.accepts_reason().then_some(mutations::REASON)
-            }
+            action
+                .model_focus()
+                .or_else(|| action.accepts_reason().then_some(mutations::REASON))
         } else if self.picker.is_some() {
             None
         } else if self.reports_open() && !self.reports.analytics() {
@@ -486,40 +494,23 @@ impl Dashboard {
         }
     }
 
-    fn run_selected(&mut self, paths: &Paths, row: Option<&str>) -> Result<()> {
-        if !self.online() {
-            self.notice = Some((
-                Tone::Warning,
-                "Start the daemon before queuing a run.".into(),
-            ));
-            return Ok(());
-        }
-        let Some((task, _)) = self.task_row(row.unwrap_or_else(|| self.selected())) else {
-            return Ok(());
-        };
-        let snapshot = detail::task_snapshot(paths, task)?;
-        if let Some(action) =
-            Action::from_event("Run-now", Some(&snapshot["task"]), None, false, true)
-        {
-            self.begin_action(paths, action);
-        }
-        Ok(())
-    }
-
-    fn navigate(&mut self, paths: &Paths, tab: Tab) {
+    fn navigate_to(&mut self, tab: Tab) {
         self.reads.cancel();
         self.exit_loaded();
         while self.restore_link() {
             self.exit_loaded();
         }
         self.tab = tab;
-        self.run = None;
-        self.task = None;
+        self.back_to_list();
         self.cleanup.close();
         self.clear_insight_history();
         self.clear_feedback();
         self.updated = self.tab_updates[tab as usize];
         self.refresh_error = None;
+    }
+
+    fn navigate(&mut self, paths: &Paths, tab: Tab) {
+        self.navigate_to(tab);
         self.move_by(0);
         self.reload(paths);
     }
@@ -575,36 +566,21 @@ impl Dashboard {
                 "help"
             }
             Input::Key(k) if self.focus().is_none() && k.is("p") => "pause",
-            Input::Key(k) if k.is("o") && self.run.is_some() => "open-tab",
-            Input::Key(k)
-                if self.run.is_some()
-                    && matches!(k.name.as_str(), "r" | "x" | "u")
-                    && k.is(&k.name) =>
-            {
-                self.run
-                    .as_ref()
-                    .and_then(|shown| {
-                        actions::run_shortcut_key(&shown["run"], &k.name, self.online())
-                    })
-                    .unwrap_or_default()
-            }
-            Input::Key(k) if k.is("r") && self.run.is_none() => "Run-now",
-            Input::Key(k) if k.is("m") && self.task.is_some() && self.run.is_none() => {
-                actions::EDIT_MODELS
-            }
-            Input::Key(k) if k.is("e") => {
-                if self
-                    .task
-                    .as_ref()
-                    .is_some_and(|t| t.value["task"]["enabled"] == true)
-                {
-                    "Disable"
-                } else {
-                    "Enable"
-                }
-            }
+            Input::Key(k) if self.focus().is_none() => self.shortcut(k).unwrap_or(""),
             _ => "",
         };
+        // A dotted task or run ID may end in a command name.
+        if let Input::Event(Event::Action(a)) = &input
+            && a.act == "click"
+            && let Some((_, target)) = a.id.split_once(".jump-")
+        {
+            if let Some(id) = target.strip_prefix("run-") {
+                self.show_run(paths, id);
+            } else if let Some(id) = target.strip_prefix("task-") {
+                self.show_task(paths, id, None);
+            }
+            return Ok(true);
+        }
         if self.browsing()
             && let Input::Event(Event::Action(a)) = &input
             && a.act == "click"
@@ -622,12 +598,6 @@ impl Dashboard {
                 }
             }
             if matches!(self.tab, Tab::Overview | Tab::Runs) {
-                if control == operations::TEST_NOTIFICATION {
-                    if self.online() {
-                        self.begin_action(paths, Action::test_notification());
-                    }
-                    return Ok(true);
-                }
                 if control.starts_with(operations::RESUME_PREFIX) {
                     if self.online()
                         && let Some(recovery) =
@@ -663,41 +633,15 @@ impl Dashboard {
                 return Ok(true);
             }
         }
+        if self.dispatch_command(paths, control)? {
+            return Ok(true);
+        }
         match control {
-            "help" => self.dialog = Some(Dialog::Help),
-            "saved-views" if self.can_save_view() => {
-                self.dialog = Some(Dialog::Views(Default::default()))
-            }
-            "display" if self.configurable() => self.open_display(),
-            "pause" => {
-                if self.paused_at.take().is_none() {
-                    self.paused_at = Some(Utc::now());
-                    self.reads.cancel_automatic();
-                } else {
-                    self.tick(paths);
-                }
-                return Ok(true);
-            }
-            "refresh" => {
-                if self.reports_open() && !self.reports.analytics() {
-                    self.reports.refresh(paths);
-                }
-                if self.browsing() {
-                    self.loaded_filter = None;
-                }
-                self.reload(paths);
-                return Ok(true);
-            }
             "clear-history-task" if self.browsing() && self.tab == Tab::History => {
                 self.history_task = None;
                 self.restart_history();
                 self.searching = false;
                 self.reload(paths);
-                return Ok(true);
-            }
-            "reset-filters" if self.browsing() => {
-                self.reads.cancel_target();
-                self.clear_list_filters(paths);
                 return Ok(true);
             }
             "filters-more" if self.browsing() => {
@@ -706,12 +650,6 @@ impl Dashboard {
                 return Ok(true);
             }
             _ => (),
-        }
-        if self.dialog.is_some() {
-            self.reads.cancel();
-            self.searching = false;
-            self.more_menu_open = false;
-            return Ok(true);
         }
         if control.starts_with("summary-")
             || matches!(control, "all-schedule" | "all-attention" | "task-history")
@@ -730,7 +668,7 @@ impl Dashboard {
             self.reads.cancel();
             self.more_menu_open = false;
             self.searching = false;
-            self.picker = Some(picker::Picker::load(paths, &self.status));
+            self.picker = Some(self.quick_open(paths));
             return Ok(true);
         }
         let analytics = self.reports.analytics();
@@ -754,31 +692,19 @@ impl Dashboard {
             return Ok(true);
         }
         if let Input::Event(event) = &input {
-            if let Event::Action(a) = event {
-                if a.act == "click"
-                    && let Some((_, target)) = a.id.split_once(".jump-")
-                {
-                    if let Some(id) = target.strip_prefix("run-") {
-                        self.show_run(paths, id);
+            if let Event::Action(a) = event
+                && let Some(row) = &a.item
+            {
+                match a.act.as_str() {
+                    "Open details" => {
+                        self.open_row(paths, Some(row));
                         return Ok(true);
                     }
-                    if let Some(id) = target.strip_prefix("task-") {
-                        self.show_task(paths, id, None);
+                    "Run now…" => {
+                        self.run_selected(paths, Some(row));
                         return Ok(true);
                     }
-                }
-                if let Some(row) = &a.item {
-                    match a.act.as_str() {
-                        "Open details" => {
-                            self.open_row(paths, Some(row));
-                            return Ok(true);
-                        }
-                        "Run now…" => {
-                            self.run_selected(paths, Some(row))?;
-                            return Ok(true);
-                        }
-                        _ => (),
-                    }
+                    _ => (),
                 }
             }
             if let Some(run) = &self.run {
@@ -914,14 +840,12 @@ impl Dashboard {
             Input::Event(Event::Select(e)) if e.id.ends_with(".trail") => match e.item.as_str() {
                 "root" => tab = Some(self.tab),
                 "drill" => {
-                    self.task = None;
-                    self.run = None;
-                    self.updated = self.list_updated;
+                    self.back_to_list();
                     self.refresh_error = None;
                     self.clear_feedback();
                     self.reload(paths);
                 }
-                "task" if self.run.is_some() => back = true,
+                "previous" => back = true,
                 _ => (),
             },
             Input::Event(Event::Select(e)) if e.id == "main.nav.tabs" && self.browsing() => {
@@ -1027,42 +951,15 @@ impl Dashboard {
             _ => match control {
                 "quit" => return Ok(false),
                 "scheduler-health" => tab = Some(Tab::Runs),
-                "open-selected" => self.open_row(paths, None),
-                "run-selected" => self.run_selected(paths, None)?,
-                "open-tab" => self.open_tab(paths),
-                actions::EDIT_MODELS if self.run.is_none() => self.begin_model_edit(paths),
-                "" | "back" | cleanup::BACK => (),
-                act => {
-                    let task = self.task.as_ref().filter(|_| self.run.is_none());
-                    let action = if act == detail::CLEAR_MEMORY {
-                        task.and_then(|task| Action::clear_memory(&task.value, online))
-                    } else {
-                        Action::from_event(
-                            act,
-                            task.map(|task| &task.value["task"]),
-                            self.run.as_ref().map(|v| &v["run"]),
-                            self.rescheduled(),
-                            online,
-                        )
-                    };
-                    if let Some(action) = action {
-                        self.begin_action(paths, action);
-                    }
-                }
+                _ => (),
             },
         }
         if let Some(tab) = tab {
             self.navigate(paths, tab);
         } else if back {
             self.reads.cancel_target();
-            if self.run.take().is_some() {
-                self.updated = if self.task.is_some() {
-                    self.task_updated
-                } else {
-                    self.list_updated
-                };
-            } else if self.task.take().is_some() {
-                self.updated = self.list_updated;
+            if !self.browsing() {
+                self.back_from_detail();
             } else {
                 if (self.tab == Tab::Cleanup && self.cleanup.close()) || self.exit_loaded() {
                     self.reads.cancel();
@@ -1299,6 +1196,7 @@ pub(in crate::cli) async fn open(paths: &Paths, start: Start) -> Result<()> {
 #[cfg(test)]
 mod tests {
     mod confirmation;
+    mod workflow;
 
     use super::*;
     use serde_json::json;
@@ -2324,10 +2222,12 @@ rrule = "FREQ=DAILY"
         .await
         .unwrap();
         assert!(app.pending.is_none() && app.mutation.is_none());
-        assert_eq!(
-            app.notice.unwrap(),
-            (Tone::Success, "Queued run build-1".to_owned())
-        );
+        assert_eq!(app.queued_run.as_deref(), Some("build-1"));
+        app.handle(&paths, click("dock.receipt.copy-queued"))
+            .await
+            .unwrap();
+        assert_eq!(app.take_clipboard().as_deref(), Some("build-1"));
+        assert_eq!(app.queued_run.as_deref(), Some("build-1"));
     }
 
     fn dashboard_paths(dir: &tempfile::TempDir) -> Paths {

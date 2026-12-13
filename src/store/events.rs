@@ -34,6 +34,12 @@ pub(crate) enum RunEvent<'a> {
     Launch {
         fingerprint: &'a str,
     },
+    WorktreePrepared {
+        base_sha: &'a str,
+    },
+    AgentLaunchRequested {
+        settings: &'a ModelSettings,
+    },
     TaskLocked,
     BudgetExceeded,
     MergeWait,
@@ -153,7 +159,7 @@ impl RunEvent<'_> {
 
 /// Every `kind` an event carries: the [`RunEvent`] variants, and `note` for
 /// what [`Store::note`] appends.
-pub(super) const KINDS: [&str; 26] = [
+pub(super) const KINDS: [&str; 28] = [
     "state",
     "manual_queued",
     "missed_interval",
@@ -161,6 +167,8 @@ pub(super) const KINDS: [&str; 26] = [
     PULLED_KIND,
     FOLLOW_UP_KIND,
     "launch",
+    "worktree_prepared",
+    "agent_launch_requested",
     "task_locked",
     "budget_exceeded",
     "merge_wait",
@@ -404,6 +412,10 @@ mod tests {
             RunEvent::Launch {
                 fingerprint: "fingerprint",
             },
+            RunEvent::WorktreePrepared { base_sha: "sha" },
+            RunEvent::AgentLaunchRequested {
+                settings: &ModelSettings::default(),
+            },
             RunEvent::TaskLocked,
             RunEvent::BudgetExceeded,
             RunEvent::MergeWait,
@@ -445,6 +457,8 @@ mod tests {
                 | RunEvent::UsagePulledForward { .. }
                 | RunEvent::FollowUpQueued { .. }
                 | RunEvent::Launch { .. }
+                | RunEvent::WorktreePrepared { .. }
+                | RunEvent::AgentLaunchRequested { .. }
                 | RunEvent::TaskLocked
                 | RunEvent::BudgetExceeded
                 | RunEvent::MergeWait

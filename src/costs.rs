@@ -12,9 +12,9 @@
 //! transcripts of the session's advisor (`__advisor.jsonl`) and of its
 //! subagents, in the same format.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use chrono::{DateTime, Utc};
@@ -100,6 +100,29 @@ impl std::iter::Sum for Spend {
             total += spend;
             total
         })
+    }
+}
+
+/// Cache whole-conversation costs without holding the request breakdown.
+#[derive(Default)]
+pub(crate) struct CostCache(HashMap<PathBuf, (Vec<Stamp>, Spend)>);
+
+impl CostCache {
+    pub(crate) fn read(&mut self, path: &Path) -> Option<Spend> {
+        let files = files(path).ok().flatten()?;
+        if let Some((old, spent)) = self.0.get(path)
+            && *old == files
+        {
+            return Some(*spent);
+        }
+        let mut spent = Spend::default();
+        visit(path, &files, |_, _, _, _, usage| spent += usage).ok()?;
+        self.0.insert(path.to_owned(), (files, spent));
+        Some(spent)
+    }
+
+    pub(crate) fn retain(&mut self, mut wanted: impl FnMut(&Path) -> bool) {
+        self.0.retain(|path, _| wanted(path));
     }
 }
 

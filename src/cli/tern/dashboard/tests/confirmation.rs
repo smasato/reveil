@@ -67,7 +67,9 @@ rrule = "FREQ=DAILY"
     app.handle(&paths, paste("provider/chosen")).await.unwrap();
     let text = app.view(180).plain(180);
     assert!(
-        text.contains("clears task memory") && text.contains("config.toml"),
+        text.contains("provider/chosen")
+            && text.contains("config.toml")
+            && text.contains("No saved context or queued manual runs affected."),
         "{text}"
     );
     crate::config::set_value(&paths.config, "task", Some("qa.bot"), "thinking", "max").unwrap();
@@ -188,7 +190,7 @@ async fn one_run_edits_keep_the_latest_untouched_effort_and_never_write_config()
         )
         .await;
         app.finish_write(&paths).await;
-        assert!(app.notice.as_ref().unwrap().1.contains("daily.123"));
+        assert_eq!(app.queued_run.as_deref(), Some("daily.123"));
         assert!(!paths.config.exists());
         drop(refresh);
     })
@@ -229,7 +231,7 @@ async fn clearing_a_one_run_model_does_not_restore_the_saved_model() {
     .await
     .unwrap();
     app.finish_write(&paths).await;
-    assert_eq!(app.notice.unwrap().0, Tone::Success);
+    assert_eq!(app.queued_run.as_deref(), Some("weekly.123"));
 }
 
 #[tokio::test]

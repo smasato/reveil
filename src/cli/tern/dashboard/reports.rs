@@ -153,6 +153,10 @@ impl Reports {
         self.pane == Pane::Analytics
     }
 
+    pub(super) fn show_analytics(&mut self, paths: &Paths) {
+        self.select(Pane::Analytics, paths);
+    }
+
     pub(super) fn toolbar(&self) -> ui::Row<()> {
         layout::modes(
             REPORT_VIEWS,

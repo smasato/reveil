@@ -1,5 +1,6 @@
 //! A run's outcome, recovery context and audit history.
 
+mod compare;
 mod follow;
 
 use super::{
@@ -10,7 +11,7 @@ use super::{
 };
 use crate::{
     cli::{history::show, plural},
-    model::{NativeSession, RunTrigger, TernTarget},
+    model::{ModelSettings, NativeSession, RunStatus, RunTrigger, TernTarget},
     paths::Paths,
     store::RunEvent,
     tern::Tern,
@@ -141,9 +142,13 @@ fn facts<'a>(
 }
 
 fn trigger_label(run: &Value, trigger: Option<RunTrigger>) -> &'static str {
-    match trigger.unwrap_or_else(|| {
+    trigger_name(trigger.unwrap_or_else(|| {
         RunTrigger::from_run_flags(run["manual"] == true, run["rescheduled"] == true)
-    }) {
+    }))
+}
+
+fn trigger_name(trigger: RunTrigger) -> &'static str {
+    match trigger {
         RunTrigger::Regular => "Regular schedule",
         RunTrigger::Manual => "Manual",
         RunTrigger::Rescheduled => "Rescheduled",
@@ -434,6 +439,24 @@ fn pr_check_card(run: &Value) -> Option<ui::Card<()>> {
     )
 }
 
+fn run_status(status: RunStatus) -> &'static str {
+    match status {
+        RunStatus::Queued => "Queued",
+        RunStatus::Starting => "Starting",
+        RunStatus::Working => "Working",
+        RunStatus::Attention => "Attention",
+        RunStatus::Success => "Success",
+        RunStatus::NoChanges => "No changes",
+        RunStatus::Failed => "Failed",
+        RunStatus::TimedOut => "Timed out",
+        RunStatus::Interrupted => "Interrupted",
+        RunStatus::Unknown => "Unknown",
+        RunStatus::Missed => "Missed",
+        RunStatus::Skipped => "Skipped",
+        RunStatus::Cancelled => "Cancelled",
+    }
+}
+
 fn status_icon(status: &str) -> Icon {
     match status {
         "starting" | "working" => Icon::Activity,
@@ -555,14 +578,16 @@ enum Section {
     Events,
     Timeline,
     Execution,
+    Compare,
 }
 
 impl Section {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Overview,
         Self::Events,
         Self::Timeline,
         Self::Execution,
+        Self::Compare,
     ];
 
     fn tab(self) -> (&'static str, &'static str) {
@@ -571,6 +596,7 @@ impl Section {
             Self::Events => ("events", "Events"),
             Self::Timeline => ("timeline", "Timeline"),
             Self::Execution => ("execution", "Execution"),
+            Self::Compare => ("compare", "Compare"),
         }
     }
 }
@@ -638,6 +664,7 @@ pub(super) enum TimelineInput {
     Ignored,
     Changed,
     Read(TimelineRead),
+    Reuse(ModelSettings),
 }
 
 /// One read against the open run, independent of the live controls.
@@ -653,6 +680,10 @@ enum ReadKind {
     OlderEvents(String),
     Timeline(Box<follow::Panel>),
     Logs,
+    Compare {
+        request: Box<compare::Read>,
+        refresh_run: bool,
+    },
 }
 
 pub(super) struct TimelineUpdate {
@@ -672,6 +703,7 @@ enum Change {
     OlderEvents(show::EventPage),
     Timeline(Box<follow::Panel>),
     Logs(Vec<RunLog>),
+    Compare(Box<compare::Loaded>, Option<Snapshot>),
 }
 
 impl Snapshot {
@@ -710,6 +742,18 @@ impl TimelineRead {
                 Change::Timeline(follow)
             }
             ReadKind::Logs => Change::Logs(RunLog::load(paths, &id).await?),
+            ReadKind::Compare {
+                request,
+                refresh_run,
+            } => {
+                let comparison = request.load(paths, &id).await;
+                let snapshot = if refresh_run && comparison.has_current() {
+                    Some(Snapshot::load(paths, &id, cursor.as_deref()).await?)
+                } else {
+                    None
+                };
+                Change::Compare(Box::new(comparison), snapshot)
+            }
         };
         Ok(TimelineUpdate {
             id,
@@ -730,6 +774,7 @@ pub(super) struct Timeline {
     follow: follow::Panel,
     logs: Vec<RunLog>,
     selected_log: Option<String>,
+    comparison: compare::Panel,
 }
 
 impl Timeline {
@@ -741,6 +786,9 @@ impl Timeline {
     }
 
     fn select(&mut self, shown: &Value, section: Section) -> Result<TimelineInput> {
+        if section != Section::Compare {
+            self.comparison.invalidate();
+        }
         if self.section == section {
             return Ok(TimelineInput::Changed);
         }
@@ -748,6 +796,10 @@ impl Timeline {
             Section::Events if self.history.is_none() => ReadKind::LatestEvents,
             Section::Timeline => ReadKind::Timeline(Box::new(self.follow.reader())),
             Section::Execution => ReadKind::Logs,
+            Section::Compare => ReadKind::Compare {
+                request: Box::new(self.comparison.open()),
+                refresh_run: false,
+            },
             _ => {
                 self.section = section;
                 return Ok(TimelineInput::Changed);
@@ -792,6 +844,15 @@ impl Timeline {
     }
 
     pub(super) fn refresh_request(&self, shown: &Value) -> Result<TimelineRead> {
+        if self.section == Section::Compare {
+            return self.read(
+                shown,
+                ReadKind::Compare {
+                    request: Box::new(self.comparison.refresh()),
+                    refresh_run: true,
+                },
+            );
+        }
         let follow = (self.section == Section::Timeline).then(|| Box::new(self.follow.reader()));
         self.read(shown, ReadKind::Refresh(follow))
     }
@@ -832,6 +893,14 @@ impl Timeline {
                 self.logs = logs;
                 self.reconcile_log_selection();
                 self.section = Section::Execution;
+            }
+            Change::Compare(comparison, snapshot) => {
+                if self.comparison.apply(*comparison) {
+                    if let Some(snapshot) = snapshot {
+                        self.apply_snapshot(shown, snapshot);
+                    }
+                    self.section = Section::Compare;
+                }
             }
         }
     }
@@ -876,6 +945,20 @@ impl Timeline {
             {
                 return self.select(shown, section);
             }
+        }
+
+        if self.section == Section::Compare {
+            return Ok(match self.comparison.event(event) {
+                Some(compare::Input::Read(read)) => TimelineInput::Read(self.read(
+                    shown,
+                    ReadKind::Compare {
+                        request: Box::new(read),
+                        refresh_run: false,
+                    },
+                )?),
+                Some(compare::Input::Reuse(settings)) => TimelineInput::Reuse(settings),
+                None => TimelineInput::Ignored,
+            });
         }
 
         let Event::Action(action) = event else {
@@ -934,6 +1017,7 @@ impl Timeline {
                         .child(execution_details(run, ui::kv())),
                 )
                 .child(self.log_card()),
+            Section::Compare => page.child(self.comparison.view(!status.is_null())),
         };
         layout::screen(header, page)
     }
@@ -1137,7 +1221,7 @@ mod tests {
     ) -> bool {
         match input {
             TimelineInput::Ignored => false,
-            TimelineInput::Changed => true,
+            TimelineInput::Changed | TimelineInput::Reuse(_) => true,
             TimelineInput::Read(read) => {
                 timeline.apply_read(shown, read.load(paths).await.unwrap());
                 true
@@ -1853,12 +1937,18 @@ mod tests {
         assert!(!overview.contains("New events are available"));
 
         switch(&mut timeline, &paths, &mut shown, true).await;
+        let comparison = timeline.page(ui::col(), &shown, &Value::Null).plain(180);
+        assert!(comparison.contains("[Compare]"));
+        assert!(comparison.contains("No other runs for this task"));
+
+        switch(&mut timeline, &paths, &mut shown, true).await;
         let execution = timeline.page(ui::col(), &shown, &Value::Null).plain(180);
         assert!(execution.contains("[Execution]"));
         assert!(execution.contains("Local time"));
         assert!(execution.contains("Execution segment"));
         assert!(!execution.contains("Run details"));
 
+        switch(&mut timeline, &paths, &mut shown, false).await;
         switch(&mut timeline, &paths, &mut shown, false).await;
         switch(&mut timeline, &paths, &mut shown, false).await;
         assert!(timeline.open(&paths, "missing").await.is_err());
@@ -1886,6 +1976,205 @@ mod tests {
         let events = timeline.page(ui::col(), &shown, &Value::Null).plain(180);
         assert!(events.contains("Another run queued"));
         assert!(!events.contains("Agent started"));
+    }
+
+    #[tokio::test]
+    async fn compare_reads_the_selected_history_with_real_spend_and_cannot_reuse_a_stale_choice() {
+        use crate::costs::fixtures::reply;
+        use chrono::TimeDelta;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(&dir);
+        let mut store = Store::open(&paths.database).unwrap();
+        let at = DateTime::UNIX_EPOCH;
+        let settings = ModelSettings {
+            model: Some("provider/previous".into()),
+            thinking: Some("high".into()),
+        };
+        let transcript = dir.path().join("previous.jsonl");
+        fs::write(&transcript, reply("provider/previous", 100, 1.25)).unwrap();
+        let side = transcript.with_extension("");
+        fs::create_dir(&side).unwrap();
+        fs::write(
+            side.join("__advisor.jsonl"),
+            reply("provider/advisor", 100, 0.0),
+        )
+        .unwrap();
+
+        let legacy = recorded("report.legacy", "report", at, RunStatus::Skipped);
+        store.save(&legacy, "an older skip").unwrap();
+        let obsolete = recorded("report.obsolete", "report", at, RunStatus::Skipped);
+        store.save(&obsolete, "a different skip").unwrap();
+        let mut previous = recorded(
+            "report.previous",
+            "report",
+            at + TimeDelta::seconds(1),
+            RunStatus::Success,
+        );
+        previous.summary = Some("Prepared the release".into());
+        previous.artifacts = vec!["https://github.com/acme/repo/pull/42".into()];
+        previous.native_session = Some(NativeSession {
+            source: "tern".into(),
+            agent: "omp".into(),
+            kind: "path".into(),
+            value: transcript.to_str().unwrap().into(),
+        });
+        previous.started_at = Some(at);
+        previous.first_started_at = Some(at);
+        previous.finished_at = Some(at + TimeDelta::seconds(45));
+        store
+            .save_event(
+                &previous,
+                "used these options",
+                RunEvent::AgentLaunchRequested {
+                    settings: &settings,
+                },
+            )
+            .unwrap();
+        store
+            .save_event(
+                &previous,
+                "prepared",
+                RunEvent::WorktreePrepared {
+                    base_sha: "deadbeef",
+                },
+            )
+            .unwrap();
+        let default_settings = ModelSettings::default();
+        let guard = serde_json::from_value(json!({"repo": "digest"})).unwrap();
+        let mut current = recorded(
+            "report.current",
+            "report",
+            at + TimeDelta::seconds(2),
+            RunStatus::Queued,
+        );
+        current.manual = true;
+        store
+            .save_event(
+                &current,
+                "queued",
+                RunEvent::ManualQueued {
+                    guard: &guard,
+                    settings: Some(&default_settings),
+                },
+            )
+            .unwrap();
+        current.status = RunStatus::Skipped;
+        store
+            .save_event(&current, "preflight failed", RunEvent::PreflightFailed)
+            .unwrap();
+
+        let mut timeline = Timeline::default();
+        let mut shown = timeline.open(&paths, &current.id).await.unwrap();
+        refresh(&mut timeline, &paths, &mut shown).await;
+        assert!(
+            !timeline
+                .page(ui::col(), &shown, &Value::Null)
+                .plain(180)
+                .contains("Prepared the release")
+        );
+
+        event(
+            &mut timeline,
+            &paths,
+            &mut shown,
+            &pick_section(Section::Compare),
+        )
+        .await;
+        let online = json!({});
+        let compared = timeline.page(ui::col(), &shown, &online);
+        let text = compared.plain(180);
+        assert!(
+            text.contains("[Compare]") && text.contains("/pull/42"),
+            "{text}"
+        );
+
+        // Tern's plain renderer omits kv rows inside a horizontal layout.
+        // Check the facts on each card separately so swapped values fail too.
+        fn find<'a>(
+            node: &'a tern_sdk::Node<()>,
+            prop: &str,
+            value: &str,
+        ) -> Option<&'a tern_sdk::Node<()>> {
+            if node.props().get(prop).and_then(Value::as_str) == Some(value) {
+                return Some(node);
+            }
+            node.child_nodes()
+                .iter()
+                .find_map(|child| find(child, prop, value))
+        }
+        fn facts(root: &tern_sdk::Node<()>, card: &str) -> Value {
+            let card = find(root, "key", card).unwrap();
+            let rows = card
+                .child_nodes()
+                .iter()
+                .find_map(|child| child.props().get("items"))
+                .unwrap();
+            Value::Object(
+                rows.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| (row["k"].as_str().unwrap().to_owned(), row["v"].clone()))
+                    .collect(),
+            )
+        }
+        let root = compared.regions()[0].unwrap();
+        let other = facts(root, "compare-other");
+        assert_eq!(other["Summary"], "Prepared the release");
+        assert_eq!(other["Requested model"], "provider/previous");
+        assert_eq!(other["Requested effort"], "high");
+        assert_eq!(other["Elapsed execution"], "45s");
+        assert_eq!(other["Cost"], "≥ $1.25 (partial)");
+        assert_eq!(other["Base SHA"], "deadbeef");
+        let current_facts = facts(root, "compare-current");
+        assert_eq!(current_facts["Outcome reason"], "preflight failed");
+        assert_eq!(current_facts["Requested model"], "omp default");
+        assert_eq!(current_facts["Settings source"], "Queued one-off request");
+        let key = find(root, "text", "Reuse comparison settings")
+            .unwrap()
+            .props()["key"]
+            .as_str()
+            .unwrap();
+        assert!(
+            matches!(timeline.event(&shown, &click(key)).unwrap(), TimelineInput::Reuse(values) if values == settings)
+        );
+        let current_key = find(root, "text", "Reuse current settings")
+            .unwrap()
+            .props()["key"]
+            .as_str()
+            .unwrap();
+        assert!(
+            matches!(timeline.event(&shown, &click(current_key)).unwrap(), TimelineInput::Reuse(values) if values == default_settings)
+        );
+        let offline = timeline.page(ui::col(), &shown, &Value::Null);
+        let wire = offline.regions()[0].unwrap().to_json().to_string();
+        assert!(wire.contains("Start the daemon to reuse these settings."));
+
+        let change = |id: &str| {
+            Event::Change(tern_sdk::wire::Change {
+                id: "main.body.compare-runs.compare-with".into(),
+                value: json!(id),
+                ..Default::default()
+            })
+        };
+        let TimelineInput::Read(old_read) = timeline.event(&shown, &change(&obsolete.id)).unwrap()
+        else {
+            panic!("comparison selection was not read")
+        };
+        event(&mut timeline, &paths, &mut shown, &change(&legacy.id)).await;
+        timeline.apply_read(&mut shown, old_read.load(&paths).await.unwrap());
+        let older = timeline.page(ui::col(), &shown, &online);
+        let root = older.regions()[0].unwrap();
+        let other = facts(root, "compare-other");
+        assert_eq!(other["Outcome reason"], "an older skip");
+        assert_eq!(other["Cost"], "Unknown");
+        assert_eq!(other["Requested model"], "Unknown");
+        assert_ne!(other["Summary"], "Prepared the release");
+        assert!(find(root, "text", "Reuse comparison settings").is_none());
+        assert!(matches!(
+            timeline.event(&shown, &click(key)).unwrap(),
+            TimelineInput::Ignored
+        ));
     }
 
     #[test]

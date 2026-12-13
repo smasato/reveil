@@ -4,13 +4,14 @@ use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use tern_sdk::ui::{self, Icon, Tone};
 
-use super::{artifact_text, jump_run, layout, local_time_tz};
+use super::{artifact_text, jump_run, layout, local_time_tz, run_status};
 use crate::cli::tern::{checks, format_duration, format_usd, status_tone};
+use crate::costs::CostCache;
 use crate::model::RunStatus;
 use crate::paths::Paths;
 use crate::store::{
     Store,
-    follow_timeline::{Case, Check, CheckEnd, CheckState, Cost, CostCache, End, Member},
+    follow_timeline::{Case, Check, CheckEnd, CheckState, Cost, End, Member},
 };
 
 #[derive(Default)]
@@ -79,24 +80,6 @@ impl Panel {
                 Entry::Run(member) => run_card(member, selected),
                 Entry::Check(index, check) => check_card(check, index, status, selected, now),
             }))
-    }
-}
-
-fn run_status(status: RunStatus) -> &'static str {
-    match status {
-        RunStatus::Queued => "Queued",
-        RunStatus::Starting => "Starting",
-        RunStatus::Working => "Working",
-        RunStatus::Attention => "Attention",
-        RunStatus::Success => "Success",
-        RunStatus::NoChanges => "No changes",
-        RunStatus::Failed => "Failed",
-        RunStatus::TimedOut => "Timed out",
-        RunStatus::Interrupted => "Interrupted",
-        RunStatus::Unknown => "Unknown",
-        RunStatus::Missed => "Missed",
-        RunStatus::Skipped => "Skipped",
-        RunStatus::Cancelled => "Cancelled",
     }
 }
 

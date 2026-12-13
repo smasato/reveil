@@ -2,11 +2,44 @@
 //! the user's own last view of a tab, never a borrowed set of filters.
 use super::{
     ActionFilter, Dashboard, Filters, Paths, Tab, TaskDetail, Upcoming, field, history::HistoryUi,
+    run_detail, triage::Triage,
 };
 use crate::cli::tern::{attention::Category, facets::StatusFilter};
 use chrono::{DateTime, Local};
 use serde_json::Value;
-use std::mem;
+use std::{collections::VecDeque, mem};
+
+/// A detail only becomes a Back destination once the next read has succeeded.
+/// Move the sections (including paged events and unsaved schedule fields) rather
+/// than reconstructing them from the current row or cloning their snapshots.
+#[derive(Default)]
+pub(super) struct Trail {
+    list_updated: Option<DateTime<Local>>,
+    visits: VecDeque<Visit>,
+}
+
+struct Visit {
+    updated: Option<DateTime<Local>>,
+    page: Detail,
+}
+
+enum Detail {
+    Task(TaskDetail),
+    Run {
+        value: Value,
+        timeline: Box<run_detail::Timeline>,
+        triage: Option<Triage>,
+    },
+}
+
+impl Trail {
+    pub(super) fn previous(&self) -> Option<(&str, bool)> {
+        match &self.visits.back()?.page {
+            Detail::Task(task) => Some((task.value["task"]["id"].as_str()?, false)),
+            Detail::Run { value, .. } => Some((value["run"]["id"].as_str()?, true)),
+        }
+    }
+}
 
 struct HistoryState {
     rows: Value,
@@ -32,12 +65,71 @@ enum Previous {
 pub(super) struct Link {
     from: Tab,
     task: Option<Box<TaskDetail>>,
+    trail: Trail,
     updated: Option<DateTime<Local>>,
     filter: Filters,
     previous: Previous,
 }
 
 impl Dashboard {
+    pub(super) fn leave_detail(&mut self) {
+        let page = if let Some(value) = self.run.take() {
+            Detail::Run {
+                value,
+                timeline: Box::new(mem::take(&mut self.timeline)),
+                triage: self.triage.take(),
+            }
+        } else if let Some(task) = self.task.take() {
+            Detail::Task(task)
+        } else {
+            self.trail.list_updated = self.updated;
+            return;
+        };
+        // Each visit can retain a page of events and log previews.
+        if self.trail.visits.len() == 32 {
+            self.trail.visits.pop_front();
+        }
+        self.trail.visits.push_back(Visit {
+            updated: self.updated,
+            page,
+        });
+    }
+
+    pub(super) fn back_to_list(&mut self) {
+        self.task = None;
+        self.run = None;
+        self.triage = None;
+        self.timeline = Default::default();
+        self.updated = self.trail.list_updated;
+        self.trail = Trail::default();
+    }
+
+    pub(super) fn back_from_detail(&mut self) {
+        let Some(visit) = self.trail.visits.pop_back() else {
+            self.back_to_list();
+            return;
+        };
+        self.updated = visit.updated;
+        match visit.page {
+            Detail::Task(task) => {
+                self.run = None;
+                self.triage = None;
+                self.timeline = Default::default();
+                self.task = Some(task);
+            }
+            Detail::Run {
+                value,
+                timeline,
+                triage,
+            } => {
+                self.task = None;
+                self.run = Some(value);
+                self.timeline = *timeline;
+                self.triage = triage;
+            }
+        }
+    }
+
     pub(super) fn exit_loaded(&mut self) -> bool {
         let Some(mut saved) = self.loaded_filter.take() else {
             return false;
@@ -97,6 +189,7 @@ impl Dashboard {
         self.tab = link.from;
         self.updated = link.updated;
         self.task = link.task.map(|task| *task);
+        self.trail = link.trail;
         self.inspector.invalidate();
         true
     }
@@ -212,6 +305,7 @@ impl Dashboard {
         self.links.push(Link {
             from,
             task: self.task.take().map(Box::new),
+            trail: mem::take(&mut self.trail),
             filter: mem::replace(&mut self.filters[target as usize], filters),
             updated: self.updated,
             previous,

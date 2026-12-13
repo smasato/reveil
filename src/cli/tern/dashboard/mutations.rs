@@ -55,7 +55,25 @@ impl Dashboard {
         let Some(action) = &mut self.pending else {
             return false;
         };
-        if escape || clicked == "layer.confirm-sheet.foot.cancel" {
+        // A saved edit stays intact until the daemon accepts the one-run preview.
+        if self.reads.checking() {
+            if escape || clicked == "layer.confirm-sheet.foot.cancel" {
+                self.reads.cancel();
+            }
+            return true;
+        }
+        if action.model_subview() {
+            if let Err(error) = action.model_input(paths, input) {
+                self.error = Some(format!("{error:#}"));
+            }
+        } else if clicked == "layer.confirm-sheet.use-once"
+            || matches!(input, Input::Key(k) if k.is("ctrl+o"))
+        {
+            if let Some(settings) = action.once_from_edit() {
+                let id = action.target().expect("task edit has an ID").to_owned();
+                self.run_with(paths, id, settings);
+            }
+        } else if escape || clicked == "layer.confirm-sheet.foot.cancel" {
             self.pending = None;
             self.reason.clear();
         } else if clicked == "layer.confirm-sheet.foot.confirm"
@@ -98,8 +116,8 @@ impl Dashboard {
                 }
                 _ => (),
             }
-        } else {
-            action.model_input(input);
+        } else if let Err(error) = action.model_input(paths, input) {
+            self.error = Some(format!("{error:#}"));
         }
         true
     }
@@ -150,6 +168,10 @@ impl Dashboard {
         let work = self.mutation.take().expect("one active writer");
         match result {
             Ok(Outcome::Changed(conflict)) => self.conflict = Some(conflict),
+            Ok(Outcome::Queued { id, warning }) => {
+                self.queued_run = Some(id);
+                self.notice = warning.map(|message| (Tone::Warning, message));
+            }
             Ok(Outcome::Done(tone, message)) => {
                 if tone == Tone::Success
                     && let Some(id) = work.schedule_task

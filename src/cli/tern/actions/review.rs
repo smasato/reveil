@@ -25,6 +25,7 @@ pub(super) enum Review {
 
 pub(in crate::cli::tern) enum Outcome {
     Done(Tone, String),
+    Queued { id: String, warning: Option<String> },
     Changed(Box<Conflict>),
 }
 
@@ -163,7 +164,7 @@ impl Action {
         reason: Option<String>,
     ) -> Result<Outcome> {
         let error = match self.apply(paths, reason).await {
-            Ok((tone, message)) => return Ok(Outcome::Done(tone, message)),
+            Ok(result) => return Ok(result),
             Err(error) => error,
         };
         if !matches!(

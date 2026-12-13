@@ -206,7 +206,14 @@ async fn a_queued_selection_reaches_tern_after_reopening_the_store_without_leaki
     }
 
     let (root, mut engine, task) = fixture();
-    worktree::tests::repo_with_origin(root.path());
+    let repo = worktree::tests::repo_with_origin(root.path());
+    let head = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(head.status.success());
+    let head = std::str::from_utf8(&head.stdout).unwrap().trim();
     let wt = root.path().join("wt");
     // The worker records the inode of the Git pointer before starting Tern.
     std::fs::write(
@@ -225,7 +232,7 @@ printf '{"path":"%s"}\n' "$dir"
         ..Tools::default()
     };
     let text = manual_config(&task).replace("private command", "true");
-    std::fs::write(&engine.paths.config, text).unwrap();
+    std::fs::write(&engine.paths.config, &text).unwrap();
     let request = run_once(
         &engine,
         &task,
@@ -263,6 +270,15 @@ printf '{"path":"%s"}\n' "$dir"
     );
     assert!(!arguments.contains(" --thinking "), "{arguments}");
     let events = engine.store.events(&once.id).unwrap();
+    assert!(events.iter().any(|event| {
+        event["kind"] == "agent_launch_requested"
+            && event["settings"] == json!({"model": "provider/once", "thinking": null})
+    }));
+    assert!(
+        events
+            .iter()
+            .any(|event| { event["kind"] == "worktree_prepared" && event["base_sha"] == head })
+    );
     let launch = events
         .iter()
         .find(|event| event["kind"] == "launch")
@@ -278,10 +294,13 @@ printf '{"path":"%s"}\n' "$dir"
         "stand-in launcher exited",
     );
 
-    engine
-        .command(Command::Run { task_id: task.id })
+    let manual = engine
+        .command(Command::Run {
+            task_id: task.id.clone(),
+        })
         .await
         .unwrap();
+    let manual = engine.record(manual["id"].as_str().unwrap()).unwrap();
     dispatch_one(&mut engine).await;
     let arguments = omp_arguments("102");
     assert!(
@@ -291,6 +310,44 @@ printf '{"path":"%s"}\n' "$dir"
         "{arguments}"
     );
     assert!(!arguments.contains("provider/once"), "{arguments}");
+    let events = engine.store.events(&manual.id).unwrap();
+    assert!(events[0]["settings"].is_null());
+    assert!(events.iter().any(|event| {
+        event["kind"] == "agent_launch_requested"
+            && event["settings"] == json!({"model": "provider/saved", "thinking": "medium"})
+    }));
+    finish(
+        &mut engine,
+        &manual,
+        RunStatus::Failed,
+        "stand-in launcher exited",
+    );
+
+    let defaults = text
+        .replace("enabled = false", "enabled = true")
+        .replace("model = 'provider/saved'\n", "")
+        .replace("thinking = 'medium'\n", "");
+    std::fs::write(&engine.paths.config, defaults).unwrap();
+    engine.reload(true).unwrap();
+    let task = engine.config.tasks[&task.id].clone();
+    let scheduled = engine.enqueue(&task, Utc::now(), false).unwrap();
+    dispatch_one(&mut engine).await;
+    let arguments = omp_arguments("103");
+    assert!(
+        !arguments.contains(" --model ") && !arguments.contains(" --thinking "),
+        "{arguments}"
+    );
+    assert!(
+        engine
+            .store
+            .events(&scheduled.id)
+            .unwrap()
+            .iter()
+            .any(|event| {
+                event["kind"] == "agent_launch_requested"
+                    && event["settings"] == json!({"model": null, "thinking": null})
+            })
+    );
 }
 
 #[tokio::test]

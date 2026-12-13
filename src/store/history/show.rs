@@ -678,6 +678,10 @@ mod tests {
             RunEvent::Launch {
                 fingerprint: "fingerprint",
             },
+            RunEvent::WorktreePrepared { base_sha: "sha" },
+            RunEvent::AgentLaunchRequested {
+                settings: &settings,
+            },
             RunEvent::TaskLocked,
             RunEvent::BudgetExceeded,
             RunEvent::MergeWait,

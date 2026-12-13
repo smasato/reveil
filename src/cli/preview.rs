@@ -175,7 +175,7 @@ fn compare(paths: &Paths, before: &Config, after: &Config, mut report: Value) ->
             match loss {
                 Some(loss) if !loss.is_empty() => losses.push(json!({
                     "task": id,
-                    "memory": loss.memory,
+                    "memory": loss.memory.is_some(),
                     "follow_up_keys": loss.follow_up_keys,
                     "held_pr": loss.held_pr,
                 })),

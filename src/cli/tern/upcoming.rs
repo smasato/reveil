@@ -500,6 +500,16 @@ impl Upcoming {
         Ok(())
     }
 
+    pub(super) fn apply_calendar_view_settings(&mut self, state: &Value) -> Result<()> {
+        let calendar = self
+            .calendar
+            .as_deref_mut()
+            .ok_or_else(|| eyre::eyre!("Calendar is unavailable in this Tern session"))?;
+        calendar.apply_view_settings(state)?;
+        self.mode = Mode::Calendar;
+        Ok(())
+    }
+
     pub(super) fn bucketed(&self) -> bool {
         !self.buckets.list.is_empty()
     }

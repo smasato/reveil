@@ -245,7 +245,7 @@ impl Group {
     }
 }
 
-fn run_matches(status: &Value, run: &Value, f: &Filters) -> bool {
+pub(super) fn run_matches(status: &Value, run: &Value, f: &Filters) -> bool {
     let constraints = resources::run_constraints(status, run);
     let state = run["status"].as_str().unwrap_or_default();
     constraints.matches(&f.status)

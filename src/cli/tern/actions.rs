@@ -13,7 +13,9 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use eyre::Result;
-pub(super) use models::{EDIT_MODELS, MODEL_INPUT};
+pub(super) use models::EDIT_MODELS;
+#[cfg(test)]
+pub(super) use models::MODEL_INPUT;
 use review::Review;
 pub(super) use review::{Change, Conflict, Outcome};
 use serde::Deserialize;
@@ -188,6 +190,20 @@ pub(super) fn commands(run: &Value, online: bool) -> Vec<&'static str> {
         .collect()
 }
 
+pub(super) fn run_commands(run: &Value) -> impl Iterator<Item = (&'static str, &'static str)> {
+    run_kinds(run).iter().map(|kind| (kind.key(), kind.label()))
+}
+
+pub(super) fn schedule_commands(
+    task: &Value,
+    rescheduled: bool,
+) -> impl Iterator<Item = (&'static str, &'static str)> {
+    task_kinds(task, rescheduled)
+        .iter()
+        .filter(|kind| matches!(kind, Kind::Delay(_) | Kind::Restore))
+        .map(|kind| (kind.key(), kind.label()))
+}
+
 pub(super) fn run_shortcut_hints(run: &Value, online: bool) -> Vec<(&'static str, &'static str)> {
     run_kinds(run)
         .iter()
@@ -319,12 +335,20 @@ impl Action {
     }
 
     fn task_control(task: &Value, kind: Kind) -> Option<Self> {
-        Some(Self(Operation::Control {
+        Some(Self::for_task(task["id"].as_str()?.into(), kind))
+    }
+
+    pub(super) fn manual_run(id: String) -> Self {
+        Self::for_task(id, Kind::Run)
+    }
+
+    fn for_task(id: String, kind: Kind) -> Self {
+        Self(Operation::Control {
             kind,
-            id: task["id"].as_str()?.into(),
+            id,
             expected: None,
             review: None,
-        }))
+        })
     }
 
     pub(super) fn clear_memory(value: &Value, online: bool) -> Option<Self> {
@@ -494,7 +518,7 @@ impl Action {
             Operation::Control { kind, id, .. } => (*kind, id),
             Operation::SaveModels { task_id, edit } => {
                 return format!(
-                    "Save settings for future runs of {task_id} in {}. This does not start a run.",
+                    "Save settings for future runs of {task_id} in {}. The regular schedule stays unchanged. This does not start a run.",
                     edit.source,
                 );
             }
@@ -563,7 +587,8 @@ impl Action {
         }
     }
 
-    async fn apply(&self, paths: &Paths, reason: Option<String>) -> Result<(ui::Tone, String)> {
+    async fn apply(&self, paths: &Paths, reason: Option<String>) -> Result<Outcome> {
+        use Outcome::Done;
         use ui::Tone::{Success, Warning};
 
         let (kind, id, expected, review) = match &self.0 {
@@ -575,7 +600,15 @@ impl Action {
             } => (*kind, id, *expected, review.as_deref()),
             Operation::SaveModels { task_id, edit } => {
                 edit.save(paths, task_id).await?;
-                return Ok(after_save(paths, format!("Saved model & effort for {task_id}")).await);
+                let (tone, message) =
+                    after_save(paths, format!("Saved model & effort for {task_id}")).await;
+                return Ok(match self.remember_models(paths) {
+                    Ok(()) => Done(tone, message),
+                    Err(error) => Done(
+                        Warning,
+                        format!("{message}; could not save recent settings: {error:#}"),
+                    ),
+                });
             }
             Operation::ClearMemory {
                 task_id, expected, ..
@@ -589,7 +622,7 @@ impl Action {
                 )
                 .await?;
                 let task = super::field(&result, "task_id");
-                return Ok((Success, format!("Cleared task memory for {task}")));
+                return Ok(Done(Success, format!("Cleared task memory for {task}")));
             }
             Operation::CancelFollowUp { check, reservation } => {
                 let result = ipc::call(
@@ -601,7 +634,7 @@ impl Action {
                     },
                 )
                 .await?;
-                return Ok((
+                return Ok(Done(
                     Success,
                     format!(
                         "Cancelled follow-up {} for {}",
@@ -622,19 +655,19 @@ impl Action {
                 }
                 let result = ipc::call(paths, recovery.command()).await?;
                 return Ok(if result["resumed"] == true {
-                    (Success, format!("Cleared dispatch suspension for {target}"))
+                    Done(Success, format!("Cleared dispatch suspension for {target}"))
                 } else {
-                    (Warning, format!("No suspension remained for {target}"))
+                    Done(Warning, format!("No suspension remained for {target}"))
                 });
             }
             Operation::TestNotification => {
                 let result = ipc::call(paths, Command::TestNotification).await?;
                 return match result["ok"].as_bool() {
-                    Some(true) => Ok((
+                    Some(true) => Ok(Done(
                         Success,
                         "Test accepted by the notification backend (not a display receipt)".into(),
                     )),
-                    Some(false) => Ok((
+                    Some(false) => Ok(Done(
                         ui::Tone::Error,
                         format!(
                             "Test notification failed: {}",
@@ -677,7 +710,7 @@ impl Action {
                         "Daemon did not confirm that cleanup was queued"
                     ));
                 }
-                return Ok((
+                return Ok(Done(
                     Success,
                     format!("Cleanup queued for {}", super::field(&result, "id")),
                 ));
@@ -688,7 +721,8 @@ impl Action {
                 let enabled = kind == Kind::Enable;
                 cli::write_enabled(id, enabled, paths)?;
                 let state = if enabled { "enabled" } else { "disabled" };
-                return Ok(after_save(paths, format!("Schedule for {id} {state}")).await);
+                let (tone, message) = after_save(paths, format!("Schedule for {id} {state}")).await;
+                return Ok(Done(tone, message));
             }
             Kind::Run => {
                 let Some(Review::Run {
@@ -741,7 +775,21 @@ impl Action {
         };
         let result = ipc::call(paths, command).await?;
         let message = match kind {
-            Kind::Run => format!("Queued run {}", super::field(&result, "id")),
+            Kind::Run => {
+                let Some(id) = result["id"].as_str().filter(|id| !id.is_empty()) else {
+                    return Ok(Done(
+                        Warning,
+                        "No run ID returned. Check Runs before retrying.".into(),
+                    ));
+                };
+                return Ok(Outcome::Queued {
+                    id: id.to_owned(),
+                    warning: self
+                        .remember_models(paths)
+                        .err()
+                        .map(|error| format!("Could not save recent settings: {error:#}")),
+                });
+            }
             Kind::Delay(_) | Kind::At(_) => format!(
                 "Next run for {id} set to {}",
                 super::local_time_tz(
@@ -751,7 +799,7 @@ impl Action {
                 )
             ),
             Kind::Restore if result["cleared"] != true => {
-                return Ok((
+                return Ok(Done(
                     Warning,
                     format!(
                         "No next-run override remained for {}",
@@ -772,7 +820,7 @@ impl Action {
                 "Interrupt sent; waiting for the run to stop".into()
             }
             Kind::Interrupt => {
-                return Ok((
+                return Ok(Done(
                     Warning,
                     "Interrupt recorded, but delivery is uncertain; check the Tern tab".into(),
                 ));
@@ -780,7 +828,7 @@ impl Action {
             Kind::Unblock => format!("Unblocked task {}", super::field(&result, "task_id")),
             Kind::Enable | Kind::Disable => unreachable!("schedule changes return after reload"),
         };
-        Ok((Success, message))
+        Ok(Done(Success, message))
     }
 }
 

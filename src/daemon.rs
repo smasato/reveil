@@ -78,11 +78,13 @@ enum WorkerEvent {
     Worktree {
         run_id: String,
         path: PathBuf,
+        base_sha: String,
         ack: oneshot::Sender<Result<(), String>>,
     },
     Target {
         run_id: String,
         target: TernTarget,
+        settings: Option<ModelSettings>,
         ack: oneshot::Sender<Result<(), String>>,
     },
     Ready {
@@ -1842,7 +1844,7 @@ impl Engine {
                     )
                     .await
                     .wrap_err("worktree setup failed")?;
-                    persist_worktree(&sender, &id, prepared.path.clone()).await?;
+                    persist_worktree(&sender, &id, prepared.path.clone(), &revision).await?;
                     run.branch = prepared.branch;
                     if !task.worktree_preflight.is_empty() {
                         if let Some(stop) = checks
@@ -1883,7 +1885,13 @@ impl Engine {
                     std::io::Write::write_all(&mut payload, text.as_bytes())?;
                     payload.sync_all()?;
                     let target = tern.create_tab(&run)?;
-                    persist_target(&sender, &id, target.clone()).await?;
+                    // Like start_agent, take both values from the one-off
+                    // selection when present, otherwise from this task snapshot.
+                    let requested = settings.clone().unwrap_or_else(|| ModelSettings {
+                        model: task.model.clone(),
+                        thinking: task.thinking.clone(),
+                    });
+                    persist_target(&sender, &id, target.clone(), Some(requested)).await?;
                     let observation = tern
                         .start_agent(&target, task, &prepared.path, &overlay, settings.as_ref())
                         .await?;
@@ -1997,7 +2005,7 @@ impl Engine {
             tokio::spawn(async move {
                 let outcome = async {
                     let target = tern.resume_target(&worker_run).await?;
-                    persist_target(&sender, &id, target.clone()).await?;
+                    persist_target(&sender, &id, target.clone(), None).await?;
                     let observation = tern
                         .resume_agent(&target, &worker_run, &worktree, &overlay)
                         .await?;
@@ -2039,12 +2047,23 @@ impl Engine {
                 })();
                 let _ = ack.send(result.map_err(|error: eyre::Report| format!("{error:#}")));
             }
-            WorkerEvent::Worktree { run_id, path, ack } => {
+            WorkerEvent::Worktree {
+                run_id,
+                path,
+                base_sha,
+                ack,
+            } => {
                 let result = (|| {
                     let mut run = self.record(&run_id)?;
                     run.worktree = Some(path);
                     self.atomically(|engine| {
-                        engine.persist(&mut run, "run worktree created")?;
+                        engine.persist_event(
+                            &mut run,
+                            "run worktree created",
+                            RunEvent::WorktreePrepared {
+                                base_sha: &base_sha,
+                            },
+                        )?;
                         engine.store.remember_cleanup_worktree(&run)
                     })?;
                     if run.status != RunStatus::Starting {
@@ -2062,12 +2081,19 @@ impl Engine {
             WorkerEvent::Target {
                 run_id,
                 target,
+                settings,
                 ack,
             } => {
                 let result = (|| {
                     let mut run = self.record(&run_id)?;
                     run.target = Some(target);
-                    self.persist(&mut run, "run target identity saved")?;
+                    let event = match settings.as_ref() {
+                        Some(settings) if run.status == RunStatus::Starting => {
+                            RunEvent::AgentLaunchRequested { settings }
+                        }
+                        _ => RunEvent::State,
+                    };
+                    self.persist_event(&mut run, "run target identity saved", event)?;
                     if run.status != RunStatus::Starting {
                         bail!("run no longer permits startup");
                     }
@@ -3225,12 +3251,14 @@ async fn persist_worktree(
     sender: &mpsc::Sender<WorkerEvent>,
     id: &str,
     path: PathBuf,
+    base_sha: &str,
 ) -> Result<()> {
     let (ack, response) = oneshot::channel();
     sender
         .send(WorkerEvent::Worktree {
             run_id: id.into(),
             path,
+            base_sha: base_sha.into(),
             ack,
         })
         .await?;
@@ -3241,12 +3269,14 @@ async fn persist_target(
     sender: &mpsc::Sender<WorkerEvent>,
     id: &str,
     target: TernTarget,
+    settings: Option<ModelSettings>,
 ) -> Result<()> {
     let (ack, response) = oneshot::channel();
     sender
         .send(WorkerEvent::Target {
             run_id: id.into(),
             target,
+            settings,
             ack,
         })
         .await?;

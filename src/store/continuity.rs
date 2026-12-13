@@ -173,15 +173,21 @@ pub(super) fn withdraw(
 /// What a configuration change would discard of a task's saved state.
 #[derive(Debug, Default)]
 pub(crate) struct ContextLoss {
-    pub memory: bool,
+    pub memory: Option<LostMemory>,
     pub follow_up_keys: Vec<String>,
     /// URL of the pull request the task would stop holding.
     pub held_pr: Option<String>,
 }
 
+#[derive(Debug)]
+pub(crate) struct LostMemory {
+    pub source_run: String,
+    pub revision: Option<i64>,
+}
+
 impl ContextLoss {
     pub(crate) fn is_empty(&self) -> bool {
-        !self.memory && self.follow_up_keys.is_empty() && self.held_pr.is_none()
+        self.memory.is_none() && self.follow_up_keys.is_empty() && self.held_pr.is_none()
     }
 }
 
@@ -391,7 +397,7 @@ impl Store {
     }
 
     /// Only context usable with `before` and newly discarded by `after`.
-    /// Read the memory's presence and pending keys in one snapshot, never
+    /// Read the memory's identity and pending keys in one snapshot, never
     /// their contents. Started checks live with their runs, not in this table.
     /// A hold outlives edits of its task and ends only with the task itself.
     pub(crate) fn context_loss(
@@ -400,31 +406,56 @@ impl Store {
         after: Option<&Task>,
         now: DateTime<Utc>,
     ) -> Result<ContextLoss> {
-        let mut loss = ContextLoss::default();
-        if !self.has_continuity {
-            return Ok(loss);
-        }
-        if after.is_none() && has_table(&self.conn, "task_holds")? {
+        let mut loss = self.lost_inputs(before, after, now)?;
+        if after.is_none() && self.has_continuity && has_table(&self.conn, "task_holds")? {
             loss.held_pr = self
                 .conn
                 .prepare_cached("SELECT pr FROM task_holds WHERE task_id=?1 AND pr IS NOT NULL")?
                 .query_row([&before.id], |row| row.get(0))
                 .optional()?;
         }
+        Ok(loss)
+    }
+
+    /// All effective model/effort changes invalidate the same execution
+    /// inputs. The task still exists, so its PR hold survives.
+    pub(crate) fn execution_change_loss(
+        &self,
+        before: &Task,
+        now: DateTime<Utc>,
+    ) -> Result<ContextLoss> {
+        self.lost_inputs(before, None, now)
+    }
+
+    fn lost_inputs(
+        &self,
+        before: &Task,
+        replacement: Option<&Task>,
+        now: DateTime<Utc>,
+    ) -> Result<ContextLoss> {
+        let mut loss = ContextLoss::default();
+        if !self.has_continuity {
+            return Ok(loss);
+        }
         let saved = before.execution_fingerprint();
-        let (memory, follow_ups) = context_discard(after, &saved);
+        let (memory, follow_ups) = context_discard(replacement, &saved);
         let follow_ups = follow_ups && before.enabled && before.follow_up;
         if !memory && !follow_ups {
             return Ok(loss);
         }
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT NULL AS key FROM task_memory
+        let revision = if memory && has_table(&self.conn, "task_memory_fences")? {
+            "(SELECT recorded_event FROM task_memory_fences WHERE task_id=m.task_id AND source_run=m.source_run)"
+        } else {
+            "NULL"
+        };
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT NULL AS key, m.source_run, {revision} FROM task_memory m
              WHERE ?3 AND task_id=?1 AND fingerprint=?2
              UNION ALL
-             SELECT key FROM follow_ups
+             SELECT key, NULL, NULL FROM follow_ups
              WHERE ?4 AND task_id=?1 AND fingerprint=?2 AND expires_at>?5
              ORDER BY key",
-        )?;
+        ))?;
         let mut rows = stmt.query(params![
             before.id,
             saved,
@@ -435,7 +466,12 @@ impl Store {
         while let Some(row) = rows.next()? {
             match row.get::<_, Option<String>>(0)? {
                 Some(key) => loss.follow_up_keys.push(key),
-                None => loss.memory = true,
+                None => {
+                    loss.memory = Some(LostMemory {
+                        source_run: row.get(1)?,
+                        revision: row.get(2)?,
+                    })
+                }
             }
         }
         Ok(loss)

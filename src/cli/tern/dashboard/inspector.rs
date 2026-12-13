@@ -23,6 +23,21 @@ impl Inspector {
         self.task = None;
     }
 
+    pub(super) fn snapshot(&self, id: &str) -> Option<&Value> {
+        let (name, snapshot) = self.task.as_ref()?;
+        if name == id {
+            snapshot.as_ref().ok()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn load_task(&mut self, paths: &Paths, id: String) -> eyre::Result<&Value> {
+        let value = detail::task_snapshot(paths, &id).map_err(|error| format!("{error:#}"));
+        let (_, snapshot) = self.task.insert((id, value));
+        snapshot.as_ref().map_err(|error| eyre::eyre!("{error}"))
+    }
+
     fn list_share(&self) -> f64 {
         self.share.unwrap_or(0.66)
     }
@@ -66,8 +81,9 @@ impl Dashboard {
         {
             return;
         }
-        let snapshot = detail::task_snapshot(paths, task).map_err(|e| format!("{e:#}"));
-        self.inspector.task = Some((task.to_owned(), snapshot));
+        let task = task.to_owned();
+        // The preview pane renders the stored error in place of the snapshot.
+        let _ = self.inspector.load_task(paths, task);
     }
 
     pub(super) fn list_view(
@@ -163,10 +179,31 @@ impl Dashboard {
                 }
             };
             let mut actions = layout::toolbar().child(open);
-            if self.online() && self.mutation.is_none() {
-                actions = actions.child(button("Run now", "run-selected").icon(Icon::Play));
-            }
             let config = &task["task"];
+            if self.mutation.is_none() {
+                if self.online() {
+                    let run = button("Run now", "run-selected").icon(Icon::Play);
+                    actions = actions.child(if self.tab == Tab::Tasks {
+                        run.keys(["r"])
+                    } else {
+                        run
+                    });
+                }
+                if self.tab == Tab::Tasks {
+                    let toggle = if config["enabled"] == true {
+                        "Disable"
+                    } else {
+                        "Enable"
+                    };
+                    actions = actions
+                        .child(
+                            button("Model & effort", super::actions::EDIT_MODELS)
+                                .icon(Icon::Sliders)
+                                .keys(["m"]),
+                        )
+                        .child(button(toggle, toggle).keys(["e"]));
+                }
+            }
             let (label, tone) = if config["enabled"] == true {
                 ("Enabled", Tone::Success)
             } else {
