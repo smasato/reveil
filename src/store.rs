@@ -3,6 +3,8 @@
 //! Run state, its audit event and scheduler cursors are stored durably.
 //! Unsupported schemas and corruption are errors, never empty history.
 
+mod events;
+pub(crate) use events::{Baseline, RunEvent};
 pub(crate) mod insights;
 pub(crate) mod timeline;
 
@@ -375,6 +377,30 @@ impl Store {
                 path.display()
             )
         })?;
+        Self::validate_reader(path, conn)
+    }
+
+    /// Only for diagnostics on a checkpointed database with no WAL. SQLite's
+    /// ordinary read-only open can create the WAL and shared-memory files.
+    pub(crate) fn open_readonly_checkpoint(path: &Path) -> Result<Store> {
+        use std::fmt::Write;
+        let mut uri = String::from("file:");
+        for byte in path.as_os_str().as_encoded_bytes() {
+            if *byte == b'/' || byte.is_ascii_alphanumeric() {
+                uri.push(*byte as char);
+            } else {
+                write!(uri, "%{byte:02X}").unwrap();
+            }
+        }
+        uri.push_str("?immutable=1");
+        let conn = Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        Self::validate_reader(path, conn)
+    }
+
+    fn validate_reader(path: &Path, conn: Connection) -> Result<Store> {
         conn.busy_timeout(BUSY_TIMEOUT)
             .wrap_err("set busy timeout")?;
         check_version(path, user_version(&conn)?)?;
@@ -385,6 +411,15 @@ impl Store {
     /// Persist the full run record and append an audit event for this state
     /// transition in one transaction: either both land or neither does.
     pub fn save(&mut self, run: &RunRecord, reason: &str) -> Result<()> {
+        self.save_event(run, reason, RunEvent::State)
+    }
+
+    pub(crate) fn save_event(
+        &mut self,
+        run: &RunRecord,
+        reason: &str,
+        event: RunEvent<'_>,
+    ) -> Result<()> {
         let target = run
             .target
             .as_ref()
@@ -397,12 +432,14 @@ impl Store {
             .transpose()?;
         let artifacts = json_string(&run.artifacts, "run.artifacts")?;
         let event = json_string(
-            &serde_json::json!({
-                "at": run.updated_at,
-                "reason": reason,
-                "status": run.status,
-                "run": run,
-            }),
+            &events::Snapshot {
+                version: 1,
+                at: run.updated_at,
+                status: run.status,
+                reason,
+                run,
+                event,
+            },
             "event",
         )?;
         // A savepoint, so a save can join a caller's `atomically` block.
@@ -689,51 +726,6 @@ impl Store {
             .wrap_err("read blocking run")
     }
 
-    /// The newest run of `task_id`, other than `except`, that recorded a
-    /// preflight key.
-    pub fn last_keyed(&self, task_id: &str, except: &str) -> Result<Option<RunRecord>> {
-        self.conn
-            .query_row(
-                &format!(
-                    "SELECT {} FROM runs \
-                     WHERE task_id = ?1 AND id != ?2 AND preflight_key IS NOT NULL \
-                     ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                    run_projection()
-                ),
-                params![task_id, except],
-                run_from_row,
-            )
-            .optional()
-            .wrap_err("read last keyed run")
-    }
-
-    /// The newest run of `task_id` created at or after `since` that has,
-    /// for each of `prefixes`, an event whose reason starts with it.
-    pub fn last_with_events(
-        &self,
-        task_id: &str,
-        since: DateTime<Utc>,
-        prefixes: [&str; 2],
-    ) -> Result<Option<RunRecord>> {
-        self.conn
-            .query_row(
-                &format!(
-                    "SELECT {} FROM runs \
-                     WHERE task_id = ?1 AND created_at >= ?2 \
-                     AND EXISTS (SELECT 1 FROM events WHERE run_id = runs.id \
-                     AND substr(reason, 1, length(?3)) = ?3) \
-                     AND EXISTS (SELECT 1 FROM events WHERE run_id = runs.id \
-                     AND substr(reason, 1, length(?4)) = ?4) \
-                     ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                    run_projection()
-                ),
-                params![task_id, encode_time(since), prefixes[0], prefixes[1]],
-                run_from_row,
-            )
-            .optional()
-            .wrap_err("read last run with events")
-    }
-
     pub fn cursor(&self, task_id: &str) -> Result<Option<DateTime<Utc>>> {
         let raw: Option<i64> = self
             .conn
@@ -786,7 +778,7 @@ impl Store {
         data: serde_json::Value,
     ) -> Result<()> {
         let event = json_string(
-            &serde_json::json!({"at": at, "reason": reason, "data": data}),
+            &serde_json::json!({"version": 1, "kind": "note", "at": at, "reason": reason, "data": data}),
             "event",
         )?;
         self.conn
@@ -798,47 +790,20 @@ impl Store {
         Ok(())
     }
 
-    /// `(task_id, reason)` of the events since `since` whose reason starts
-    /// with `prefix`, oldest first.
-    pub fn event_reasons(
-        &self,
-        prefix: &str,
-        since: DateTime<Utc>,
-    ) -> Result<Vec<(String, String)>> {
-        self.conn
-            .prepare(
-                "SELECT runs.task_id, events.reason FROM events \
-                 JOIN runs ON runs.id = events.run_id \
-                 WHERE events.at >= ?2 AND substr(events.reason, 1, length(?1)) = ?1 \
-                 ORDER BY events.id",
-            )
-            .wrap_err("prepare event reasons query")?
-            .query_map(params![prefix, encode_time(since)], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .wrap_err("run event reasons query")?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .wrap_err("read event reasons")
-    }
-
-    /// Whether `run_id` has an event whose reason starts with `prefix`.
-    pub fn run_has_event(&self, run_id: &str, prefix: &str) -> Result<bool> {
-        self.conn
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM events WHERE run_id = ?1 \
-                 AND substr(reason, 1, length(?2)) = ?2)",
-                params![run_id, prefix],
-                |row| row.get(0),
-            )
-            .wrap_err("query run events")
-    }
-
     /// Every saved next-run override, by task.
     pub fn overrides(&self) -> Result<Vec<Override>> {
         self.conn
             .prepare(
-                "SELECT task_id, due_at, source_run, reason, created_at, schedule \
-                 FROM overrides ORDER BY task_id",
+                // A deferral and its skipped run commit together with the
+                // same timestamp. A manual reason can say anything.
+                "SELECT task_id, due_at, source_run, reason, created_at, schedule, \
+                    EXISTS (SELECT 1 FROM runs r JOIN events e ON e.run_id = r.id \
+                        WHERE r.task_id = o.task_id AND r.finished_at = o.created_at \
+                        AND r.status = 'skipped' AND CASE WHEN json_type(e.data, '$.kind') IS NULL \
+                            THEN e.reason = 'occurrence deferred for usage' \
+                            ELSE json_extract(e.data, '$.version') = 1 \
+                                AND json_extract(e.data, '$.kind') = 'usage_deferred' END) \
+                 FROM overrides o ORDER BY task_id",
             )
             .wrap_err("prepare overrides query")?
             .query_map([], override_from_row)
@@ -961,6 +926,7 @@ fn override_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Override> {
         task_id: row.get(0)?,
         due_at: time(1)?,
         source_run: row.get(2)?,
+        usage_deferred: row.get(6)?,
         reason: row.get(3)?,
         created_at: time(4)?,
         schedule: row.get(5)?,
@@ -1065,6 +1031,130 @@ mod tests {
         let path = dir.path().join("state.sqlite3");
         let store = Store::open(&path).unwrap();
         (store, path)
+    }
+
+    #[test]
+    fn pull_recovery_uses_structured_marks_and_only_parses_untyped_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, path) = store(&dir);
+        let reset = base() + ChronoDuration::hours(4);
+        let modern = run_with("new", "job", RunStatus::Success, base());
+        store
+            .save_event(
+                &modern,
+                "reworded",
+                RunEvent::UsagePulledForward {
+                    window: "provider/5h",
+                    remaining: 23.0,
+                    resets_at: reset,
+                },
+            )
+            .unwrap();
+        store
+            .save_event(&modern, "translated", RunEvent::PromptSubmissionIntent)
+            .unwrap();
+        let old_message = "run pulled forward for usage: old/7d has 58% left and resets at 2026-11-27 04:00:00 UTC";
+        for id in ["legacy", "misleading"] {
+            let run = run_with(id, id, RunStatus::Success, base());
+            store.save(&run, old_message).unwrap();
+            store
+                .save(&run, "prompt submission intent committed")
+                .unwrap();
+        }
+        store.conn.execute(
+             "UPDATE events SET data = json_remove(data, '$.kind', '$.version') WHERE run_id = 'legacy'", []
+         ).unwrap();
+        drop(store);
+        let reader = Store::open_readonly(&path).unwrap();
+        assert_eq!(
+            reader.pull_marks(base()).unwrap(),
+            [
+                ("job".into(), "provider/5h".into(), reset),
+                (
+                    "legacy".into(),
+                    "old/7d".into(),
+                    "2026-11-27T04:00:00Z".parse().unwrap()
+                ),
+            ]
+        );
+        assert!(reader.was_pulled("new").unwrap());
+        assert!(reader.was_pulled("legacy").unwrap());
+        assert!(!reader.was_pulled("misleading").unwrap());
+        assert_eq!(
+            reader
+                .last_submitted_pull("job", base())
+                .unwrap()
+                .unwrap()
+                .id,
+            "new"
+        );
+        assert_eq!(
+            reader
+                .last_submitted_pull("legacy", base())
+                .unwrap()
+                .unwrap()
+                .id,
+            "legacy"
+        );
+        assert!(
+            reader
+                .last_submitted_pull("misleading", base())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn sources_require_the_most_recent_started_run_and_matching_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _) = store(&dir);
+        let mut prior = run_with("a", "job", RunStatus::Success, base());
+        prior.first_started_at = Some(base());
+        prior.preflight_key = None;
+        let mut current = run_with("b", "job", RunStatus::Starting, base());
+        current.preflight_key = None;
+        let inputs = || RunEvent::Inputs {
+            fingerprint: "fp",
+            base_sha: Some("abc"),
+        };
+        store.save_event(&prior, "inputs", inputs()).unwrap();
+        let mut attempt = run_with(
+            "c",
+            "job",
+            RunStatus::Skipped,
+            base() + ChronoDuration::seconds(1),
+        );
+        attempt.first_started_at = None;
+        store.save(&attempt, "overlapping occurrence").unwrap();
+        let previous = store.baseline(&current, "fp", true).unwrap().unwrap();
+        assert_eq!(previous.base_sha.as_deref(), Some("abc"));
+        assert!(store.baseline(&current, "changed", true).unwrap().is_none());
+        current.manual = true;
+        assert!(store.baseline(&current, "fp", true).unwrap().is_none());
+        current.manual = false;
+        current.rescheduled = true;
+        assert!(store.baseline(&current, "fp", true).unwrap().is_none());
+        current.rescheduled = false;
+        prior.preflight_key = Some("key".into());
+        store.save(&prior, "also checked external state").unwrap();
+        current.preflight_key = prior.preflight_key.clone();
+        assert!(
+            store.baseline(&current, "fp", true).unwrap().is_none(),
+            "keyed success must be reconsidered"
+        );
+        prior.status = RunStatus::NoChanges;
+        store.save(&prior, "nothing new").unwrap();
+        assert!(store.baseline(&current, "fp", true).unwrap().is_some());
+        current.preflight_key = Some("changed".into());
+        assert!(store.baseline(&current, "fp", true).unwrap().is_none());
+        current.preflight_key = prior.preflight_key.clone();
+        attempt.first_started_at = Some(attempt.created_at);
+        attempt.preflight_key = prior.preflight_key;
+        attempt.status = RunStatus::Failed;
+        store
+            .save_event(&attempt, "attempt failed", inputs())
+            .unwrap();
+        assert!(store.baseline(&current, "fp", true).unwrap().is_none());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod config;
 pub mod daemon;
+pub mod doctor;
 pub mod ipc;
 pub mod launch;
 pub mod model;

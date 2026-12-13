@@ -6,8 +6,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use eyre::{Context, Result};
 use rusqlite::params;
 
+use super::events::PULLED;
 use super::{Store, encode_time};
-use crate::usage::PULL_REASON_PREFIX;
 
 /// How a task's recent scheduled occurrences turned out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -37,34 +37,31 @@ impl Store {
     ) -> Result<HashMap<String, LaunchHistory>> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT COUNT(*) - COALESCE(SUM(pulled), 0), COALESCE(SUM(launched), 0), \
                  COUNT(duration), COALESCE(SUM(duration), 0) FROM ( \
                  SELECT (prompt_submitted = 1 OR segment > 0) AS launched, \
                  EXISTS (SELECT 1 FROM events WHERE run_id = runs.id \
-                 AND substr(reason, 1, length(?4)) = ?4) AS pulled, \
+                  AND {PULLED}) AS pulled, \
                  CASE WHEN (prompt_submitted = 1 OR segment > 0) AND finished_at >= started_at \
                  THEN finished_at - started_at END AS duration \
                  FROM runs WHERE task_id = ?1 AND manual = 0 AND created_at >= ?2 \
                  AND status NOT IN ('queued', 'starting', 'working', 'missed') \
-                 ORDER BY created_at DESC, rowid DESC LIMIT ?3)",
-            )
+                  ORDER BY created_at DESC, rowid DESC LIMIT ?3)"
+            ))
             .wrap_err("prepare launch history query")?;
         let since = encode_time(since);
         let mut history = HashMap::new();
         for task_id in task_ids {
             let entry = stmt
-                .query_row(
-                    params![task_id, since, limit as i64, PULL_REASON_PREFIX],
-                    |row| {
-                        Ok(LaunchHistory {
-                            occurrences: row.get(0)?,
-                            launched: row.get(1)?,
-                            timed: row.get(2)?,
-                            busy: TimeDelta::microseconds(row.get(3)?),
-                        })
-                    },
-                )
+                .query_row(params![task_id, since, limit as i64], |row| {
+                    Ok(LaunchHistory {
+                        occurrences: row.get(0)?,
+                        launched: row.get(1)?,
+                        timed: row.get(2)?,
+                        busy: TimeDelta::microseconds(row.get(3)?),
+                    })
+                })
                 .wrap_err_with(|| format!("read launch history for {task_id}"))?;
             if entry != LaunchHistory::default() {
                 history.insert(task_id.to_owned(), entry);
@@ -207,16 +204,20 @@ mod tests {
     fn an_early_run_adds_a_launch_without_adding_an_occurrence() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = store(&dir);
-        let pulled = format!("{PULL_REASON_PREFIX}anthropic/7d has 58% left");
+        let pulled = || super::super::RunEvent::UsagePulledForward {
+            window: "anthropic/7d",
+            remaining: 58.0,
+            resets_at: minute(90),
+        };
         let early = launched("early", "job", minute(0), 300);
-        store.save(&early, &pulled).unwrap();
+        store.save_event(&early, "a surplus", pulled()).unwrap();
         // A later event must not hide the one that marks the run as early.
         store.save(&early, "finished").unwrap();
         let covered = run("covered", "job", minute(10), RunStatus::Skipped);
         store.save(&covered, "covered").unwrap();
         // An early run that never started omp did no occurrence's work.
         let dropped = run("dropped", "job", minute(20), RunStatus::Skipped);
-        store.save(&dropped, &pulled).unwrap();
+        store.save_event(&dropped, "a surplus", pulled()).unwrap();
 
         assert_eq!(
             history(&store, "job", base(), 50),

@@ -138,26 +138,20 @@ pub fn provider_of(model: &str) -> Option<&str> {
         .filter(|provider| !provider.is_empty())
 }
 
-/// Start of the event reason of a run pulled forward. The event is saved
-/// with the run, so the window and reset it names survive a restart.
-pub const PULL_REASON_PREFIX: &str = "run pulled forward for usage: ";
-
-const PULL_REASON_RESET: &str = " and resets at ";
-
 /// Event reason of a run pulled forward for `surplus`, such as
 /// `... anthropic/7d has 58% left and resets at 2026-11-27 04:00:00 UTC`.
 pub fn pull_reason(surplus: &Surplus) -> String {
     format!(
-        "{PULL_REASON_PREFIX}{} has {:.0}% left{PULL_REASON_RESET}{}",
+        "run pulled forward for usage: {} has {:.0}% left and resets at {}",
         surplus.key, surplus.remaining, surplus.resets_at
     )
 }
 
-/// The window and reset named by a [`pull_reason`].
-pub fn parse_pull_reason(reason: &str) -> Option<(String, DateTime<Utc>)> {
-    let rest = reason.strip_prefix(PULL_REASON_PREFIX)?;
+/// Read a legacy event that predates structured window and reset fields.
+pub(crate) fn parse_pull_reason(reason: &str) -> Option<(String, DateTime<Utc>)> {
+    let rest = reason.strip_prefix("run pulled forward for usage: ")?;
     let (key, _) = rest.split_once(" has ")?;
-    let (_, reset) = rest.rsplit_once(PULL_REASON_RESET)?;
+    let (_, reset) = rest.rsplit_once(" and resets at ")?;
     let resets_at =
         chrono::NaiveDateTime::parse_from_str(reset.strip_suffix(" UTC")?, "%Y-%m-%d %H:%M:%S%.f")
             .ok()?
@@ -617,22 +611,13 @@ mod tests {
     }
 
     #[test]
-    fn the_pull_reason_names_its_window_and_reset() {
-        for resets_at in [
-            at("2026-11-27T04:00:00Z"),
-            DateTime::from_timestamp_millis(1795752000394).unwrap(),
-        ] {
-            let reason = pull_reason(&Surplus {
-                key: "anthropic/7d".into(),
-                remaining: 58.4,
-                resets_at,
-            });
-            assert_eq!(
-                parse_pull_reason(&reason),
-                Some(("anthropic/7d".into(), resets_at)),
-                "{reason}"
-            );
-        }
+    fn legacy_pull_marks_preserve_whole_and_fractional_seconds() {
+        assert_eq!(
+            parse_pull_reason(
+                "run pulled forward for usage: anthropic/7d has 58% left and resets at 2026-11-27 04:00:00.394 UTC"
+            ),
+            Some(("anthropic/7d".into(), at("2026-11-27T04:00:00.394Z")))
+        );
         assert_eq!(
             parse_pull_reason(
                 "run pulled forward for usage: anthropic/7d has 58% left and resets at 2026-11-27 04:00:00 UTC"

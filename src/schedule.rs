@@ -414,6 +414,7 @@ mod tests {
             dtstart: dtstart.into(),
             preflight: Vec::new(),
             worktree_preflight: Vec::new(),
+            sources: Vec::new(),
             reschedule: None,
             usage_defer: true,
             pull: true,

@@ -48,7 +48,10 @@ fn duration(secs: u64) -> String {
 
 /// Who set the override `value`, the `override` of a `next_run`.
 fn origin(value: &Value) -> Origin {
-    Origin::of(value["source_run"].as_str(), value["reason"].as_str())
+    Origin::of(
+        value["source_run"].as_str(),
+        value["usage_deferred"] == true,
+    )
 }
 
 /// What the dashboard does after the next-run form took an event.
@@ -322,7 +325,7 @@ fn schedule(task: &Value, next: &Value) -> ui::Kv<()> {
         if let Some(reason) = rescheduled["reason"].as_str() {
             // The daemon's marker says who deferred the run, not why.
             let why = reason
-                .strip_prefix(Origin::USAGE_REASON)
+                .strip_prefix("usage: ")
                 .filter(|_| by == Origin::Usage)
                 .unwrap_or(reason);
             schedule = schedule.item("Reason", why);
@@ -365,6 +368,7 @@ fn settings(task: &Value) -> ui::Kv<()> {
         .item("Pull forward", switch("pull"));
     for (key, label) in [
         ("preflight", "Preflight"),
+        ("sources", "Sources"),
         ("worktree_preflight", "Worktree preflight"),
     ] {
         for command in items(&task[key]).iter().filter_map(Value::as_str) {
@@ -559,6 +563,7 @@ mod tests {
                 "rescheduled": true,
                 "override": {
                     "source_run": null,
+                     "usage_deferred": true,
                     "reason": "usage: anthropic/5h 3% left < 10%",
                 },
             },

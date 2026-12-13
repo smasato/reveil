@@ -13,7 +13,10 @@ mod usage;
 use super::{EMPTY, Filters};
 use crate::cli::plural;
 use crate::paths::Paths;
-use crate::store::{Store, insights::RunFacts};
+use crate::store::{
+    Store,
+    insights::{OutcomeReason, RunFacts},
+};
 use chrono::{DateTime, TimeDelta, Utc};
 use eyre::Result;
 use ledger::{Ledger, Reading, Want};
@@ -282,7 +285,7 @@ fn sort_key(column: &str, tally: &Tally) -> Option<f64> {
     }
 }
 
-/// How much ran, and how much of it preflight spared.
+/// How much ran, and how much of it pre-run checks spared.
 fn activity(now: &Tally, earlier: Option<&Tally>) -> ui::Stats<()> {
     let starts = now.avoided + now.executions;
     ui::stats([
@@ -334,7 +337,7 @@ fn activity(now: &Tally, earlier: Option<&Tally>) -> ui::Stats<()> {
             ],
         )
         .title(format!(
-            "Runs preflight ended as no changes before omp started; failing checks skipped {}",
+            "Runs pre-run checks ended as no changes before omp started; failing preflight checks skipped {}",
             now.check_failures
         )),
     ])
@@ -476,6 +479,9 @@ impl Insights {
             .child(self.scope(earlier.is_some()))
             .child(activity(current, earlier))
             .child(spending(current, earlier));
+        if let Some(reasons) = self.outcome_reasons() {
+            page = page.child(reasons);
+        }
         for caveat in self.caveats() {
             page = page.child(ui::text(caveat).tone(Tone::Muted));
         }
@@ -563,6 +569,32 @@ impl Insights {
                 ui::text(format!("Runs count by when they were recorded · {before}"))
                     .tone(Tone::Muted),
             )
+    }
+
+    fn outcome_reasons(&self) -> Option<ui::Row<()>> {
+        let mut counts = OutcomeReason::ALL
+            .into_iter()
+            .zip(&self.report.reasons)
+            .filter(|&(_, count)| *count > 0)
+            .peekable();
+        counts.peek()?;
+        let row = ui::row()
+            .key("outcome-reasons")
+            .wrap(true)
+            .gap("sm")
+            .child(ui::text("No-change and skip reasons").tone(Tone::Muted));
+        Some(counts.fold(row, |row, (reason, count)| {
+            let label = match reason {
+                OutcomeReason::PreflightEmpty => "Preflight found nothing",
+                OutcomeReason::PreflightUnchanged => "Preflight key unchanged",
+                OutcomeReason::SourcesUnchanged => "Sources unchanged",
+                OutcomeReason::UsageDeferred => "Deferred for usage",
+                OutcomeReason::EarlyCovered => "Covered by an early run",
+                OutcomeReason::AgentNoChanges => "Agent reported no changes",
+                OutcomeReason::UnclassifiedNoChanges => "Unclassified no changes",
+            };
+            row.child(ui::text(format!("{label}: {count}")))
+        }))
     }
 
     /// Why the cost of the period is not the whole cost.
@@ -732,6 +764,7 @@ mod tests {
     use super::usage::fixtures::{reply, side_request};
     use super::*;
     use crate::model::{NativeSession, RunRecord, RunStatus};
+    use crate::store::RunEvent;
     use std::path::{Path, PathBuf};
     use tern_sdk::Key;
 
@@ -957,6 +990,70 @@ mod tests {
         ] {
             assert!(text.contains(figure), "{figure:?} is missing from:\n{text}");
         }
+    }
+
+    #[test]
+    fn outcome_reasons_follow_the_period_without_counting_skips_as_executions() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let mut store = Store::open(&paths.database).unwrap();
+        for (id, age, event) in [
+            ("empty", 1, RunEvent::PreflightEmpty),
+            ("unchanged", 1, RunEvent::PreflightUnchanged),
+            ("sources", 1, RunEvent::SourcesUnchanged),
+            ("deferred", 1, RunEvent::UsageDeferred { due_at: at() }),
+            (
+                "covered",
+                1,
+                RunEvent::EarlyCovered {
+                    source_run: "agent".into(),
+                },
+            ),
+            ("agent", 1, RunEvent::AgentNoChanges),
+            ("older", 10, RunEvent::UsageDeferred { due_at: at() }),
+        ] {
+            let skip = matches!(
+                &event,
+                RunEvent::UsageDeferred { .. } | RunEvent::EarlyCovered { .. }
+            );
+            let mut run = if skip {
+                let mut run = record(id, "deps", age, RunStatus::Skipped);
+                run.finished_at = Some(run.created_at);
+                run
+            } else {
+                started(record(id, "deps", age, RunStatus::NoChanges), 1)
+            };
+            if matches!(&event, RunEvent::AgentNoChanges) {
+                run.native_session = Some(NativeSession {
+                    source: "reveil:omp".into(),
+                    agent: "omp".into(),
+                    kind: "session".into(),
+                    value: "ses_123".into(),
+                });
+            }
+            store.save_event(&run, "outcome recorded", event).unwrap();
+        }
+
+        let mut insights = Insights::default();
+        insights.refresh(&paths, at()).unwrap();
+        let f = Filters::default();
+        let text = shown(&insights, &f);
+        for figure in [
+            "Executions: 1",
+            "Preflight avoided: 75% (3 of 4 starts",
+            "Preflight found nothing: 1",
+            "Preflight key unchanged: 1",
+            "Sources unchanged: 1",
+            "Deferred for usage: 1",
+            "Covered by an early run: 1",
+            "Agent reported no changes: 1",
+        ] {
+            assert!(text.contains(figure), "{figure:?} is missing from:\n{text}");
+        }
+
+        insights.change("period", "14");
+        let text = shown(&insights, &f);
+        assert!(text.contains("Deferred for usage: 2"), "{text}");
     }
 
     #[test]

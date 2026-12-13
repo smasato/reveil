@@ -67,6 +67,8 @@
 //! of all files, then atomically replaces the symlink-resolved target and
 //! syncs it.
 
+pub(crate) mod explain;
+
 use chrono::{DateTime, TimeDelta, Utc};
 use chrono_tz::Tz;
 use eyre::{Context, Result, eyre};
@@ -79,6 +81,7 @@ use std::str::FromStr;
 
 use crate::model::{Reschedule, Settings, Task};
 use crate::usage::{Pull, UsagePolicy, WindowPolicy};
+use explain::{IncludedSnippet, PromptPartKind, Scope, Trace};
 
 /// Loaded configuration with task defaults already merged in.
 #[derive(Clone, Debug)]
@@ -210,14 +213,14 @@ struct RawSettings {
 }
 
 /// A duration field accepts a duration string ("2h") or bare integer seconds.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum RawDuration {
     String(String),
     Seconds(i64),
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDefaults {
     repo: Option<String>,
@@ -236,50 +239,8 @@ struct RawDefaults {
     usage_defer: Option<bool>,
     pull: Option<bool>,
     resources: Option<Vec<String>>,
+    sources: Option<Vec<String>>,
     auto_clear_merged_pr: Option<bool>,
-}
-
-impl RawDefaults {
-    /// `self` (a task file's defaults) wins field by field over `base`.
-    fn over(&self, base: &RawDefaults) -> RawDefaults {
-        RawDefaults {
-            repo: self.repo.clone().or_else(|| base.repo.clone()),
-            base_remote: self
-                .base_remote
-                .clone()
-                .or_else(|| base.base_remote.clone()),
-            base_branch: self
-                .base_branch
-                .clone()
-                .or_else(|| base.base_branch.clone()),
-            timezone: self.timezone.clone().or_else(|| base.timezone.clone()),
-            timeout: self.timeout.clone().or_else(|| base.timeout.clone()),
-            model: self.model.clone().or_else(|| base.model.clone()),
-            thinking: self.thinking.clone().or_else(|| base.thinking.clone()),
-            advisor_model: self
-                .advisor_model
-                .clone()
-                .or_else(|| base.advisor_model.clone()),
-            preflight: self.preflight.clone().or_else(|| base.preflight.clone()),
-            worktree_preflight: self
-                .worktree_preflight
-                .clone()
-                .or_else(|| base.worktree_preflight.clone()),
-            reschedule: self.reschedule.or(base.reschedule),
-            reschedule_min: self
-                .reschedule_min
-                .clone()
-                .or_else(|| base.reschedule_min.clone()),
-            reschedule_max: self
-                .reschedule_max
-                .clone()
-                .or_else(|| base.reschedule_max.clone()),
-            usage_defer: self.usage_defer.or(base.usage_defer),
-            pull: self.pull.or(base.pull),
-            resources: self.resources.clone().or_else(|| base.resources.clone()),
-            auto_clear_merged_pr: self.auto_clear_merged_pr.or(base.auto_clear_merged_pr),
-        }
-    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -306,6 +267,7 @@ struct RawTask {
     usage_defer: Option<bool>,
     pull: Option<bool>,
     resources: Option<Vec<String>>,
+    sources: Option<Vec<String>>,
     auto_clear_merged_pr: Option<bool>,
 }
 
@@ -316,12 +278,16 @@ struct RawTask {
 /// Read and validate the main config and every task file, resolving
 /// symlinks first.
 pub fn load(path: &Path) -> Result<Config> {
-    load_with(path, None)
+    load_with(path, None, None)
 }
 
-/// Like `load`, but `replace` substitutes the text of one resolved file, so
-/// an edit is validated together with every other file before it is written.
-fn load_with(path: &Path, replace: Option<(&Path, &str)>) -> Result<Config> {
+/// `replace` substitutes the text of one resolved file so an edit can be
+/// validated before writing. `trace` records how one task was resolved.
+fn load_with(
+    path: &Path,
+    replace: Option<(&Path, &str)>,
+    mut trace: Option<&mut Trace<'_>>,
+) -> Result<Config> {
     let read = |file: &Path| -> Result<String> {
         let target = resolve(file)?;
         if let Some((replaced, text)) = replace
@@ -336,16 +302,24 @@ fn load_with(path: &Path, replace: Option<(&Path, &str)>) -> Result<Config> {
     let raw: RawFile = toml::from_str(&main_text)
         .wrap_err("invalid TOML config")
         .wrap_err_with(|| format!("invalid config {}", path.display()))?;
+    if let Some(trace) = trace.as_deref_mut() {
+        trace.main_text = main_text;
+    }
     let mut files = Vec::new();
     for file in task_files(path)? {
         let text = read(&file)?;
         let parsed: RawTaskFile = toml::from_str(&text)
             .wrap_err("invalid TOML task file")
             .wrap_err_with(|| format!("invalid task file {}", file.display()))?;
+        if let Some(trace) = trace.as_deref_mut()
+            && parsed.tasks.contains_key(trace.id)
+        {
+            trace.task_file_text = Some(text);
+        }
         files.push((file, parsed));
     }
     let mut snippets = Snippets::new(Some(snippets_dir(path)));
-    build_config(path, &raw, &files, &mut snippets)
+    build_config(path, &raw, &files, &mut snippets, trace)
 }
 
 /// Parse main config text alone (no task files) into a validated `Config`.
@@ -357,6 +331,7 @@ pub fn parse(text: &str) -> Result<Config> {
         &raw,
         &[],
         &mut Snippets::new(None),
+        None,
     )
 }
 
@@ -423,7 +398,13 @@ fn visible_files(dir: &Path, extension: &str) -> Result<Vec<PathBuf>> {
 /// Lazily read, validated snippets, each read once per load.
 struct Snippets {
     dir: Option<PathBuf>,
-    loaded: BTreeMap<String, String>,
+    loaded: BTreeMap<String, Snippet>,
+}
+
+struct Snippet {
+    text: String,
+    // Leading newlines are omitted in the prompt but count in source lines.
+    start: usize,
 }
 
 impl Snippets {
@@ -434,36 +415,47 @@ impl Snippets {
         }
     }
 
-    fn get(&mut self, name: &str) -> Result<&str> {
+    fn path(&self, name: &str) -> Result<PathBuf> {
+        let dir = self
+            .dir
+            .as_ref()
+            .ok_or_else(|| eyre!("snippet '{name}': includes need a config file"))?;
+        Ok(dir.join(format!("{name}.md")))
+    }
+
+    fn get(&mut self, name: &str) -> Result<&Snippet> {
         if !self.loaded.contains_key(name) {
-            let dir = self
-                .dir
-                .as_ref()
-                .ok_or_else(|| eyre!("snippet '{name}': includes need a config file"))?;
-            let file = dir.join(format!("{name}.md"));
-            let text = std::fs::read_to_string(&file)
+            let file = self.path(name)?;
+            let mut text = std::fs::read_to_string(&file)
                 .wrap_err_with(|| format!("snippet '{name}': read {}", file.display()))?;
             if text.contains(INCLUDE_MARK) {
                 return Err(eyre!(
                     "snippet '{name}': snippets cannot include other snippets"
                 ));
             }
-            let text = text.trim_matches('\n');
             if text.trim().is_empty() {
                 return Err(eyre!("snippet '{name}': {} is empty", file.display()));
             }
-            self.loaded.insert(name.to_string(), text.to_string());
+            let start = text.len() - text.trim_start_matches('\n').len();
+            text.truncate(text.trim_end_matches('\n').len());
+            self.loaded
+                .insert(name.to_string(), Snippet { text, start });
         }
         Ok(&self.loaded[name])
     }
 }
 
-/// Replace every `{{include <name>}}` line of `prompt` with that snippet.
-fn expand_includes(prompt: &str, snippets: &mut Snippets) -> Result<String> {
+/// Append a prompt part, replacing every `{{include <name>}}` line.
+fn expand_includes(
+    prompt: &str,
+    snippets: &mut Snippets,
+    out: &mut String,
+    mut includes: Option<&mut Vec<IncludedSnippet>>,
+) -> Result<()> {
     if !prompt.contains(INCLUDE_MARK) {
-        return Ok(prompt.to_string());
+        out.push_str(prompt);
+        return Ok(());
     }
-    let mut out = String::with_capacity(prompt.len());
     for (index, line) in prompt.split('\n').enumerate() {
         if index > 0 {
             out.push('\n');
@@ -491,9 +483,17 @@ fn expand_includes(prompt: &str, snippets: &mut Snippets) -> Result<String> {
                     line.trim()
                 )
             })?;
-        out.push_str(snippets.get(name)?);
+        let snippet = snippets.get(name)?;
+        out.push_str(&snippet.text[snippet.start..]);
+        if let Some(includes) = includes.as_deref_mut() {
+            let line = snippet.start + 1;
+            includes.push(IncludedSnippet {
+                file: snippets.path(name)?,
+                line,
+            });
+        }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Change detector for the main config and the task files, including files
@@ -532,6 +532,7 @@ fn build_config(
     raw: &RawFile,
     files: &[(PathBuf, RawTaskFile)],
     snippets: &mut Snippets,
+    mut trace: Option<&mut Trace<'_>>,
 ) -> Result<Config> {
     let settings = build_settings(&raw.settings, raw.usage.as_ref())?;
     let limits = &settings.resource_limits;
@@ -540,16 +541,23 @@ fn build_config(
     let mut sources: BTreeMap<String, PathBuf> = BTreeMap::new();
     for (id, raw_task) in &raw.tasks {
         check_task_id(id)?;
-        let mut task = build_task(id, raw_task, &raw.defaults, limits)?;
-        task.prompt =
-            expand_includes(&task.prompt, snippets).wrap_err_with(|| format!("task '{id}'"))?;
+        let mut trace = trace.as_deref_mut().filter(|trace| trace.id == id.as_str());
+        let mut task = build_task(
+            id,
+            raw_task,
+            &raw.defaults,
+            None,
+            limits,
+            trace.as_deref_mut(),
+        )?;
+        task.prompt = render_prompt(task.prompt, None, snippets, trace)
+            .wrap_err_with(|| format!("task '{id}'"))?;
         tasks.insert(id.clone(), task);
         sources.insert(id.clone(), path.to_path_buf());
     }
     for (file, task_file) in files {
         let context = || format!("invalid task file {}", file.display());
         check_defaults(&task_file.defaults, limits).wrap_err_with(context)?;
-        let defaults = task_file.defaults.over(&raw.defaults);
         for (id, raw_task) in &task_file.tasks {
             check_task_id(id).wrap_err_with(context)?;
             if let Some(previous) = sources.get(id) {
@@ -559,8 +567,17 @@ fn build_config(
                     file.display()
                 ));
             }
-            let mut task = build_task(id, raw_task, &defaults, limits).wrap_err_with(context)?;
-            task.prompt = expand_includes(&wrap_prompt(&task_file.prompt, &task.prompt), snippets)
+            let mut trace = trace.as_deref_mut().filter(|trace| trace.id == id.as_str());
+            let mut task = build_task(
+                id,
+                raw_task,
+                &raw.defaults,
+                Some(&task_file.defaults),
+                limits,
+                trace.as_deref_mut(),
+            )
+            .wrap_err_with(context)?;
+            task.prompt = render_prompt(task.prompt, Some(&task_file.prompt), snippets, trace)
                 .wrap_err_with(|| format!("task '{id}'"))
                 .wrap_err_with(context)?;
             tasks.insert(id.clone(), task);
@@ -589,25 +606,57 @@ fn check_defaults(defaults: &RawDefaults, limits: &BTreeMap<String, usize>) -> R
     if let Some(resources) = &defaults.resources {
         check_resources(resources, limits).map_err(|e| eyre!("defaults: {e}"))?;
     }
+    if let Some(sources) = &defaults.sources {
+        check_sources(sources).wrap_err("defaults")?;
+    }
     Ok(())
 }
 
-/// Surround a task prompt with its file's shared header and footer, one
-/// blank line apart. Without either part the prompt is kept verbatim.
-fn wrap_prompt(shared: &RawPrompt, prompt: &str) -> String {
-    let header = shared.header.as_deref().map(|text| text.trim_matches('\n'));
-    let footer = shared.footer.as_deref().map(|text| text.trim_matches('\n'));
-    if header.is_none_or(|text| text.trim().is_empty())
-        && footer.is_none_or(|text| text.trim().is_empty())
-    {
-        return prompt.to_string();
+/// Join the prompt parts one blank line apart, expanding includes in order.
+/// With no shared parts the task prompt keeps its original surrounding lines.
+fn render_prompt(
+    prompt: String,
+    shared: Option<&RawPrompt>,
+    snippets: &mut Snippets,
+    mut trace: Option<&mut Trace<'_>>,
+) -> Result<String> {
+    fn shared_part(part: Option<&str>) -> Option<&str> {
+        part.map(|text| text.trim_matches('\n'))
+            .filter(|text| !text.trim().is_empty())
     }
-    [header, Some(prompt.trim_matches('\n')), footer]
-        .into_iter()
-        .flatten()
-        .filter(|part| !part.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
+
+    let header = shared_part(shared.and_then(|shared| shared.header.as_deref()));
+    let footer = shared_part(shared.and_then(|shared| shared.footer.as_deref()));
+    let wrapped = header.is_some() || footer.is_some();
+    if !wrapped && !prompt.contains(INCLUDE_MARK) {
+        if let Some(trace) = trace {
+            trace.prompt_part(PromptPartKind::Body);
+        }
+        return Ok(prompt);
+    }
+    let body = if wrapped {
+        prompt.trim_matches('\n')
+    } else {
+        &prompt
+    };
+    let mut out = String::with_capacity(
+        body.len()
+            + header.map_or(0, |text| text.len() + 2)
+            + footer.map_or(0, |text| text.len() + 2),
+    );
+    for (kind, part) in [
+        (PromptPartKind::Header, header),
+        (PromptPartKind::Body, Some(body)),
+        (PromptPartKind::Footer, footer),
+    ] {
+        let Some(part) = part else { continue };
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        let includes = trace.as_deref_mut().map(|trace| trace.prompt_part(kind));
+        expand_includes(part, snippets, &mut out, includes)?;
+    }
+    Ok(out)
 }
 
 fn build_settings(raw: &RawSettings, usage: Option<&RawUsage>) -> Result<Settings> {
@@ -668,6 +717,44 @@ fn check_resources(resources: &[String], limits: &BTreeMap<String, usize>) -> Re
         if resources[..index].contains(name) {
             return Err(eyre!("resource '{name}' is listed more than once"));
         }
+    }
+    Ok(())
+}
+
+/// Source patterns are repo-relative globs using `/` as the separator.
+fn check_sources(patterns: &[String]) -> Result<()> {
+    for pattern in patterns {
+        let bytes = pattern.as_bytes();
+        let drive = bytes.get(1) == Some(&b':') && bytes[0].is_ascii_alphabetic();
+        if pattern.trim() != pattern
+            || pattern.chars().any(char::is_control)
+            || pattern.starts_with('~')
+            || pattern.starts_with("\\\\")
+            || drive
+            || pattern
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+        {
+            return Err(eyre!(
+                "sources pattern {pattern:?} must be a non-empty repo-relative glob \
+                 without empty, '.' or '..' path components"
+            ));
+        }
+        let mut chars = pattern.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\'
+                && chars
+                    .next()
+                    .is_some_and(|escaped| !"\\*?[]{},".contains(escaped))
+            {
+                return Err(eyre!(
+                    "sources pattern {pattern:?} must use '/' as its path separator"
+                ));
+            }
+        }
+    }
+    if !patterns.is_empty() {
+        crate::worktree::compile_sources(patterns).wrap_err("sources")?;
     }
     Ok(())
 }
@@ -784,93 +871,106 @@ fn check_usage_name(field: &str, value: &str) -> Result<String> {
 fn build_task(
     id: &str,
     raw: &RawTask,
-    defaults: &RawDefaults,
+    main_defaults: &RawDefaults,
+    file_defaults: Option<&RawDefaults>,
     limits: &BTreeMap<String, usize>,
+    mut trace: Option<&mut Trace<'_>>,
 ) -> Result<Task> {
     let fail = |msg: &str| eyre!("task '{id}': {msg}");
 
-    fn pick<'a>(
-        task_value: &'a Option<String>,
-        default_value: &'a Option<String>,
-    ) -> Option<&'a str> {
-        task_value.as_deref().or(default_value.as_deref())
+    macro_rules! pick {
+        (local $field:ident) => {
+            Trace::selected(
+                trace.as_deref_mut(),
+                stringify!($field),
+                raw.$field.as_ref().map(|value| (value, Scope::Task)),
+                Scope::BuiltIn,
+            )
+        };
+        ($field:ident) => {
+            pick!($field, BuiltIn)
+        };
+        ($field:ident, $fallback:ident) => {
+            Trace::selected(
+                trace.as_deref_mut(),
+                stringify!($field),
+                raw.$field
+                    .as_ref()
+                    .map(|value| (value, Scope::Task))
+                    .or_else(|| {
+                        file_defaults
+                            .and_then(|defaults| defaults.$field.as_ref())
+                            .map(|value| (value, Scope::TaskFileDefaults))
+                    })
+                    .or_else(|| {
+                        main_defaults
+                            .$field
+                            .as_ref()
+                            .map(|value| (value, Scope::MainDefaults))
+                    }),
+                Scope::$fallback,
+            )
+        };
     }
 
-    let repo_raw = pick(&raw.repo, &defaults.repo)
+    let repo_raw = pick!(repo)
         .ok_or_else(|| fail("repo is required (set it in the task or in [defaults])"))?;
-    let base_remote = pick(&raw.base_remote, &defaults.base_remote)
+    let base_remote = pick!(base_remote)
         .map(|s| check_nonempty("base_remote", s))
         .transpose()
         .map_err(|e| fail(&e.to_string()))?
         .unwrap_or_else(|| "origin".to_string());
-    let base_branch = pick(&raw.base_branch, &defaults.base_branch)
+    let base_branch = pick!(base_branch)
         .ok_or_else(|| fail("base_branch is required (set it in the task or in [defaults])"))
         .and_then(|s| check_nonempty("base_branch", s).map_err(|e| fail(&e.to_string())))?;
-    let timezone = pick(&raw.timezone, &defaults.timezone)
-        .map(check_timezone)
+    let timezone = pick!(timezone)
+        .map(|s| check_timezone(s))
         .transpose()
         .map_err(|e| fail(&e.to_string()))?
         .unwrap_or_else(|| "Asia/Tokyo".to_string());
-    let timeout_secs = match raw.timeout.as_ref().or(defaults.timeout.as_ref()) {
+    let timeout_secs = match pick!(timeout) {
         None => 2 * 60 * 60,
         Some(value) => duration_secs("timeout", value).map_err(|e| fail(&e.to_string()))?,
     };
-    let model = pick(&raw.model, &defaults.model)
+    let model = pick!(model, Omp)
         .map(|s| check_nonempty("model", s))
         .transpose()
         .map_err(|e| fail(&e.to_string()))?;
-    let thinking = pick(&raw.thinking, &defaults.thinking)
-        .map(check_thinking)
+    let thinking = pick!(thinking, Omp)
+        .map(|s| check_thinking(s))
         .transpose()
         .map_err(|e| fail(&e.to_string()))?;
-    let advisor_model = pick(&raw.advisor_model, &defaults.advisor_model)
-        .map(check_model_ref)
+    let advisor_model = pick!(advisor_model, Omp)
+        .map(|s| check_model_ref(s))
         .transpose()
         .map_err(|e| fail(&e.to_string()))?;
-    let checks = |field: &str, own: &Option<Vec<String>>, inherited: &Option<Vec<String>>| {
-        let commands = own
-            .as_ref()
-            .or(inherited.as_ref())
-            .cloned()
-            .unwrap_or_default();
-        if commands.iter().any(|command| command.trim().is_empty()) {
+    let checks = |field: &str, commands: Option<&Vec<String>>| {
+        if commands.is_some_and(|commands| commands.iter().any(|c| c.trim().is_empty())) {
             return Err(fail(&format!("{field} commands must not be empty")));
         }
-        Ok(commands)
+        Ok(commands.cloned().unwrap_or_default())
     };
-    let preflight = checks("preflight", &raw.preflight, &defaults.preflight)?;
-    let worktree_preflight = checks(
-        "worktree_preflight",
-        &raw.worktree_preflight,
-        &defaults.worktree_preflight,
-    )?;
-    let resources = match &raw.resources {
-        Some(own) => {
-            check_resources(own, limits).map_err(|e| fail(&e.to_string()))?;
-            own.clone()
-        }
-        // An inherited list was checked with its `[defaults]`.
-        None => defaults.resources.clone().unwrap_or_default(),
-    };
-    let reschedule = if raw.reschedule.or(defaults.reschedule).unwrap_or(false) {
-        let bound = |field: &str, own: &Option<RawDuration>, inherited: &Option<RawDuration>| {
-            own.as_ref()
-                .or(inherited.as_ref())
+    let preflight = checks("preflight", pick!(preflight))?;
+    let worktree_preflight = checks("worktree_preflight", pick!(worktree_preflight))?;
+    // Inherited lists were already checked with their `[defaults]`.
+    if let Some(own) = &raw.resources {
+        check_resources(own, limits).map_err(|e| fail(&e.to_string()))?;
+    }
+    let resources = pick!(resources).cloned().unwrap_or_default();
+    if let Some(own) = &raw.sources {
+        check_sources(own).wrap_err_with(|| format!("task '{id}'"))?;
+    }
+    let sources = pick!(sources).cloned().unwrap_or_default();
+    let reschedule = if pick!(reschedule).copied().unwrap_or(false) {
+        let bound = |field: &str, value: Option<&RawDuration>| {
+            value
                 .map(|value| duration_secs(field, value).map_err(|e| fail(&e.to_string())))
                 .transpose()
         };
-        let min_secs = bound(
-            "reschedule_min",
-            &raw.reschedule_min,
-            &defaults.reschedule_min,
-        )?
-        .unwrap_or(RESCHEDULE_MIN_SECS);
-        let max_secs = bound(
-            "reschedule_max",
-            &raw.reschedule_max,
-            &defaults.reschedule_max,
-        )?
-        .unwrap_or(RESCHEDULE_MAX_SECS);
+        let min_secs =
+            bound("reschedule_min", pick!(reschedule_min))?.unwrap_or(RESCHEDULE_MIN_SECS);
+        let max_secs =
+            bound("reschedule_max", pick!(reschedule_max))?.unwrap_or(RESCHEDULE_MAX_SECS);
         if min_secs > max_secs {
             return Err(fail(&format!(
                 "reschedule_min ({}) must not exceed reschedule_max ({})",
@@ -884,26 +984,20 @@ fn build_task(
     };
 
     // Task-local fields: present only on the task itself, never inherited.
-    let description = raw.description.clone().unwrap_or_default();
-    let prompt = raw
-        .prompt
-        .as_deref()
-        .ok_or_else(|| fail("prompt is required"))?
-        .to_string();
+    let description = pick!(local description).cloned().unwrap_or_default();
+    let prompt = pick!(local prompt)
+        .cloned()
+        .ok_or_else(|| fail("prompt is required"))?;
     if prompt.trim().is_empty() {
         return Err(fail("prompt must not be empty"));
     }
-    let enabled = raw.enabled.unwrap_or(false);
-    let rrule = raw
-        .rrule
-        .as_deref()
-        .ok_or_else(|| fail("rrule is required"))?
-        .to_string();
-    let dtstart = raw
-        .dtstart
-        .as_deref()
-        .ok_or_else(|| fail("dtstart is required"))?
-        .to_string();
+    let enabled = pick!(local enabled).copied().unwrap_or(false);
+    let rrule = pick!(local rrule)
+        .cloned()
+        .ok_or_else(|| fail("rrule is required"))?;
+    let dtstart = pick!(local dtstart)
+        .cloned()
+        .ok_or_else(|| fail("dtstart is required"))?;
 
     crate::schedule::validate_task_schedule(&timezone, &dtstart, &rrule)
         .map_err(|e| fail(&e.to_string()))?;
@@ -926,13 +1020,11 @@ fn build_task(
         preflight,
         worktree_preflight,
         reschedule,
-        usage_defer: raw.usage_defer.or(defaults.usage_defer).unwrap_or(true),
-        pull: raw.pull.or(defaults.pull).unwrap_or(true),
+        usage_defer: pick!(usage_defer).copied().unwrap_or(true),
+        pull: pick!(pull).copied().unwrap_or(true),
         resources,
-        auto_clear_merged_pr: raw
-            .auto_clear_merged_pr
-            .or(defaults.auto_clear_merged_pr)
-            .unwrap_or(false),
+        sources,
+        auto_clear_merged_pr: pick!(auto_clear_merged_pr).copied().unwrap_or(false),
     })
 }
 
@@ -1183,7 +1275,7 @@ fn edit_locked(
     // The mutated file must still load, with every other file, as a fully
     // valid config before write.
     let out = doc.to_string();
-    load_with(config, Some((target, &out)))
+    load_with(config, Some((target, &out)), None)
         .wrap_err("refusing to write: resulting config is invalid")?;
 
     atomic_write(target, out.as_bytes())
@@ -2654,6 +2746,62 @@ dtstart = "2025-01-01T08:00:00"
         let error = format!("{:#}", load(&path).unwrap_err());
         assert!(error.contains("deps.toml"), "{error}");
         assert!(error.contains("defaults: resource 'gpu'"), "{error}");
+    }
+
+    #[test]
+    fn sources_inherit_through_task_files_and_can_be_cleared() {
+        let dir = dir();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, format!("{TASK_DEFAULTS}sources = ['.env']\n")).unwrap();
+        task_file_at(dir.path(), "inherit.toml", &task_text("inherited", ""));
+        task_file_at(
+            dir.path(),
+            "override.toml",
+            &format!(
+                "[defaults]\nsources = ['config/**/*.env']\n{}{}",
+                task_text("file", ""),
+                task_text("task", "sources = ['.env.local']\n")
+            ),
+        );
+        task_file_at(
+            dir.path(),
+            "clear.toml",
+            &format!("[defaults]\nsources = []\n{}", task_text("clear", "")),
+        );
+
+        let tasks = load(&path).unwrap().tasks;
+        assert_eq!(tasks["inherited"].sources, [".env"]);
+        assert_eq!(tasks["file"].sources, ["config/**/*.env"]);
+        assert_eq!(tasks["task"].sources, [".env.local"]);
+        assert!(tasks["clear"].sources.is_empty());
+    }
+
+    #[test]
+    fn sources_reject_invalid_and_nonrelative_patterns_in_every_scope() {
+        for pattern in [
+            "''",
+            "' '",
+            "'/tmp/env'",
+            "'~/env'",
+            "'C:/env'",
+            "'./env'",
+            "'config/../env'",
+            "'config//env'",
+            r"'config\env'",
+            "'config/['",
+        ] {
+            let sources = format!("sources = [{pattern}]\n");
+            let error = format!(
+                "{:#}",
+                parse(&format!("{TASK_DEFAULTS}{sources}")).unwrap_err()
+            );
+            assert!(error.contains("defaults: sources"), "{pattern}: {error}");
+            let error = format!(
+                "{:#}",
+                parse(&format!("{TASK_DEFAULTS}{}", task_text("a", &sources))).unwrap_err()
+            );
+            assert!(error.contains("task 'a': sources"), "{pattern}: {error}");
+        }
     }
 
     #[test]

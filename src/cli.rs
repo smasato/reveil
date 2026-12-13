@@ -8,6 +8,7 @@
 //! when no daemon is provably running.
 
 mod completion;
+mod explain;
 mod tern;
 
 use crate::paths::Paths;
@@ -113,6 +114,8 @@ enum Commands {
     Clear(RunRef),
     /// Show scheduler status: tracked runs, occupancy and config health.
     Status,
+    /// Diagnose configuration, service, daemon tools and Tern without starting a run.
+    Doctor(DoctorCmd),
     /// List recorded runs, newest first.
     History(HistoryCmd),
     /// Show one run with its event log.
@@ -185,7 +188,7 @@ enum TaskSub {
     /// List configured tasks with their next scheduled run.
     List(ListCmd),
     /// Inspect effective settings, prompt and recent runs for a task.
-    Show(TaskRef),
+    Show(TaskShow),
     /// Add a disabled task; enable it separately with `task enable`.
     Add(Box<TaskAdd>),
     /// Set one field on a task: description, prompt, enabled, repo,
@@ -294,6 +297,23 @@ struct TaskRemove {
     /// Do not ask for confirmation.
     #[usage(short = 'y', long)]
     yes: bool,
+}
+
+#[derive(Debug, Args)]
+struct DoctorCmd {
+    /// Also start the login shell to locate omp. This runs shell startup files.
+    #[usage(long)]
+    login_shell: bool,
+}
+
+#[derive(Debug, Args)]
+struct TaskShow {
+    /// Task key.
+    #[usage(value_name = "TASK", complete = completion::tasks)]
+    task: String,
+    /// Show the source of each effective setting and prompt part.
+    #[usage(long)]
+    explain: bool,
 }
 
 #[derive(Debug, Args)]
@@ -519,6 +539,18 @@ pub async fn run() -> Result<()> {
                 json,
             )
             .await
+        }
+        Some(Commands::Doctor(cmd)) => {
+            let report = crate::doctor::run(&paths, cmd.login_shell).await?;
+            if json {
+                outln!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                outln!("{report}");
+            }
+            if report.failed() {
+                std::process::exit(1);
+            }
+            Ok(())
         }
         Some(Commands::Status) => {
             let result = ipc::call(&paths, crate::model::Command::Status).await?;
@@ -761,6 +793,7 @@ async fn task_command(command: TaskCmd, paths: &Paths, json: bool) -> Result<()>
             tern::dashboard::open(paths, tern::dashboard::Start::Tasks).await
         }
         Some(TaskSub::List(_)) => task_list(paths, json),
+        Some(TaskSub::Show(cmd)) if cmd.explain => explain::show(paths, &cmd.task, json),
         Some(TaskSub::Show(cmd)) => {
             let value = tern::detail::load(paths, &cmd.task).await?;
             if !json && let Some(session) = tern::connect()? {

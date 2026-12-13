@@ -107,15 +107,10 @@ pub(super) enum Origin {
 }
 
 impl Origin {
-    /// Start of the reason the daemon saves when it defers a run for usage.
-    /// An override keeps no other trace of who set it.
-    pub const USAGE_REASON: &'static str = "usage: ";
-
-    /// Who set an override, told by its `source_run` and `reason`.
-    pub fn of(source_run: Option<&str>, reason: Option<&str>) -> Self {
+    pub fn of(source_run: Option<&str>, usage_deferred: bool) -> Self {
         if source_run.is_some() {
             Self::Agent
-        } else if reason.is_some_and(|reason| reason.starts_with(Self::USAGE_REASON)) {
+        } else if usage_deferred {
             Self::Usage
         } else {
             Self::Manual
@@ -366,7 +361,7 @@ impl Upcoming {
                     model: model_label(task.model.as_deref(), task.thinking.as_deref()),
                     advisor: model_label(task.advisor_model.as_deref(), None),
                     origin: replacement.map_or(Origin::Regular, |value| {
-                        Origin::of(value.source_run.as_deref(), value.reason.as_deref())
+                        Origin::of(value.source_run.as_deref(), value.usage_deferred)
                     }),
                     reason: replacement
                         .and_then(|value| value.reason.clone())
@@ -850,6 +845,7 @@ mod tests {
             task_id: task.to_owned(),
             due_at,
             source_run: source_run.map(str::to_owned),
+            usage_deferred: false,
             reason: reason.map(str::to_owned),
             created_at: due_at - TimeDelta::days(1),
             schedule: config.tasks[task].schedule_fingerprint(),
@@ -971,14 +967,9 @@ rrule = "FREQ=HOURLY"
     #[test]
     fn an_override_is_told_apart_by_who_set_it() {
         let usage = "usage: anthropic/5h 3% left < 10%";
-        assert_eq!(Origin::of(None, None), Origin::Manual);
-        assert_eq!(Origin::of(None, Some("back from holiday")), Origin::Manual);
-        assert_eq!(Origin::of(None, Some(usage)), Origin::Usage);
-        // Only the daemon's exact prefix marks a deferral.
-        assert_eq!(Origin::of(None, Some("usage is fine")), Origin::Manual);
-        assert_eq!(Origin::of(None, Some("Usage: low")), Origin::Manual);
-        // A run's request stays one whatever reason it gives.
-        assert_eq!(Origin::of(Some("r1"), Some(usage)), Origin::Agent);
+        assert_eq!(Origin::of(None, false), Origin::Manual);
+        assert_eq!(Origin::of(None, true), Origin::Usage);
+        assert_eq!(Origin::of(Some("r1"), false), Origin::Agent);
 
         let config = config(&[
             ("plain", "2026-01-01T06:00:00", "FREQ=DAILY"),
@@ -990,7 +981,12 @@ rrule = "FREQ=HOURLY"
         let hours = |hours| now + TimeDelta::hours(hours);
         let overrides = BTreeMap::from([
             replacement(&config, "held", hours(1), None, Some("back from holiday")),
-            replacement(&config, "throttled", hours(2), None, Some(usage)),
+            {
+                let (id, mut value) =
+                    replacement(&config, "throttled", hours(2), None, Some(usage));
+                value.usage_deferred = true;
+                (id, value)
+            },
             replacement(&config, "asked", hours(3), Some("r1"), None),
         ]);
         let schedule = Upcoming::new(&config, &overrides, now);

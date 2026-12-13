@@ -8,6 +8,43 @@ use eyre::{Context, Result};
 use super::{Store, decode_json, decode_opt_time, decode_status, decode_time, encode_time};
 use crate::model::{NativeSession, RunStatus};
 
+/// The reasons Insights breaks out of the no-change and skipped outcomes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutcomeReason {
+    PreflightEmpty,
+    PreflightUnchanged,
+    SourcesUnchanged,
+    UsageDeferred,
+    EarlyCovered,
+    AgentNoChanges,
+    UnclassifiedNoChanges,
+}
+
+impl OutcomeReason {
+    pub(crate) const ALL: [Self; 7] = [
+        Self::PreflightEmpty,
+        Self::PreflightUnchanged,
+        Self::SourcesUnchanged,
+        Self::UsageDeferred,
+        Self::EarlyCovered,
+        Self::AgentNoChanges,
+        Self::UnclassifiedNoChanges,
+    ];
+
+    fn from_event(status: RunStatus, kind: Option<&str>) -> Option<Self> {
+        match (status, kind) {
+            (RunStatus::NoChanges, Some("preflight_empty")) => Some(Self::PreflightEmpty),
+            (RunStatus::NoChanges, Some("preflight_unchanged")) => Some(Self::PreflightUnchanged),
+            (RunStatus::NoChanges, Some("sources_unchanged")) => Some(Self::SourcesUnchanged),
+            (RunStatus::Skipped, Some("usage_deferred")) => Some(Self::UsageDeferred),
+            (RunStatus::Skipped, Some("early_covered")) => Some(Self::EarlyCovered),
+            (RunStatus::NoChanges, Some("agent_no_changes")) => Some(Self::AgentNoChanges),
+            (RunStatus::NoChanges, _) => Some(Self::UnclassifiedNoChanges),
+            _ => None,
+        }
+    }
+}
+
 /// What Insights reads of one run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RunFacts {
@@ -18,6 +55,7 @@ pub(crate) struct RunFacts {
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
     pub status: RunStatus,
+    pub reason: Option<OutcomeReason>,
     /// Whether omp reported a conversation for the run.
     pub agent: bool,
     /// The transcript of that conversation, when omp saved it as a file.
@@ -30,7 +68,8 @@ impl Store {
     /// The runs recorded at or after `since`, in no particular order.
     pub(crate) fn run_facts(&self, since: DateTime<Utc>) -> Result<Vec<RunFacts>> {
         // A run leaves `attention` by starting another segment or by being
-        // stopped, so the audit events of no other run are searched.
+        // stopped. For outcomes, read only no-change and skipped runs and
+        // take the transition in the current segment, not later cleanup.
         let mut stmt = self
             .conn
             .prepare(
@@ -40,7 +79,24 @@ impl Store {
                  WHEN segment > 0 OR status IN ('interrupted', 'failed', 'timed_out', 'unknown') \
                  THEN EXISTS (SELECT 1 FROM events WHERE run_id = runs.id \
                  AND json_extract(data, '$.status') = 'attention') \
-                 ELSE 0 END \
+                 ELSE 0 END, \
+                 CASE WHEN status IN ('no_changes', 'skipped') THEN ( \
+                   SELECT CASE \
+                     WHEN json_type(data, '$.kind') IS NULL THEN CASE reason \
+                       WHEN 'preflight reported nothing to do; omp not started' THEN 'preflight_empty' \
+                       WHEN 'preflight key unchanged since the last no_changes run; omp not started' THEN 'preflight_unchanged' \
+                       WHEN 'occurrence deferred for usage' THEN 'usage_deferred' \
+                       WHEN 'occurrence covered by an early run' THEN 'early_covered' \
+                       WHEN 'business result and native session committed before tab cleanup' THEN 'agent_no_changes' \
+                     END \
+                     WHEN json_type(data, '$.kind') = 'text' \
+                       AND json_extract(data, '$.version') = 1 THEN json_extract(data, '$.kind') \
+                   END \
+                   FROM events WHERE run_id = runs.id \
+                     AND json_extract(data, '$.status') = runs.status \
+                     AND json_extract(data, '$.run.segment') = runs.segment \
+                   ORDER BY id LIMIT 1 \
+                 ) END \
                  FROM runs WHERE created_at >= ?1",
             )
             .wrap_err("prepare insights query")?;
@@ -53,13 +109,16 @@ impl Store {
                 .get::<_, Option<String>>(6)?
                 .map(|raw| decode_json::<NativeSession>(&raw, "native_session"))
                 .transpose()?;
+            let status = decode_status(row.get_ref(5)?.as_str()?)?;
+            let reason = OutcomeReason::from_event(status, row.get_ref(8)?.as_str_or_null()?);
             facts.push(RunFacts {
                 task_id: row.get(0)?,
                 created_at: decode_time(row.get(1)?)?,
                 first_started_at: decode_opt_time(row.get(2)?)?,
                 started_at: decode_opt_time(row.get(3)?)?,
                 finished_at: decode_opt_time(row.get(4)?)?,
-                status: decode_status(row.get_ref(5)?.as_str()?)?,
+                status,
+                reason,
                 agent: session.is_some(),
                 transcript: session
                     .filter(|session| session.agent == "omp" && session.kind == "path")
@@ -75,6 +134,7 @@ impl Store {
 mod tests {
     use super::*;
     use crate::model::RunRecord;
+    use crate::store::RunEvent;
     use chrono::TimeDelta;
     use std::collections::BTreeMap;
 
@@ -189,6 +249,83 @@ mod tests {
                 ("stopped".to_owned(), false),
                 ("waiting".to_owned(), true),
             ]
+        );
+    }
+
+    #[test]
+    fn old_reasons_require_the_matching_status_and_no_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let empty = "preflight reported nothing to do; omp not started";
+        let unchanged = "preflight key unchanged since the last no_changes run; omp not started";
+        let cases = [
+            (
+                "empty",
+                RunStatus::NoChanges,
+                empty,
+                Some(OutcomeReason::PreflightEmpty),
+            ),
+            (
+                "unchanged",
+                RunStatus::NoChanges,
+                unchanged,
+                Some(OutcomeReason::PreflightUnchanged),
+            ),
+            ("other_skip", RunStatus::Skipped, empty, None),
+        ];
+        for (id, status, reason, _) in cases {
+            let run = run(id, 0, status);
+            store.save(&run, reason).unwrap();
+            store
+                .conn
+                .execute(
+                    "UPDATE events SET data = json_remove(data, '$.version', '$.kind') \
+                     WHERE run_id = ?1",
+                    [id],
+                )
+                .unwrap();
+            store.save(&run, "later audit note").unwrap();
+        }
+        store
+            .save(&run("typed_state", 0, RunStatus::NoChanges), empty)
+            .unwrap();
+
+        let found = facts(&store);
+        for (id, _, _, expected) in cases {
+            assert_eq!(found[id].reason, expected, "{id}");
+        }
+        assert_eq!(
+            found["typed_state"].reason,
+            Some(OutcomeReason::UnclassifiedNoChanges)
+        );
+    }
+
+    #[test]
+    fn a_future_reason_version_does_not_reuse_an_earlier_segments_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let mut resumed = run("resumed", 0, RunStatus::NoChanges);
+        resumed.native_session = conversation("session", "ses_123");
+        store
+            .save_event(&resumed, "result saved", RunEvent::AgentNoChanges)
+            .unwrap();
+        resumed.segment += 1;
+        store
+            .save_event(&resumed, "result saved", RunEvent::AgentNoChanges)
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE events SET data = json_set(data, '$.version', 2) \
+                 WHERE run_id = ?1 AND json_extract(data, '$.run.segment') = ?2",
+                rusqlite::params![resumed.id, resumed.segment as i64],
+            )
+            .unwrap();
+        store.save(&resumed, "later audit note").unwrap();
+
+        assert_eq!(
+            facts(&store)["resumed"].reason,
+            Some(OutcomeReason::UnclassifiedNoChanges)
         );
     }
 

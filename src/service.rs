@@ -15,6 +15,24 @@ pub async fn status(paths: &Paths) -> Result<Value> {
     lifecycle(paths, Operation::Status).await
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) struct DoctorStatus {
+    pub installed: bool,
+    pub loaded: bool,
+    pub running: bool,
+    pub registered_path: Option<String>,
+    pub daemon: Option<Value>,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn doctor_status(paths: &Paths) -> Result<DoctorStatus> {
+    let host = launchd::System;
+    launchd::Service::discover(paths, &host)
+        .await?
+        .doctor_status()
+        .await
+}
+
 pub async fn restart(paths: &Paths) -> Result<Value> {
     lifecycle(paths, Operation::Restart).await
 }
@@ -47,7 +65,7 @@ async fn lifecycle(paths: &Paths, operation: Operation) -> Result<Value> {
 
 #[cfg(target_os = "macos")]
 mod launchd {
-    use super::{LABEL, Operation};
+    use super::{DoctorStatus, LABEL, Operation};
     use crate::{config, ipc, model::Command, paths::Paths};
     use eyre::{Context, Result, bail, eyre};
     use fs2::FileExt;
@@ -479,6 +497,22 @@ mod launchd {
                 "pid": snapshot.job.as_ref().and_then(|job| job.pid),
                 "state": snapshot.job.as_ref().map(|job| job.state.as_str()),
                 "daemon": snapshot.daemon,
+            })
+        }
+
+        pub(super) async fn doctor_status(&self) -> Result<DoctorStatus> {
+            let snapshot = self.inspect().await?;
+            let registered_path = snapshot.registration.as_ref().and_then(|r| {
+                r.value["EnvironmentVariables"]["PATH"]
+                    .as_str()
+                    .map(str::to_owned)
+            });
+            Ok(DoctorStatus {
+                installed: snapshot.registration.is_some(),
+                loaded: snapshot.job.is_some(),
+                running: snapshot.running(),
+                registered_path,
+                daemon: snapshot.daemon,
             })
         }
 

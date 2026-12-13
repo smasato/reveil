@@ -3,7 +3,7 @@ use crate::{
     model::*,
     paths::{Paths, private_dir},
     preflight, prompt, schedule,
-    store::Store,
+    store::{Baseline, RunEvent, Store},
     tern::Tern,
     usage,
     worktree::{self, CommandFiles, Tools},
@@ -43,9 +43,6 @@ const NOTIFICATION_SUMMARY_CHARS: usize = 200;
 /// a row usually share a cause (Tern, omp, network) that later runs would
 /// hit too.
 const STARTUP_FAILURE_LIMIT: u32 = 3;
-/// Event reason saved before a run's prompt is sent; a run that has it
-/// started omp.
-const PROMPT_SUBMITTED: &str = "prompt submission intent committed";
 type Reply = oneshot::Sender<Result<Value, String>>;
 
 struct Incoming {
@@ -87,12 +84,14 @@ enum WorkerEvent {
         run_id: String,
         stop: preflight::Stop,
     },
-    /// The checks reported a key. The reply carries the previous `no_changes`
-    /// conclusion when the key is unchanged and the run should not start omp.
-    Key {
+    /// The worker owns the task snapshot used at launch. A reload while it
+    /// prepares must not change the inputs associated with this decision.
+    Inputs {
         run_id: String,
-        key: String,
-        ack: oneshot::Sender<Result<Option<String>, String>>,
+        key: Option<String>,
+        fingerprint: String,
+        base_sha: Option<String>,
+        ack: oneshot::Sender<Result<Option<Baseline>, String>>,
     },
     Failed {
         run_id: String,
@@ -393,8 +392,17 @@ impl Engine {
     }
 
     fn persist(&mut self, run: &mut RunRecord, reason: &str) -> Result<()> {
+        self.persist_event(run, reason, RunEvent::State)
+    }
+
+    fn persist_event(
+        &mut self,
+        run: &mut RunRecord,
+        reason: &str,
+        event: RunEvent<'_>,
+    ) -> Result<()> {
         run.updated_at = Utc::now();
-        self.store.save(run, reason)?;
+        self.store.save_event(run, reason, event)?;
         if !run.status.holds_slot() {
             // A run that gave up its slot cannot keep shared resources.
             self.store.release_inactive_locks()?;
@@ -536,9 +544,7 @@ impl Engine {
         let config = Arc::clone(&self.config);
         let task = config.tasks.get(&run.task_id);
         // An early run must not move the task's schedule.
-        let pulled = self
-            .store
-            .run_has_event(&run.id, usage::PULL_REASON_PREFIX)?;
+        let pulled = self.store.was_pulled(&run.id)?;
         let outcome = (|| {
             if pulled {
                 return Err(
@@ -584,6 +590,7 @@ impl Engine {
                     task_id: task.id.clone(),
                     due_at,
                     source_run: Some(run.id.clone()),
+                    usage_deferred: false,
                     reason,
                     created_at: at,
                     schedule: task.schedule_fingerprint(),
@@ -851,6 +858,7 @@ impl Engine {
                     "automatic dispatch suspended ({reason}); fix the cause, then run `reveil daemon resume`"
                 ),
                 "occurrence skipped while dispatch is suspended",
+                RunEvent::State,
             ))
         } else if !rescheduled && let Some(early) = self.covering_early_run(task, due)? {
             Some((
@@ -859,24 +867,28 @@ impl Engine {
                     early.id
                 ),
                 "occurrence covered by an early run",
+                RunEvent::EarlyCovered {
+                    source_run: early.id,
+                },
             ))
         } else if self.store.blocking(&task.id, None)?.is_some() {
             Some((
                 "task already queued, running, awaiting attention or manually blocked".to_string(),
                 "same-task overlap skipped",
+                RunEvent::State,
             ))
         } else {
             None
         };
         match skip {
-            Some((summary, reason)) => {
+            Some((summary, reason, event)) => {
                 let mut skipped = new_record(task, &self.paths, due, false);
                 skipped.rescheduled = rescheduled;
                 skipped.status = RunStatus::Skipped;
                 skipped.released = true;
                 skipped.finished_at = Some(now);
                 skipped.summary = Some(summary);
-                self.persist(&mut skipped, reason)?;
+                self.persist_event(&mut skipped, reason, event)?;
             }
             None => {
                 self.queue(task, due, false, rescheduled)?;
@@ -898,12 +910,7 @@ impl Engine {
             .and_then(TimeDelta::try_seconds)
             .and_then(|lookahead| due.checked_sub_signed(lookahead))
             .unwrap_or(DateTime::<Utc>::MIN_UTC);
-        let Some(early) = self.store.last_with_events(
-            &task.id,
-            since,
-            [usage::PULL_REASON_PREFIX, PROMPT_SUBMITTED],
-        )?
-        else {
+        let Some(early) = self.store.last_submitted_pull(&task.id, since)? else {
             return Ok(None);
         };
         // The newest such run decides: an older one is further from `due`.
@@ -1049,11 +1056,16 @@ impl Engine {
                 "deferred for usage ({}); the task runs next at {due_at}",
                 block.why
             ));
-            engine.persist(&mut run, "occurrence deferred for usage")?;
+            engine.persist_event(
+                &mut run,
+                "occurrence deferred for usage",
+                RunEvent::UsageDeferred { due_at },
+            )?;
             engine.set_override(Override {
                 task_id: task.id.clone(),
                 due_at,
                 source_run: None,
+                usage_deferred: true,
                 reason: Some(format!("usage: {}", block.why)),
                 created_at: now,
                 schedule: task.schedule_fingerprint(),
@@ -1158,9 +1170,15 @@ impl Engine {
             }
             let mut record = new_record(task, &self.paths, now, false);
             let reason = usage::pull_reason(&surplus);
-            // The reason is saved with the run in one transaction, so the
-            // mark survives a restart (see `restore_pulled`).
-            self.persist(&mut record, &reason)?;
+            self.persist_event(
+                &mut record,
+                &reason,
+                RunEvent::UsagePulledForward {
+                    window: &surplus.key,
+                    remaining: surplus.remaining,
+                    resets_at: surplus.resets_at,
+                },
+            )?;
             tracing::info!(task = %task.id, run = %record.id, %reason, "run pulled forward for usage");
             self.pulled.insert(mark);
             available -= 1;
@@ -1174,10 +1192,8 @@ impl Engine {
     /// last at most a week, so older events cannot name a future reset.
     fn restore_pulled(&mut self, now: DateTime<Utc>) -> Result<()> {
         let since = now - TimeDelta::days(8);
-        for (task_id, reason) in self.store.event_reasons(usage::PULL_REASON_PREFIX, since)? {
-            if let Some((key, resets_at)) = usage::parse_pull_reason(&reason)
-                && resets_at + usage::RESET_JITTER > now
-            {
+        for (task_id, key, resets_at) in self.store.pull_marks(since)? {
+            if resets_at + usage::RESET_JITTER > now {
                 self.pulled.insert((task_id, key, resets_at));
             }
         }
@@ -1350,10 +1366,7 @@ impl Engine {
         {
             // A low window drops an early run instead of deferring the
             // task.
-            if self
-                .store
-                .run_has_event(&run.id, usage::PULL_REASON_PREFIX)?
-            {
+            if self.store.was_pulled(&run.id)? {
                 return Ok(Admission::Dropped(block));
             }
             if task.usage_defer {
@@ -1420,19 +1433,35 @@ impl Engine {
                             return Ok(Some(stop));
                         }
                     }
-                    // Compare the key once every check that may write it ran.
+                    // A worktree check can overwrite the key. Only compare
+                    // once every declared input is available.
+                    let compare = async |revision: Option<&str>| {
+                        compare_inputs(&sender, &id, task, &key, revision, &tools, &log).await
+                    };
                     if task.worktree_preflight.is_empty()
-                        && let Some(stop) = compare_key(&sender, &id, &key).await?
+                        && task.sources.is_empty()
+                        && !task.preflight.is_empty()
+                        && let Some(stop) = compare(None).await?
+                    {
+                        return Ok(Some(stop));
+                    }
+                    let base = worktree::Base {
+                        repo: &run.repo,
+                        remote: &task.base_remote,
+                        branch: &task.base_branch,
+                    };
+                    let revision = worktree::fetch_revision(&tools, &base, &log).await?;
+                    let source_sha = (!task.sources.is_empty()).then_some(revision.as_str());
+                    if source_sha.is_some()
+                        && task.worktree_preflight.is_empty()
+                        && let Some(stop) = compare(source_sha).await?
                     {
                         return Ok(Some(stop));
                     }
                     let prepared = worktree::prepare(
                         &tools,
-                        &worktree::Base {
-                            repo: &run.repo,
-                            remote: &task.base_remote,
-                            branch: &task.base_branch,
-                        },
+                        &base,
+                        &revision,
                         &task.id,
                         Utc::now().timestamp(),
                         &CommandFiles {
@@ -1462,7 +1491,7 @@ impl Engine {
                         {
                             return Ok(Some(stop));
                         }
-                        if let Some(stop) = compare_key(&sender, &id, &key).await? {
+                        if let Some(stop) = compare(source_sha).await? {
                             return Ok(Some(stop));
                         }
                     }
@@ -1703,7 +1732,11 @@ impl Engine {
                     }
                     // Persist intent before sending. A crash here must never cause automatic re-submission.
                     run.prompt_submitted = true;
-                    self.persist(&mut run, PROMPT_SUBMITTED)
+                    self.persist_event(
+                        &mut run,
+                        "prompt submission intent committed",
+                        RunEvent::PromptSubmissionIntent,
+                    )
                 })();
                 let _ = ack.send(result.map_err(|error: eyre::Report| format!("{error:#}")));
             }
@@ -1724,49 +1757,69 @@ impl Engine {
                             "{summary} (rerun with `reveil run {}` once fixed)",
                             run.task_id
                         ));
-                        self.persist(&mut run, "preflight failed; occurrence skipped")?;
+                        self.persist_event(
+                            &mut run,
+                            "preflight failed; occurrence skipped",
+                            RunEvent::PreflightFailed,
+                        )?;
                         self.notify(&run).await;
                     }
                     preflight::Stop::NothingToDo(summary) => {
                         run.status = RunStatus::NoChanges;
                         run.summary = Some(summary);
-                        self.persist(
+                        self.persist_event(
                             &mut run,
                             "preflight reported nothing to do; omp not started",
+                            RunEvent::PreflightEmpty,
                         )?;
                     }
                     preflight::Stop::Unchanged(summary) => {
                         run.status = RunStatus::NoChanges;
                         run.summary = Some(summary);
-                        self.persist(
+                        self.persist_event(
+                             &mut run,
+                             "preflight key unchanged since the last no_changes run; omp not started",
+                             RunEvent::PreflightUnchanged,
+                         )?;
+                    }
+                    preflight::Stop::SourcesUnchanged(summary) => {
+                        run.status = RunStatus::NoChanges;
+                        run.summary = Some(summary);
+                        self.persist_event(
                             &mut run,
-                            "preflight key unchanged since the last no_changes run; omp not started",
+                            "task sources unchanged; omp not started",
+                            RunEvent::SourcesUnchanged,
                         )?;
                     }
                 }
                 // A worktree preflight leaves a worktree nobody will use.
                 self.start_cleanup(&mut run)?;
             }
-            WorkerEvent::Key { run_id, key, ack } => {
+            WorkerEvent::Inputs {
+                run_id,
+                key,
+                fingerprint,
+                base_sha,
+                ack,
+            } => {
                 let result = (|| {
                     let mut run = self.record(&run_id)?;
                     if run.status != RunStatus::Starting {
                         bail!("run no longer permits startup");
                     }
-                    // A manual or rescheduled run is a request to look again.
-                    let unchanged = if run.manual || run.rescheduled {
-                        None
-                    } else {
-                        self.store
-                            .last_keyed(&run.task_id, &run.id)?
-                            .filter(|previous| {
-                                previous.status == RunStatus::NoChanges
-                                    && previous.preflight_key.as_deref() == Some(key.as_str())
-                            })
-                    };
-                    run.preflight_key = Some(key);
-                    self.persist(&mut run, "preflight key recorded")?;
-                    Ok(unchanged.map(|previous| unchanged_summary(&previous)))
+                    run.preflight_key = key;
+                    let previous = self
+                        .store
+                        .baseline(&run, &fingerprint, base_sha.is_some())?;
+                    self.persist_event(
+                        &mut run,
+                        "task inputs recorded",
+                        RunEvent::Inputs {
+                            fingerprint: &fingerprint,
+                            base_sha: base_sha.as_deref(),
+                        },
+                    )?;
+                    Ok(previous)
                 })();
                 let _ = ack.send(result.map_err(|error: eyre::Report| format!("{error:#}")));
             }
@@ -2046,7 +2099,12 @@ impl Engine {
                                 // commit together, so a crash cannot keep one
                                 // without the other.
                                 self.atomically(|engine| {
-                                    engine.persist(&mut run, "business result and native session committed before tab cleanup")?;
+                                     let event = if run.status == RunStatus::NoChanges {
+                                         RunEvent::AgentNoChanges
+                                     } else {
+                                         RunEvent::AgentResult
+                                     };
+                                     engine.persist_event(&mut run, "business result and native session committed before tab cleanup", event)?;
                                     engine.apply_next_run(&run, next_run)
                                 })?;
                                 if run.status.is_success() {
@@ -2350,6 +2408,9 @@ impl Engine {
     async fn command(&mut self, command: Command) -> Result<Value> {
         match command {
             Command::Status => self.status(),
+            Command::Doctor => {
+                crate::doctor::daemon_checks(&self.paths, &self.config.settings.tern_session).await
+            }
             Command::History { task_id, limit } => {
                 let runs = self.store.history(task_id.as_deref(), limit)?;
                 let runs: Vec<_> = runs.iter().map(|run| self.flagged(run)).collect();
@@ -2500,6 +2561,7 @@ impl Engine {
                     task_id: task_id.clone(),
                     due_at,
                     source_run: None,
+                    usage_deferred: false,
                     reason: reason
                         .map(|reason| reason.trim().to_owned())
                         .filter(|reason| !reason.is_empty()),
@@ -2799,39 +2861,75 @@ async fn persist_ready(
     response.await?.map_err(|error| eyre!(error))
 }
 
-/// Report the key the checks wrote, if any. Returns why the run stops when
-/// the key is unchanged since the task's last `no_changes` run.
-async fn compare_key(
+/// With both a key and sources, both must agree. A missing Git object
+/// invalidates the shortcut, not the run.
+async fn compare_inputs(
     sender: &mpsc::Sender<WorkerEvent>,
     id: &str,
+    task: &Task,
     path: &Path,
+    revision: Option<&str>,
+    tools: &Tools,
+    log: &Path,
 ) -> Result<Option<preflight::Stop>> {
-    let Some(key) = preflight::read_key(path)? else {
-        return Ok(None);
+    let key = if task.preflight.is_empty() && task.worktree_preflight.is_empty() {
+        None
+    } else {
+        preflight::read_key(path)?
     };
+    if key.is_none() && revision.is_none() {
+        return Ok(None);
+    }
     let (ack, response) = oneshot::channel();
     sender
-        .send(WorkerEvent::Key {
+        .send(WorkerEvent::Inputs {
             run_id: id.into(),
             key,
+            fingerprint: task.execution_fingerprint(),
+            base_sha: revision.map(str::to_owned),
             ack,
         })
         .await?;
-    Ok(response
-        .await?
-        .map_err(|error| eyre!(error))?
-        .map(preflight::Stop::Unchanged))
+    let Some(previous) = response.await?.map_err(|error| eyre!(error))? else {
+        return Ok(None);
+    };
+    if let Some(revision) = revision {
+        let Some(base) = &previous.base_sha else {
+            return Ok(None);
+        };
+        if base != revision {
+            match worktree::sources_unchanged(tools, &task.repo, base, revision, &task.sources, log)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => return Ok(None),
+                Err(error) => {
+                    tracing::warn!(run = id, %error, "unable to compare sources; running task");
+                    return Ok(None);
+                }
+            }
+        }
+        return Ok(Some(preflight::Stop::SourcesUnchanged(format!(
+            "sources unchanged since run {}",
+            previous.id
+        ))));
+    }
+    Ok(Some(preflight::Stop::Unchanged(unchanged_summary(
+        previous,
+    ))))
 }
 
-/// Summary of a run skipped because its key is unchanged. It names the run
-/// that reached the conclusion, also through a chain of such skips.
-fn unchanged_summary(previous: &RunRecord) -> String {
-    const PREFIX: &str = "preflight state unchanged since run ";
-    let summary = previous.summary.as_deref().unwrap_or("no summary");
-    if summary.starts_with(PREFIX) {
-        summary.to_string()
+/// Keep the original conclusion through consecutive skips, without
+/// interpreting text supplied by the agent as a marker.
+fn unchanged_summary(previous: Baseline) -> String {
+    let summary = previous.summary.unwrap_or_else(|| "no summary".into());
+    if previous.reused {
+        summary
     } else {
-        format!("{PREFIX}{}: {summary}", previous.id)
+        format!(
+            "preflight state unchanged since run {}: {summary}",
+            previous.id
+        )
     }
 }
 

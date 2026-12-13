@@ -7,6 +7,7 @@
 //! hooks instead of prompting, and reveil never passes `--yes`.
 
 use eyre::{Context, Result, bail, eyre};
+use globset::{Candidate, GlobBuilder, GlobSet};
 use serde::Deserialize;
 use std::{
     collections::HashMap,
@@ -19,7 +20,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex, PoisonError},
     time::Duration,
 };
-use tokio::sync::OwnedMutexGuard;
+use tokio::{process::Command, sync::OwnedMutexGuard};
 
 /// Scheduled runs use the `<agent>/<unix seconds>-<slug>` shape of
 /// interactive omp branches, so their pull requests look like the rest.
@@ -117,7 +118,115 @@ pub struct Base<'a> {
     pub branch: &'a str,
 }
 
-/// Fetch the base branch, reserve a free work branch and create its worktree.
+/// Fetch the base branch and return the exact commit to compare and check out.
+pub async fn fetch_revision(tools: &Tools, base: &Base<'_>, log: &Path) -> Result<String> {
+    // Fetch into both refs in one request. Other git processes can change
+    // the tracking ref or FETCH_HEAD before we read it; this ref is ours.
+    let snapshot = format!("refs/reveil/fetch/{}", ulid::Ulid::generate());
+    let revision = async {
+        let status = refresh_base(tools, base, log, Some(&snapshot)).await?;
+        if !status.success() {
+            bail!(
+                "git fetch of {}/{} failed ({status}) after one retry; stale refs are never used. See {}",
+                base.remote,
+                base.branch,
+                log.display()
+            );
+        }
+        let commit = format!("{snapshot}^{{commit}}");
+        let output = git_output(
+            tools,
+            &["rev-parse", "--verify", &commit],
+            base.repo,
+            log,
+        )
+        .await?;
+        let mut revision = String::from_utf8(output)?;
+        if revision.ends_with('\n') {
+            revision.pop();
+        }
+        if !is_object_id(&revision) {
+            bail!("git rev-parse did not report a full commit SHA");
+        }
+        Ok(revision)
+    }
+    .await;
+    // A failed fetch can still have updated refs, so remove the snapshot on
+    // failure as well. Keep the original error if both operations failed.
+    let removed = run(
+        &tools.git,
+        &["update-ref".as_ref(), "-d".as_ref(), snapshot.as_ref()],
+        base.repo,
+        log,
+        None,
+    )
+    .await;
+    let revision = revision?;
+    let status = removed?;
+    if !status.success() {
+        bail!("git update-ref could not remove the fetch snapshot ({status})");
+    }
+    Ok(revision)
+}
+
+pub(crate) fn compile_sources(patterns: &[String]) -> Result<GlobSet> {
+    let mut sources = GlobSet::builder();
+    for pattern in patterns {
+        sources.add(
+            GlobBuilder::new(pattern)
+                .literal_separator(true)
+                .build()
+                .wrap_err_with(|| format!("invalid source glob {pattern:?}"))?,
+        );
+    }
+    sources.build().wrap_err("compile source globs")
+}
+
+/// Compare two commit trees by repo-relative paths, never by the working copy.
+pub(crate) async fn sources_unchanged(
+    tools: &Tools,
+    repo: &Path,
+    previous: &str,
+    revision: &str,
+    patterns: &[String],
+    log: &Path,
+) -> Result<bool> {
+    if !is_object_id(previous) || !is_object_id(revision) {
+        bail!("source comparison requires full commit SHAs");
+    }
+    let sources = compile_sources(patterns)?;
+    // Treat a rename as a deletion plus an addition: both paths matter, and
+    // Git need not read file contents to detect renames.
+    let output = git_output(
+        tools,
+        &[
+            "diff-tree",
+            "-r",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-relative",
+            "--ignore-submodules=none",
+            previous,
+            revision,
+            "--",
+        ],
+        repo,
+        log,
+    )
+    .await?;
+    let mut paths = output.split(|&byte| byte == b'\0');
+    if paths.next_back() != Some(b"".as_slice()) {
+        bail!("git diff-tree did not return NUL-terminated paths");
+    }
+    Ok(!paths.any(|path| sources.is_match_candidate(&Candidate::from_bytes(path))))
+}
+
+fn is_object_id(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Reserve a free work branch and create its worktree at `revision`.
 ///
 /// `reserve` claims a name durably and returns `false` when another run
 /// already owns it. Names that exist locally or on the remote are skipped
@@ -125,6 +234,7 @@ pub struct Base<'a> {
 pub async fn prepare<F>(
     tools: &Tools,
     base: &Base<'_>,
+    revision: &str,
     task_id: &str,
     seconds: i64,
     files: &CommandFiles<'_>,
@@ -133,19 +243,7 @@ pub async fn prepare<F>(
 where
     F: Future<Output = Result<bool>>,
 {
-    let Base {
-        repo,
-        remote,
-        branch: base_branch,
-    } = *base;
-    let remote_ref = format!("refs/remotes/{remote}/{base_branch}");
-    let status = refresh_base(tools, base, files.log).await?;
-    if !status.success() {
-        bail!(
-            "git fetch of {remote}/{base_branch} failed ({status}) after one retry; stale refs are never used. See {}",
-            files.log.display()
-        );
-    }
+    let Base { repo, remote, .. } = *base;
     let mut branch = None;
     for candidate in branch_candidates(seconds, task_id) {
         if branch_exists(tools, repo, remote, &candidate, files.log).await? {
@@ -166,7 +264,7 @@ where
             "--create".as_ref(),
             branch.as_ref(),
             "--base".as_ref(),
-            remote_ref.as_ref(),
+            revision.as_ref(),
             "--no-cd".as_ref(),
             "--format".as_ref(),
             "json".as_ref(),
@@ -250,32 +348,36 @@ async fn branch_exists(
     }
 }
 
-/// Fetch exactly `remote`/`branch` into its remote-tracking ref while holding
+/// Fetch the base into the tracking ref and any setup snapshot while holding
 /// the repository guard.
-async fn fetch_base(tools: &Tools, base: &Base<'_>, log: &Path) -> Result<ExitStatus> {
+async fn fetch_base(
+    tools: &Tools,
+    base: &Base<'_>,
+    log: &Path,
+    snapshot: Option<&str>,
+) -> Result<ExitStatus> {
     for (field, value) in [("base_remote", base.remote), ("base_branch", base.branch)] {
         if value.starts_with('-') {
             bail!("{field} {value:?} must not start with '-'");
         }
     }
-    let refspec = format!(
-        "+refs/heads/{}:refs/remotes/{}/{}",
-        base.branch, base.remote, base.branch
-    );
+    let source = format!("refs/heads/{}", base.branch);
+    let refspec = format!("+{source}:refs/remotes/{}/{}", base.remote, base.branch);
+    let snapshot_spec = snapshot.map(|snapshot| format!("+{source}:{snapshot}"));
+    let args = [
+        "fetch".as_ref(),
+        "--".as_ref(),
+        base.remote.as_ref(),
+        refspec.as_ref(),
+        snapshot_spec.as_deref().unwrap_or("").as_ref(),
+    ];
+    let args = if snapshot.is_some() {
+        &args[..]
+    } else {
+        &args[..4]
+    };
     let _guard = repository_guard(base.repo).await;
-    run(
-        &tools.git,
-        &[
-            "fetch".as_ref(),
-            "--".as_ref(),
-            base.remote.as_ref(),
-            refspec.as_ref(),
-        ],
-        base.repo,
-        log,
-        None,
-    )
-    .await
+    run(&tools.git, args, base.repo, log, None).await
 }
 
 /// [`fetch_base`], retried once after `tools.fetch_retry_delay` when git
@@ -284,8 +386,13 @@ async fn fetch_base(tools: &Tools, base: &Base<'_>, log: &Path) -> Result<ExitSt
 /// primary checkout's refs and can hold the remote-tracking ref's lock, and
 /// the network can drop briefly. The repository guard is released while
 /// waiting.
-async fn refresh_base(tools: &Tools, base: &Base<'_>, log: &Path) -> Result<ExitStatus> {
-    let status = fetch_base(tools, base, log).await?;
+async fn refresh_base(
+    tools: &Tools,
+    base: &Base<'_>,
+    log: &Path,
+    snapshot: Option<&str>,
+) -> Result<ExitStatus> {
+    let status = fetch_base(tools, base, log, snapshot).await?;
     if status.success() {
         return Ok(status);
     }
@@ -295,7 +402,7 @@ async fn refresh_base(tools: &Tools, base: &Base<'_>, log: &Path) -> Result<Exit
         tools.fetch_retry_delay
     )?;
     tokio::time::sleep(tools.fetch_retry_delay).await;
-    fetch_base(tools, base, log).await
+    fetch_base(tools, base, log, snapshot).await
 }
 
 /// Remove a successful run's worktree without forcing anything. Returns a
@@ -314,10 +421,11 @@ pub async fn remove(
 ) -> Result<String> {
     let mut note = "";
     if let Some(base) = base {
-        let refreshed = tokio::time::timeout(CLEANUP_TIMEOUT, refresh_base(tools, base, files.log))
-            .await
-            .map_err(|_| eyre!("timed out"))
-            .and_then(|status| status);
+        let refreshed =
+            tokio::time::timeout(CLEANUP_TIMEOUT, refresh_base(tools, base, files.log, None))
+                .await
+                .map_err(|_| eyre!("timed out"))
+                .and_then(|status| status);
         if !matches!(refreshed, Ok(status) if status.success()) {
             if let Err(error) = &refreshed {
                 writeln!(append(files.log)?, "[base refresh failed: {error:#}]")?;
@@ -380,17 +488,7 @@ async fn run(
     log: &Path,
     stdout: Option<&Path>,
 ) -> Result<ExitStatus> {
-    let mut sink = append(log)?;
-    writeln!(
-        sink,
-        "$ {} {}",
-        program.display(),
-        arguments
-            .iter()
-            .map(|argument| argument.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(" ")
-    )?;
+    let (mut command, mut sink) = logged_command(program, arguments, cwd, log)?;
     let out = match stdout {
         Some(path) => OpenOptions::new()
             .write(true)
@@ -401,15 +499,8 @@ async fn run(
             .wrap_err_with(|| format!("open {}", path.display()))?,
         None => sink.try_clone()?,
     };
-    let status = tokio::process::Command::new(program)
-        .args(arguments)
-        .current_dir(cwd)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env(RUN_ENV, "1")
-        .stdin(Stdio::null())
+    let status = command
         .stdout(out)
-        .stderr(sink.try_clone()?)
-        .kill_on_drop(true)
         .spawn()
         .wrap_err_with(|| format!("execute {}", program.display()))?
         .wait()
@@ -417,6 +508,57 @@ async fn run(
         .wrap_err_with(|| format!("wait for {}", program.display()))?;
     writeln!(sink, "[{status}]")?;
     Ok(status)
+}
+
+/// Capture stdout only for local git plumbing; stderr stays in the log.
+async fn git_output(tools: &Tools, args: &[&str], repo: &Path, log: &Path) -> Result<Vec<u8>> {
+    let (mut command, mut sink) = logged_command(&tools.git, args, repo, log)?;
+    let output = command
+        .stdout(Stdio::piped())
+        .spawn()
+        .wrap_err("execute git")?
+        .wait_with_output()
+        .await
+        .wrap_err("wait for git")?;
+    writeln!(sink, "[{}]", output.status)?;
+    if !output.status.success() {
+        bail!(
+            "git {} failed ({}); see {}",
+            args[0],
+            output.status,
+            log.display()
+        );
+    }
+    Ok(output.stdout)
+}
+
+fn logged_command(
+    program: &Path,
+    arguments: &[impl AsRef<OsStr>],
+    cwd: &Path,
+    log: &Path,
+) -> Result<(Command, File)> {
+    let mut sink = append(log)?;
+    writeln!(
+        sink,
+        "$ {} {}",
+        program.display(),
+        arguments
+            .iter()
+            .map(|argument| argument.as_ref().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ")
+    )?;
+    let mut command = Command::new(program);
+    command
+        .args(arguments)
+        .current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env(RUN_ENV, "1")
+        .stdin(Stdio::null())
+        .stderr(sink.try_clone()?)
+        .kill_on_drop(true);
+    Ok((command, sink))
 }
 
 fn append(path: &Path) -> Result<File> {
@@ -429,16 +571,26 @@ fn append(path: &Path) -> Result<File> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use std::{cell::RefCell, collections::HashSet, os::unix::fs::PermissionsExt};
+    use std::{
+        cell::RefCell,
+        collections::HashSet,
+        os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+    };
 
-    fn git(cwd: &Path, args: &[&str]) {
-        let status = std::process::Command::new("git")
-            .args(args)
+    fn git_command(cwd: &Path) -> std::process::Command {
+        let mut command = std::process::Command::new("git");
+        command
             .current_dir(cwd)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        command
+    }
+
+    fn git(cwd: &Path, args: &[impl AsRef<OsStr> + std::fmt::Debug]) {
+        let status = git_command(cwd)
+            .args(args)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -446,8 +598,35 @@ mod tests {
         assert!(status.success(), "git {args:?}");
     }
 
+    fn git_revision(repo: &Path, name: &str) -> String {
+        let output = git_command(repo)
+            .args(["rev-parse", name])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git rev-parse {name}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim_end()
+            .to_owned()
+    }
+
+    fn commit(repo: &Path, message: &str) {
+        git(
+            repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                message,
+            ],
+        );
+    }
+
     /// A checkout whose `origin` holds `main` with one commit.
-    fn repo_with_origin(root: &Path) -> PathBuf {
+    pub(crate) fn repo_with_origin(root: &Path) -> PathBuf {
         let origin = root.join("origin.git");
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -459,18 +638,7 @@ mod tests {
         );
         std::fs::write(repo.join("file"), "x\n").unwrap();
         git(&repo, &["add", "file"]);
-        git(
-            &repo,
-            &[
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "commit",
-                "-qm",
-                "init",
-            ],
-        );
+        commit(&repo, "init");
         git(&repo, &["push", "-q", "origin", "main"]);
         repo
     }
@@ -542,11 +710,162 @@ esac
             remote: "origin",
             branch: "main",
         };
-        prepare(tools, &base, task, seconds, &files, |name| {
+        let revision = fetch_revision(tools, &base, &log).await?;
+        prepare(tools, &base, &revision, task, seconds, &files, |name| {
             let fresh = taken.borrow_mut().insert(name);
             async move { Ok(fresh) }
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn sources_match_additions_deletions_and_both_rename_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let tools = Tools::default();
+        let log = root.path().join("sources.log");
+        let previous = git_revision(&repo, "HEAD");
+        let old_path = "src/nested/old name.rs";
+        let new_path = "new name.rs";
+        std::fs::create_dir_all(repo.join("src/nested")).unwrap();
+        std::fs::write(repo.join(old_path), "source\n").unwrap();
+        git(&repo, &["add", "--", old_path]);
+        commit(&repo, "add source");
+        let added = git_revision(&repo, "HEAD");
+        git(&repo, &["mv", "--", old_path, new_path]);
+        commit(&repo, "rename source");
+        let renamed = git_revision(&repo, "HEAD");
+        git(&repo, &["rm", "--", new_path]);
+        commit(&repo, "delete source");
+        let deleted = git_revision(&repo, "HEAD");
+
+        for (before, after, pattern, unchanged) in [
+            (&previous, &added, "src/*.rs", true),
+            (&previous, &added, "src/**/*.rs", false),
+            (&previous, &added, "docs/**", true),
+            (&added, &renamed, old_path, false),
+            (&added, &renamed, new_path, false),
+            (&renamed, &deleted, new_path, false),
+        ] {
+            assert_eq!(
+                sources_unchanged(&tools, &repo, before, after, &[pattern.into()], &log)
+                    .await
+                    .unwrap(),
+                unchanged,
+                "{before}..{after} with sources {pattern:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn source_paths_are_matched_as_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let previous = git_revision(&repo, "HEAD");
+        let blob = git_revision(&repo, "HEAD:file");
+        // Put this path straight into the index: not every filesystem permits
+        // a non-UTF-8 name, but Git trees can contain one.
+        git(
+            &repo,
+            &[
+                "update-index".as_ref(),
+                "--add".as_ref(),
+                "--cacheinfo".as_ref(),
+                "100644".as_ref(),
+                blob.as_ref(),
+                OsStr::from_bytes(b"source name\n\xff.rs"),
+            ],
+        );
+        commit(&repo, "add a non-UTF-8 path");
+        assert!(
+            !sources_unchanged(
+                &Tools::default(),
+                &repo,
+                &previous,
+                &git_revision(&repo, "HEAD"),
+                &["source name\n?.rs".into()],
+                &root.path().join("sources.log"),
+            )
+            .await
+            .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_previous_commit_cannot_skip_a_run() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let previous = git_revision(&repo, "HEAD");
+        std::fs::write(repo.join("file"), "updated\n").unwrap();
+        git(&repo, &["add", "file"]);
+        commit(&repo, "update source");
+        git(&repo, &["push", "-q", "origin", "main"]);
+        let origin = format!("file://{}", root.path().join("origin.git").display());
+        git(
+            root.path(),
+            &["clone", "-q", "--depth=1", &origin, "shallow"],
+        );
+        let shallow = root.path().join("shallow");
+        assert!(
+            sources_unchanged(
+                &Tools::default(),
+                &shallow,
+                &previous,
+                &git_revision(&shallow, "HEAD"),
+                &["file".into()],
+                &root.path().join("sources.log"),
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_uses_the_compared_commit_after_the_base_ref_moves() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let tools = tools(fake_wt(root.path(), false));
+        let log = root.path().join("setup.log");
+        let output = root.path().join("wt-switch.json");
+        let base = Base {
+            repo: &repo,
+            remote: "origin",
+            branch: "main",
+        };
+        let previous = git_revision(&repo, "HEAD");
+        std::fs::write(repo.join("unrelated"), "x\n").unwrap();
+        git(&repo, &["add", "unrelated"]);
+        commit(&repo, "add unrelated file");
+        git(&repo, &["push", "-q", "origin", "main"]);
+        let revision = fetch_revision(&tools, &base, &log).await.unwrap();
+        assert_eq!(revision, git_revision(&repo, "HEAD"));
+        assert!(
+            sources_unchanged(&tools, &repo, &previous, &revision, &["file".into()], &log)
+                .await
+                .unwrap()
+        );
+
+        std::fs::write(repo.join("file"), "updated\n").unwrap();
+        git(&repo, &["add", "file"]);
+        commit(&repo, "update source");
+        git(&repo, &["push", "-q", "origin", "main"]);
+        assert_ne!(revision, git_revision(&repo, "refs/remotes/origin/main"));
+
+        let prepared = prepare(
+            &tools,
+            &base,
+            &revision,
+            "review",
+            1,
+            &CommandFiles {
+                log: &log,
+                wt_output: &output,
+            },
+            |_| async { Ok(true) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(git_revision(&repo, &prepared.branch), revision);
     }
 
     #[tokio::test]
@@ -660,12 +979,18 @@ esac
             branch: "main",
         };
         let preflight = repository_guard(&repo).await;
-        let waited =
-            tokio::time::timeout(Duration::from_millis(300), fetch_base(&tools, &base, &log)).await;
+        let waited = tokio::time::timeout(
+            Duration::from_millis(300),
+            fetch_revision(&tools, &base, &log),
+        )
+        .await;
         assert!(waited.is_err(), "the fetch must wait for the holder");
         assert!(!log.exists(), "git ran while the repository was held");
         drop(preflight);
-        assert!(fetch_base(&tools, &base, &log).await.unwrap().success());
+        assert_eq!(
+            fetch_revision(&tools, &base, &log).await.unwrap(),
+            git_revision(&repo, "HEAD")
+        );
     }
 
     #[tokio::test]
@@ -755,14 +1080,6 @@ esac
             ],
         );
         git(&other, &["push", "-q", "origin", "main"]);
-        let rev = |cwd: &Path, name: &str| {
-            let output = std::process::Command::new("git")
-                .args(["rev-parse", name])
-                .current_dir(cwd)
-                .output()
-                .unwrap();
-            String::from_utf8(output.stdout).unwrap()
-        };
         let log = root.path().join("cleanup.log");
         let output = root.path().join("cleanup.json");
         let files = CommandFiles {
@@ -781,8 +1098,8 @@ esac
             "worktree removed; branch deleted"
         );
         assert_eq!(
-            rev(&repo, "refs/remotes/origin/main"),
-            rev(&other, "HEAD"),
+            git_revision(&repo, "refs/remotes/origin/main"),
+            git_revision(&other, "HEAD"),
             "wt must judge the branch against the merged base"
         );
         std::fs::remove_dir_all(root.path().join("origin.git")).unwrap();

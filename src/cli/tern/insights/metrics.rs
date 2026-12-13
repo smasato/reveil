@@ -8,14 +8,14 @@ use chrono::{DateTime, TimeDelta, Utc};
 use super::ledger::Reading;
 use super::usage::Spend;
 use crate::model::RunStatus;
-use crate::store::insights::RunFacts;
+use crate::store::insights::{OutcomeReason, RunFacts};
 
 /// What became of a run.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Fate {
     /// omp started, or the run failed on its way there.
     Executed,
-    /// Preflight ended the run as `no_changes` before omp started.
+    /// A pre-run check ended the run as `no_changes` before omp started.
     Avoided,
     /// A failing preflight check skipped the run.
     CheckFailed,
@@ -57,7 +57,7 @@ pub(super) struct Tally {
     pub executions: u32,
     /// Executions that ended in `success`.
     pub changes: u32,
-    /// Runs preflight ended as `no_changes` before omp started.
+    /// Runs pre-run checks ended as `no_changes` before omp started.
     pub avoided: u32,
     /// Runs a failing preflight check skipped.
     pub check_failures: u32,
@@ -109,7 +109,7 @@ impl Tally {
         (self.timed > 0).then(|| self.busy_secs / f64::from(self.timed))
     }
 
-    /// The share preflight ended among the runs it ended or let through.
+    /// The share pre-run checks ended among the runs they ended or let through.
     pub fn avoidance(&self) -> Option<f64> {
         ratio(self.avoided, self.avoided + self.executions)
     }
@@ -155,8 +155,10 @@ impl Tally {
 pub(super) struct Report {
     /// The period, then the one before it.
     pub periods: [Tally; 2],
+    /// Why runs in the current period ended without changes or were skipped.
+    pub reasons: [u32; OutcomeReason::ALL.len()],
     /// The period by task, for the tasks with a run that got as far as
-    /// preflight's verdict.
+    /// a pre-run check's verdict.
     pub tasks: BTreeMap<String, Tally>,
     /// What each model was paid, by period and then by [`super::usage::Role`].
     pub models: BTreeMap<String, [[Spend; 4]; 2]>,
@@ -174,6 +176,7 @@ impl Report {
         let span = TimeDelta::days(days.into());
         let (start, before) = (now - span, now - span * 2);
         let mut periods = <[Tally; 2]>::default();
+        let mut reasons = [0; OutcomeReason::ALL.len()];
         let mut tasks: BTreeMap<&str, Tally> = BTreeMap::new();
         let mut models: BTreeMap<&'a str, [[Spend; 4]; 2]> = BTreeMap::new();
         for run in runs {
@@ -184,6 +187,11 @@ impl Report {
             } else {
                 continue;
             };
+            if period == 0
+                && let Some(reason) = run.reason
+            {
+                reasons[reason as usize] += 1;
+            }
             let fate = fate_of(run);
             let mut one = Tally {
                 occurrences: 1,
@@ -236,6 +244,7 @@ impl Report {
         }
         Self {
             periods,
+            reasons,
             tasks: tasks
                 .into_iter()
                 .map(|(task, tally)| (task.to_owned(), tally))
@@ -268,6 +277,7 @@ mod tests {
             started_at: None,
             finished_at: None,
             status,
+            reason: None,
             agent: false,
             transcript: None,
             asked: false,

@@ -47,6 +47,15 @@ const IDLE_SETTLE: TimeDelta = TimeDelta::seconds(3);
 /// Tern pane the daemon may itself run in is never used instead.
 const WINDOW: &str = "";
 
+pub(crate) const LOGIN_SHELL_FLAGS: &str = "-lic";
+
+pub(crate) fn login_shell() -> String {
+    std::env::var("SHELL")
+        .ok()
+        .filter(|shell| shell.starts_with('/'))
+        .unwrap_or_else(|| "/bin/zsh".into())
+}
+
 /// The programs a client runs. [`Programs::installed`] names the real
 /// ones; tests substitute stand-ins.
 #[derive(Clone, Debug)]
@@ -68,13 +77,7 @@ impl Programs {
         Ok(Programs {
             tern: find_tern(),
             reveil: std::env::current_exe().wrap_err("locate the reveil executable")?,
-            shell: vec![
-                std::env::var("SHELL")
-                    .ok()
-                    .filter(|shell| shell.starts_with('/'))
-                    .unwrap_or_else(|| "/bin/zsh".into()),
-                "-lic".into(),
-            ],
+            shell: vec![login_shell(), LOGIN_SHELL_FLAGS.into()],
             omp: "omp".into(),
             osascript: "/usr/bin/osascript".into(),
         })
@@ -215,6 +218,19 @@ impl Tern {
     /// Whether Tern answers: nothing can start in it otherwise.
     pub async fn reachable(&self) -> Result<()> {
         self.inspect().await.map(drop)
+    }
+
+    pub(crate) fn executable(&self) -> &Path {
+        &self.inner.programs.tern
+    }
+
+    pub(crate) async fn configured_session_exists(&self) -> Result<bool> {
+        Ok(self
+            .inspect()
+            .await?
+            .sessions
+            .iter()
+            .any(|session| session.name == self.inner.session))
     }
 
     /// Run one `tern` command and return its standard output.

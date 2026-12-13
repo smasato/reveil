@@ -132,6 +132,7 @@ fn absent(error: &std::io::Error) -> bool {
 fn method(command: &Command) -> &'static str {
     match command {
         Command::Status => "status",
+        Command::Doctor => "doctor",
         Command::Run { .. } => "run",
         Command::Resume { .. } => "resume",
         Command::Interrupt { .. } => "interrupt",

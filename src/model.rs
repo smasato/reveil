@@ -45,6 +45,9 @@ pub struct Task {
     /// after setup and before the run's tab exists.
     #[serde(default)]
     pub worktree_preflight: Vec<String>,
+    /// Repository-relative globs whose committed inputs matter for this task.
+    #[serde(default)]
+    pub sources: Vec<String>,
     /// Present when the agent may choose when the task runs next.
     #[serde(default)]
     pub reschedule: Option<Reschedule>,
@@ -90,8 +93,10 @@ pub struct Reschedule {
 pub struct Override {
     pub task_id: String,
     pub due_at: DateTime<Utc>,
-    /// The run whose report requested it; `None` when a human set it.
+    /// Set only when an agent's report requested the change.
     pub source_run: Option<String>,
+    #[serde(default)]
+    pub usage_deferred: bool,
     pub reason: Option<String>,
     pub created_at: DateTime<Utc>,
     /// Schedule fields of the task when the override was saved; a mismatch
@@ -125,6 +130,48 @@ impl Override {
 }
 
 impl Task {
+    /// Only inputs that affect the work, not when or how it is listed.
+    /// Hash the resolved prompt, never the per-run wrapper with its unique paths.
+    pub(crate) fn execution_fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write;
+        struct HashWriter(Sha256);
+        impl std::io::Write for HashWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.update(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut hash = HashWriter(Sha256::new());
+        serde_json::to_writer(
+            &mut hash,
+            &(
+                "reveil-task-v1",
+                &self.prompt,
+                self.repo.as_os_str().as_encoded_bytes(),
+                &self.base_remote,
+                &self.base_branch,
+                &self.model,
+                &self.thinking,
+                &self.advisor_model,
+                &self.preflight,
+                &self.worktree_preflight,
+                &self.sources,
+                self.timeout_secs,
+                self.reschedule,
+            ),
+        )
+        .expect("writing task inputs into a digest cannot fail");
+        let mut fingerprint = String::with_capacity(64);
+        for byte in hash.0.finalize() {
+            write!(fingerprint, "{byte:02x}").unwrap();
+        }
+        fingerprint
+    }
+
     /// The fields that define the task's occurrences.
     pub fn schedule_fingerprint(&self) -> String {
         format!(
@@ -241,8 +288,8 @@ pub struct RunRecord {
     /// Started by an override instead of the regular schedule.
     #[serde(default)]
     pub rescheduled: bool,
-    /// State the preflight checks reported; an unchanged key after a
-    /// `no_changes` run lets the next scheduled run skip omp.
+    /// The unmodified key from the preflight checks. The `inputs` event
+    /// also identifies the task definition and any checked Git revision.
     #[serde(default)]
     pub preflight_key: Option<String>,
 }
@@ -303,6 +350,7 @@ pub struct LockRecord {
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     Status,
+    Doctor,
     Run {
         task_id: String,
     },

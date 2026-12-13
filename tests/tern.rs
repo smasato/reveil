@@ -198,6 +198,7 @@ fn task() -> Task {
         dtstart: "2026-01-01T00:00:00".into(),
         preflight: Vec::new(),
         worktree_preflight: Vec::new(),
+        sources: Vec::new(),
         reschedule: None,
         usage_defer: true,
         pull: true,

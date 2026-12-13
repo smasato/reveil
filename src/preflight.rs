@@ -9,8 +9,8 @@
 //! records it as `no_changes` without starting omp.
 //!
 //! A check may also write a key describing the state it saw to the file named
-//! by [`KEY_ENV`]. When the key equals the one of the task's previous keyed
-//! run and that run ended `no_changes`, a scheduled run ends the same way.
+//! by [`KEY_ENV`]. The daemon compares it with the last keyed `no_changes`
+//! decision only when the effective task and any declared sources match.
 
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -50,6 +50,8 @@ pub enum Stop {
     /// The checks' key matched the task's previous keyed run, which ended
     /// `no_changes`; the summary carries that run's conclusion.
     Unchanged(String),
+    /// None of the declared inputs changed since the previous check.
+    SourcesUnchanged(String),
 }
 
 /// Run `commands` in `cwd`, appending each command line, its output and

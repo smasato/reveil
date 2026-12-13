@@ -326,6 +326,7 @@ fn clear_only_offers_current_overrides_from_the_selected_store_and_config() {
                 created_at: now,
                 due_at: now + chrono::TimeDelta::hours(1),
                 source_run: None,
+                usage_deferred: false,
                 reason: None,
                 schedule: if id == "bare" {
                     "old schedule".into()

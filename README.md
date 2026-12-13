@@ -120,6 +120,8 @@ reveil task list
 | --- | --- |
 | タスクと次回の予定を時刻順に見る | `reveil task list` |
 | 設定、展開後のプロンプト、次回の予定、直近 10 件の履歴を見る | `reveil task show TASK` |
+| 設定値の継承元とプロンプトの組み立て順を調べる | `reveil task show TASK --explain` |
+| 設定、常駐環境、ツール、Tern の接続を[診断する](#トラブルシューティング) | `reveil doctor` |
 | 有効・無効を問わず 1 回実行する | `reveil run TASK` |
 | 実行枠、キュー、追跡中の実行、設定エラーを調べる | `reveil status` |
 | 新しい順に履歴を見る。既定は 20 件 | `reveil history [TASK] [--limit N]` |
@@ -146,8 +148,12 @@ Tern では `task list`、`task show`、`status`、`history`、`show` を表や�
 | `reveil --json config show` | `settings`、タスクキーを添字にした `tasks`。各タスクの `source` は定義元 |
 | `reveil --json task list` | タスクキーごとの設定。次回を変更したタスクには `next_run_override` が付く |
 | `reveil --json task show TASK` | `task.prompt`、`next_run.at`、`next_run.override`、`history`。履歴の取得失敗時は `history_error` |
+| `reveil --json task show TASK --explain` | `task` はタスクキー。`fields.<設定名>.value` と `source`、順序付きの `prompt_parts`。時間の値は秒単位 |
+| `reveil --json doctor` | `checks` の各項目に `name`、`status`、`message`。必要に応じて `path`、`hint` |
 | `reveil --json status` | `runs`、`occupied_slots`、`max_concurrent`、`overrides`、`usage`、`config_error`、`dispatch_suspended`、`backend_uncertain` |
 | `reveil --json show RUN_ID` | `run.status`、`run.summary`、`run.artifacts`、`run.cleanup`、`run.rescheduled`、`events` |
+
+実行の理由を集計するには、表示文の `events[].reason` ではなく `events[].version` と `events[].kind` を使います。バージョン `1` では、たとえば `usage_pulled_forward` に先取りの判断に使った `window`、残量の百分率 `remaining`、リセット時刻 `resets_at` が付きます。次回の変更が使用量による先送りかどうかは `next_run.override.usage_deferred` で判別できます。
 
 ### シェル補完
 
@@ -177,15 +183,28 @@ compinit
 
 ## Tern のダッシュボード
 
-`reveil ui` または `reveil task list -i` で Tasks を開きます。`reveil history readme-check --limit 50 -i` なら、指定タスクの最新 50 件を読み込んで History から始めます。`-i` は `--interactive` の短縮形です。`--json` と併用すると JSON が優先されます。`ui` 自体は `--json` に対応しません。
+`reveil ui` は Overview、`reveil task list -i` は Tasks から始まります。`reveil history readme-check --limit 50 -i` なら、指定タスクの最新 50 件を読み込んで History を開きます。`-i` は `--interactive` の短縮形です。`--json` と併用すると JSON が優先されます。`ui` 自体は `--json` に対応しません。
 
 | タブ | 確認できること | 行を開くと |
 | --- | --- | --- |
+| Overview | 対応が必要な実行、稼働状況、直近の予定 | 実行またはタスクの詳細 |
 | Tasks | 有効・無効、次回と直近の実行、モデルと推論レベル、説明、リポジトリ。列見出しで並べ替え、状態とリポジトリで絞り込み | タスクの設定、プロンプト、最近の実行 |
 | Schedule | 有効なタスク全体で次の 20 件の予定。現地時刻で通常の予定と変更済みの予定を区別 | 選んだ予定の日時とタスクの詳細 |
 | Runs | 実行枠、待機中・実行中の件数、タスクのブロック、設定や使用量のエラー | 実行の詳細とイベント |
 | History | 読み込んだ履歴の結果、開始時刻、所要時間、ブランチ | 実行の詳細とイベント |
 | Locks | 保持中の名前付きロック、保持者、取得時刻 | ロックを保持している実行 |
+| Insights | 選択期間の実行数、起動を省いた割合、結果の内訳、費用 | 選んだタスクの履歴 |
+
+Insights では過去 7・14・30 日を切り替えられます。`no_changes` のうち、omp が判断した件数と、omp を起動せずに終えた件数を区別できます。
+
+| 理由 | イベントの `kind` | 結果 |
+| --- | --- | --- |
+| omp が変更不要と報告 | `agent_no_changes` | `no_changes` |
+| 起動前チェックが終了コード 10 を返した | `preflight_empty` | `no_changes` |
+| 起動前チェックのキーと実行内容が前回と同じ | `preflight_unchanged` | `no_changes` |
+| `sources` に該当する変更なし | `sources_unchanged` | `no_changes` |
+| 使用量が少ないため先送り | `usage_deferred` | `skipped` |
+| 先取り済みのため通常予定を見送り | `early_covered` | `skipped` |
 
 Schedule は RRULE と次回の変更から計算した予定です。実際にキューに入ったものは Runs で確認します。Runs と History で **Needs action** を選ぶと、対応が必要な実行だけを表示します。
 
@@ -243,6 +262,7 @@ Schedule は RRULE と次回の変更から計算した予定です。実際に�
 | `resources` | `[]` | 実行中に各 1 枠を使うリソース名の配列 |
 | `preflight` | `[]` | worktree 作成前の[起動前チェック](#起動前チェック) |
 | `worktree_preflight` | `[]` | worktree 作成後の起動前チェック |
+| `sources` | `[]` | [変更を調べるファイル](#対象ファイルに変更があるときだけ実行する)の glob 配列。空なら判定しない |
 | `reschedule` | `false` | omp に[次回実行の変更](#次回実行の変更)を許可 |
 | `reschedule_min` / `reschedule_max` | `"15m"` / `"7d"` | omp が指定できる次回までの時間の下限と上限 |
 | `usage_defer` / `pull` | どちらも `true` | `[usage]` による[先送りと先取り](#使用量に合わせた先送りと先取り)を個別に許可 |
@@ -272,6 +292,7 @@ footer = "{{include read-only}}"
 
 [tasks.docs-review]
 description = "手順書とビルド設定の差を調べる"
+sources = ["README.md", "mise.toml"]
 prompt = "README.md のビルド手順と mise.toml のタスクを比較してください。"
 rrule = "FREQ=WEEKLY;BYDAY=MO"
 dtstart = "2026-01-05T09:00:00"
@@ -294,6 +315,15 @@ reveil task set readme-check timeout 15m
 
 `config show` はメイン設定、タスクファイル、スニペットの原文を表示します。`--json config show` と `task show TASK` では、既定値とスニペットを反映した内容を確認できます。
 
+意図した設定が反映されないときは、`--explain` で各項目の実効値と採用元を確認します。たとえば上の例では、`timeout` は `tasks/review.toml` の `[defaults]`、`sources` はタスク自身の値です。
+
+```sh
+reveil task show docs-review --explain
+reveil --json task show docs-review --explain
+```
+
+`SOURCE` にはファイル名、行番号、設定の範囲を表示します。ファイルに指定がなければ `built-in` または `omp defaults` です。表に続いて `header`、本文、`footer` と各 `include` の参照先を順に示し、最後に展開後のプロンプトを表示します。デーモンや履歴は不要です。
+
 次は対象リポジトリのルートで、無効なタスクを `tasks/checks.toml` に追加する例です。`--file` を省くとメイン設定に追加します。
 
 ```sh
@@ -305,7 +335,7 @@ reveil task add weekly-check --file checks \
 
 `task set`、`task enable`、`task disable`、`task remove` は定義元のファイルを更新します。`reveil task remove TASK` は確認後に設定だけを削除し、履歴は残します。非対話で削除する場合は `--yes` が必要です。
 
-`config set` と `task set` はコメントを保持し、全ファイルを合わせて検証してから書き込みます。`model` と `thinking` は値に `""` を渡すと個別指定を外せます。`[usage]`、`resource_limits`、`resources`、`advisor_model`、両方の起動前チェック、`usage_defer`、`pull`、`auto_clear_merged_pr` は TOML を直接編集してください。
+`config set` と `task set` はコメントを保持し、全ファイルを合わせて検証してから書き込みます。`model` と `thinking` は値に `""` を渡すと個別指定を外せます。`[usage]`、`resource_limits`、`resources`、`advisor_model`、両方の起動前チェック、`sources`、`usage_defer`、`pull`、`auto_clear_merged_pr` は TOML を直接編集してください。
 
 デーモンはファイルの追加・削除も含めて設定を再読み込みします。未知のキーやタスクキーの重複などがあると、修正するまで新しい実行を始めません。`config edit` は保存後に検証するため、エラー時はファイルを修正して再度 `config check` を実行してください。chezmoi などで配布する場合は、配布先ではなく管理元を編集します。
 
@@ -421,9 +451,28 @@ omp に依頼する前に、実行できる状態か、作業対象があるか�
 printf '%s\n' 'pino 10.4.0>10.4.1' > "$REVEIL_PREFLIGHT_KEY"
 ```
 
-すべてのチェックに通った後、同じタスクでキーを記録した直前の実行と比較します。前回が `no_changes` でキーが同じなら、omp を起動せず今回も `no_changes` にし、前回の ID と要約を残します。日数で採用条件が変わる場合は、その判定もキーに含めてください。
+すべてのチェックに通った後、同じタスクでキーを記録した直前の実行と比較します。前回が `no_changes` で、**キーと実行内容の両方が同じ**なら、omp を起動せず前回の結論を引き継ぎます。日数で採用条件が変わる場合は、その判定もキーに含めてください。
+
+実行内容は展開後のプロンプト、モデルと推論レベル、advisor、リポジトリと起点、両方の起動前チェック、`sources`、制限時間、omp に許可した次回変更の範囲から判定します。スニペットの内容を変えると再評価します。説明文や実行予定だけを変えても再評価しません。
 
 最後に書かれた内容を使い、空のキーと 64 KiB を超えるキーは無視します。手動の `run` と次回変更による実行はキーが同じでも再確認します。先取りした実行では通常どおり比較します。
+
+### 対象ファイルに変更があるときだけ実行する
+
+リポジトリの内容だけで判断できるタスクには、`[defaults]` または対象タスクに `sources` を指定します。たとえば、Rust のコード、依存関係の宣言、README のいずれかが変わったときだけ整合性を調べる設定です。
+
+```toml
+sources = ["src/**/*.rs", "Cargo.toml", "README.md"]
+```
+
+パスはリポジトリのルートから `/` 区切りで指定します。`*` はディレクトリをまたがず、`**/` は 0 階層以上に一致します。絶対パスや `./`、`../` は使えません。継承した指定を外すには `sources = []` とします。
+
+`preflight` の後に fetch し、前回の起点と今回の起点を比較します。直前に準備を開始した実行が `success` または `no_changes` で、実行内容も対象ファイルも変わっていなければ、worktree とタブを作らず `no_changes` にします。追加・削除も変更です。改名では新旧どちらかのパスが一致すれば実行します。
+
+- 初回、前回の失敗後、比較元のコミットが消えた場合など、変更なしと確認できなければ通常どおり実行します。今回の fetch 自体に失敗した場合は古い内容で実行しません。
+- キーも使う場合は、前回が `no_changes` でキーも一致する必要があります。`worktree_preflight` を指定すると、最後に書かれたキーを確認するため、worktree を作りチェックを終えてから判定します。起動を省いた場合は worktree を片付けます。
+- 手動の `run` と次回変更による実行は、差分がなくても再確認します。チェック自体が終了コード 10 を返した場合は別です。
+- 新版の公開、Issue の追加、時間の経過は Git の差分に現れません。こうしたタスクには、外部の状態を反映した起動前チェックのキーを使ってください。
 
 ## 使用量に合わせた先送りと先取り
 
@@ -478,7 +527,7 @@ advisor の残量だけでは先送りしません。手動の `run` と `usage_
 
 ### 作業場所とブランチ
 
-デーモンは `base_remote` から `base_branch` を fetch し、そのリモート追跡ブランチを起点に `wt switch --create` で worktree を作成します。元のチェックアウトの未コミット変更や未 push のコミットは取り込みません。プロジェクトの指示やスキルも新しい worktree から読み込みます。
+デーモンは `base_remote` から `base_branch` を fetch し、取得したコミットの SHA を `wt switch --create` の `--base` に渡します。差分判定の後に別の fetch でリモート追跡ブランチが動いても、判定したコミットから作業を始めます。元のチェックアウトの未コミット変更や未 push のコミットは取り込みません。プロジェクトの指示やスキルも新しい worktree から読み込みます。
 
 同じリポジトリの fetch は準備・片付けを通して直列に実行します。準備時に失敗したら 10 秒後に 1 回だけ再試行し、再び失敗したら古い参照を使わず `failed` にします。
 
@@ -578,7 +627,20 @@ reveil daemon status
 
 ## トラブルシューティング
 
-まず `reveil daemon status` で起動状態、`reveil status` でキューと停止理由、`reveil show RUN_ID` で個別の実行を確認します。
+まず `reveil doctor` で設定、SQLite、LaunchAgent、デーモンとの通信、ツール、Tern への接続を確認します。タスクの実行、fetch、worktree の作成、omp の起動は行いません。
+
+```sh
+reveil doctor
+reveil --json doctor
+reveil doctor --login-shell
+```
+
+- `ok` は正常、`notice` は環境の違いなどの注意点、`problem` は異常、`unchecked` は未確認です。`problem` が 1 件でもあれば終了コード 1、なければ 0 です。**未確認は正常を意味しません。**
+- デーモン停止中は、デーモン側のツールと Tern の接続を確認できません。起動中なら、そのプロセスから `git`、`wt`、Tern を調べます。PR のマージ後に自動解除するタスクがある場合は `gh` も調べます。
+- LaunchAgent に登録した `PATH` と、稼働中のデーモンの `PATH` は別に調べます。手元で使える `wt` が登録先で見つからない場合は、意図した `PATH` のシェルから `reveil service restart` で登録を更新してください。
+- `--login-shell` を付けたときだけ、CLI のログインシェルで `command -v omp` を実行します。シェルの起動ファイルも実行されます。Tern 内の認証やモデルへの接続は検査しません。
+
+キューと停止理由は `reveil status`、個別の実行は `reveil show RUN_ID` で確認します。
 
 | 症状 | 確認と対処 |
 | --- | --- |
@@ -610,6 +672,8 @@ reveil daemon status
 | `runs/RUN_ID/launches/` | 起動ごとの記録、拡張が報告する `state.json`、拒否した再起動の `refusals.jsonl` |
 
 この版が読み書きする SQLite のスキーマは **v8 のみ**です。非対応のデータベースは自動移行・初期化せず、変更を加えずにエラーを返します。履歴、結果、会話は自動削除しません。
+
+既存の v8 の履歴はそのまま使えます。`kind` がない旧イベントも復旧や集計に使います。ただし、以前の実行内容を照合できない履歴からは、キーや `sources` による起動の省略は行いません。
 
 ### 通知
 

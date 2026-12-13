@@ -32,6 +32,7 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         dtstart: "2026-10-01T08:00:04".into(),
         preflight: Vec::new(),
         worktree_preflight: Vec::new(),
+        sources: Vec::new(),
         reschedule: None,
         usage_defer: true,
         pull: true,
@@ -782,14 +783,16 @@ fn scheduled_start(engine: &mut Engine, task: &Task) -> RunRecord {
 async fn report_key(engine: &mut Engine, run: &RunRecord, key: &str) -> Option<String> {
     let (ack, response) = oneshot::channel();
     engine
-        .worker_event(WorkerEvent::Key {
+        .worker_event(WorkerEvent::Inputs {
             run_id: run.id.clone(),
-            key: key.into(),
+            key: Some(key.into()),
+            fingerprint: engine.config.tasks[&run.task_id].execution_fingerprint(),
+            base_sha: None,
             ack,
         })
         .await
         .unwrap();
-    response.await.unwrap().unwrap()
+    response.await.unwrap().unwrap().map(unchanged_summary)
 }
 
 fn finish(engine: &mut Engine, run: &RunRecord, status: RunStatus, summary: &str) {
@@ -867,6 +870,168 @@ async fn an_unchanged_key_after_no_changes_skips_omp_until_something_else_ran() 
         report_key(&mut engine, &after, "pino 10.4.0>10.4.2~").await,
         None,
         "only a previous no_changes run can be repeated"
+    );
+}
+
+#[tokio::test]
+async fn a_key_cannot_reuse_legacy_or_different_task_inputs() {
+    let (_root, mut engine, task) = fixture();
+    let mut legacy = scheduled_start(&mut engine, &task);
+    legacy.preflight_key = Some("same".into());
+    legacy.status = RunStatus::NoChanges;
+    engine.persist(&mut legacy, "older daemon").unwrap();
+    let first = scheduled_start(&mut engine, &task);
+    assert_eq!(report_key(&mut engine, &first, "same").await, None);
+    finish(
+        &mut engine,
+        &first,
+        RunStatus::NoChanges,
+        "preflight state unchanged since run x: user text",
+    );
+
+    let mut changed = task.clone();
+    changed.description = "New description".into();
+    changed.rrule = "FREQ=WEEKLY".into();
+    changed.timezone = "UTC".into();
+    Arc::make_mut(&mut engine.config)
+        .tasks
+        .insert(task.id.clone(), changed.clone());
+    let second = scheduled_start(&mut engine, &task);
+    let summary = report_key(&mut engine, &second, "same").await.unwrap();
+    assert!(
+        summary.contains(&first.id),
+        "agent text is not a machine marker: {summary}"
+    );
+    finish(&mut engine, &second, RunStatus::NoChanges, "reviewed");
+
+    let changes: &[fn(&mut Task)] = &[
+        |t| t.prompt.push_str("\nUpdated instructions"),
+        |t| t.repo.push("other"),
+        |t| t.base_remote = "upstream".into(),
+        |t| t.base_branch = "trunk".into(),
+        |t| t.model = Some("provider/model".into()),
+        |t| t.thinking = Some("high".into()),
+        |t| t.advisor_model = Some("provider/advisor".into()),
+        |t| t.preflight.push("refresh".into()),
+        |t| t.worktree_preflight.push("validate".into()),
+        |t| t.timeout_secs += 60,
+        |t| {
+            t.reschedule = Some(Reschedule {
+                min_secs: 60,
+                max_secs: 180,
+            })
+        },
+    ];
+    for change in changes {
+        change(&mut changed);
+        Arc::make_mut(&mut engine.config)
+            .tasks
+            .insert(task.id.clone(), changed.clone());
+        let run = scheduled_start(&mut engine, &changed);
+        assert_eq!(
+            report_key(&mut engine, &run, "same").await,
+            None,
+            "{changed:?}"
+        );
+        finish(&mut engine, &run, RunStatus::NoChanges, "reviewed");
+    }
+}
+
+#[tokio::test]
+async fn unchanged_sources_stop_before_a_worktree_but_an_edited_snippet_requires_another_run() {
+    let (root, mut engine, _) = fixture();
+    let repo = worktree::tests::repo_with_origin(root.path());
+    engine.tools = Tools {
+        wt: "/usr/bin/false".into(),
+        ..Tools::default()
+    };
+    let snippets = root.path().join("snippets");
+    std::fs::create_dir(&snippets).unwrap();
+    let snippet = snippets.join("rules.md");
+    std::fs::write(&snippet, "Check for errors").unwrap();
+    std::fs::write(
+        &engine.paths.config,
+        format!(
+            r#"
+        [tasks.review]
+        enabled = true
+        repo = '{}'
+        base_branch = "main"
+        sources = ["file"]
+         prompt = "{{{{include rules}}}}"
+         rrule = "FREQ=DAILY"
+         dtstart = "2026-10-01T08:00:04"
+    "#,
+            repo.display()
+        ),
+    )
+    .unwrap();
+    engine.config = Arc::new(config::load(&engine.paths.config).unwrap());
+    let task = engine.config.tasks["review"].clone();
+    let base = worktree::Base {
+        repo: &task.repo,
+        remote: &task.base_remote,
+        branch: &task.base_branch,
+    };
+    let sha = worktree::fetch_revision(&engine.tools, &base, &root.path().join("setup.log"))
+        .await
+        .unwrap();
+    let mut first = scheduled_start(&mut engine, &task);
+    engine
+        .persist_event(
+            &mut first,
+            "first attempt",
+            RunEvent::Inputs {
+                fingerprint: &task.execution_fingerprint(),
+                base_sha: Some(&sha),
+            },
+        )
+        .unwrap();
+    finish(&mut engine, &first, RunStatus::Success, "reviewed");
+
+    let next = scheduled_start(&mut engine, &task);
+    let (tx, mut rx) = mpsc::channel(8);
+    engine.worker_tx = tx;
+    engine
+        .launch(next.clone(), engine.config.clone())
+        .await
+        .unwrap();
+    // Reload between dispatch and the comparison. The in-flight run still
+    // uses the initial prompt; the following occurrence sees the new one.
+    std::fs::write(&snippet, "Check for warnings too").unwrap();
+    engine.config = Arc::new(config::load(&engine.paths.config).unwrap());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while engine.workers.contains_key(&next.id) {
+            engine.worker_event(rx.recv().await.unwrap()).await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let skipped = engine.record(&next.id).unwrap();
+    assert_eq!(
+        skipped.status,
+        RunStatus::NoChanges,
+        "{:?}",
+        skipped.summary
+    );
+    assert!(skipped.branch.is_empty() && skipped.worktree.is_none() && skipped.target.is_none());
+    let events = engine.store.events(&next.id).unwrap();
+    assert_eq!(events.last().unwrap()["kind"], "sources_unchanged");
+    let new_task = engine.config.tasks["review"].clone();
+    let following = scheduled_start(&mut engine, &new_task);
+    assert!(
+        engine
+            .store
+            .baseline(&following, &task.execution_fingerprint(), true)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        engine
+            .store
+            .baseline(&following, &new_task.execution_fingerprint(), true)
+            .unwrap()
+            .is_none()
     );
 }
 
@@ -1270,6 +1435,7 @@ fn human_override(task: &Task, due_at: DateTime<Utc>) -> Override {
         task_id: task.id.clone(),
         due_at,
         source_run: None,
+        usage_deferred: false,
         reason: None,
         created_at: fixed_time(),
         schedule: task.schedule_fingerprint(),
@@ -1740,11 +1906,11 @@ async fn low_usage_defers_a_scheduled_run_until_the_window_resets() {
         Some("usage: anthropic/5h 10% left < 15%")
     );
     assert_eq!(engine.next_due[&task.id], Some(due));
-    assert_eq!(
-        engine.store.overrides().unwrap().len(),
-        1,
-        "the deferral is durable"
-    );
+    assert!(engine.store.overrides().unwrap()[0].usage_deferred);
+    let mut manual = human_override(&task, due);
+    manual.reason = Some("usage: a human typed this".into());
+    engine.set_override(manual).unwrap();
+    assert!(!engine.store.overrides().unwrap()[0].usage_deferred);
 }
 
 #[tokio::test]

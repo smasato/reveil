@@ -336,6 +336,21 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn diagnostics_read_the_registered_path_without_starting_the_agent() {
+    let fixture = Fixture::new();
+    let host = FakeHost::new(fixture.uid);
+    let service = fixture.service(&host);
+    let mut registration = fixture.manual_plist();
+    registration["EnvironmentVariables"]["PATH"] = json!("/bin");
+    fixture.register(&service, &registration);
+    let status = service.doctor_status().await.unwrap();
+    assert!(status.installed && !status.loaded);
+    assert_eq!(status.registered_path.as_deref(), Some("/bin"));
+    assert!(host.job().is_none());
+    fixture.assert_preserved();
+}
+
+#[tokio::test]
 async fn canonical_launchd_path_matches_an_aliased_home_even_after_plist_removal() {
     let fixture = Fixture::new();
     let host = FakeHost::new(fixture.uid);
