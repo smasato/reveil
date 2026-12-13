@@ -13,6 +13,28 @@ pub(super) fn toolbar() -> ui::Row<()> {
     ui::row().gap("sm").wrap(true).align("center")
 }
 
+/// A menu of the two-digit numbers below `count`.
+pub(super) fn clock(
+    key: &str,
+    placeholder: &str,
+    value: Option<u32>,
+    count: u32,
+) -> ui::Select<()> {
+    let select = ui::select()
+        .key(key)
+        .placeholder(placeholder)
+        .aria(placeholder)
+        .options(
+            (0..count)
+                .map(|number| ui::SelectOption::from(format!("{number:02}")))
+                .collect::<Vec<_>>(),
+        );
+    match value {
+        Some(value) => select.value(format!("{value:02}")),
+        None => select,
+    }
+}
+
 /// Keep the view switch aligned with the content in both full and split pages.
 pub(super) fn modes(
     key: &str,

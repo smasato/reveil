@@ -20,7 +20,7 @@ use chrono::{DateTime, Local, NaiveDate, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use eyre::{Context, Result};
 use serde_json::{Value, json};
-use tern_sdk::ui::{self, Icon, SelectOption, Span, StatItem, Text, Tone};
+use tern_sdk::ui::{self, Icon, Span, StatItem, Text, Tone};
 use tern_sdk::{Event, Node, View};
 
 /// Runs listed under a task.
@@ -207,19 +207,6 @@ pub(super) struct NextRun {
     error: Option<&'static str>,
 }
 
-/// A menu of the two-digit numbers below `count`.
-fn clock(key: &str, placeholder: &str, value: Option<u32>, count: u32) -> ui::Select<()> {
-    let select = ui::select().key(key).placeholder(placeholder).options(
-        (0..count)
-            .map(|number| SelectOption::from(format!("{number:02}")))
-            .collect::<Vec<_>>(),
-    );
-    match value {
-        Some(value) => select.value(format!("{value:02}")),
-        None => select,
-    }
-}
-
 fn schedule_presets(task: &Value, next: &Value, online: bool) -> ui::Row<()> {
     let disabled = if task["enabled"] != true {
         Some("Enable the task to reschedule it.")
@@ -321,9 +308,9 @@ impl NextRun {
             .child(
                 layout::toolbar()
                     .child(date)
-                    .child(clock("next-hour", "Hour", hour, 24))
+                    .child(layout::clock("next-hour", "Hour", hour, 24))
                     .child(ui::text(":"))
-                    .child(clock("next-minute", "Minute", minute, 60))
+                    .child(layout::clock("next-minute", "Minute", minute, 60))
                     .child(button),
             );
         let form = match self

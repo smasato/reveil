@@ -8,9 +8,6 @@
 //! to show a reading in, so it reads the transcripts itself: [`read_now`].
 
 use std::collections::{HashMap, HashSet};
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 
@@ -220,7 +217,7 @@ fn refresh(sessions: &Mutex<Sessions>, wanted: &[Want], cache: &Path, keep_since
     // The file only spares the next launch a reading, and a state directory
     // that cannot be written still shows what was read.
     if let Some(Ok(text)) = saving
-        && let Err(error) = save(cache, &text)
+        && let Err(error) = super::super::save_state(cache, &text)
     {
         tracing::debug!(cache = %cache.display(), %error, "usage not saved");
     }
@@ -234,20 +231,6 @@ fn load(cache: &Path) -> Sessions {
         .and_then(|text| serde_json::from_slice::<Saved>(&text).ok())
         .filter(|saved| saved.version == VERSION);
     Sessions(saved.map(|saved| saved.sessions).unwrap_or_default())
-}
-
-fn save(cache: &Path, text: &[u8]) -> std::io::Result<()> {
-    // Renamed into place, so another dashboard never reads half a file.
-    let partial = cache.with_extension(format!("{}.tmp", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&partial)?;
-    file.write_all(text)?;
-    drop(file);
-    std::fs::rename(&partial, cache)
 }
 
 #[cfg(test)]

@@ -23,6 +23,21 @@ use tern_sdk::{Session, View};
 
 const EMPTY: &str = "—";
 
+/// Replace state in one rename so concurrent dashboards never read a partial file.
+fn save_state(path: &std::path::Path, text: &[u8]) -> std::io::Result<()> {
+    use std::{fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt};
+    let partial = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&partial)?;
+    file.write_all(text)?;
+    drop(file);
+    std::fs::rename(&partial, path)
+}
+
 /// Use exactly the dashboard's attention filters and run action eligibility.
 pub(super) fn attention_rows(runs: &[Value], online: bool, all: bool) -> Value {
     Value::Array(

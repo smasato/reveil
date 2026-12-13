@@ -4,6 +4,7 @@
 .cal-green { --cal-color: light-dark(#338152, #76d49b); }
 .cal-red { --cal-color: light-dark(#c04555, #ff939b); }
 .cal-teal { --cal-color: light-dark(#147e8d, #6cd3dc); }
+.cal-muted { --cal-color: var(--t2); }
 .cal-repos { display: flex; gap: 3px; min-width: 0; }
 .cal-share { min-width: 0; color: var(--cal-color); font-size: 12px; font-weight: 600; }
 .cal-share > div { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
@@ -16,6 +17,7 @@
 .cal-selected:hover { background-color: var(--l1); }
 .cal-cols { display: grid; grid-template-columns: 54px repeat(7, minmax(0, 1fr)); }
 .cal-day .cal-cols { grid-template-columns: 54px minmax(0, 1fr); }
+.cal-three .cal-cols { grid-template-columns: 54px repeat(3, minmax(0, 1fr)); }
 .cal-dates { align-items: center; border-bottom: 1px solid var(--l2); margin-top: 4px; }
 .cal-local { color: var(--t3); font-size: 11px; text-align: center; }
 .cal-date { display: flex; flex-direction: column; align-items: flex-start; gap: 0; min-width: 0; height: auto; padding: 5px 7px; color: var(--t1); cursor: pointer; background: none; border: 0; border-radius: 0; border-bottom: 2px solid transparent; text-align: left; }
@@ -27,14 +29,11 @@
 .cal-today strong { color: var(--accent); }
 .cal-focus { border-bottom-color: var(--accent); }
 .cal-scroll { flex: 1 1 0; min-height: 0; overflow-y: auto; }
-.cal-h1440 { --cal-step: 30px; }
-.cal-h2160 { --cal-step: 45px; }
-.cal-h2880 { --cal-step: 60px; }
-.cal-h4320 { --cal-step: 90px; }
-.cal-grid { height: calc(48 * var(--cal-step)); font-variant-numeric: tabular-nums; }
+.cal-grid { font-variant-numeric: tabular-nums; }
 .cal-axis, .cal-column, .cal-lane, .cal-now { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; }
-.cal-axis { font-size: 11px; color: var(--t2); text-align: right; padding-right: 9px; }
-.cal-axis > div:nth-child(even) { color: var(--t3); }
+.cal-axis > button { justify-content: flex-end; align-items: flex-start; font-size: 11px; text-align: right; padding: 1px 9px 0 0; min-height: 0; overflow: hidden; border: 0; background: none; color: var(--t2); cursor: pointer; }
+.cal-axis > button:nth-child(even) { color: var(--t3); }
+.cal-axis > button:hover { color: var(--accent); background-color: var(--l1); }
 .cal-column { position: relative; border-left: 1px solid var(--l2); background: repeating-linear-gradient(to bottom, var(--l1) 0 1px, transparent 1px var(--cal-step)); }
 .cal-now { position: absolute; inset: 0; pointer-events: none; }
 .cal-line { background-color: var(--bad); height: 2px; flex-shrink: 0; }
@@ -53,5 +52,8 @@
 .cal-stroke { min-height: 2px; border-radius: 2px; border-top: 2px solid var(--cal-color); border-bottom: 0; }
 .cal-stroke.cal-plan { border-top-style: dashed; }
 .cal-cluster { justify-content: center; background-color: var(--l1); border: 1px solid var(--l2); font-size: 11px; }
+.cal-cluster.cal-failed, .cal-date .cal-failed { color: var(--bad); }
+.cal-cluster.cal-failed { border-left: 3px solid var(--bad); background-color: color-mix(in srgb, var(--bad) 12%, transparent); }
+.cal-cluster.cal-warning { color: light-dark(#975008, #f0ac60); border-left: 3px solid currentColor; }
 .cal-card:hover { background-color: color-mix(in srgb, var(--accent) 15%, transparent); }
 .cal-active { outline: 2px solid var(--accent); outline-offset: -2px; }

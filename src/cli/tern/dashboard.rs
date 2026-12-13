@@ -153,11 +153,26 @@ impl Dashboard {
             || !filter.repo.is_empty()
             || filter.action != ActionFilter::All
             || (self.tab == Tab::Tasks && !self.tasks.constraint_filter().is_empty())
+            || (self.tab == Tab::Schedule
+                && self.upcoming.calendar().is_some_and(|c| c.has_filters()))
             || (self.tab == Tab::History && self.history_scope_active())
     }
 
     async fn clear_list_filters(&mut self, paths: &Paths) {
         let changed = self.has_active_filters();
+        if changed
+            && self.tab == Tab::Schedule
+            && let Some(calendar) = self.upcoming.calendar_mut()
+        {
+            let effect = calendar.clear_filters();
+            self.clear_feedback();
+            if effect == Effect::Reload {
+                self.reload(paths).await;
+            } else {
+                self.move_by(0);
+            }
+            return;
+        }
         let filter = self.filter_mut();
         let mut reload_history = !filter.status.is_empty() || filter.action != ActionFilter::All;
         filter.clear();
@@ -1063,8 +1078,29 @@ pub(in crate::cli) async fn open(paths: &Paths, start: Start) -> Result<()> {
     let mut refresh = Instant::now() + REFRESH;
     let mut focused = None;
     let mut anchor = None;
+    let mut dimensions = None;
     loop {
         let cols = session.caps().cols;
+        if app.tab == Tab::Schedule
+            && app.browsing()
+            && let Some(calendar) = app.upcoming.calendar_mut()
+        {
+            calendar.viewport(cols);
+            let size = calendar.dimensions(cols);
+            if dimensions != Some(size) {
+                let (height, tick, minutes) = size;
+                let height = height.map_or_else(|| "100%".to_owned(), |px| format!("{px}px"));
+                let step = 100. * f64::from(tick) / f64::from(minutes);
+                session.stylesheet(
+                    surface,
+                    "calendar-scale",
+                    Some(&format!(
+                        ".cal-grid {{ height: {height}; --cal-step: {step:.6}%; }}"
+                    )),
+                )?;
+                dimensions = Some(size);
+            }
+        }
         app.prepare_inspector(paths, cols);
         session.render(surface, app.view(cols))?;
         let target = if app.tab == Tab::Schedule && app.browsing() {
@@ -1114,7 +1150,9 @@ pub(in crate::cli) async fn open(paths: &Paths, start: Start) -> Result<()> {
         match input {
             None => (),
             Some(Input::Event(Event::Gone(_))) => break,
-            Some(Input::Event(Event::Error(e))) if e.sheet.as_deref() == Some("calendar") => {
+            Some(Input::Event(Event::Error(e)))
+                if matches!(e.sheet.as_deref(), Some("calendar" | "calendar-scale")) =>
+            {
                 if app.upcoming.disable_calendar() && app.tab == Tab::Schedule && app.browsing() {
                     app.reload(paths).await;
                 }

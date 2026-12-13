@@ -248,10 +248,11 @@ impl Dashboard {
                         .child(hint("g", "Today"));
                     if calendar.in_agenda() {
                         row = row.child(hint("esc", "Grid"));
-                    } else if calendar.week_fits(cols) {
-                        row = row
-                            .child(hint("t", "Week / day"))
-                            .child(hint("+ -", "Zoom"));
+                    } else {
+                        if calendar.can_switch_period(cols) {
+                            row = row.child(hint("t", "Range"));
+                        }
+                        row = row.child(hint("+ -", "Zoom")).child(hint("0", "100%"));
                     }
                 } else {
                     row = row.child(hint("t", "Range"));

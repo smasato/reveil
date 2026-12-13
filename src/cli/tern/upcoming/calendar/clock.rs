@@ -10,6 +10,7 @@ pub(super) struct Week {
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
     spans: Vec<Span>,
+    duration: TimeDelta,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -25,20 +26,24 @@ struct Span {
     date: NaiveDate,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
-    /// Midnight projected using this span's offset, even if it was skipped.
-    midnight: DateTime<Utc>,
+    /// Start of the displayed hours projected using this span's offset.
+    origin: DateTime<Utc>,
 }
 
 impl Span {
-    fn position(&self, at: DateTime<Utc>) -> f64 {
-        ((at - self.midnight).as_seconds_f64() / DAY.as_seconds_f64()).clamp(0.0, 1.0)
+    fn position(&self, at: DateTime<Utc>, duration: TimeDelta) -> f64 {
+        ((at - self.origin).as_seconds_f64() / duration.as_seconds_f64()).clamp(0.0, 1.0)
     }
 }
 
 impl Week {
     pub fn new<Tz: TimeZone>(day: NaiveDate, tz: &Tz) -> Self {
         let first = day - TimeDelta::days(i64::from(day.weekday().num_days_from_monday()));
-        let next = first + TimeDelta::days(7);
+        Self::starting(first, 7, tz)
+    }
+
+    pub fn starting<Tz: TimeZone>(first: NaiveDate, days: i64, tz: &Tz) -> Self {
+        let next = first + TimeDelta::days(days);
         let mut spans = Vec::with_capacity(8);
         // Start before Monday at any UTC offset. Walking in UTC finds the
         // first instant of each boundary even if its midnight is missing.
@@ -57,7 +62,7 @@ impl Week {
                     date,
                     start: at,
                     end: until,
-                    midnight,
+                    origin: midnight,
                 });
             }
             at = until;
@@ -67,7 +72,21 @@ impl Week {
             start: spans[0].start,
             end,
             spans,
+            duration: DAY,
         }
+    }
+
+    /// Each side of a clock transition has its own offset. Clip both, not just
+    /// the day's first occurrence of a repeated wall time.
+    pub fn during(mut self, from: u32, until: u32) -> Self {
+        self.duration = TimeDelta::minutes(i64::from(until - from));
+        self.spans.retain_mut(|span| {
+            span.origin += TimeDelta::minutes(i64::from(from));
+            span.start = span.start.max(span.origin);
+            span.end = span.end.min(span.origin + self.duration);
+            span.start < span.end
+        });
+        self
     }
 
     pub fn slices(
@@ -86,8 +105,8 @@ impl Week {
                 date: span.date,
                 start,
                 end,
-                top: span.position(start),
-                bottom: span.position(end),
+                top: span.position(start, self.duration),
+                bottom: span.position(end, self.duration),
             })
         })
     }
@@ -129,6 +148,23 @@ mod tests {
         }
         assert!(slices.next().is_none());
         assert_eq!(from, end);
+    }
+
+    #[test]
+    fn selected_hours_clip_intervals_and_exclude_the_end_marker_in_both_folds() {
+        let week = Week::new(date("2026-11-01"), &New_York).during(75, 105);
+        let from = at("2026-11-01T05:00:00Z");
+        let end = at("2026-11-01T07:00:00Z");
+        let twice: Vec<_> = week.slices(from, end).collect();
+        assert_eq!(twice.len(), 2);
+        for (i, slice) in twice.iter().enumerate() {
+            let hour = from + TimeDelta::hours(i as i64);
+            assert_eq!(slice.start, hour + TimeDelta::minutes(15));
+            assert_eq!(slice.end, hour + TimeDelta::minutes(45));
+            assert_eq!((slice.top, slice.bottom), (0., 1.));
+            assert_eq!(week.slices(slice.start, slice.start).count(), 1);
+            assert_eq!(week.slices(slice.end, slice.end).count(), 0);
+        }
     }
 
     #[test]
