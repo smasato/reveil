@@ -6,7 +6,7 @@ use std::path::Path;
 use chrono::{DateTime, TimeDelta, Utc};
 
 use super::ledger::Reading;
-use super::usage::Spend;
+use super::usage::{Role, Spend};
 use crate::model::RunStatus;
 use crate::store::insights::{OutcomeReason, ReviewBlock, RunFacts, WaitKind};
 
@@ -204,16 +204,22 @@ impl Tally {
     }
 }
 
+/// When the `days` before `now` begin, and when the `days` before those do.
+pub(super) fn starts(days: u32, now: DateTime<Utc>) -> [DateTime<Utc>; 2] {
+    let span = TimeDelta::days(days.into());
+    [now - span, now - span * 2]
+}
+
 /// The last days next to the same number of days before them.
 #[derive(Default)]
 pub(super) struct Report {
     /// The period, then the one before it.
     pub periods: [Tally; 2],
-    /// Why runs in the current period ended without changes or were skipped.
-    pub reasons: [u32; OutcomeReason::ALL.len()],
-    /// Tasks with runs in the period or waits or active blocks that overlap it.
-    pub tasks: BTreeMap<String, Tally>,
-    /// What each model was paid, by period and then by [`super::usage::Role`].
+    /// Why the runs of each period ended without changes or were skipped.
+    pub reasons: [[u32; OutcomeReason::ALL.len()]; 2],
+    /// Tasks with runs or overlapping waits in each period, plus active blocks.
+    pub tasks: [BTreeMap<String, Tally>; 2],
+    /// What each model was paid, by period and then by [`Role`].
     pub models: BTreeMap<String, [[Spend; 4]; 2]>,
 }
 
@@ -227,28 +233,36 @@ impl Report {
         days: u32,
         now: DateTime<Utc>,
     ) -> Self {
-        let span = TimeDelta::days(days.into());
-        let (start, before) = (now - span, now - span * 2);
+        let [start, before] = starts(days, now);
         let mut periods = <[Tally; 2]>::default();
-        let mut reasons = [0; OutcomeReason::ALL.len()];
-        let mut tasks: BTreeMap<&str, Tally> = BTreeMap::new();
+        let mut reasons = [[0; OutcomeReason::ALL.len()]; 2];
+        let mut tasks = <[BTreeMap<&str, Tally>; 2]>::default();
         let mut models: BTreeMap<&'a str, [[Spend; 4]; 2]> = BTreeMap::new();
         for run in runs {
             if run.created_at > now {
                 continue;
             }
             for wait in &run.waits {
-                let from = wait.since.max(start);
-                let to = wait.until.unwrap_or(now).min(now);
-                if to > from || (to == from && wait.until.is_none()) {
-                    let time = &mut tasks.entry(run.task_id.as_str()).or_default().waits
-                        [wait.kind as usize];
-                    time.seconds += (to - from).as_seconds_f64();
-                    time.open += u32::from(wait.until.is_none());
+                for (period, (lower, upper)) in
+                    [(start, now), (before, start)].into_iter().enumerate()
+                {
+                    let from = wait.since.max(lower);
+                    let to = wait.until.unwrap_or(now).min(upper);
+                    let open = period == 0 && wait.until.is_none();
+                    if to > from || (to == from && open) {
+                        let time =
+                            &mut tasks[period].entry(run.task_id.as_str()).or_default().waits
+                                [wait.kind as usize];
+                        time.seconds += (to - from).as_seconds_f64();
+                        time.open += u32::from(open);
+                    }
                 }
             }
             if let Some(block) = &run.review_block {
-                let current = &mut tasks.entry(run.task_id.as_str()).or_default().review_block;
+                let current = &mut tasks[0]
+                    .entry(run.task_id.as_str())
+                    .or_default()
+                    .review_block;
                 if current.as_ref().is_none_or(|old| block.since < old.since) {
                     *current = Some(block.clone());
                 }
@@ -260,10 +274,8 @@ impl Report {
             } else {
                 continue;
             };
-            if period == 0
-                && let Some(reason) = run.reason
-            {
-                reasons[reason as usize] += 1;
+            if let Some(reason) = run.reason {
+                reasons[period][reason as usize] += 1;
             }
             let fate = fate_of(run);
             let agent_no_changes = run.reason == Some(OutcomeReason::AgentNoChanges);
@@ -324,34 +336,42 @@ impl Report {
                 };
             }
             periods[period].absorb(&one);
-            if period == 0 {
-                let task = tasks.entry(run.task_id.as_str()).or_default();
-                task.absorb(&one);
-                task.no_change_streak = if agent_no_changes {
-                    task.no_change_streak + 1
-                } else {
-                    0
-                };
-            }
+            let task = tasks[period].entry(run.task_id.as_str()).or_default();
+            task.absorb(&one);
+            task.no_change_streak = if agent_no_changes {
+                task.no_change_streak + 1
+            } else {
+                0
+            };
         }
         Self {
             periods,
             reasons,
-            tasks: tasks
-                .into_iter()
-                .map(|(task, tally)| (task.to_owned(), tally))
-                .collect(),
+            tasks: tasks.map(|tasks| {
+                tasks
+                    .into_iter()
+                    .map(|(task, tally)| (task.to_owned(), tally))
+                    .collect()
+            }),
             models: models
                 .into_iter()
                 .map(|(model, spend)| (model.to_owned(), spend))
                 .collect(),
         }
     }
+
+    /// What `role` was paid in `period`, over every model.
+    pub fn paid(&self, period: usize, role: Role) -> Spend {
+        self.models
+            .values()
+            .map(|periods| periods[period][role.index()])
+            .sum()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::usage::{Line, Role};
+    use super::super::usage::Line;
     use super::*;
     use crate::store::insights::Wait;
     use std::collections::HashMap;
@@ -475,7 +495,7 @@ mod tests {
         assert_eq!(tally.mean_secs(), Some(600.0));
         // Only the two conversations could have spent anything.
         assert_eq!((tally.sessions, tally.unavailable()), (2, 2));
-        assert_eq!(report.tasks["a"].executions, 3);
+        assert_eq!(report.tasks[0]["a"].executions, 3);
     }
 
     #[test]
@@ -556,11 +576,11 @@ mod tests {
         assert_eq!((all.cost(), all.partial()), (Some(8.0), true));
         assert_eq!(all.cost_per_change(), Some(4.0));
 
-        let a = &report.tasks["a"];
+        let a = &report.tasks[0]["a"];
         assert_eq!((a.cost(), a.partial()), (Some(8.0), false));
         assert_eq!(a.cost_per_change(), Some(8.0));
         // The one change of `b` whose usage is read has no price.
-        let b = &report.tasks["b"];
+        let b = &report.tasks[0]["b"];
         assert_eq!((b.cost(), b.partial()), (Some(0.0), true));
         assert_eq!(b.cost_per_change(), Some(0.0));
 
@@ -598,8 +618,10 @@ mod tests {
         assert_eq!((current.executions, current.cost()), (1, Some(2.0)));
         assert_eq!((previous.executions, previous.failed), (2, 1));
         assert_eq!(previous.cost(), Some(7.0));
-        // Tasks are those of the period itself.
-        assert_eq!(report_7.tasks.keys().collect::<Vec<_>>(), ["new"]);
+        // The tasks of a period are those with a run in it.
+        assert_eq!(report_7.tasks[0].keys().collect::<Vec<_>>(), ["new"]);
+        assert_eq!(report_7.tasks[1].keys().collect::<Vec<_>>(), ["old"]);
+        assert_eq!(report_7.tasks[1]["old"].failure_rate(), Some(0.5));
         let paid = &report_7.models["anthropic/main"];
         assert_eq!(
             (

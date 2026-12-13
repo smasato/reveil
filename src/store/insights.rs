@@ -34,18 +34,35 @@ impl OutcomeReason {
         Self::UnclassifiedNoChanges,
     ];
 
-    fn from_event(status: RunStatus, kind: Option<&str>) -> Option<Self> {
-        match (status, kind) {
-            (RunStatus::NoChanges, Some("preflight_empty")) => Some(Self::PreflightEmpty),
-            (RunStatus::NoChanges, Some("preflight_unchanged")) => Some(Self::PreflightUnchanged),
-            (RunStatus::NoChanges, Some("sources_unchanged")) => Some(Self::SourcesUnchanged),
-            (RunStatus::Skipped, Some("usage_deferred")) => Some(Self::UsageDeferred),
-            (RunStatus::Skipped, Some("early_covered")) => Some(Self::EarlyCovered),
-            (RunStatus::Skipped, Some("task_locked")) => Some(Self::TaskLocked),
-            (RunStatus::NoChanges, Some("agent_no_changes")) => Some(Self::AgentNoChanges),
-            (RunStatus::NoChanges, _) => Some(Self::UnclassifiedNoChanges),
-            _ => None,
+    /// The name the reason's event records as its `kind`. No event records
+    /// an unclassified outcome.
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::PreflightEmpty => "preflight_empty",
+            Self::PreflightUnchanged => "preflight_unchanged",
+            Self::SourcesUnchanged => "sources_unchanged",
+            Self::UsageDeferred => "usage_deferred",
+            Self::EarlyCovered => "early_covered",
+            Self::TaskLocked => "task_locked",
+            Self::AgentNoChanges => "agent_no_changes",
+            Self::UnclassifiedNoChanges => "unclassified_no_changes",
         }
+    }
+
+    /// The status of a run that ended for this reason.
+    fn status(self) -> RunStatus {
+        match self {
+            Self::UsageDeferred | Self::EarlyCovered | Self::TaskLocked => RunStatus::Skipped,
+            _ => RunStatus::NoChanges,
+        }
+    }
+
+    fn from_event(status: RunStatus, kind: Option<&str>) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|reason| reason.status() == status && Some(reason.key()) == kind)
+            // A run without changes has a reason, recorded or not.
+            .or((status == RunStatus::NoChanges).then_some(Self::UnclassifiedNoChanges))
     }
 }
 
@@ -279,25 +296,8 @@ impl Store {
         ).wrap_err("prepare insights query")?;
         // One pass over each candidate's indexed event stream. Project only
         // the snapshot fields needed here, not its full serialized RunRecord.
-        let mut history_stmt = self.conn.prepare(
-            "SELECT at, CASE \
-                WHEN (json_type(data, '$.kind') IS NULL OR \
-                     (json_extract(data, '$.version') = 1 AND json_extract(data, '$.kind') = 'state')) \
-                     AND reason IN ('same-task overlap skipped', \
-                                    'queued occurrence skipped after native resume acquired task lock') \
-                    THEN 'task_locked' \
-                WHEN json_type(data, '$.kind') IS NULL THEN CASE reason \
-                    WHEN 'preflight reported nothing to do; omp not started' THEN 'preflight_empty' \
-                    WHEN 'preflight key unchanged since the last no_changes run; omp not started' THEN 'preflight_unchanged' \
-                    WHEN 'occurrence deferred for usage' THEN 'usage_deferred' \
-                    WHEN 'occurrence covered by an early run' THEN 'early_covered' \
-                    WHEN 'business result and native session committed before tab cleanup' THEN \
-                        CASE WHEN json_extract(data, '$.status') = 'no_changes' \
-                             THEN 'agent_no_changes' ELSE 'agent_result' END \
-                END \
-                WHEN json_type(data, '$.kind') = 'text' AND json_extract(data, '$.version') = 1 \
-                    THEN json_extract(data, '$.kind') \
-             END, json_extract(data, '$.status'), json_extract(data, '$.run.released'), \
+        let mut history_stmt = self.conn.prepare(&format!(
+            "SELECT at, {kind}, json_extract(data, '$.status'), json_extract(data, '$.run.released'), \
              json_extract(data, '$.run.segment'), json_extract(data, '$.run.report_stamp'), \
              CASE WHEN json_extract(data, '$.status') = 'attention' \
                        AND (json_extract(data, '$.run.finished_at') IS NOT NULL OR \
@@ -306,8 +306,8 @@ impl Store {
                   THEN json_extract(data, '$.run.artifacts[0]') END, \
              json_type(data, '$.data.follow_up_resolved') IS 'true' \
              FROM events WHERE run_id = ?1 ORDER BY id",
-        ).wrap_err("prepare insights events query")?;
-
+            kind = super::events::KIND,
+        )).wrap_err("prepare insights events query")?;
         let mut rows = stmt
             .query([encode_time(since)])
             .wrap_err("run insights query")?;

@@ -1744,7 +1744,7 @@ async fn cancelling_a_queued_run_cannot_interrupt_it_after_dispatch() {
     let mut run = engine.queue(&task, fixed_time(), false, true).unwrap();
     let cancel = Command::Interrupt {
         run_id: run.id.clone(),
-        expected: Some((RunStatus::Queued, run.segment)),
+        expected: Some(RunGuard(Some(RunStatus::Queued), Some(run.segment))),
     };
     begin_segment(&mut run, Utc::now()).unwrap();
     run.status = RunStatus::Working;
@@ -2828,6 +2828,22 @@ async fn closing_a_pr_requires_action_once_until_it_reopens_or_merges() {
         .await
         .unwrap();
     assert_eq!(show["run"]["pr_closed_unmerged"], true);
+    let page = engine
+        .command(Command::HistoryPage(crate::store::history::HistoryQuery {
+            reason: Some("pr_closed".into()),
+            limit: 1,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    assert_eq!(page["runs"][0], show["run"]);
+    let state = engine
+        .command(Command::RunState {
+            run_id: run.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(state, show["run"]);
     engine.stop_notifications().await;
 
     let mut engine = engine_for(engine.paths.clone(), (*engine.config).clone());
@@ -3072,6 +3088,10 @@ async fn resume_waits_for_room_in_the_resources_of_its_task() {
         format!("{error:#}").contains("resource 'browser' is at its limit of 1"),
         "{error:#}"
     );
+    assert!(matches!(
+        error.downcast_ref::<CommandError>().unwrap().code,
+        ErrorCode::ResourceExhausted
+    ));
     assert_eq!(status(&engine, &run), RunStatus::Interrupted);
     assert!(engine.workers.is_empty());
 

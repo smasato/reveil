@@ -4,7 +4,8 @@
 //! reads them and the dashboard only looks at what that thread has finished.
 //! A session is read again only when one of its transcripts changed. What
 //! finished runs spent is also kept in a file beside the database, so the
-//! next launch starts with it.
+//! next launch starts with it. A report that is made once has no later look
+//! to show a reading in, so it reads the transcripts itself: [`read_now`].
 
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
@@ -134,6 +135,29 @@ impl Ledger {
     }
 }
 
+/// What `cache` remembers, brought up to date with `wanted` before this
+/// returns. No session is left pending: one whose transcript is gone is
+/// unavailable at once.
+pub(super) fn read_now(
+    cache: &Path,
+    wanted: &[Want],
+    dashboard_since: chrono::DateTime<chrono::Utc>,
+) -> Sessions {
+    if wanted.is_empty() {
+        return Sessions::default();
+    }
+    let sessions = Mutex::new(load(cache));
+    // A narrower CLI window should neither scan nor evict the dashboard's
+    // recent transcripts. This cutoff only applies to unused cache entries.
+    let since = dashboard_since
+        .timestamp_nanos_opt()
+        .and_then(|t| u64::try_from(t).ok());
+    refresh(&sessions, wanted, cache, since);
+    sessions
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
 fn lock(sessions: &Mutex<Sessions>) -> MutexGuard<'_, Sessions> {
     sessions.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -141,6 +165,10 @@ fn lock(sessions: &Mutex<Sessions>) -> MutexGuard<'_, Sessions> {
 /// Bring `sessions` up to date with `wanted`, forget every other session,
 /// and write `cache` again when what it holds changed.
 fn pass(sessions: &Mutex<Sessions>, wanted: &[Want], cache: &Path) {
+    refresh(sessions, wanted, cache, None);
+}
+
+fn refresh(sessions: &Mutex<Sessions>, wanted: &[Want], cache: &Path, keep_since: Option<u64>) {
     let mut stale = false;
     for want in wanted {
         let files = usage::files(&want.transcript).ok().flatten();
@@ -176,7 +204,9 @@ fn pass(sessions: &Mutex<Sessions>, wanted: &[Want], cache: &Path) {
     let saving = {
         let mut sessions = lock(sessions);
         sessions.0.retain(|transcript, session| {
-            let kept = keep.contains(transcript.as_path());
+            let kept = keep.contains(transcript.as_path())
+                || keep_since
+                    .is_some_and(|since| session.files.iter().any(|file| file.modified >= since));
             stale |= !kept && session.settled();
             kept
         });

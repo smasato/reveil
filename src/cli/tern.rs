@@ -3,16 +3,16 @@ mod attention;
 pub(super) mod dashboard;
 pub(super) mod detail;
 mod filters;
-mod insights;
+pub(super) mod insights;
 mod lists;
 mod overview;
 mod resources;
 mod run_detail;
 pub(super) mod tasks;
-mod upcoming;
+pub(super) mod upcoming;
 
 use super::scalar_text;
-use attention::needs_action;
+pub(super) use attention::needs_action;
 use chrono::{DateTime, Local, Utc};
 use eyre::Result;
 use filters::Filters;
@@ -21,6 +21,27 @@ use tern_sdk::ui::{self, TextCell, Tone};
 use tern_sdk::{Session, View};
 
 const EMPTY: &str = "—";
+
+/// Use exactly the dashboard's attention filters and run action eligibility.
+pub(super) fn attention_rows(runs: &[Value], online: bool, all: bool) -> Value {
+    Value::Array(
+        runs.iter()
+            .filter_map(|run| {
+                let category = attention::Category::of(run)?;
+                if !all && !category.needs_action() {
+                    return None;
+                }
+                Some(serde_json::json!({
+                    "run_id": run["id"], "task_id": run["task_id"], "status": run["status"],
+                    "segment": run["segment"], "category": category.filter(),
+                    "blocks_task": category != attention::Category::Released,
+                    "available_actions": actions::commands(run, online),
+                    "summary": run["summary"], "artifacts": run["artifacts"],
+                }))
+            })
+            .collect(),
+    )
+}
 
 fn field(value: &Value, key: &str) -> String {
     match &value[key] {

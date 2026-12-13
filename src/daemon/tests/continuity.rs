@@ -69,7 +69,11 @@ async fn memory_survives_restart_and_ignores_bad_reports_but_not_a_clear() {
         task_id: task.id.clone(),
         expected_source: Some(source.into()),
     };
-    assert!(engine.command(clear("stale")).await.is_err());
+    let stale = engine.command(clear("stale")).await.unwrap_err();
+    assert!(matches!(
+        stale.downcast_ref::<CommandError>().unwrap().code,
+        ErrorCode::StateChanged
+    ));
     assert_eq!(
         engine.command(clear(&first.id)).await.unwrap()["cleared"],
         true

@@ -1,7 +1,7 @@
 //! The same list drives buttons, keyboard shortcuts and eligibility checks.
 use crate::{
     cli, ipc,
-    model::{Command, RunStatus},
+    model::{Command, RunGuard, RunStatus},
     paths::Paths,
 };
 use chrono::{DateTime, TimeDelta, Utc};
@@ -107,6 +107,19 @@ fn run_kinds(run: &Value) -> &'static [Kind] {
         },
         _ => &[],
     }
+}
+
+pub(super) fn commands(run: &Value, online: bool) -> Vec<&'static str> {
+    run_kinds(run)
+        .iter()
+        .filter(|kind| kind.available(online))
+        .map(|kind| match kind {
+            Kind::Resume => "resume",
+            Kind::Cancel | Kind::Interrupt => "interrupt",
+            Kind::Unblock => "clear",
+            _ => unreachable!("not a run action"),
+        })
+        .collect()
 }
 
 fn buttons(kinds: &[Kind], online: bool) -> Node<()> {
@@ -297,15 +310,22 @@ impl Action {
                 if run["segment"].as_u64() != segment || !run_kinds(run).contains(&kind) {
                     bail!("Run {id} changed; action cancelled");
                 }
+                let expected = Some(RunGuard(
+                    Some(RunStatus::deserialize(&run["status"])?),
+                    Some(u32::deserialize(&run["segment"])?),
+                ));
                 match kind {
-                    Kind::Resume => Command::Resume { run_id: id },
-                    Kind::Unblock => Command::Clear { run_id: id },
+                    Kind::Resume => Command::Resume {
+                        run_id: id,
+                        expected,
+                    },
+                    Kind::Unblock => Command::Clear {
+                        run_id: id,
+                        expected,
+                    },
                     _ => Command::Interrupt {
                         run_id: id,
-                        expected: Some((
-                            RunStatus::deserialize(&run["status"])?,
-                            u32::deserialize(&run["segment"])?,
-                        )),
+                        expected,
                     },
                 }
             }

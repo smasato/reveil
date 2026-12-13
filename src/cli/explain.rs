@@ -59,7 +59,8 @@ struct Report<'a> {
 
 pub(super) fn show(paths: &Paths, task: &str, json: bool) -> Result<()> {
     let explanation = explain::load(&paths.config, task)
-        .wrap_err_with(|| format!("cannot explain task {task} from {}", paths.config.display()))?;
+        .wrap_err_with(|| format!("cannot explain task {task} from {}", paths.config.display()))
+        .map_err(super::config_error)?;
     let main_file = source_label(paths, &paths.config);
     let task_file = source_label(paths, &explanation.task_file);
 

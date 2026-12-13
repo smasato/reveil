@@ -1,7 +1,7 @@
 //! Mutable task context, separate from the append-only history of each run.
 
 use super::{Store, decode_json, decode_time, encode_time, json_string};
-use crate::model::{FollowUp, Task, TaskMemory};
+use crate::model::{CommandError, ErrorCode, FollowUp, Task, TaskMemory};
 use chrono::{DateTime, Utc};
 use eyre::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -95,7 +95,11 @@ impl Store {
             params![task_id, expected],
         )? != 0;
         if !cleared && expected.is_some() {
-            bail!("task memory changed; review it before clearing");
+            return Err(CommandError::new(
+                ErrorCode::StateChanged,
+                "task memory changed; review it before clearing",
+            )
+            .into());
         }
         Ok(cleared)
     }

@@ -9,12 +9,16 @@
 
 mod completion;
 mod explain;
+mod history;
+mod preview;
+mod reports;
 mod tern;
 
-use crate::model::Task;
+use crate::model::{Command as Rpc, CommandError, ErrorCode, RunGuard, RunStatus, Task};
 use crate::paths::Paths;
 use crate::{config, daemon, ipc, schedule, service, store::Store};
 use eyre::{Context, Result, bail, eyre};
+use reports::select_fields;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
@@ -55,12 +59,16 @@ fn write_stdout(text: std::fmt::Arguments<'_>) {
         return;
     }
     if let Err(error) = std::io::stdout().lock().write_fmt(text) {
-        STDOUT_CLOSED.store(true, Ordering::Relaxed);
-        // A reader that stopped early (`| head`) is not a failure.
-        if error.kind() != std::io::ErrorKind::BrokenPipe {
-            eprintln!("reveil: cannot write to stdout: {error}");
-            STDOUT_FAILED.store(true, Ordering::Relaxed);
-        }
+        output_error(error);
+    }
+}
+
+fn output_error(error: std::io::Error) {
+    STDOUT_CLOSED.store(true, Ordering::Relaxed);
+    // A reader that stopped early (`| head`) is not a failure.
+    if error.kind() != std::io::ErrorKind::BrokenPipe {
+        eprintln!("reveil: cannot write to stdout: {error}");
+        STDOUT_FAILED.store(true, Ordering::Relaxed);
     }
 }
 
@@ -104,6 +112,9 @@ enum Commands {
     /// The run goes through the daemon and counts against its concurrency
     /// limit; it does not change the task's schedule.
     Run(RunCmd),
+    /// Wait for a result. Exit 0 for success/no_changes, 4 for attention,
+    /// 1 for other outcomes or errors, and 124 if the wait expires.
+    Wait(WaitCmd),
     /// Resume an interrupted or timed-out run in a new time budget.
     Resume(RunRef),
     /// Interrupt a running agent, keeping its conversation and work.
@@ -115,12 +126,18 @@ enum Commands {
     Clear(RunRef),
     /// Show scheduler status: tracked runs, occupancy and config health.
     Status,
+    /// List tracked runs that need a reply or recovery, with possible actions.
+    Attention(AttentionCmd),
+    /// Report outcomes and cost by task and model over recent days.
+    Insights(InsightsCmd),
+    /// Preview scheduled occurrences (not guaranteed dispatch times).
+    Schedule(ScheduleCmd),
     /// Diagnose configuration, service, daemon tools and Tern without starting a run.
     Doctor(DoctorCmd),
     /// List recorded runs, newest first.
     History(HistoryCmd),
     /// Show one run with its event log.
-    Show(RunRef),
+    Show(ShowCmd),
     /// Operate the scheduler daemon itself.
     Daemon(DaemonCmd),
     /// Manage the macOS user LaunchAgent.
@@ -152,6 +169,10 @@ enum ConfigSub {
     /// JSON (task prompts include their file's header and footer) when
     /// --json is set.
     Show,
+    /// Compare this effective configuration with another config.toml.
+    Diff(ConfigDiff),
+    /// Find tasks using a snippet, including in file headers and footers.
+    Affected(ConfigAffected),
     /// Set one field in the settings or defaults table.
     ///
     /// FIELD is the TOML key: settings accepts max_concurrent and
@@ -163,6 +184,20 @@ enum ConfigSub {
     Set(ConfigSet),
     /// Open the config file in $VISUAL or $EDITOR, then validate it.
     Edit,
+}
+
+#[derive(Debug, Args)]
+struct ConfigDiff {
+    /// Candidate config file, with its own tasks/ and snippets/ directories.
+    #[usage(long, value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath)]
+    against: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct ConfigAffected {
+    /// Snippet name as used in an include.
+    #[usage(long)]
+    snippet: String,
 }
 
 #[derive(Debug, Args)]
@@ -333,6 +368,9 @@ struct TaskSet {
     /// New value, typed according to the field; "" removes model/thinking.
     #[usage(complete = completion::values)]
     value: String,
+    /// Validate and show effective changes without saving or reloading.
+    #[usage(long)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Args)]
@@ -374,6 +412,9 @@ struct RunCmd {
     /// Task key to run.
     #[usage(value_name = "TASK", complete = completion::tasks)]
     task: String,
+    /// Ask the daemon if the task can be queued, without running any checks or work.
+    #[usage(long)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Args)]
@@ -381,6 +422,81 @@ struct RunRef {
     /// Run identifier.
     #[usage(value_name = "RUN", complete = completion::runs)]
     run: String,
+    /// Only act if the daemon still observes this status.
+    #[usage(long)]
+    if_status: Option<String>,
+    /// Only act on this segment of the run (zero before the first resume).
+    #[usage(long)]
+    if_segment: Option<u32>,
+}
+
+impl RunRef {
+    fn target(self) -> Result<(String, Option<RunGuard>)> {
+        let status = self
+            .if_status
+            .map(|s| {
+                serde_json::from_value::<RunStatus>(Value::String(s)).map_err(|e| {
+                    CommandError::new(ErrorCode::InvalidArguments, format!("--if-status: {e}"))
+                })
+            })
+            .transpose()?;
+        let expected = (status.is_some() || self.if_segment.is_some())
+            .then_some(RunGuard(status, self.if_segment));
+        Ok((self.run, expected))
+    }
+}
+
+#[derive(Debug, Args)]
+struct ShowCmd {
+    /// Run identifier.
+    #[usage(value_name = "RUN", complete = completion::runs)]
+    run: String,
+    /// Return just the chronological array of events.
+    #[usage(long)]
+    events_only: bool,
+}
+
+#[derive(Debug, Args)]
+struct WaitCmd {
+    /// Run identifier.
+    #[usage(value_name = "RUN", complete = completion::runs)]
+    run: String,
+    /// Maximum time to wait, such as 30s or 2h.
+    #[usage(long, default = "30m")]
+    timeout: String,
+}
+
+#[derive(Debug, Args)]
+struct AttentionCmd {
+    /// Include tracked runs waiting for a merge or already released.
+    #[usage(long)]
+    all: bool,
+}
+
+#[derive(Debug, Args)]
+struct InsightsCmd {
+    /// Length of the reporting period.
+    #[usage(long, default = "7")]
+    days: u32,
+    /// Limit breakdowns to this dimension.
+    #[usage(long, choices("task", "model"))]
+    group_by: Option<String>,
+    /// Also report the preceding period of equal length.
+    #[usage(long, choices("previous"))]
+    compare: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct ScheduleCmd {
+    /// How far ahead to look, such as 24h or 7d.
+    #[usage(long, default = "24h")]
+    next: String,
+    /// Aggregate occurrences by local clock hour or day.
+    #[usage(long, choices("hour", "day"))]
+    group_by: Option<String>,
+    /// Estimate omp load using recent launch frequency and duration.
+    #[usage(long)]
+    estimate_load: bool,
 }
 
 #[derive(Debug, Args)]
@@ -388,6 +504,12 @@ struct ListCmd {
     /// Search, filter and sort in Tern.
     #[usage(short = 'i', long)]
     interactive: bool,
+    /// Omit prompts; include next run and last status.
+    #[usage(long)]
+    summary: bool,
+    /// Comma-separated task fields, including next_run and last_status.
+    #[usage(long)]
+    fields: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -401,6 +523,39 @@ struct HistoryCmd {
     /// Most runs to list.
     #[usage(long, default = "20")]
     limit: usize,
+    /// Inclusive start, an RFC 3339 timestamp or duration ago, such as 7d.
+    #[usage(long)]
+    since: Option<String>,
+    /// Exclusive end, an RFC 3339 timestamp or duration ago.
+    #[usage(long)]
+    until: Option<String>,
+    /// Timestamp to filter by. First result is stable across resumes.
+    #[usage(long, choices("created_at", "finished_at", "first_result_at"))]
+    time_field: Option<String>,
+    /// Comma-separated run statuses.
+    #[usage(long)]
+    status: Option<String>,
+    /// Filter by event kind, e.g. preflight_unchanged.
+    #[usage(long)]
+    reason: Option<String>,
+    /// Only runs that started the agent.
+    #[usage(long)]
+    agent_started: bool,
+    /// Only runs that need human action.
+    #[usage(long)]
+    needs_action: bool,
+    /// Fetch all matching runs in bounded pages, ignoring --limit.
+    #[usage(long)]
+    all: bool,
+    /// Return a page and its continuation cursor.
+    #[usage(long)]
+    page: bool,
+    /// Continue a previous page.
+    #[usage(long)]
+    cursor: Option<String>,
+    /// Comma-separated run fields to return.
+    #[usage(long)]
+    fields: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -529,7 +684,59 @@ pub async fn run() -> Result<()> {
         }
         _ => {}
     }
-    let cli = Cli::parse();
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let cli = match Cli::embedded_outcome(&args) {
+        usage_rs::embedded::Outcome::Parsed(cli) => cli,
+        usage_rs::embedded::Outcome::Exit(exit) => {
+            if exit.stderr
+                && args
+                    .iter()
+                    .take_while(|s| *s != "--")
+                    .any(|s| s == "--json")
+            {
+                json_error(
+                    CommandError::new(ErrorCode::InvalidArguments, exit.text.trim()),
+                    exit.code,
+                );
+            }
+            if exit.stderr {
+                eprint!("{}", exit.text);
+            } else {
+                out!("{}", exit.text);
+            }
+            std::process::exit(exit.code);
+        }
+    };
+    let json = cli.json;
+    if let Err(error) = execute(cli).await {
+        let timed_out = error
+            .downcast_ref::<CommandError>()
+            .is_some_and(|e| matches!(e.code, ErrorCode::WaitTimeout));
+        if json {
+            json_error(
+                CommandError::from_report(error, ErrorCode::CommandFailed),
+                if timed_out { 124 } else { 1 },
+            );
+        }
+        if timed_out {
+            eprintln!("reveil: {error:#}");
+            std::process::exit(124)
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn json_error(error: CommandError, exit: i32) -> ! {
+    outln!("{}", json!({"error": error}));
+    std::process::exit(exit)
+}
+
+fn config_error(e: eyre::Report) -> CommandError {
+    CommandError::from_report(e, ErrorCode::ConfigInvalid)
+}
+
+async fn execute(cli: Cli) -> Result<()> {
     let json = cli.json;
     let paths = Paths::new(cli.config, cli.state_dir).wrap_err("resolve configuration paths")?;
     match cli.command {
@@ -546,46 +753,46 @@ pub async fn run() -> Result<()> {
         Some(Commands::Config(command)) => config_command(command, &paths, json).await,
         Some(Commands::Task(command)) => task_command(command, &paths, json).await,
         Some(Commands::Run(command)) => {
-            dispatch(
-                &paths,
-                crate::model::Command::Run {
-                    task_id: command.task,
-                },
-                json,
-            )
-            .await
+            let task_id = command.task;
+            let request = if command.dry_run {
+                Rpc::RunPreview { task_id }
+            } else {
+                Rpc::Run { task_id }
+            };
+            dispatch(&paths, request, json).await
         }
         Some(Commands::Resume(command)) => {
-            dispatch(
-                &paths,
-                crate::model::Command::Resume {
-                    run_id: command.run,
-                },
-                json,
-            )
-            .await
+            let (run_id, expected) = command.target()?;
+            dispatch(&paths, Rpc::Resume { run_id, expected }, json).await
         }
         Some(Commands::Interrupt(command)) => {
-            dispatch(
-                &paths,
-                crate::model::Command::Interrupt {
-                    run_id: command.run,
-                    expected: None,
-                },
-                json,
-            )
-            .await
+            let (run_id, expected) = command.target()?;
+            dispatch(&paths, Rpc::Interrupt { run_id, expected }, json).await
         }
         Some(Commands::Clear(command)) => {
-            dispatch(
-                &paths,
-                crate::model::Command::Clear {
-                    run_id: command.run,
-                },
-                json,
-            )
-            .await
+            let (run_id, expected) = command.target()?;
+            dispatch(&paths, Rpc::Clear { run_id, expected }, json).await
         }
+        Some(Commands::Wait(command)) => reports::wait(&paths, command, json).await,
+        Some(Commands::Attention(cmd)) => report(json, reports::attention(&paths, cmd.all).await?),
+        Some(Commands::Insights(cmd)) => report(
+            json,
+            tern::insights::report_json(
+                &paths,
+                cmd.days,
+                cmd.group_by.as_deref(),
+                cmd.compare.is_some(),
+            )?,
+        ),
+        Some(Commands::Schedule(cmd)) => report(
+            json,
+            tern::upcoming::schedule_json(
+                &paths,
+                &cmd.next,
+                cmd.group_by.as_deref(),
+                cmd.estimate_load,
+            )?,
+        ),
         Some(Commands::Doctor(cmd)) => {
             let report = crate::doctor::run(&paths, cmd.login_shell).await?;
             if json {
@@ -603,7 +810,7 @@ pub async fn run() -> Result<()> {
             tern::emit(json, &result, tern::status)
         }
         Some(Commands::History(command)) => history(command, &paths, json).await,
-        Some(Commands::Show(command)) => show(&command.run, &paths, json).await,
+        Some(Commands::Show(command)) => show(command, &paths, json).await,
         Some(Commands::Daemon(command)) => daemon_command(command, paths, json).await,
         Some(Commands::Service(command)) => service_command(command, &paths, json).await,
         Some(Commands::Lock(command)) => lock_command(command, &paths, json).await,
@@ -711,7 +918,10 @@ async fn lock_command(command: LockCmd, paths: &Paths, json: bool) -> Result<()>
 
 /// Send one daemon command and print its result; never starts the daemon.
 async fn dispatch(paths: &Paths, command: crate::model::Command, json: bool) -> Result<()> {
-    let result = ipc::call(paths, command).await?;
+    report(json, ipc::call(paths, command).await?)
+}
+
+fn report(json: bool, result: Value) -> Result<()> {
     emit(json, &result, || print_value(&result))
 }
 
@@ -723,13 +933,22 @@ async fn config_command(command: ConfigCmd, paths: &Paths, json: bool) -> Result
                 .wrap_err_with(|| format!("initialize {}", paths.config.display()))?;
             emit(
                 json,
-                &json!({"path": paths.config.display().to_string()}),
+                &json!({"path": paths.config.display().to_string(), "saved": true, "reload": "not_requested"}),
                 || outln!("created {}", paths.config.display()),
             )
         }
+        Some(ConfigSub::Diff(cmd)) => report(
+            json,
+            preview::diff(paths, &cmd.against).map_err(config_error)?,
+        ),
+        Some(ConfigSub::Affected(cmd)) => report(
+            json,
+            preview::affected(paths, &cmd.snippet).map_err(config_error)?,
+        ),
         Some(ConfigSub::Check) => {
             let config = config::load(&paths.config)
-                .wrap_err_with(|| format!("invalid config {}", paths.config.display()))?;
+                .wrap_err_with(|| format!("invalid config {}", paths.config.display()))
+                .map_err(config_error)?;
             let files = config::task_files(&paths.config)?.len();
             emit(json, &config_json(&config, paths), || {
                 let files = if files == 0 {
@@ -754,7 +973,8 @@ async fn config_command(command: ConfigCmd, paths: &Paths, json: bool) -> Result
             })?;
             if json {
                 let config = config::load(&paths.config)
-                    .wrap_err_with(|| format!("invalid config {}", paths.config.display()))?;
+                    .wrap_err_with(|| format!("invalid config {}", paths.config.display()))
+                    .map_err(config_error)?;
                 outln!(
                     "{}",
                     serde_json::to_string_pretty(&config_json(&config, paths))?
@@ -788,13 +1008,15 @@ async fn config_command(command: ConfigCmd, paths: &Paths, json: bool) -> Result
                 value,
             } = set;
             config::set_value(&paths.config, &scope, None, &field, &value)
-                .wrap_err_with(|| format!("cannot set {scope}.{field}"))?;
-            emit(
+                .wrap_err_with(|| format!("cannot set {scope}.{field}"))
+                .map_err(config_error)?;
+            saved(
+                paths,
                 json,
-                &json!({"scope": &scope, "field": &field, "value": &value}),
+                json!({"scope": &scope, "field": &field, "value": &value}),
                 || outln!("set {scope}.{field} in {}", paths.config.display()),
-            )?;
-            after_config_change(paths, json).await
+            )
+            .await
         }
         Some(ConfigSub::Edit) => {
             require_config(paths)?;
@@ -808,7 +1030,15 @@ async fn config_command(command: ConfigCmd, paths: &Paths, json: bool) -> Result
                 bail!("editor {} exited with {status}", editor.join(" "));
             }
             match config::load(&paths.config) {
-                Ok(_) => after_config_change(paths, json).await,
+                Ok(_) => saved(paths, json, json!({"path": paths.config}), || {}).await,
+                Err(error) if json => {
+                    let error = CommandError::from_report(error, ErrorCode::ConfigInvalid);
+                    outln!(
+                        "{}",
+                        json!({"error": error, "saved": true, "reload": "not_requested"})
+                    );
+                    std::process::exit(1);
+                }
                 Err(error) => {
                     eprintln!(
                         "reveil: config is now invalid: {error:#}\nreveil: fix it with `reveil config edit`"
@@ -824,10 +1054,14 @@ async fn config_command(command: ConfigCmd, paths: &Paths, json: bool) -> Result
 /// deep inside the config editor.
 fn require_config(paths: &Paths) -> Result<()> {
     if !paths.config.try_exists()? {
-        bail!(
-            "no config file at {}; create one with `reveil config init`",
-            paths.config.display()
-        );
+        return Err(CommandError::new(
+            ErrorCode::ConfigInvalid,
+            format!(
+                "no config file at {}; create one with `reveil config init`",
+                paths.config.display()
+            ),
+        )
+        .into());
     }
     Ok(())
 }
@@ -835,6 +1069,12 @@ fn require_config(paths: &Paths) -> Result<()> {
 async fn task_command(command: TaskCmd, paths: &Paths, json: bool) -> Result<()> {
     match command.command {
         None => Ok(()),
+        Some(TaskSub::List(cmd)) if cmd.summary || cmd.fields.is_some() => {
+            if cmd.interactive && !json {
+                bail!("--summary and --fields cannot be used in interactive mode")
+            }
+            report(json, reports::tasks(paths, cmd)?)
+        }
         Some(TaskSub::List(cmd)) if cmd.interactive && !json => {
             tern::dashboard::open(paths, tern::dashboard::Start::Tasks).await
         }
@@ -893,37 +1133,51 @@ async fn task_command(command: TaskCmd, paths: &Paths, json: bool) -> Result<()>
                 }
             }
             config::add_task(&paths.config, &id, &fields, add.file.as_deref())
-                .wrap_err_with(|| format!("cannot add task {id}"))?;
+                .wrap_err_with(|| format!("cannot add task {id}"))
+                .map_err(config_error)?;
             let file = source_label(paths, &config::task_file(&paths.config, &id)?);
-            emit(
-                json,
-                &json!({"task": &id, "enabled": false, "file": &file}),
+            saved(
+                paths, json,
+                json!({"task": &id, "enabled": false, "file": &file}),
                 || {
                     outln!(
                         "added task {id} to {file} (disabled; enable with `reveil task enable {id}`)"
                     )
                 },
-            )?;
-            after_config_change(paths, json).await
+            ).await
         }
         Some(TaskSub::Set(set)) => {
             require_config(paths)?;
-            let TaskSet { task, field, value } = set;
+            let TaskSet {
+                task,
+                field,
+                value,
+                dry_run,
+            } = set;
+            if dry_run {
+                return report(
+                    json,
+                    preview::set(paths, &task, &field, &value).map_err(config_error)?,
+                );
+            }
             config::set_value(&paths.config, "task", Some(&task), &field, &value)
-                .wrap_err_with(|| format!("cannot set {field} on task {task}"))?;
-            emit(
+                .wrap_err_with(|| format!("cannot set {field} on task {task}"))
+                .map_err(config_error)?;
+            saved(
+                paths,
                 json,
-                &json!({"task": &task, "field": &field, "value": &value}),
+                json!({"task": &task, "field": &field, "value": &value}),
                 || outln!("set {field} on task {task}"),
-            )?;
-            after_config_change(paths, json).await
+            )
+            .await
         }
         Some(TaskSub::Remove(remove)) => {
             require_config(paths)?;
             let config = config::load(&paths.config)
-                .wrap_err_with(|| format!("cannot load config {}", paths.config.display()))?;
+                .wrap_err_with(|| format!("cannot load config {}", paths.config.display()))
+                .map_err(config_error)?;
             let Some(file) = config.sources.get(&remove.task) else {
-                bail!("no task {} in {}", remove.task, paths.config.display());
+                return Err(CommandError::task_not_found(&remove.task).into());
             };
             if !remove.yes {
                 confirm(&format!(
@@ -934,10 +1188,10 @@ async fn task_command(command: TaskCmd, paths: &Paths, json: bool) -> Result<()>
             }
             config::remove_task(&paths.config, &remove.task)
                 .wrap_err_with(|| format!("cannot remove task {}", remove.task))?;
-            emit(json, &json!({"removed": &remove.task}), || {
+            saved(paths, json, json!({"removed": &remove.task}), || {
                 outln!("removed task {}", remove.task)
-            })?;
-            after_config_change(paths, json).await
+            })
+            .await
         }
         Some(TaskSub::Enable(TaskRef { task })) => set_enabled(&task, true, paths, json).await,
         Some(TaskSub::Disable(TaskRef { task })) => set_enabled(&task, false, paths, json).await,
@@ -1008,7 +1262,7 @@ fn read_task_state<T: Default>(
     read: impl FnOnce(&Store, &Task) -> Result<T>,
 ) -> Result<T> {
     let config = task_config(paths)?;
-    let task = configured_task(&config, id, paths)?;
+    let task = configured_task(&config, id)?;
     match task_store(paths)? {
         Some(store) => read(&store, task),
         None => Ok(T::default()),
@@ -1132,17 +1386,23 @@ fn write_enabled(task: &str, enabled: bool, paths: &Paths) -> Result<()> {
         if enabled { "true" } else { "false" },
     )
     .wrap_err_with(|| format!("cannot set enabled on task {task}"))
+    .map_err(|e| config_error(e).into())
 }
 
 async fn set_enabled(task: &str, enabled: bool, paths: &Paths, json: bool) -> Result<()> {
     write_enabled(task, enabled, paths)?;
-    emit(json, &json!({"task": task, "enabled": enabled}), || {
-        outln!(
-            "{} task {task}",
-            if enabled { "enabled" } else { "disabled" }
-        )
-    })?;
-    after_config_change(paths, json).await
+    saved(
+        paths,
+        json,
+        json!({"task": task, "enabled": enabled}),
+        || {
+            outln!(
+                "{} task {task}",
+                if enabled { "enabled" } else { "disabled" }
+            )
+        },
+    )
+    .await
 }
 
 /// Config changed on disk; ask a running daemon to pick it up.
@@ -1150,21 +1410,37 @@ async fn set_enabled(task: &str, enabled: bool, paths: &Paths, json: bool) -> Re
 /// Best-effort by design: a stopped daemon keeps the persisted change and
 /// loads it at next start, while reload failures are surfaced but never
 /// turn an already-written edit into an error.
-async fn after_config_change(paths: &Paths, json: bool) -> Result<()> {
-    match ipc::call_opt(paths, crate::model::Command::Reload).await {
+async fn saved(paths: &Paths, json: bool, mut detail: Value, human: impl FnOnce()) -> Result<()> {
+    if !json {
+        human();
+    }
+    let reload = match ipc::call_opt(paths, Rpc::Reload).await {
         Ok(Some(_)) => {
             if !json {
                 outln!("reloaded running daemon");
             }
+            "reloaded"
         }
         Ok(None) => {
             if !json {
                 outln!("daemon not running; change applies at next start");
             }
+            "not_running"
         }
         Err(error) => {
-            eprintln!("reveil: config saved, but daemon reload failed: {error:#}");
+            if json {
+                detail["reload_error"] =
+                    json!(CommandError::from_report(error, ErrorCode::CommandFailed));
+            } else {
+                eprintln!("reveil: config saved, but daemon reload failed: {error:#}");
+            }
+            "failed"
         }
+    };
+    if json {
+        detail["saved"] = Value::Bool(true);
+        detail["reload"] = reload.into();
+        report(true, detail)?;
     }
     Ok(())
 }
@@ -1187,13 +1463,14 @@ struct TaskRow {
 fn task_config(paths: &Paths) -> Result<config::Config> {
     config::load(&paths.config)
         .wrap_err_with(|| format!("cannot load config {}", paths.config.display()))
+        .map_err(|error| config_error(error).into())
 }
 
-fn configured_task<'a>(config: &'a config::Config, id: &str, paths: &Paths) -> Result<&'a Task> {
+fn configured_task<'a>(config: &'a config::Config, id: &str) -> Result<&'a Task> {
     config
         .tasks
         .get(id)
-        .ok_or_else(|| eyre!("no task {id} in {}", paths.config.display()))
+        .ok_or_else(|| CommandError::task_not_found(id).into())
 }
 
 /// A missing database is normal before the daemon first runs.
@@ -1358,11 +1635,42 @@ fn saved_overrides(store: &Result<Option<Store>>) -> Vec<crate::model::Override>
 }
 
 async fn history(command: HistoryCmd, paths: &Paths, json: bool) -> Result<()> {
+    let advanced = command.all
+        || command.page
+        || command.cursor.is_some()
+        || command.needs_action
+        || command.agent_started
+        || command.fields.is_some()
+        || command.reason.is_some()
+        || command.status.is_some()
+        || command.since.is_some()
+        || command.until.is_some()
+        || command.time_field.is_some();
     if command.interactive && !json {
-        return tern::dashboard::open(paths, tern::dashboard::Start::History(command)).await;
+        if advanced {
+            bail!("use history without --interactive for queries and paging")
+        }
+        return tern::dashboard::open(
+            paths,
+            tern::dashboard::Start::History {
+                task: command.task,
+                limit: command.limit,
+            },
+        )
+        .await;
     }
-    let value = history_data(paths, command.task.as_deref(), command.limit, false).await?;
-    tern::emit(json, &value, tern::history)
+    // Keep the original RPC for the default view; larger requests may need
+    // more than one reply to fit within the daemon's byte limit.
+    let value = if advanced || command.limit > 20 {
+        history::query(&command, paths).await?
+    } else {
+        history_data(paths, command.task.as_deref(), command.limit, false).await?
+    };
+    if command.fields.is_some() || command.page || command.cursor.is_some() {
+        report(json, value)
+    } else {
+        tern::emit(json, &value, tern::history)
+    }
 }
 
 async fn load_history(paths: &Paths, task: Option<&str>, limit: usize) -> Result<Value> {
@@ -1390,8 +1698,11 @@ async fn history_data(
     )?)
 }
 
-async fn show(run_id: &str, paths: &Paths, json: bool) -> Result<()> {
-    let value = load_run(run_id, paths).await?;
+async fn show(command: ShowCmd, paths: &Paths, json: bool) -> Result<()> {
+    let mut value = load_run(&command.run, paths).await?;
+    if command.events_only {
+        return report(json, value["events"].take());
+    }
     tern::emit(json, &value, tern::show)
 }
 
@@ -1405,17 +1716,17 @@ async fn load_run(run_id: &str, paths: &Paths) -> Result<Value> {
     let store = offline_store(paths)?;
     let run = store
         .get(run_id)?
-        .ok_or_else(|| eyre!("no run {run_id} in {}", paths.database.display()))?;
+        .ok_or_else(|| CommandError::run_not_found(run_id))?;
     let events = store.events(run_id)?;
     Ok(json!({"run": run, "events": events}))
 }
 
 fn offline_store(paths: &Paths) -> Result<Store> {
     if !paths.database.try_exists()? {
-        bail!(
+        return Err(CommandError::new(ErrorCode::DaemonUnavailable, format!(
             "daemon is not running and no history exists yet ({}); start it with `reveil daemon run`",
             paths.database.display()
-        );
+        )).into());
     }
     Store::open_readonly(&paths.database)
         .wrap_err_with(|| format!("cannot read store {}", paths.database.display()))
@@ -1434,6 +1745,16 @@ async fn daemon_command(command: DaemonCmd, paths: Paths, json: bool) -> Result<
                     emit(json, &result, || print_value(&result))
                 }
                 None => {
+                    if json {
+                        return Err(CommandError::new(
+                            ErrorCode::DaemonUnavailable,
+                            format!(
+                                "reveil daemon is not running (socket: {})",
+                                paths.socket.display()
+                            ),
+                        )
+                        .into());
+                    }
                     outln!(
                         "reveil daemon is not running (socket: {})",
                         paths.socket.display()
@@ -1552,10 +1873,20 @@ fn plural(n: usize) -> &'static str {
 
 /// Print `detail` as JSON under --json, or run the human renderer.
 fn emit(json_mode: bool, detail: &Value, human: impl FnOnce()) -> Result<()> {
-    if json_mode {
-        outln!("{}", serde_json::to_string_pretty(detail)?);
-    } else {
+    if !json_mode {
         human();
+    } else if !STDOUT_CLOSED.load(Ordering::Relaxed) {
+        // Do not build a second, formatted copy of an entire history query.
+        use std::io::Write;
+        let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+        if let Err(error) = serde_json::to_writer_pretty(&mut out, detail) {
+            if !error.is_io() {
+                return Err(error.into());
+            }
+            output_error(error.into());
+        } else if let Err(error) = out.write_all(b"\n").and_then(|()| out.flush()) {
+            output_error(error);
+        }
     }
     Ok(())
 }

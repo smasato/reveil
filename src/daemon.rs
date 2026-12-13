@@ -46,7 +46,11 @@ const NOTIFICATION_SUMMARY_CHARS: usize = 200;
 /// a row usually share a cause (Tern, omp, network) that later runs would
 /// hit too.
 const STARTUP_FAILURE_LIMIT: u32 = 3;
-type Reply = oneshot::Sender<Result<Value, String>>;
+type Reply = oneshot::Sender<Result<Value, CommandError>>;
+
+fn stopping() -> CommandError {
+    CommandError::new(ErrorCode::DaemonUnavailable, STOPPING)
+}
 
 struct Incoming {
     command: Command,
@@ -237,7 +241,8 @@ pub async fn run(paths: Paths) -> Result<()> {
                 _ = terminate.recv() => break,
                 Some(incoming) = requests_rx.recv() => {
                     let stop = matches!(incoming.command, Command::Stop);
-                    let response = engine.command(incoming.command).await.map_err(|error| format!("{error:#}"));
+                    let response = engine.command(incoming.command).await
+                        .map_err(|error| CommandError::from_report(error, ErrorCode::DaemonRejected));
                     let _ = incoming.reply.send(response);
                     if stop { break; }
                 }
@@ -323,7 +328,7 @@ async fn stop_serving(
     let _ = stop.send(());
     requests.close();
     while let Some(incoming) = requests.recv().await {
-        let _ = incoming.reply.send(Err(STOPPING.into()));
+        let _ = incoming.reply.send(Err(stopping()));
     }
     if tokio::time::timeout(STOP_GRACE, &mut server).await.is_err() {
         server.abort();
@@ -349,19 +354,23 @@ async fn serve_connection(stream: UnixStream, sender: mpsc::Sender<Incoming>) ->
     };
     // A closed queue or a dropped reply means the daemon is stopping.
     let outcome = match sender.send(incoming).await {
-        Ok(()) => response.await.unwrap_or_else(|_| Err(STOPPING.into())),
-        Err(_) => Err(STOPPING.into()),
+        Ok(()) => response.await.unwrap_or_else(|_| Err(stopping())),
+        Err(_) => Err(stopping()),
     };
     let response = match outcome {
         Ok(value) => RpcResponse {
             id: request.id,
             result: Some(value),
             error: None,
+            error_code: None,
+            blocking_run_id: None,
         },
         Err(error) => RpcResponse {
             id: request.id,
             result: None,
-            error: Some(error),
+            error: Some(error.message),
+            error_code: Some(error.code),
+            blocking_run_id: error.blocking_run_id,
         },
     };
     let mut bytes = serde_json::to_vec(&response)?;
@@ -665,7 +674,7 @@ impl Engine {
     fn record(&self, run_id: &str) -> Result<RunRecord> {
         self.store
             .get(run_id)?
-            .ok_or_else(|| eyre!("unknown run {run_id}"))
+            .ok_or_else(|| CommandError::run_not_found(run_id).into())
     }
 
     fn reload(&mut self, force: bool) -> Result<()> {
@@ -972,6 +981,13 @@ impl Engine {
         self.queue(task, scheduled_at, manual, false)
     }
 
+    fn check_unlocked(&self, task: &str, except: Option<&str>) -> Result<()> {
+        if let Some(blocker) = self.store.blocking(task, except)? {
+            return Err(CommandError::locked(&blocker).into());
+        }
+        Ok(())
+    }
+
     fn queue(
         &mut self,
         task: &Task,
@@ -979,14 +995,7 @@ impl Engine {
         manual: bool,
         rescheduled: bool,
     ) -> Result<RunRecord> {
-        if let Some(blocker) = self.store.blocking(&task.id, None)? {
-            bail!(
-                "task {} is locked by run {} ({:?}); inspect or explicitly clear it",
-                task.id,
-                blocker.id,
-                blocker.status
-            );
-        }
+        self.check_unlocked(&task.id, None)?;
         let mut record = new_record(task, &self.paths, scheduled_at, manual);
         record.rescheduled = rescheduled;
         self.persist(
@@ -1642,18 +1651,24 @@ impl Engine {
         if run.status.holds_slot() || run.awaiting_stop {
             bail!("run is active or still stopping; inspect its Tern tab first");
         }
-        if let Some(blocker) = self.store.blocking(&run.task_id, Some(&run.id))? {
-            bail!("another run of this task holds its lock: {}", blocker.id);
-        }
+        self.check_unlocked(&run.task_id, Some(&run.id))?;
         if self.slots()? >= self.config.settings.max_concurrent {
-            bail!("global execution limit reached; resume later");
+            return Err(CommandError::new(
+                ErrorCode::ResourceExhausted,
+                "global execution limit reached; resume later",
+            )
+            .into());
         }
         // The run holds no slot now, so it is not among the holders.
         if let Some(task) = self.config.tasks.get(&run.task_id) {
             let tracked = self.store.tracked()?;
             let holders = tracked.iter().filter(|other| occupies_slot(other));
             if let Some((name, limit)) = ResourceUse::new(&self.config, holders).full(task) {
-                bail!("resource '{name}' is at its limit of {limit}; resume later");
+                return Err(CommandError::new(
+                    ErrorCode::ResourceExhausted,
+                    format!("resource '{name}' is at its limit of {limit}; resume later"),
+                )
+                .into());
             }
         }
         let Some(worktree) = run.worktree.clone() else {
@@ -2536,11 +2551,42 @@ impl Engine {
         Ok(true)
     }
 
+    fn reload_checked(&mut self) -> Result<()> {
+        self.reload(true)?;
+        if let Some(error) = &self.config_error {
+            return Err(CommandError::new(
+                ErrorCode::ConfigInvalid,
+                format!("configuration rejected: {error}"),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn manual_task<'a>(&self, config: &'a Config, id: &str) -> Result<&'a Task> {
+        if let Some(reason) = &self.dispatch_suspended {
+            return Err(CommandError::new(ErrorCode::DispatchSuspended, format!(
+                "automatic dispatch is suspended ({reason}); fix the cause, then run `reveil daemon resume`"
+            )).into());
+        }
+        Ok(config
+            .tasks
+            .get(id)
+            .ok_or_else(|| CommandError::task_not_found(id))?)
+    }
+
     async fn command(&mut self, command: Command) -> Result<Value> {
         match command {
             Command::Status => self.status(),
             Command::Doctor => {
                 crate::doctor::daemon_checks(&self.paths, &self.config.settings.tern_session).await
+            }
+            Command::HistoryPage(query) => self
+                .store
+                .history_page(&query, |run| Ok(serde_json::to_value(self.flagged(run)?)?)),
+            Command::RunState { run_id } => {
+                let run = self.record(&run_id)?;
+                Ok(serde_json::to_value(self.flagged(&run)?)?)
             }
             Command::History { task_id, limit } => {
                 let runs = self.store.history(task_id.as_deref(), limit)?;
@@ -2555,10 +2601,7 @@ impl Engine {
                 Ok(json!({"run":self.flagged(&run)?,"events":self.store.events(&run_id)?}))
             }
             Command::Reload => {
-                self.reload(true)?;
-                if let Some(error) = &self.config_error {
-                    bail!("configuration rejected: {error}");
-                }
+                self.reload_checked()?;
                 Ok(json!({"reloaded":true}))
             }
             Command::Stop => Ok(json!({"stopping":true,"agents_interrupted":false})),
@@ -2567,50 +2610,69 @@ impl Engine {
                 self.startup_failures = 0;
                 Ok(json!({"resumed": suspended.is_some(), "reason": suspended}))
             }
+            Command::RunPreview { task_id } => {
+                // Reload would also update cursors and discard overrides. Validate
+                // the same on-disk inputs without changing any daemon state.
+                let config = config::load(&self.paths.config)
+                    .map_err(|e| CommandError::from_report(e, ErrorCode::ConfigInvalid))?;
+                let task = self.manual_task(&config, &task_id)?;
+                self.check_unlocked(&task_id, None)?;
+                Ok(json!({
+                    "task_id": task.id, "dry_run": true, "would_enqueue": true,
+                    "enabled": task.enabled, "repo": task.repo, "base_branch": task.base_branch,
+                    "model": task.model, "timeout_secs": task.timeout_secs,
+                    "preflight_checks": task.preflight.len(),
+                    "worktree_preflight_checks": task.worktree_preflight.len(),
+                    "resources": task.resources, "occupied_slots": self.slots()?,
+                    "max_concurrent": config.settings.max_concurrent,
+                    "backend_uncertain": self.backend_uncertain,
+                }))
+            }
             Command::Run { task_id } => {
-                self.reload(true)?;
-                if let Some(error) = &self.config_error {
-                    bail!("configuration rejected: {error}");
-                }
-                if let Some(reason) = &self.dispatch_suspended {
-                    bail!(
-                        "automatic dispatch is suspended ({reason}); fix the cause, then run `reveil daemon resume`"
-                    );
-                }
+                self.reload_checked()?;
                 let config = Arc::clone(&self.config);
-                let task = config
-                    .tasks
-                    .get(&task_id)
-                    .ok_or_else(|| eyre!("unknown task {task_id}"))?;
+                let task = self.manual_task(&config, &task_id)?;
                 let run = self.enqueue(task, Utc::now(), true)?;
                 Ok(serde_json::to_value(run)?)
             }
-            Command::Resume { run_id } => {
+            Command::Resume { run_id, expected } => {
                 self.observe_all().await?;
                 if self.backend_uncertain {
-                    bail!("Tern state cannot be verified; resume is suspended");
+                    return Err(CommandError::new(
+                        ErrorCode::BackendUncertain,
+                        "Tern state cannot be verified; resume is suspended",
+                    )
+                    .into());
                 }
                 let run = self.record(&run_id)?;
+                if let Some(guard) = expected {
+                    guard.check(&run, "resume")?;
+                }
                 Ok(serde_json::to_value(self.launch_resume(run).await?)?)
             }
             Command::Interrupt { run_id, expected } => {
                 let run = self.record(&run_id)?;
-                if expected.is_some_and(|state| state != (run.status, run.segment))
-                    || (expected.is_some() && (run.awaiting_stop || run.finished_at.is_some()))
-                {
-                    bail!("run {run_id} changed; interrupt cancelled");
+                if let Some(guard) = expected {
+                    guard.check(&run, "interrupt")?;
                 }
                 if run.tab_closed && run.status != RunStatus::Queued {
                     bail!("run has no live target");
                 }
                 Ok(serde_json::to_value(self.interrupt_run(run, false).await?)?)
             }
-            Command::Clear { run_id } => {
+            Command::Clear { run_id, expected } => {
                 self.observe_all().await?;
                 if self.backend_uncertain {
-                    bail!("cannot clear while Tern state is unverifiable");
+                    return Err(CommandError::new(
+                        ErrorCode::BackendUncertain,
+                        "cannot clear while Tern state is unverifiable",
+                    )
+                    .into());
                 }
                 let mut run = self.record(&run_id)?;
+                if let Some(guard) = expected {
+                    guard.check(&run, "clear")?;
+                }
                 if run.status.holds_slot() || run.awaiting_stop || run.status == RunStatus::Queued {
                     bail!("run is active; interrupt or cancel it before releasing its lock");
                 }
@@ -2666,7 +2728,7 @@ impl Engine {
                 expected_source,
             } => {
                 if !self.config.tasks.contains_key(&task_id) {
-                    bail!("unknown task {task_id}");
+                    return Err(CommandError::task_not_found(&task_id).into());
                 }
                 let cleared = self
                     .store
@@ -2675,7 +2737,7 @@ impl Engine {
             }
             Command::CancelFollowUp { task_id, key } => {
                 if !self.config.tasks.contains_key(&task_id) {
-                    bail!("unknown task {task_id}");
+                    return Err(CommandError::task_not_found(&task_id).into());
                 }
                 let cancelled = self.store.delete_follow_up(&task_id, &key)?;
                 Ok(json!({"task_id":task_id, "key":key, "cancelled":cancelled}))
@@ -2685,15 +2747,12 @@ impl Engine {
                 due_at,
                 reason,
             } => {
-                self.reload(true)?;
-                if let Some(error) = &self.config_error {
-                    bail!("configuration rejected: {error}");
-                }
+                self.reload_checked()?;
                 let config = Arc::clone(&self.config);
                 let task = config
                     .tasks
                     .get(&task_id)
-                    .ok_or_else(|| eyre!("unknown task {task_id}"))?;
+                    .ok_or_else(|| CommandError::task_not_found(&task_id))?;
                 let Some(due_at) = due_at else {
                     let cleared = self.overrides.contains_key(&task_id);
                     self.discard_override(&task_id, "cleared by `reveil task reschedule --clear`")?;

@@ -63,6 +63,55 @@ pub(super) const PULLED: &str = "CASE WHEN json_type(data, '$.kind') IS NULL \
      THEN reason GLOB 'run pulled forward for usage: *' \
      ELSE json_extract(data, '$.version') = 1 AND json_extract(data, '$.kind') = 'usage_pulled_forward' END";
 
+/// Every `kind` an event carries: the [`RunEvent`] variants, and `note` for
+/// what [`Store::note`] appends.
+pub(super) const KINDS: [&str; 20] = [
+    "state",
+    "usage_pulled_forward",
+    "follow_up_queued",
+    "launch",
+    "task_locked",
+    "merge_wait",
+    "human_wait",
+    "prompt_submission_intent",
+    "usage_deferred",
+    "early_covered",
+    "inputs",
+    "preflight_failed",
+    "preflight_empty",
+    "preflight_unchanged",
+    "sources_unchanged",
+    "agent_no_changes",
+    "agent_result",
+    "pr_closed",
+    "pr_reopened",
+    "note",
+];
+
+/// The `kind` of an `events` row. Early lock skips used a generic `state`
+/// snapshot. Older events had no kind at all, only the recorded reason.
+pub(super) const KIND: &str = "CASE \
+     WHEN (json_type(data, '$.kind') IS NULL OR \
+         (json_extract(data, '$.version') = 1 AND json_extract(data, '$.kind') = 'state')) \
+         AND reason IN ('same-task overlap skipped', \
+                        'queued occurrence skipped after native resume acquired task lock') \
+         THEN 'task_locked' \
+     WHEN json_type(data, '$.kind') IS NULL THEN CASE \
+     WHEN reason GLOB 'run pulled forward for usage: *' THEN 'usage_pulled_forward' \
+     WHEN reason = 'prompt submission intent committed' THEN 'prompt_submission_intent' \
+     WHEN reason = 'occurrence deferred for usage' THEN 'usage_deferred' \
+     WHEN reason = 'occurrence covered by an early run' THEN 'early_covered' \
+     WHEN reason = 'preflight failed; occurrence skipped' THEN 'preflight_failed' \
+     WHEN reason = 'preflight reported nothing to do; omp not started' THEN 'preflight_empty' \
+     WHEN reason = 'preflight key unchanged since the last no_changes run; omp not started' \
+         THEN 'preflight_unchanged' \
+     WHEN reason = 'business result and native session committed before tab cleanup' \
+         THEN CASE json_extract(data, '$.status') WHEN 'no_changes' THEN 'agent_no_changes' \
+             ELSE 'agent_result' END \
+     END \
+     WHEN json_type(data, '$.kind') = 'text' AND json_extract(data, '$.version') = 1 \
+         THEN json_extract(data, '$.kind') END";
+
 /// Facts of the one prior run whose decision the worker may reuse.
 pub(crate) struct Baseline {
     pub id: String,
@@ -189,5 +238,89 @@ impl Store {
             marks.push((row.get(0)?, window, resets_at));
         }
         Ok(marks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_kind_an_event_is_saved_with_is_listed() {
+        let at = DateTime::UNIX_EPOCH;
+        let follow_up = crate::model::FollowUp {
+            task_id: "review".into(),
+            key: "ci".into(),
+            reason: "Check CI".into(),
+            reference: None,
+            due_at: at,
+            expires_at: at + crate::model::FOLLOW_UP_LIFETIME,
+            source_run: "source".into(),
+            attempt: 1,
+        };
+        let events = [
+            RunEvent::FollowUpQueued {
+                follow_up: &follow_up,
+            },
+            RunEvent::Launch {
+                fingerprint: "fingerprint",
+            },
+            RunEvent::TaskLocked,
+            RunEvent::MergeWait,
+            RunEvent::HumanWait,
+            RunEvent::State,
+            RunEvent::UsagePulledForward {
+                window: "provider/5h",
+                remaining: 1.0,
+                resets_at: at,
+            },
+            RunEvent::PromptSubmissionIntent,
+            RunEvent::UsageDeferred { due_at: at },
+            RunEvent::EarlyCovered {
+                source_run: "run".into(),
+            },
+            RunEvent::Inputs {
+                fingerprint: "fingerprint",
+                base_sha: None,
+            },
+            RunEvent::PreflightFailed,
+            RunEvent::PreflightEmpty,
+            RunEvent::PreflightUnchanged,
+            RunEvent::SourcesUnchanged,
+            RunEvent::AgentNoChanges,
+            RunEvent::AgentResult,
+            RunEvent::PrClosed,
+            RunEvent::PrReopened,
+        ];
+        for event in &events {
+            // A new variant does not compile here: add it above and to KINDS,
+            // or `history --reason` rejects its kind.
+            match event {
+                RunEvent::State
+                | RunEvent::UsagePulledForward { .. }
+                | RunEvent::FollowUpQueued { .. }
+                | RunEvent::Launch { .. }
+                | RunEvent::TaskLocked
+                | RunEvent::MergeWait
+                | RunEvent::HumanWait
+                | RunEvent::PromptSubmissionIntent
+                | RunEvent::UsageDeferred { .. }
+                | RunEvent::EarlyCovered { .. }
+                | RunEvent::Inputs { .. }
+                | RunEvent::PreflightFailed
+                | RunEvent::PreflightEmpty
+                | RunEvent::PreflightUnchanged
+                | RunEvent::SourcesUnchanged
+                | RunEvent::AgentNoChanges
+                | RunEvent::AgentResult
+                | RunEvent::PrClosed
+                | RunEvent::PrReopened => {}
+            }
+            let saved = serde_json::to_value(event).unwrap();
+            let kind = saved["kind"].as_str().unwrap();
+            assert!(KINDS.contains(&kind), "{kind}");
+        }
+        // `note` is the one kind no RunEvent carries.
+        assert_eq!(KINDS.len(), events.len() + 1);
     }
 }

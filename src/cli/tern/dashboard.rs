@@ -9,12 +9,7 @@ use super::{
     tasks::Tasks,
     upcoming::{Effect, Upcoming},
 };
-use crate::{
-    cli::{self, HistoryCmd},
-    ipc,
-    model::Command,
-    paths::Paths,
-};
+use crate::{cli, ipc, model::Command, paths::Paths};
 use chrono::{DateTime, Local, Utc};
 use eyre::{Result, eyre};
 use serde_json::Value;
@@ -71,7 +66,7 @@ struct Dashboard {
     status_error: Option<String>,
     updated: Option<DateTime<Local>>,
     history: Value,
-    history_filter: Option<HistoryCmd>,
+    history_filter: Option<(Option<String>, usize)>,
     locks: Value,
     task: Option<TaskDetail>,
     run: Option<Value>,
@@ -194,7 +189,7 @@ impl Dashboard {
         }
         self.history_filter
             .as_ref()
-            .map_or((None, 20), |cmd| (cmd.task.as_deref(), cmd.limit))
+            .map_or((None, 20), |(task, limit)| (task.as_deref(), *limit))
     }
 
     async fn refresh(&mut self, paths: &Paths) -> Result<()> {
@@ -786,7 +781,7 @@ fn button(text: &str, key: &str) -> ui::Button<()> {
 pub(in crate::cli) enum Start {
     Overview,
     Tasks,
-    History(HistoryCmd),
+    History { task: Option<String>, limit: usize },
 }
 
 pub(in crate::cli) async fn open(paths: &Paths, start: Start) -> Result<()> {
@@ -800,7 +795,7 @@ pub(in crate::cli) async fn open(paths: &Paths, start: Start) -> Result<()> {
     let (tab, history_filter) = match start {
         Start::Overview => (Tab::Overview, None),
         Start::Tasks => (Tab::Tasks, None),
-        Start::History(cmd) => (Tab::History, Some(cmd)),
+        Start::History { task, limit } => (Tab::History, Some((task, limit))),
     };
     let mut app = Dashboard {
         tab,

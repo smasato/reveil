@@ -66,6 +66,13 @@ impl Category {
         })
     }
 
+    pub(super) fn needs_action(self) -> bool {
+        matches!(
+            self,
+            Self::NeedsReply | Self::PrClosed | Self::NeedsRecovery | Self::Unclassified
+        )
+    }
+
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::NeedsReply => "Needs reply",
@@ -125,16 +132,8 @@ impl Category {
 
 /// Whether a human has to act in reveil or in the run's tab. A run that only
 /// waits for its pull request to merge is not one of these.
-pub(super) fn needs_action(run: &Value) -> bool {
-    matches!(
-        Category::of(run),
-        Some(
-            Category::NeedsReply
-                | Category::PrClosed
-                | Category::NeedsRecovery
-                | Category::Unclassified
-        )
-    )
+pub(in crate::cli) fn needs_action(run: &Value) -> bool {
+    Category::of(run).is_some_and(Category::needs_action)
 }
 
 /// Whether this run is a candidate for release after a verified merge.

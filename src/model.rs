@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+mod error;
+pub(crate) use error::CommandError;
+pub use error::ErrorCode;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
     pub max_concurrent: usize,
@@ -386,6 +390,27 @@ pub struct LockRecord {
     pub acquired_at: DateTime<Utc>,
 }
 
+/// A pair on the wire, preserving the dashboard's status/segment guard.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct RunGuard(pub Option<RunStatus>, pub Option<u32>);
+
+impl RunGuard {
+    pub(crate) fn check(self, run: &RunRecord, action: &str) -> eyre::Result<()> {
+        if self.0.is_some_and(|status| status != run.status)
+            || self.1.is_some_and(|segment| segment != run.segment)
+            || run.awaiting_stop
+            || (action == "interrupt" && run.finished_at.is_some())
+        {
+            return Err(CommandError::new(
+                ErrorCode::StateChanged,
+                format!("run {} changed; {action} cancelled", run.id),
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
@@ -394,16 +419,26 @@ pub enum Command {
     Run {
         task_id: String,
     },
+    RunPreview {
+        task_id: String,
+    },
     Resume {
         run_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<RunGuard>,
     },
     Interrupt {
         run_id: String,
-        /// Dashboard confirmations apply only to the observed status and segment.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        expected: Option<(RunStatus, u32)>,
+        expected: Option<RunGuard>,
     },
     Clear {
+        run_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<RunGuard>,
+    },
+    HistoryPage(crate::store::history::HistoryQuery),
+    RunState {
         run_id: String,
     },
     History {
@@ -457,4 +492,8 @@ pub struct RpcResponse {
     pub id: String,
     pub result: Option<serde_json::Value>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<ErrorCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_run_id: Option<String>,
 }

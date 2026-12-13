@@ -1,0 +1,329 @@
+use reveil::{ipc, model, paths::Paths, store::Store};
+use serde_json::{Value, json};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+struct Fixture {
+    _root: tempfile::TempDir,
+    paths: Paths,
+}
+
+struct Daemon(Child);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let paths = Paths::new(
+            Some(root.path().join("config.toml")),
+            Some(root.path().join("s")),
+        )
+        .unwrap();
+        std::fs::write(
+            &paths.config,
+            r#"
+[defaults]
+repo = "/tmp"
+base_branch = "main"
+[tasks.review]
+enabled = false
+prompt = "Prompt must not appear in a summary"
+rrule = "FREQ=DAILY"
+dtstart = "2026-01-01T00:00:00"
+"#,
+        )
+        .unwrap();
+        Self { _root: root, paths }
+    }
+
+    fn cli(&self) -> Command {
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_reveil"));
+        cli.env_clear()
+            .env("HOME", self._root.path())
+            .env("PATH", self._root.path())
+            .arg("--config")
+            .arg(&self.paths.config)
+            .arg("--state-dir")
+            .arg(&self.paths.state_dir)
+            .stdin(Stdio::null());
+        cli
+    }
+
+    fn json(&self, args: &[&str], exit: i32) -> Value {
+        let output = self.cli().arg("--json").args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(exit), "{args:?}: {output:?}");
+        serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|e| panic!("{args:?}: {e}: {output:?}"))
+    }
+
+    async fn start(&self) -> Daemon {
+        let daemon = Daemon(
+            self.cli()
+                .args(["daemon", "run"])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while ipc::call_opt(&self.paths, model::Command::Status)
+                .await
+                .unwrap()
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("daemon startup");
+        daemon
+    }
+
+    fn save(&self, id: &str, status: &str, released: bool) {
+        let at = "2026-01-01T00:00:00Z";
+        let run = serde_json::from_value(json!({
+            "id": id, "task_id": "review", "status": status, "scheduled_at": at,
+            "created_at": at, "updated_at": at, "started_at": at,
+            "finished_at": (status != "working").then_some(at), "repo": "/tmp", "timeout_secs": 60,
+            "branch": "", "result_path": "/tmp/result", "artifacts": [], "released": released,
+            "prompt_submitted": true, "saw_activity": true, "tab_closed": false,
+            "segment": 1, "awaiting_stop": false, "interrupt_sent": false, "manual": true
+        }))
+        .unwrap();
+        Store::open(&self.paths.database)
+            .unwrap()
+            .save(&run, "test outcome")
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn stale_commands_do_not_mutate_a_later_segment_and_preview_never_enqueues() {
+    let fixture = Fixture::new();
+    fixture.save("r", "failed", false);
+    let _daemon = fixture.start().await;
+    for args in [
+        &["task", "memory", "clear", "missing"][..],
+        &["task", "follow-up", "cancel", "missing", "ci"],
+    ] {
+        assert_eq!(fixture.json(args, 1)["error"]["code"], "task_not_found");
+    }
+    let error = fixture.json(&["run", "review", "--dry-run"], 1);
+    assert_eq!(error["error"]["code"], "task_locked");
+    assert_eq!(error["error"]["blocking_run_id"], "r");
+    assert_eq!(error["error"]["retryable"], false);
+    for args in [
+        &["clear", "r", "--if-status", "timed_out"][..],
+        &["resume", "r", "--if-segment", "0"],
+        &[
+            "interrupt",
+            "r",
+            "--if-status",
+            "queued",
+            "--if-segment",
+            "0",
+        ],
+    ] {
+        assert_eq!(fixture.json(args, 1)["error"]["code"], "state_changed");
+    }
+    let attention = fixture.json(&["attention"], 0);
+    assert_eq!(attention[0]["category"], "needs_recovery");
+    assert_eq!(attention[0]["available_actions"], json!(["clear"]));
+    assert_eq!(
+        fixture.json(&["history", "--needs-action", "--fields", "id"], 0),
+        json!([{"id":"r"}])
+    );
+    assert_eq!(
+        fixture.json(&["wait", "r", "--timeout", "30m"], 1)["status"],
+        "failed"
+    );
+    assert_eq!(
+        fixture
+            .json(&["show", "r", "--events-only"], 0)
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        fixture.json(
+            &["clear", "r", "--if-status", "failed", "--if-segment", "1"],
+            0
+        )["released"],
+        true
+    );
+    assert_eq!(fixture.json(&["attention"], 0), json!([]));
+    assert_eq!(fixture.json(&["history", "--needs-action"], 0), json!([]));
+    assert_eq!(
+        fixture.json(&["run", "review", "--dry-run"], 0)["would_enqueue"],
+        true
+    );
+    assert_eq!(
+        fixture.json(&["history", "--all", "--fields", "id,status,released"], 0),
+        json!([{"id":"r", "status":"failed", "released":true}])
+    );
+    assert_eq!(
+        fixture.json(&["task", "disable", "review"], 0)["reload"],
+        "reloaded"
+    );
+}
+
+#[tokio::test]
+async fn history_cursor_keeps_ties_and_ignores_later_inserts() {
+    let fixture = Fixture::new();
+    fixture.save("a", "success", true);
+    fixture.save("b", "failed", true);
+    fixture.save("c", "timed_out", true);
+    let _daemon = fixture.start().await;
+    let args = [
+        "history",
+        "--page",
+        "--limit",
+        "1",
+        "--fields",
+        "id",
+        "--status",
+        "failed,timed_out",
+    ];
+    let first = fixture.json(&args, 0);
+    assert_eq!(first["runs"], json!([{"id": "c"}]));
+    fixture.save("d", "failed", true);
+    let mut next = args.to_vec();
+    next.extend(["--cursor", first["next_cursor"].as_str().unwrap()]);
+    let second = fixture.json(&next, 0);
+    assert_eq!(second["runs"], json!([{"id":"b"}]));
+    assert_eq!(second["next_cursor"], Value::Null);
+    assert_eq!(
+        fixture.json(
+            &[
+                "history",
+                "--limit",
+                "100000",
+                "--agent-started",
+                "--since",
+                "2026-01-01T00:00:00Z",
+                "--until",
+                "2026-01-01T00:00:01Z",
+                "--fields",
+                "id"
+            ],
+            0
+        ),
+        json!([{"id":"d"}, {"id":"c"}, {"id":"b"}, {"id":"a"}])
+    );
+}
+
+#[tokio::test]
+async fn a_save_is_not_a_reload_when_the_daemon_rejects_its_config() {
+    let mut fixture = Fixture::new();
+    let _daemon = fixture.start().await;
+    let candidate = fixture._root.path().join("candidate.toml");
+    std::fs::copy(&fixture.paths.config, &candidate).unwrap();
+    std::fs::write(&fixture.paths.config, "[invalid").unwrap();
+    fixture.paths.config = candidate;
+    let result = fixture.json(&["task", "set", "review", "timeout", "5m"], 0);
+    assert_eq!(result["saved"], true);
+    assert_eq!(result["reload"], "failed");
+    assert_eq!(result["reload_error"]["code"], "config_invalid");
+    let task = fixture.json(&["task", "show", "review"], 0);
+    assert_eq!(task["task"]["timeout_secs"], 300);
+}
+
+#[test]
+fn offline_wait_distinguishes_result_attention_failure_and_timeout() {
+    let fixture = Fixture::new();
+    for (id, status, exit) in [
+        ("a", "success", 0),
+        ("b", "attention", 4),
+        ("c", "failed", 1),
+    ] {
+        fixture.save(id, status, id != "b");
+        assert_eq!(
+            fixture.json(&["wait", id, "--timeout", "30m"], exit)["status"],
+            status
+        );
+    }
+    fixture.save("d", "working", false);
+    assert_eq!(
+        fixture.json(&["wait", "d", "--timeout", "10ms"], 124)["error"]["code"],
+        "wait_timeout"
+    );
+    let first = fixture.json(
+        &[
+            "history",
+            "--time-field",
+            "first_result_at",
+            "--fields",
+            "id,first_result_at",
+        ],
+        0,
+    );
+    assert_eq!(first.as_array().unwrap().len(), 3);
+    assert!(
+        first
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["id"] != "d" && row["first_result_at"].is_string())
+    );
+    assert_eq!(
+        fixture.json(
+            &[
+                "history",
+                "--time-field",
+                "finished_at",
+                "--reason",
+                "preflight_unchanged"
+            ],
+            0
+        ),
+        json!([])
+    );
+    let rows = fixture.json(&["attention"], 0);
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["category"], "needs_reply");
+    assert_eq!(rows[0]["available_actions"], json!([]));
+    let tasks = fixture.json(&["task", "list", "--summary"], 0);
+    assert!(tasks["review"].get("prompt").is_none());
+    assert_eq!(tasks["review"]["last_status"], "working");
+    assert_eq!(
+        fixture.json(&["task", "list", "--fields", "id,next_run"], 0),
+        json!({"review": {"id":"review", "next_run":null}})
+    );
+}
+
+#[test]
+fn machine_clients_can_tell_a_persisted_change_from_an_impossible_operation() {
+    let fixture = Fixture::new();
+    for args in [
+        ["task", "memory", "show", "missing"],
+        ["task", "follow-up", "list", "missing"],
+    ] {
+        assert_eq!(fixture.json(&args, 1)["error"]["code"], "task_not_found");
+    }
+    let result = fixture.json(&["task", "set", "review", "timeout", "2h"], 0);
+    assert_eq!(result["saved"], true);
+    assert_eq!(result["reload"], "not_running");
+    assert_eq!(
+        fixture.json(&["run", "review"], 1)["error"]["code"],
+        "daemon_unavailable"
+    );
+    assert_eq!(
+        fixture.json(&["task", "show", "missing"], 1)["error"]["code"],
+        "task_not_found"
+    );
+    assert_eq!(
+        fixture.json(&["wait", "r", "--bad-flag"], 2)["error"]["code"],
+        "invalid_arguments"
+    );
+    std::fs::write(&fixture.paths.config, "[invalid").unwrap();
+    assert_eq!(
+        fixture.json(&["config", "check"], 1)["error"]["code"],
+        "config_invalid"
+    );
+}

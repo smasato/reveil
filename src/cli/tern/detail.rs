@@ -33,7 +33,7 @@ pub(crate) async fn load(paths: &Paths, id: &str) -> Result<Value> {
 
 fn task_snapshot(paths: &Paths, id: &str) -> Result<Value> {
     let config = task_config(paths)?;
-    let task = configured_task(&config, id, paths)?;
+    let task = configured_task(&config, id)?;
     let store = task_store(paths);
     let scheduled = saved_overrides(&store)
         .into_iter()
