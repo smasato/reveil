@@ -67,8 +67,14 @@ pub(super) fn show(paths: &Paths, task: &str, json: bool) -> Result<()> {
     let Value::Object(mut values) = serde_json::to_value(&explanation.task)? else {
         unreachable!("Task serializes as an object");
     };
-    let timeout = values.remove("timeout_secs").expect("task has a timeout");
-    values.insert("timeout".into(), timeout);
+    for (field, key) in [
+        ("timeout", "timeout_secs"),
+        ("max_start_delay", "max_start_delay_secs"),
+        ("max_unchecked", "max_unchecked_secs"),
+    ] {
+        let value = values.remove(key).expect("task serializes duration fields");
+        values.insert(field.into(), value);
+    }
     // Explain the configuration keys, not the serialized Reschedule object.
     values.insert(
         "reschedule".into(),
@@ -145,10 +151,13 @@ fn print(report: &Report<'_>, prompt: &str) {
         .map(|(&name, field)| {
             let value = match (name, &field.value) {
                 ("prompt", _) => "(below)".into(),
-                ("timeout" | "reschedule_min" | "reschedule_max", Value::Number(secs)) => {
-                    humantime::format_duration(Duration::from_secs(secs.as_u64().unwrap()))
-                        .to_string()
-                }
+                (
+                    "timeout" | "max_start_delay" | "max_unchecked" | "reschedule_min"
+                    | "reschedule_max",
+                    Value::Number(secs),
+                ) => humantime::format_duration(Duration::from_secs(secs.as_u64().unwrap()))
+                    .to_string(),
+                ("max_start_delay" | "max_unchecked", Value::Null) => "(not set)".into(),
                 (_, Value::Null) => "(inherited)".into(),
                 (_, Value::String(value))
                     if !value.is_empty() && !value.chars().any(char::is_control) =>

@@ -53,6 +53,8 @@ struct Pool<'a> {
 pub(super) struct Flagged<'a> {
     #[serde(flatten)]
     run: &'a RunRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_deadline: Option<DateTime<Utc>>,
     /// The daemon releases the run once it verifies that its pull request
     /// was merged.
     auto_clear_candidate: bool,
@@ -92,6 +94,7 @@ impl Engine {
         let pr_closed_unmerged = watching && self.store.pr_closed_unmerged(run)?;
         Ok(Flagged {
             run,
+            start_deadline: self.start_deadline(run),
             auto_clear_candidate: watching && !pr_closed_unmerged,
             pr_closed_unmerged,
             pr_check: if watching { self.pr_check(run)? } else { None },
@@ -116,7 +119,7 @@ impl Engine {
                 "Checking Tern before starting queued runs".into(),
             ));
         }
-        if self.backend_uncertain {
+        if self.backend_uncertain() {
             gates.push(Wait::new(
                 "tern",
                 "Tern does not answer; the queue waits until it does".into(),
@@ -198,6 +201,11 @@ impl Engine {
                             }
                         }
                     }
+                    Admission::Expired(deadline) => waits.push(Wait::new(
+                        "start_deadline_exceeded",
+                        queue::expired_summary(deadline),
+                    )),
+                    Admission::Changed(reason) => waits.push(Wait::new("state_changed", reason)),
                     Admission::Suspended(reason) => waits.push(Wait::new("paused", reason)),
                     Admission::Ineligible => waits.push(Wait::new(
                         "task",
@@ -304,7 +312,7 @@ impl Engine {
             "config_error": self.config_error,
             "max_concurrent": max,
             "occupied_slots": occupied,
-            "backend_uncertain": self.backend_uncertain,
+            "backend_uncertain": self.backend_uncertain(),
             "dispatch_suspended": self.global_stop().map(|stop| &stop.reason),
             "dispatch_suspensions": self.suspension_status(),
             "task_config_errors": self.task_config_errors,
@@ -312,6 +320,8 @@ impl Engine {
             "last_observed_at": self.last_observed_at,
             "usage": self.usage_status(),
             "budgets": self.budgets.status(config, now),
+            "follow_ups": self.check_status(now, &tracked)?,
+            "freshness": self.task_freshness(now)?,
             "outbox": self.store.outbox_status(now)?,
             "overrides": self.store.overrides()?,
             "resources": resources,

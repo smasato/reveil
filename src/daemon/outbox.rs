@@ -51,7 +51,7 @@ impl Engine {
                 }
                 if run.status == RunStatus::Attention
                     && run.finished_at.is_none()
-                    && self.backend_uncertain
+                    && self.backend_uncertain()
                 {
                     return Ok(Delivery::Recheck);
                 }
@@ -67,6 +67,38 @@ impl Engine {
                     return Ok(Delivery::Stale);
                 };
                 message
+            }
+            Notice::FollowUp {
+                task_id,
+                key,
+                source_run,
+                reservation,
+                fingerprint,
+                expired,
+            } => {
+                if *expired {
+                    let Some(task) = self.config.tasks.get(task_id) else {
+                        return Ok(if self.task_config_errors.contains_key(task_id) {
+                            Delivery::Recheck
+                        } else {
+                            Delivery::Stale
+                        });
+                    };
+                    if !task.enabled
+                        || !task.follow_up
+                        || task.execution_fingerprint() != fingerprint.as_str()
+                    {
+                        return Ok(Delivery::Stale);
+                    }
+                    format!(
+                        "reveil {task_id}: follow-up {key} expired before starting. Review its source: reveil show {source_run}"
+                    )
+                } else {
+                    let Some(message) = self.follow_up_warning(reservation, now)? else {
+                        return Ok(Delivery::Stale);
+                    };
+                    message
+                }
             }
             Notice::ClosedPr { id, .. } => {
                 let run = self.record(id)?;
@@ -108,9 +140,18 @@ impl Engine {
                 Some(budget::Block::Checking) => return Ok(Delivery::Recheck),
                 Some(budget::Block::Exceeded(reason)) => format!("reveil {task}: {reason}"),
             },
+            Notice::Freshness { task, stretch } => {
+                let Some(deadline) = self.freshness_notice_deadline(task, *stretch, now)? else {
+                    return Ok(Delivery::Stale);
+                };
+                if now < deadline {
+                    return Ok(Delivery::Stale);
+                }
+                self.freshness_message(task, *stretch, now)?
+            }
             Notice::TernWait => {
                 let queued = self.queue_waiting;
-                if queued == 0 || !self.backend_uncertain {
+                if queued == 0 {
                     return Ok(Delivery::Stale);
                 }
                 format!("reveil: Tern does not answer; {queued} queued run(s) wait until it does")

@@ -4,8 +4,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 mod error;
+mod manual;
 pub(crate) use error::CommandError;
 pub use error::ErrorCode;
+pub use manual::ManualGuard;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
@@ -33,6 +35,12 @@ pub struct Task {
     pub base_branch: String,
     pub timezone: String,
     pub timeout_secs: u64,
+    /// Alert when a scheduled task goes this long without a completed check.
+    #[serde(default)]
+    pub max_unchecked_secs: Option<u64>,
+    /// How late an automatic occurrence may reserve its first execution slot.
+    #[serde(default)]
+    pub max_start_delay_secs: Option<u64>,
     pub model: Option<String>,
     pub thinking: Option<String>,
     /// omp model for the advisor role of this task's runs; `None` keeps the
@@ -124,6 +132,14 @@ pub struct TaskMemory {
     pub updated_at: DateTime<Utc>,
 }
 
+/// A later report from the same conversation is a new revision even if the
+/// decision text is unchanged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryGuard {
+    pub source_run: String,
+    pub revision: i64,
+}
+
 /// A pull request a run left open on purpose for a later run of its task, as
 /// that run reported it: a lead to re-check, never the pull request's current
 /// state and never an approval.
@@ -204,52 +220,6 @@ impl Override {
 }
 
 impl Task {
-    /// Only inputs that affect the work, not when or how it is listed.
-    /// Hash the resolved prompt, never the per-run wrapper with its unique paths.
-    pub(crate) fn execution_fingerprint(&self) -> String {
-        use sha2::{Digest, Sha256};
-        use std::fmt::Write;
-        struct HashWriter(Sha256);
-        impl std::io::Write for HashWriter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.update(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut hash = HashWriter(Sha256::new());
-        serde_json::to_writer(
-            &mut hash,
-            &(
-                "reveil-task-v1",
-                &self.prompt,
-                self.repo.as_os_str().as_encoded_bytes(),
-                &self.base_remote,
-                &self.base_branch,
-                &self.model,
-                &self.thinking,
-                &self.advisor_model,
-                &self.preflight,
-                &self.worktree_preflight,
-                &self.sources,
-                self.timeout_secs,
-                self.reschedule,
-            ),
-        )
-        .expect("writing task inputs into a digest cannot fail");
-        // Preserve existing input keys for tasks that have not opted in.
-        if self.follow_up {
-            hash.0.update(b"follow_up");
-        }
-        let mut fingerprint = String::with_capacity(64);
-        for byte in hash.0.finalize() {
-            write!(fingerprint, "{byte:02x}").unwrap();
-        }
-        fingerprint
-    }
-
     /// The fields that define the task's occurrences.
     pub fn schedule_fingerprint(&self) -> String {
         format!(
@@ -570,6 +540,10 @@ pub enum Command {
     Run {
         task_id: String,
     },
+    RunIfCurrent {
+        task_id: String,
+        guard: ManualGuard,
+    },
     RunPreview {
         task_id: String,
     },
@@ -621,7 +595,8 @@ pub enum Command {
     LockList,
     ClearMemory {
         task_id: String,
-        expected_source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<MemoryGuard>,
     },
     CancelFollowUp {
         task_id: String,

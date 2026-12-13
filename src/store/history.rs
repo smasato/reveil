@@ -37,7 +37,7 @@ const CANDIDATE: &str = "auto_clear_candidate";
 const CLOSED: &str = "pr_closed_unmerged";
 
 /// What only a daemon judges of a run.
-const JUDGED: [&str; 3] = [CANDIDATE, CLOSED, "pr_check"];
+const JUDGED: [&str; 4] = [CANDIDATE, CLOSED, "pr_check", "start_deadline"];
 
 /// When the first event that shows the run finished was saved. A resume
 /// clears `finished_at` and the next result replaces it; this stays.

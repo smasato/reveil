@@ -1,0 +1,612 @@
+//! Read dashboard data without lending the worker any UI state.
+
+use super::{
+    ANALYSIS_REFRESH, Action, Dashboard, Overview, Paths, Tab, TaskDetail, Tasks, cleanup, cli,
+    dashboard_config, detail, field, history, operations, run_detail,
+};
+use crate::{
+    config::Config,
+    ipc,
+    model::{Command, CommandError, Override},
+};
+use chrono::{DateTime, Local, Utc};
+use eyre::{Result, eyre};
+use serde_json::Value;
+use std::{collections::BTreeMap, future::Future, time::Instant};
+use tern_sdk::{Waker, ui::Tone};
+use tokio::{sync::oneshot, task::JoinHandle};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Automatic,
+    Refresh,
+    History,
+    Open,
+    Preview,
+}
+
+impl Kind {
+    fn is_refresh(self) -> bool {
+        matches!(self, Self::Automatic | Self::Refresh | Self::History)
+    }
+}
+
+struct Work {
+    kind: Kind,
+    task: JoinHandle<()>,
+    reply: oneshot::Receiver<Result<Update>>,
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Reads {
+    wake: Option<Waker>,
+    work: Option<Work>,
+    sequence: u64,
+}
+
+impl Reads {
+    pub(super) fn set_waker(&mut self, wake: Option<Waker>) {
+        self.wake = wake;
+    }
+
+    pub(super) fn needs_polling(&self) -> bool {
+        self.work.is_some() && self.wake.is_none()
+    }
+
+    pub(super) fn label(&self) -> Option<&'static str> {
+        Some(match self.work.as_ref()?.kind {
+            Kind::Automatic | Kind::Refresh | Kind::History => "Refreshing…",
+            Kind::Open => "Loading…",
+            Kind::Preview => "Checking…",
+        })
+    }
+
+    pub(super) fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.work = None;
+    }
+
+    pub(super) fn cancel_automatic(&mut self) {
+        if self
+            .work
+            .as_ref()
+            .is_some_and(|work| work.kind == Kind::Automatic)
+        {
+            self.cancel();
+        }
+    }
+
+    pub(super) fn cancel_target(&mut self) {
+        if self
+            .work
+            .as_ref()
+            .is_some_and(|work| matches!(work.kind, Kind::Open | Kind::Preview))
+        {
+            self.cancel();
+        }
+    }
+
+    fn start<F>(
+        &mut self,
+        paths: &Paths,
+        kind: Kind,
+        load: impl FnOnce(Paths) -> F + Send + 'static,
+    ) where
+        F: Future<Output = Result<Update>> + Send + 'static,
+    {
+        self.cancel();
+        let (send, reply) = oneshot::channel();
+        let (paths, wake) = (paths.clone(), self.wake.clone());
+        let task = tokio::spawn(async move {
+            let result = load(paths).await;
+            if send.send(result).is_ok()
+                && let Some(wake) = wake
+            {
+                wake.wake();
+            }
+        });
+        self.sequence += 1;
+        self.work = Some(Work { kind, task, reply });
+    }
+
+    fn poll(&mut self) -> Option<(Kind, Result<Update>)> {
+        let work = self.work.as_mut()?;
+        let result = match work.reply.try_recv() {
+            Ok(result) => result,
+            Err(oneshot::error::TryRecvError::Empty) => return None,
+            Err(oneshot::error::TryRecvError::Closed) => {
+                Err(eyre!("Background read ended unexpectedly"))
+            }
+        };
+        let kind = work.kind;
+        self.cancel();
+        Some((kind, result))
+    }
+}
+
+enum Status {
+    Online(Value, DateTime<Local>),
+    Offline,
+    Unavailable(String),
+}
+
+impl Status {
+    async fn load(paths: &Paths) -> Self {
+        match ipc::call_opt(paths, Command::Status).await {
+            Ok(Some(mut status)) => {
+                operations::hide_brief_observation(&mut status, Utc::now());
+                Self::Online(status, Local::now())
+            }
+            Ok(None) => Self::Offline,
+            Err(error) => Self::Unavailable(format!("Daemon unavailable: {error:#}")),
+        }
+    }
+}
+
+enum Page {
+    Overview { cached: bool, had_daemon: bool },
+    Tasks,
+    Schedule,
+    Runs,
+    History(Option<history::Request>),
+    Cleanup,
+    Locks,
+    Analytics,
+    Report,
+    Task(String),
+    Run(run_detail::TimelineRead),
+}
+
+enum LoadedPage {
+    Overview(Option<Overview>),
+    Tasks(Tasks),
+    Schedule(Box<Config>, BTreeMap<String, Override>),
+    Runs,
+    History(Option<history::Update>),
+    Cleanup(Vec<Value>),
+    Locks(Option<Value>),
+    Analytics,
+    Report,
+    Task(Value),
+    Run(Box<run_detail::TimelineUpdate>),
+}
+
+impl Page {
+    fn capture(app: &Dashboard) -> Result<Self> {
+        Ok(if let Some(run) = &app.run {
+            Self::Run(app.timeline.refresh_request(run)?)
+        } else if let Some(task) = &app.task {
+            Self::Task(field(&task.value["task"], "id"))
+        } else {
+            match app.tab {
+                Tab::Overview => Self::Overview {
+                    cached: app.updated.is_some(),
+                    had_daemon: !app.status.is_null(),
+                },
+                Tab::Tasks => Self::Tasks,
+                Tab::Schedule => Self::Schedule,
+                Tab::Runs => Self::Runs,
+                Tab::Insights if app.insight_task.is_some() => Self::History(app.history_refresh()),
+                Tab::Insights if app.reports.analytics() => Self::Analytics,
+                Tab::Insights => Self::Report,
+                Tab::Cleanup => Self::Cleanup,
+                Tab::Locks => Self::Locks,
+                Tab::History => Self::History(app.history_refresh()),
+            }
+        })
+    }
+
+    async fn load(self, paths: &Paths, status: &Status) -> Result<LoadedPage> {
+        Ok(match self {
+            Self::Overview { cached, had_daemon } => {
+                let data = match status {
+                    Status::Online(value, _) => Some(value),
+                    // A local-only dashboard still reads task configuration offline.
+                    Status::Offline if !had_daemon => Some(&Value::Null),
+                    _ if cached => None,
+                    _ => Some(&Value::Null),
+                };
+                LoadedPage::Overview(data.map(|data| Overview::load(paths, data, Utc::now())))
+            }
+            Self::Tasks => {
+                let (config, _) = dashboard_config(paths)?;
+                let overrides = cli::task_overrides(paths, &config);
+                let rows =
+                    cli::task_rows(config.tasks, &overrides, |path| path.display().to_string());
+                let mut tasks = Tasks::default();
+                tasks.load(rows, paths)?;
+                LoadedPage::Tasks(tasks)
+            }
+            Self::Schedule => {
+                let (config, _) = dashboard_config(paths)?;
+                let overrides = cli::task_overrides(paths, &config);
+                LoadedPage::Schedule(Box::new(config), overrides)
+            }
+            Self::Runs => LoadedPage::Runs,
+            Self::History(read) => LoadedPage::History(match read {
+                Some(read) => Some(read.load(paths).await?),
+                None => None,
+            }),
+            Self::Cleanup => LoadedPage::Cleanup(cleanup::inventory(paths).await?),
+            Self::Locks => LoadedPage::Locks(if matches!(status, Status::Online(..)) {
+                Some(ipc::call(paths, Command::LockList).await?)
+            } else {
+                None
+            }),
+            Self::Analytics => LoadedPage::Analytics,
+            Self::Report => LoadedPage::Report,
+            Self::Task(id) => LoadedPage::Task(detail::load_dashboard(paths, &id).await?),
+            Self::Run(read) => LoadedPage::Run(Box::new(read.load(paths).await?)),
+        })
+    }
+}
+
+pub(super) enum Open {
+    Task(String, Option<DateTime<Utc>>),
+    Run(String),
+    Cleanup(String),
+}
+
+enum Opened {
+    Task(Value, Option<DateTime<Utc>>),
+    Run(Value, Box<run_detail::Timeline>),
+    Cleanup(String, Value),
+}
+
+struct Snapshot {
+    status: Status,
+    page: Option<Result<LoadedPage>>,
+    usage: bool,
+}
+
+enum Preview {
+    Ready(Action, Value),
+    Blocked(String, Option<String>),
+}
+
+enum Update {
+    Refresh(Snapshot),
+    Open(Opened, Option<String>),
+    History(history::Update),
+    Timeline(Box<run_detail::TimelineUpdate>),
+    Preview(Preview),
+}
+
+impl Dashboard {
+    pub(super) fn online(&self) -> bool {
+        !self.offline && self.status_error.is_none() && !self.status.is_null()
+    }
+
+    pub(super) fn tick(&mut self, paths: &Paths) -> bool {
+        if self.paused_at.is_some()
+            || self.dialog.is_some()
+            || self.pending.is_some()
+            || self.picker.is_some()
+            || self.reads.work.is_some()
+        {
+            return false;
+        }
+        // The common status can move without replacing a paged or reporting snapshot.
+        let reports = self.reports_open();
+        let forecast = self.browsing() && self.tab == Tab::Schedule && !self.upcoming.searchable();
+        let status_only = self.reading_older()
+            || (reports && !self.reports.analytics())
+            || ((reports || forecast)
+                && self
+                    .last_analysis
+                    .is_some_and(|t| t.elapsed() < ANALYSIS_REFRESH));
+        if status_only {
+            let usage = reports && self.reports.analytics();
+            self.reads
+                .start(paths, Kind::Automatic, move |paths| async move {
+                    Ok(Update::Refresh(Snapshot {
+                        status: Status::load(&paths).await,
+                        page: None,
+                        usage,
+                    }))
+                });
+        } else {
+            self.start_refresh(paths, Kind::Automatic);
+        }
+        true
+    }
+
+    pub(super) fn reload(&mut self, paths: &Paths) {
+        self.start_refresh(paths, Kind::Refresh);
+    }
+
+    fn start_refresh(&mut self, paths: &Paths, kind: Kind) {
+        match Page::capture(self) {
+            Ok(page) => self.reads.start(paths, kind, move |paths| async move {
+                let status = Status::load(&paths).await;
+                let page = page.load(&paths, &status).await;
+                Ok(Update::Refresh(Snapshot {
+                    status,
+                    page: Some(page),
+                    usage: false,
+                }))
+            }),
+            Err(error) => {
+                self.reads.cancel();
+                self.refresh_error = Some(format!("Refresh failed: {error:#}"));
+            }
+        }
+    }
+
+    pub(super) fn begin_action(&mut self, paths: &Paths, action: Action) {
+        self.reads.cancel();
+        self.clear_feedback();
+        self.preview = None;
+        let Some(task_id) = action.manual_task().map(str::to_owned) else {
+            self.pending = Some(action);
+            return;
+        };
+        self.reads
+            .start(paths, Kind::Preview, move |paths| async move {
+                let request = Command::RunPreview {
+                    task_id: task_id.clone(),
+                };
+                let preview = match ipc::call(&paths, request).await {
+                    Ok(value) if value["would_enqueue"] == true => match action.reviewed(&value) {
+                        Ok(guarded) => Preview::Ready(guarded, value),
+                        Err(error) => {
+                            Preview::Blocked(format!("Cannot queue {task_id}: {error:#}"), None)
+                        }
+                    },
+                    Ok(_) => Preview::Blocked(
+                        "The daemon did not confirm this run can queue.".into(),
+                        None,
+                    ),
+                    Err(error) => {
+                        if let Some(error) = error.downcast_ref::<CommandError>() {
+                            // IPC adds CLI command context to daemon rejections.
+                            let reason = error
+                                .message
+                                .strip_prefix("daemon rejected run --dry-run: ")
+                                .unwrap_or(&error.message);
+                            Preview::Blocked(
+                                format!("Cannot queue {task_id}: {reason}"),
+                                error.blocking_run_id.clone(),
+                            )
+                        } else {
+                            Preview::Blocked(format!("Cannot queue {task_id}: {error:#}"), None)
+                        }
+                    }
+                };
+                Ok(Update::Preview(preview))
+            });
+    }
+
+    pub(super) fn request_history(&mut self, paths: &Paths, read: history::Request, opening: bool) {
+        let kind = if opening { Kind::Open } else { Kind::History };
+        self.reads.start(paths, kind, move |paths| async move {
+            Ok(Update::History(read.load(&paths).await?))
+        });
+    }
+
+    pub(super) fn request_open(&mut self, paths: &Paths, open: Open, selected: Option<String>) {
+        self.reads
+            .start(paths, Kind::Open, move |paths| async move {
+                let opened = match open {
+                    Open::Task(id, occurrence) => {
+                        Opened::Task(detail::load_dashboard(&paths, &id).await?, occurrence)
+                    }
+                    Open::Run(id) => {
+                        let mut timeline = Box::<run_detail::Timeline>::default();
+                        let run = timeline.open(&paths, &id).await?;
+                        Opened::Run(run, timeline)
+                    }
+                    Open::Cleanup(id) => {
+                        let row = cleanup::inspect(&paths, &id).await?;
+                        Opened::Cleanup(id, row)
+                    }
+                };
+                Ok(Update::Open(opened, selected))
+            });
+    }
+
+    pub(super) fn timeline_input(
+        &mut self,
+        paths: &Paths,
+        input: run_detail::TimelineInput,
+    ) -> bool {
+        match input {
+            run_detail::TimelineInput::Ignored => return false,
+            run_detail::TimelineInput::Changed => self.reads.cancel(),
+            run_detail::TimelineInput::Read(read) => {
+                self.error = None;
+                self.reads
+                    .start(paths, Kind::Open, move |paths| async move {
+                        Ok(Update::Timeline(Box::new(read.load(&paths).await?)))
+                    });
+            }
+        }
+        true
+    }
+
+    pub(super) fn poll_read(&mut self, paths: &Paths) -> bool {
+        let Some((kind, result)) = self.reads.poll() else {
+            return false;
+        };
+        self.apply_read(paths, kind, result);
+        true
+    }
+
+    fn apply_read(&mut self, paths: &Paths, kind: Kind, result: Result<Update>) {
+        match result {
+            Ok(Update::Refresh(snapshot)) => self.apply_snapshot(paths, snapshot),
+            Ok(Update::History(update)) => {
+                if self.apply_history(update) {
+                    self.mark_updated();
+                }
+                self.refresh_error = None;
+            }
+            Ok(Update::Open(opened, selected)) => self.apply_open(opened, selected),
+            Ok(Update::Timeline(update)) => {
+                self.timeline
+                    .apply_read(self.run.as_mut().expect("reading the open run"), *update);
+            }
+            Ok(Update::Preview(Preview::Ready(action, preview))) => {
+                self.pending = Some(action);
+                self.preview = Some(preview);
+            }
+            Ok(Update::Preview(Preview::Blocked(message, blocker))) => {
+                self.notice = Some((Tone::Error, message));
+                self.blocker = blocker;
+            }
+            Err(error) if kind.is_refresh() => {
+                self.refresh_error = Some(format!("Refresh failed: {error:#}"))
+            }
+            Err(error) => self.error = Some(format!("{error:#}")),
+        }
+    }
+
+    fn apply_snapshot(&mut self, paths: &Paths, snapshot: Snapshot) {
+        match snapshot.status {
+            Status::Online(status, at) => {
+                self.status = status;
+                self.tab_updates[Tab::Runs as usize] = Some(at);
+                self.offline = false;
+                self.status_error = None;
+            }
+            Status::Offline => {
+                self.offline = true;
+                self.status_error = None;
+            }
+            Status::Unavailable(error) => self.status_error = Some(error),
+        }
+        if snapshot.usage {
+            self.insights.refresh_usage();
+        }
+        let Some(page) = snapshot.page else { return };
+        match page.and_then(|page| self.apply_page(paths, page)) {
+            Ok(updated) => {
+                self.refresh_error = None;
+                if updated {
+                    if self.status_error.is_none() && (!self.offline || self.status.is_null()) {
+                        self.mark_updated();
+                    }
+                    self.inspector.invalidate();
+                    if self.paused_at.is_some() {
+                        self.paused_at = Some(Utc::now());
+                    }
+                    if self.reports_open() || (self.browsing() && self.tab == Tab::Schedule) {
+                        self.last_analysis = Some(Instant::now());
+                    }
+                    if self.searchable() || self.task.is_some() {
+                        self.move_by(0);
+                    }
+                }
+            }
+            Err(e) => self.refresh_error = Some(format!("Refresh failed: {e:#}")),
+        }
+    }
+
+    // Where a view owns interactive state, install data into it rather than
+    // replacing the view that was on screen when the read began.
+    fn apply_page(&mut self, paths: &Paths, data: LoadedPage) -> Result<bool> {
+        match data {
+            LoadedPage::Overview(Some(overview)) => self.overview = overview,
+            LoadedPage::Overview(None) => return Ok(false),
+            LoadedPage::Tasks(mut tasks) => {
+                tasks.column = std::mem::take(&mut self.tasks.column);
+                tasks.descending = self.tasks.descending;
+                tasks.set_constraint_filter(self.tasks.constraint_filter());
+                tasks.update_status(&self.status);
+                self.tasks = tasks;
+            }
+            LoadedPage::Schedule(config, overrides) => {
+                self.upcoming.reload(paths, &config, &overrides, Utc::now())
+            }
+            LoadedPage::Runs => return Ok(self.online()),
+            LoadedPage::History(Some(update)) => {
+                self.apply_history(update);
+            }
+            LoadedPage::History(None) | LoadedPage::Report => (),
+            LoadedPage::Cleanup(rows) => self.cleanup.replace(rows),
+            LoadedPage::Locks(Some(locks)) => self.locks = locks,
+            LoadedPage::Locks(None) => return Ok(false),
+            LoadedPage::Analytics => self.insights.refresh(paths, Utc::now())?,
+            LoadedPage::Task(value) => {
+                if let Some(error) = value["history_error"].as_str() {
+                    return Err(eyre!("Task history unavailable: {error}"));
+                }
+                self.task.as_mut().expect("refreshing the open task").value = value;
+            }
+            LoadedPage::Run(update) => self
+                .timeline
+                .apply_read(self.run.as_mut().expect("refreshing the open run"), *update),
+        }
+        Ok(true)
+    }
+
+    fn apply_open(&mut self, opened: Opened, selected: Option<String>) {
+        match opened {
+            Opened::Task(value, occurrence) => {
+                if self.browsing() {
+                    self.list_updated = self.updated;
+                }
+                self.run = None;
+                self.task = Some(TaskDetail {
+                    value,
+                    next_run: detail::NextRun::default(),
+                    occurrence,
+                    selected: String::new(),
+                });
+                self.move_by(0);
+                self.mark_updated();
+            }
+            Opened::Run(run, timeline) => {
+                if self.browsing() {
+                    self.list_updated = self.updated;
+                } else if self.run.is_none() {
+                    self.task_updated = self.updated;
+                }
+                self.run = Some(run);
+                self.timeline.adopt_open(*timeline);
+                self.mark_updated();
+            }
+            Opened::Cleanup(id, row) => {
+                self.filter_mut().selected.clone_from(&id);
+                self.cleanup.set_inspected(id, row);
+            }
+        }
+        if let Some(selected) = selected {
+            if self.run.is_some()
+                && let Some(task) = &mut self.task
+            {
+                task.selected = selected;
+            } else {
+                self.filter_mut().selected = selected;
+            }
+        }
+        self.refresh_error = None;
+        self.clear_feedback();
+    }
+
+    fn mark_updated(&mut self) {
+        self.updated = Some(Local::now());
+        if self.browsing() && self.insight_task.is_none() && self.links.is_empty() {
+            self.tab_updates[self.tab as usize] = self.updated;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn finish_read(&mut self, paths: &Paths) {
+        if let Some(mut work) = self.reads.work.take() {
+            let result = (&mut work.reply)
+                .await
+                .expect("read worker returned its result");
+            self.apply_read(paths, work.kind, result);
+        }
+    }
+}

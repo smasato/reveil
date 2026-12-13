@@ -1,14 +1,17 @@
 use super::{
     EMPTY, Filters, calendar_time,
     facets::Repositories,
-    layout, local_time, model_label, model_name, relative,
+    freshness, layout, local_time, model_label, model_name, relative,
     resources::{self, Constraints},
     run_tone, status_label, time_cell,
 };
 use crate::{
     cli::TaskRow,
     paths::Paths,
-    store::{LatestRun, Store},
+    store::{
+        LatestRun, Store,
+        freshness::{Freshness, snapshot},
+    },
 };
 use chrono::{DateTime, Utc};
 use eyre::Result;
@@ -93,10 +96,15 @@ fn table(interactive: bool) -> ui::Table<()> {
             },
             10.,
         ),
-        ("next", layout::NEXT_RUN, if interactive { 9. } else { 3. }),
+        ("next", layout::NEXT_RUN, if interactive { 9. } else { 8. }),
+        ("checked", "Last check", if interactive { 8.5 } else { 9. }),
         ("constraint", "Current constraints", 8.),
         ("last", "Last run", 6.),
         ("model", "Model · effort", 5.),
+        ("due", "Last due", 4.75),
+        ("omp", "Last omp launch", 4.5),
+        ("success", "Last success", 4.25),
+        ("unchecked", "Not checked", 4.125),
         ("advisor", "Advisor · effort", 4.),
         (
             "description",
@@ -118,7 +126,7 @@ fn table(interactive: bool) -> ui::Table<()> {
                     .sortable(interactive);
                 match id {
                     "task" | "description" => col.grow(1.).truncate(ui::Truncate::End),
-                    "constraint" => col.truncate(ui::Truncate::End),
+                    "constraint" | "unchecked" => col.truncate(ui::Truncate::End),
                     _ => col,
                 }
             })
@@ -144,10 +152,63 @@ fn last_cell(run: Option<&LatestRun>, now: DateTime<Utc>, compact: bool) -> Text
     cell.dot(run_tone(&run.status))
 }
 
-pub(crate) fn tasks_view(rows: &[TaskRow]) -> View {
+fn freshness_cells(
+    row: TableRow,
+    data: Option<&Freshness>,
+    now: DateTime<Utc>,
+    compact: bool,
+) -> TableRow {
+    row.cell("checked", freshness::checked_cell(data, now, compact))
+        .cell(
+            "due",
+            freshness::time(data.and_then(|data| data.last_due_at), now, compact),
+        )
+        .cell(
+            "omp",
+            freshness::time(data.and_then(|data| data.last_omp_at), now, compact),
+        )
+        .cell(
+            "success",
+            freshness::time(data.and_then(|data| data.last_success_at), now, compact),
+        )
+        .cell("unchecked", freshness::reasons_cell(data))
+}
+
+pub(crate) fn load_freshness(
+    rows: &[TaskRow],
+    store: Option<&Store>,
+    now: DateTime<Utc>,
+) -> Result<HashMap<String, Freshness>> {
+    rows.iter()
+        .map(|row| {
+            let data = snapshot(
+                store,
+                &row.id,
+                row.enabled,
+                row.max_unchecked_secs,
+                row.next,
+                now,
+            )?;
+            Ok((row.id.clone(), data))
+        })
+        .collect()
+}
+
+pub(crate) fn tasks_view(
+    rows: &[TaskRow],
+    freshness: &HashMap<String, Freshness>,
+    now: DateTime<Utc>,
+) -> View {
     let table = table(false).empty("No matching tasks").rows(
         rows.iter()
-            .map(|row| row.table_row(None).cell("next", row.label.as_str()))
+            .map(|row| {
+                freshness_cells(
+                    row.table_row(None).cell("next", row.label.as_str()),
+                    freshness.get(&row.id),
+                    now,
+                    false,
+                )
+            })
             .collect::<Vec<_>>(),
     );
     let next = rows
@@ -170,6 +231,7 @@ pub(super) struct Tasks {
     pub column: String,
     pub descending: bool,
     last_runs: HashMap<String, LatestRun>,
+    freshness: HashMap<String, Freshness>,
     live_status: bool,
     constraint_filter: String,
     constraints: HashMap<String, Constraints>,
@@ -204,11 +266,16 @@ impl Tasks {
 
     pub fn load(&mut self, rows: Vec<TaskRow>, paths: &Paths) -> Result<()> {
         self.rows = rows;
-        self.last_runs.clear();
-        if !self.rows.is_empty() && paths.database.try_exists()? {
-            self.last_runs = Store::open_readonly(&paths.database)?
-                .latest_runs(self.rows.iter().map(|row| row.id.as_str()))?;
-        }
+        let store = if !self.rows.is_empty() && paths.database.try_exists()? {
+            Some(Store::open_readonly(&paths.database)?)
+        } else {
+            None
+        };
+        self.last_runs = match &store {
+            Some(store) => store.latest_runs(self.rows.iter().map(|row| row.id.as_str()))?,
+            None => HashMap::new(),
+        };
+        self.freshness = load_freshness(&self.rows, store.as_ref(), Utc::now())?;
         Ok(())
     }
 
@@ -259,6 +326,7 @@ impl Tasks {
                     .then_with(|| direction(a.cmp(&b)))
             };
             let last_at = |row: &TaskRow| self.last_runs.get(&row.id).map(last_run_time);
+            let fresh = |row: &TaskRow| self.freshness.get(&row.id);
             rows.sort_by(|a, b| {
                 direction(match column {
                     "task" => a.id.cmp(&b.id),
@@ -279,6 +347,38 @@ impl Tasks {
                         first(a).cmp(&first(b))
                     }
                     "last" => return by_date(last_at(a), last_at(b)),
+                    "checked" => {
+                        return by_date(
+                            fresh(a).and_then(|d| d.last_checked_at),
+                            fresh(b).and_then(|d| d.last_checked_at),
+                        );
+                    }
+                    "due" => {
+                        return by_date(
+                            fresh(a).and_then(|d| d.last_due_at),
+                            fresh(b).and_then(|d| d.last_due_at),
+                        );
+                    }
+                    "omp" => {
+                        return by_date(
+                            fresh(a).and_then(|d| d.last_omp_at),
+                            fresh(b).and_then(|d| d.last_omp_at),
+                        );
+                    }
+                    "success" => {
+                        return by_date(
+                            fresh(a).and_then(|d| d.last_success_at),
+                            fresh(b).and_then(|d| d.last_success_at),
+                        );
+                    }
+                    "unchecked" => {
+                        let reason = |row| {
+                            fresh(row)
+                                .and_then(|data| data.not_checked.first())
+                                .map(|issue| issue.explanation())
+                        };
+                        reason(a).cmp(&reason(b))
+                    }
                     _ => return by_date(a.next, b.next),
                 })
             });
@@ -420,17 +520,22 @@ impl Tasks {
         let table = table(true).sort(sort).selected(&f.selected).rows(
             rows.into_iter()
                 .map(|row| {
-                    row.table_row(Some(&repos))
-                        .menu("Open details")
-                        .menu("Run now…")
-                        .cell("constraint", self.constraints(&row.id).cell())
-                        .cell("next", row.next_cell(now, compact))
-                        .cell("last", last_cell(self.last_runs.get(&row.id), now, compact))
-                        .cell(
-                            "model",
-                            model_label(row.model.as_deref(), row.thinking.as_deref()),
-                        )
-                        .cell("advisor", model_name(row.advisor.as_deref()))
+                    freshness_cells(
+                        row.table_row(Some(&repos))
+                            .menu("Open details")
+                            .menu("Run now…")
+                            .cell("constraint", self.constraints(&row.id).cell())
+                            .cell("next", row.next_cell(now, compact))
+                            .cell("last", last_cell(self.last_runs.get(&row.id), now, compact))
+                            .cell(
+                                "model",
+                                model_label(row.model.as_deref(), row.thinking.as_deref()),
+                            )
+                            .cell("advisor", model_name(row.advisor.as_deref())),
+                        self.freshness.get(&row.id),
+                        now,
+                        compact,
+                    )
                 })
                 .collect::<Vec<_>>(),
         );
@@ -465,6 +570,7 @@ mod tests {
             description: String::new(),
             enabled: true,
             timeout_secs: 60,
+            max_unchecked_secs: None,
             next: None,
             label: "never".into(),
             rescheduled: false,

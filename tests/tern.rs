@@ -192,6 +192,8 @@ fn task() -> Task {
         base_branch: "main".into(),
         timezone: "UTC".into(),
         timeout_secs: 60,
+        max_unchecked_secs: None,
+        max_start_delay_secs: None,
         model: Some("provider/model:high".into()),
         thinking: None,
         advisor_model: None,

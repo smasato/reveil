@@ -25,6 +25,14 @@ fn memory_report(decision: &str) -> String {
     json!({"outcome":"success", "summary":"checked", "memory":{"decision":decision}}).to_string()
 }
 
+fn reviewed_memory(engine: &Engine, task: &Task) -> MemoryGuard {
+    let saved = engine.store.memory_snapshot(task).unwrap().unwrap();
+    MemoryGuard {
+        source_run: saved.value.source_run,
+        revision: saved.revision.unwrap(),
+    }
+}
+
 fn assert_stale_memory(engine: &Engine, run: &RunRecord) {
     assert!(
         engine.store.events(&run.id).unwrap().iter().any(|event| {
@@ -83,9 +91,13 @@ async fn memory_survives_restart_and_ignores_bad_reports_but_not_a_clear() {
             first.id
         );
     }
+    let revision = reviewed_memory(&engine, &task).revision;
     let clear = |source: &str| Command::ClearMemory {
         task_id: task.id.clone(),
-        expected_source: Some(source.into()),
+        expected: Some(MemoryGuard {
+            source_run: source.into(),
+            revision,
+        }),
     };
     let stale = engine.command(clear("stale")).await.unwrap_err();
     assert!(matches!(
@@ -104,6 +116,45 @@ async fn memory_survives_restart_and_ignores_bad_reports_but_not_a_clear() {
             .is_none()
     );
     engine.stop_notifications().await;
+}
+
+#[tokio::test]
+async fn a_clear_cannot_delete_a_later_decision_from_the_same_run() {
+    let (_root, mut engine, task) = fixture();
+    let run = active_run(&mut engine, &task);
+    report(&mut engine, &run, &memory_report("Reviewed")).await;
+    let before = reviewed_memory(&engine, &task);
+    engine
+        .apply_observation(&run.id, native("working"))
+        .await
+        .unwrap();
+    report(&mut engine, &run, &memory_report("New decision")).await;
+    let clear = |guard| Command::ClearMemory {
+        task_id: task.id.clone(),
+        expected: Some(guard),
+    };
+    let after = reviewed_memory(&engine, &task);
+    assert_eq!(before.source_run, after.source_run);
+    let stale = engine.command(clear(before)).await.unwrap_err();
+    assert!(matches!(
+        stale.downcast_ref::<CommandError>().unwrap().code,
+        ErrorCode::StateChanged
+    ));
+    let reader = Store::open_readonly(&engine.paths.database).unwrap();
+    assert_eq!(
+        reader.task_memory(&task).unwrap().unwrap().memory.decision,
+        "New decision"
+    );
+    assert_eq!(
+        engine.command(clear(after.clone())).await.unwrap()["cleared"],
+        true
+    );
+    assert!(reader.task_memory(&task).unwrap().is_none());
+    let missing = engine.command(clear(after)).await.unwrap_err();
+    assert!(matches!(
+        missing.downcast_ref::<CommandError>().unwrap().code,
+        ErrorCode::StateChanged
+    ));
 }
 
 #[tokio::test]
@@ -171,7 +222,7 @@ async fn a_memory_clear_fences_preexisting_conversations_across_restart() {
         engine
             .command(Command::ClearMemory {
                 task_id: task.id.clone(),
-                expected_source: Some(source.id.clone()),
+                expected: Some(reviewed_memory(&engine, &task)),
             })
             .await
             .unwrap()["cleared"],
@@ -227,6 +278,14 @@ async fn legacy_v8_memory_keeps_its_event_order_after_upgrade() {
         .execute_batch("DROP TABLE task_memory_fences")
         .unwrap();
     let readonly = Store::open_readonly(&paths.database).unwrap();
+    assert!(
+        readonly
+            .memory_snapshot(&task)
+            .unwrap()
+            .unwrap()
+            .revision
+            .is_none()
+    );
     let legacy = readonly.task_memory(&task).unwrap().unwrap();
     assert_eq!(legacy.source_run, source.id);
     assert_eq!(legacy.memory, saved.memory);
@@ -382,6 +441,7 @@ async fn resuming_keeps_context_until_a_new_outcome_withdraws_it() {
     .await;
     assert!(engine.store.task_memory(&task).unwrap().is_none());
     assert!(engine.store.follow_ups(&task).unwrap().is_empty());
+    assert_eq!(check_end(&engine, &run), Some(CheckEnd::SourceWithdrawn));
     engine
         .apply_observation(&reader.id, native("working"))
         .await
@@ -553,6 +613,7 @@ async fn attention_cannot_schedule_a_check_and_disabling_cancels_a_pending_one()
             .unwrap()
             .is_empty()
     );
+    assert_eq!(check_end(&engine, &first), Some(CheckEnd::TaskDisabled));
     assert_eq!(
         engine.store.task_memory(&task).unwrap().unwrap().source_run,
         first.id
@@ -594,6 +655,10 @@ async fn independent_checks_keep_the_first_due_time_and_respect_human_plans_and_
     let by_hand = human_override(&task, check.due_at + TimeDelta::hours(1));
     engine.set_override(by_hand.clone()).unwrap();
     assert!(engine.ready_checks(check.due_at).unwrap().is_empty());
+    let waits = check_status(&engine, check.due_at);
+    assert_eq!(waits[0]["wait"]["kind"], "manual_override");
+    assert_eq!(waits[0]["wait"]["until"], json!(by_hand.due_at));
+    assert_eq!(waits[0]["reason"], check.reason);
     assert_eq!(engine.take_override(&task.id).unwrap().unwrap(), by_hand);
     let human = active_run(&mut engine, &task);
     engine
@@ -603,12 +668,16 @@ async fn independent_checks_keep_the_first_due_time_and_respect_human_plans_and_
     assert!(engine.ready_checks(check.due_at).unwrap().is_empty());
     assert_eq!(status(&engine, &human), RunStatus::Attention);
     assert_eq!(pending(&engine, &task), check);
+    let waits = check_status(&engine, check.due_at);
+    assert_eq!(waits[0]["wait"]["kind"], "task_lock");
+    assert_eq!(waits[0]["wait"]["blockers"], json!([human.id]));
     let cancel = Command::CancelFollowUp {
         task_id: task.id.clone(),
         key: check.key,
     };
     assert_eq!(engine.command(cancel).await.unwrap()["cancelled"], true);
     assert!(engine.store.follow_ups(&task).unwrap().is_empty());
+    assert_eq!(check_end(&engine, &run), Some(CheckEnd::ManualCancel));
     assert!(engine.store.task_memory(&task).unwrap().is_some());
     engine.stop_notifications().await;
 }
@@ -665,6 +734,19 @@ async fn cancelling_a_reviewed_follow_up_never_cancels_a_replacement_with_the_sa
         true
     );
     assert!(engine.store.follow_ups(&task).unwrap().is_empty());
+    let case = engine.store.follow_timeline(&run.id, Utc::now()).unwrap();
+    let [first, second] = case.members[0].checks.as_slice() else {
+        panic!("both cancellations should be in the audit")
+    };
+    assert_eq!(
+        first.ended.map(|(end, _)| end),
+        Some(CheckEnd::ManualCancel)
+    );
+    assert_eq!(
+        second.ended.map(|(end, _)| end),
+        Some(CheckEnd::ManualCancel)
+    );
+    assert_ne!(first.reservation, second.reservation);
     engine.stop_notifications().await;
 }
 
@@ -679,7 +761,10 @@ async fn a_pending_follow_up_in_an_old_store_can_be_reviewed_then_cancelled_afte
     legacy
         .execute_batch(
             "DROP TRIGGER follow_up_reservation;
-             ALTER TABLE follow_ups DROP COLUMN reservation;",
+             ALTER TABLE follow_ups DROP COLUMN reservation;
+             ALTER TABLE follow_ups DROP COLUMN expiry_warned;
+             UPDATE events SET data=json_remove(data, '$.data.reservation')
+             WHERE reason='follow-up scheduled';",
         )
         .unwrap();
     drop(legacy);
@@ -711,6 +796,11 @@ async fn a_pending_follow_up_in_an_old_store_can_be_reviewed_then_cancelled_afte
         )
         .unwrap();
     assert!(upgraded.follow_ups(&task).unwrap().is_empty());
+    let case = upgraded.follow_timeline(&run.id, Utc::now()).unwrap();
+    assert_eq!(
+        case.members[0].checks[0].ended.map(|(end, _)| end),
+        Some(CheckEnd::ManualCancel)
+    );
     engine.stop_notifications().await;
 }
 
@@ -842,6 +932,7 @@ async fn recovery_keeps_a_due_timer_but_never_replays_a_reserved_check() {
 async fn low_usage_and_busy_resources_delay_a_check_without_deferring_the_regular_task() {
     let (_root, mut engine, task) = fixture();
     let mut task = enable(&mut engine, &task);
+    task.max_start_delay_secs = Some(1);
     task.model = Some("anthropic/claude-opus-5-5".into());
     task.resources = vec!["tests".into()];
     let now = Utc::now();
@@ -863,11 +954,16 @@ async fn low_usage_and_busy_resources_delay_a_check_without_deferring_the_regula
     engine.dispatch().await.unwrap();
     assert_eq!(pending(&engine, &task), check);
     assert!(engine.overrides.is_empty());
+    assert_eq!(check_status(&engine, now)[0]["wait"]["kind"], "usage");
     engine.usage = None;
     let holder = holding(&mut engine, &task, "holder", &["tests"]);
     let blocker = active_run(&mut engine, &holder);
     engine.dispatch().await.unwrap();
     assert_eq!(pending(&engine, &task), check);
+    let waits = check_status(&engine, now);
+    assert_eq!(waits[0]["wait"]["kind"], "resource");
+    assert_eq!(waits[0]["wait"]["resource"], "tests");
+    assert_eq!(waits[0]["wait"]["blockers"], json!([blocker.id]));
     finish(&mut engine, &blocker, RunStatus::Success, "done");
     let expired = check.expires_at;
     check.key = "docs".into();
@@ -891,6 +987,378 @@ async fn low_usage_and_busy_resources_delay_a_check_without_deferring_the_regula
             .iter()
             .any(|s| s == "follow-up expired")
     );
+}
+
+use crate::store::follow_timeline::CheckEnd;
+
+fn check_end(engine: &Engine, source: &RunRecord) -> Option<CheckEnd> {
+    engine
+        .store
+        .follow_timeline(&source.id, Utc::now())
+        .unwrap()
+        .members[0]
+        .checks
+        .last()
+        .and_then(|check| check.ended.map(|(end, _)| end))
+}
+
+fn check_request(
+    task: &Task,
+    source: &RunRecord,
+    due_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+) -> FollowUp {
+    FollowUp {
+        task_id: task.id.clone(),
+        key: "ci".into(),
+        source_run: source.id.clone(),
+        reason: "Confirm the release".into(),
+        reference: Some("https://example.test/private-release".into()),
+        due_at,
+        expires_at,
+        attempt: 1,
+    }
+}
+
+fn check_status(engine: &Engine, at: DateTime<Utc>) -> Value {
+    engine
+        .check_status(at, &engine.store.tracked().unwrap())
+        .unwrap()
+}
+
+fn check_notice(engine: &Engine) -> Option<crate::store::outbox::Pending> {
+    engine
+        .store
+        .due_notice(Utc::now() + TimeDelta::minutes(1))
+        .unwrap()
+}
+
+#[test]
+fn ordinary_queue_projects_its_slot_and_resource_before_a_due_check() {
+    let (_root, mut engine, task) = fixture();
+    let task = enable(&mut engine, &task);
+    let task = holding(&mut engine, &task, &task.id, &["tests"]);
+    let ordinary = holding(&mut engine, &task, "ordinary", &["tests"]);
+    let source = active_run(&mut engine, &task);
+    finish(
+        &mut engine,
+        &source,
+        RunStatus::Success,
+        "requested a check",
+    );
+    let now = fixed_time();
+    let due = check_request(&task, &source, now, now + TimeDelta::hours(2));
+    let future = FollowUp {
+        key: "docs".into(),
+        due_at: now + TimeDelta::minutes(30),
+        expires_at: now + TimeDelta::hours(1),
+        ..due.clone()
+    };
+    assert!(engine.store.put_follow_up(&task, &future, now).unwrap());
+    assert!(engine.store.put_follow_up(&task, &due, now).unwrap());
+    let queued = engine.enqueue(&ordinary, now, false).unwrap();
+
+    limit_resources(&mut engine, 1, &[("tests", 1)]);
+    let waits = check_status(&engine, now);
+    assert_eq!(waits[0]["key"], "docs");
+    assert_eq!(waits[0]["wait"]["kind"], "scheduled");
+    assert_eq!(waits[1]["key"], "ci");
+    assert_eq!(waits[1]["remaining_seconds"], 7200);
+    assert_eq!(waits[1]["wait"]["kind"], "global");
+    assert_eq!(waits[1]["wait"]["blockers"], json!([queued.id]));
+
+    limit_resources(&mut engine, 2, &[("tests", 1)]);
+    let waits = check_status(&engine, now);
+    assert_eq!(waits[1]["wait"]["kind"], "resource");
+    assert_eq!(waits[1]["wait"]["blockers"], json!([queued.id]));
+    finish(&mut engine, &queued, RunStatus::Cancelled, "queue cleared");
+    assert_eq!(check_status(&engine, now)[1]["wait"]["kind"], "ready");
+
+    Arc::make_mut(&mut engine.config)
+        .tasks
+        .get_mut(&task.id)
+        .unwrap()
+        .budget = Some(Budget {
+        daily_usd: Some(10.0),
+        weekly_usd: None,
+    });
+    engine.budgets = budget::Tracker::new(&engine.config);
+    assert_eq!(check_status(&engine, now)[1]["wait"]["kind"], "budget");
+    assert!(engine.ready_checks(now).unwrap().is_empty());
+}
+
+#[test]
+fn a_blocked_due_check_warns_once_at_24_hours_and_expires_once_across_restarts() {
+    let (_root, mut engine, task) = fixture();
+    let task = enable(&mut engine, &task);
+    let source = active_run(&mut engine, &task);
+    finish(
+        &mut engine,
+        &source,
+        RunStatus::Success,
+        "requested a check",
+    );
+    let expires = fixed_time() + TimeDelta::days(1);
+    let until = expires - TimeDelta::hours(24);
+    let first = check_request(&task, &source, until - TimeDelta::minutes(1), expires);
+    assert!(
+        engine
+            .store
+            .put_follow_up(&task, &first, first.due_at)
+            .unwrap()
+    );
+    let future = FollowUp {
+        key: "docs".into(),
+        due_at: until + TimeDelta::hours(1),
+        ..first.clone()
+    };
+    assert!(
+        engine
+            .store
+            .put_follow_up(&task, &future, first.due_at)
+            .unwrap()
+    );
+    engine.config_error = Some("invalid settings".into());
+
+    engine
+        .refresh_checks(until - TimeDelta::seconds(1))
+        .unwrap();
+    assert!(check_notice(&engine).is_none());
+    engine.refresh_checks(until).unwrap();
+    let warning = check_notice(&engine).unwrap();
+    assert!(matches!(&warning.notice, Notice::FollowUp { expired: false, key, .. } if key == "ci"));
+    assert_eq!(check_status(&engine, until)[1]["wait"]["kind"], "scheduled");
+    let serialized = serde_json::to_string(&warning.notice).unwrap();
+    assert!(!serialized.contains(&first.reason));
+    assert!(!serialized.contains(first.reference.as_deref().unwrap()));
+    engine.store.finish_notice(&warning, Ok(()), until).unwrap();
+    // Cancelling the untouched future check keeps the expiry observation
+    // isolated to the reservation whose warning already went out.
+    assert!(
+        engine
+            .store
+            .cancel_follow_up_by_key(&task.id, &future.key, until)
+            .unwrap()
+    );
+
+    let mut engine = engine_for(engine.paths.clone(), (*engine.config).clone());
+    engine.config_error = Some("invalid settings".into());
+    engine.refresh_checks(until).unwrap();
+    assert!(check_notice(&engine).is_none());
+    engine.refresh_checks(expires).unwrap();
+    let expired = check_notice(&engine).unwrap();
+    assert!(matches!(&expired.notice, Notice::FollowUp { expired: true, key, .. } if key == "ci"));
+    engine
+        .store
+        .finish_notice(&expired, Ok(()), expires)
+        .unwrap();
+    let mut engine = engine_for(engine.paths.clone(), (*engine.config).clone());
+    engine.refresh_checks(expires).unwrap();
+    assert!(check_notice(&engine).is_none());
+    let case = engine.store.follow_timeline(&source.id, expires).unwrap();
+    assert!(case.members[0].checks.iter().any(|check| {
+        check.request.key == "ci" && check.ended == Some((CheckEnd::Expired, expires))
+    }));
+}
+
+#[tokio::test]
+async fn a_failed_launch_probe_warns_even_without_a_session_to_observe() {
+    let (root, mut engine, task) = fixture();
+    let task = enable(&mut engine, &task);
+    let source = active_run(&mut engine, &task);
+    finish(
+        &mut engine,
+        &source,
+        RunStatus::Success,
+        "requested a check",
+    );
+    let now = Utc::now();
+    let check = check_request(&task, &source, now, now + TimeDelta::hours(1));
+    engine.store.put_follow_up(&task, &check, now).unwrap();
+    let down = tern_state(root.path()).join("down");
+    std::fs::write(&down, "").unwrap();
+
+    engine.tick().unwrap();
+    engine.dispatch().await.unwrap();
+    engine.store.cancel_notice(&Notice::TernWait).unwrap();
+    let warning = check_notice(&engine).unwrap();
+    assert!(matches!(
+        warning.notice,
+        Notice::FollowUp { expired: false, .. }
+    ));
+    engine.observe_all().await.unwrap();
+    engine.tick().unwrap();
+    assert_eq!(check_status(&engine, Utc::now())[0]["wait"]["kind"], "tern");
+    assert_eq!(check_notice(&engine).unwrap().id, warning.id);
+
+    std::fs::remove_file(down).unwrap();
+    engine.dispatch().await.unwrap();
+    assert!(!engine.backend_uncertain());
+    assert!(check_notice(&engine).is_none());
+    assert!(engine.store.follow_ups(&task).unwrap().is_empty());
+    assert_eq!(engine.workers.len(), 1);
+}
+
+#[test]
+fn an_unblocked_or_launched_check_cancels_its_warning_without_touching_a_replacement() {
+    let (_root, mut engine, task) = fixture();
+    let task = enable(&mut engine, &task);
+    let source = active_run(&mut engine, &task);
+    finish(
+        &mut engine,
+        &source,
+        RunStatus::Success,
+        "requested a check",
+    );
+    let now = fixed_time();
+    let check = check_request(&task, &source, now, now + TimeDelta::hours(1));
+    assert!(engine.store.put_follow_up(&task, &check, now).unwrap());
+
+    engine.observing_since = Some(now);
+    engine.refresh_checks(now).unwrap();
+    assert_eq!(check_status(&engine, now)[0]["wait"]["kind"], "observing");
+    assert!(check_notice(&engine).is_none());
+    engine.observing_since = None;
+    engine.observation_failed = true;
+    engine.refresh_checks(now).unwrap();
+    let stale = check_notice(&engine).unwrap();
+    assert_eq!(check_status(&engine, now)[0]["wait"]["kind"], "tern");
+    engine.observation_failed = false;
+    engine.refresh_checks(now).unwrap();
+    assert!(check_notice(&engine).is_none());
+
+    engine.observation_failed = true;
+    engine.refresh_checks(now).unwrap();
+    assert!(check_notice(&engine).is_none());
+    assert!(
+        engine
+            .store
+            .cancel_follow_up_by_key(&task.id, &check.key, now)
+            .unwrap()
+    );
+    assert!(engine.store.put_follow_up(&task, &check, now).unwrap());
+    engine.refresh_checks(now).unwrap();
+    let replacement = check_notice(&engine).unwrap();
+    let id = |notice: &Notice| match notice {
+        Notice::FollowUp { reservation, .. } => reservation.clone(),
+        _ => panic!("expected a follow-up notice"),
+    };
+    assert_ne!(id(&stale.notice), id(&replacement.notice));
+    assert!(
+        engine
+            .follow_up_warning(&id(&stale.notice), now)
+            .unwrap()
+            .is_none()
+    );
+    engine.store.finish_notice(&stale, Ok(()), now).unwrap();
+    assert_eq!(check_notice(&engine).unwrap().id, replacement.id);
+
+    engine.observation_failed = false;
+    let launched = engine.start_check(&task, &check, now).unwrap();
+    assert!(check_notice(&engine).is_none());
+    let case = engine.store.follow_timeline(&launched.id, now).unwrap();
+    assert_eq!(case.members.len(), 2);
+    let [ended] = case.members[0].checks.as_slice() else {
+        panic!("only the cancelled reservation should be shown as ended")
+    };
+    assert_eq!(ended.ended, Some((CheckEnd::ManualCancel, now)));
+    assert_eq!(case.members[1].id, launched.id);
+}
+
+#[test]
+fn superseding_an_expired_reservation_clears_its_retry_but_keeps_the_expiry_in_history() {
+    for replace in [false, true] {
+        let (_root, mut engine, task) = fixture();
+        let task = enable(&mut engine, &task);
+        let source = active_run(&mut engine, &task);
+        finish(
+            &mut engine,
+            &source,
+            RunStatus::Success,
+            "requested a check",
+        );
+        let now = fixed_time();
+        let check = check_request(&task, &source, now - TimeDelta::hours(1), now);
+        assert!(
+            engine
+                .store
+                .put_follow_up(&task, &check, check.due_at)
+                .unwrap()
+        );
+        engine.refresh_checks(now).unwrap();
+        let notice = check_notice(&engine).unwrap();
+        assert!(matches!(
+            &notice.notice,
+            Notice::FollowUp { expired: true, .. }
+        ));
+
+        if replace {
+            let current = FollowUp {
+                due_at: now + TimeDelta::minutes(15),
+                expires_at: now + TimeDelta::hours(1),
+                ..check
+            };
+            assert!(engine.store.put_follow_up(&task, &current, now).unwrap());
+        } else {
+            Arc::make_mut(&mut engine.config)
+                .tasks
+                .get_mut(&task.id)
+                .unwrap()
+                .prompt
+                .push_str(" changed");
+            engine
+                .store
+                .reconcile_context(&engine.config.tasks, &engine.task_config_errors)
+                .unwrap();
+        }
+        assert!(check_notice(&engine).is_none());
+        let case = engine.store.follow_timeline(&source.id, now).unwrap();
+        assert_eq!(
+            case.members[0].checks[0].ended,
+            Some((CheckEnd::Expired, now))
+        );
+    }
+}
+
+#[test]
+fn reloading_a_valid_definition_records_the_specific_reason_for_removing_its_check() {
+    for end in [
+        CheckEnd::TaskChanged,
+        CheckEnd::FollowUpsDisabled,
+        CheckEnd::TaskRemoved,
+    ] {
+        let (_root, mut engine, task) = fixture();
+        let task = enable(&mut engine, &task);
+        let source = active_run(&mut engine, &task);
+        finish(
+            &mut engine,
+            &source,
+            RunStatus::Success,
+            "requested a check",
+        );
+        let now = Utc::now();
+        let check = check_request(
+            &task,
+            &source,
+            now + TimeDelta::hours(1),
+            now + TimeDelta::hours(2),
+        );
+        assert!(engine.store.put_follow_up(&task, &check, now).unwrap());
+        let tasks = &mut Arc::make_mut(&mut engine.config).tasks;
+        match end {
+            CheckEnd::TaskChanged => tasks.get_mut(&task.id).unwrap().prompt.push_str(" changed"),
+            CheckEnd::FollowUpsDisabled => tasks.get_mut(&task.id).unwrap().follow_up = false,
+            CheckEnd::TaskRemoved => {
+                tasks.remove(&task.id);
+            }
+            _ => unreachable!(),
+        }
+        engine
+            .store
+            .reconcile_context(&engine.config.tasks, &engine.task_config_errors)
+            .unwrap();
+        assert_eq!(check_end(&engine, &source), Some(end));
+    }
 }
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";

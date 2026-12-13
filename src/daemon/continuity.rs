@@ -5,6 +5,8 @@
 use super::report::{FollowUpRequest, HoldRequest};
 use super::*;
 
+mod checks;
+
 const MAX_CHECKS: u32 = 3;
 
 impl Engine {
@@ -20,12 +22,8 @@ impl Engine {
         let at = run.finished_at.expect("committed report has a timestamp");
         let origin = self.store.run_follow_up(&run.id)?;
         if origin.is_some() && run.status.is_success() && request.is_none() {
-            self.store.note(
-                &run.id,
-                at,
-                "follow-up resolved",
-                json!({"follow_up_resolved":true}),
-            )?;
+            self.store
+                .resolve_follow_up_case(&run.task_id, &run.id, at)?;
         }
         if next_run.is_none() && memory.is_none() && request.is_none() {
             return Ok(());
@@ -65,7 +63,7 @@ impl Engine {
                 .and_then(|task| memory.map(|memory| (task, memory)))
             {
                 Ok((task, memory)) => {
-                    if self.store.put_memory(
+                    if !self.store.put_memory(
                         task,
                         &TaskMemory {
                             memory,
@@ -73,9 +71,6 @@ impl Engine {
                             updated_at: at,
                         },
                     )? {
-                        self.store
-                            .note(&run.id, at, "task memory updated", json!({}))?;
-                    } else {
                         self.store.note(
                             &run.id,
                             at,
@@ -135,12 +130,7 @@ impl Engine {
         let why = match planned {
             Ok((task, check)) => {
                 if self.store.put_follow_up(task, &check, at)? {
-                    return self.store.note(
-                        &run.id,
-                        at,
-                        "follow-up scheduled",
-                        json!({"follow_up":check}),
-                    );
+                    return Ok(());
                 }
                 format!("a check for {} is already pending", check.key)
             }
@@ -218,36 +208,6 @@ impl Engine {
                 held.source_run
             ),
         })
-    }
-
-    /// Keep due checks in their durable store until they actually get a slot.
-    /// Waiting on usage, a human or a previous run never changes the schedule.
-    pub(super) fn ready_checks(&mut self, now: DateTime<Utc>) -> Result<Vec<FollowUp>> {
-        let mut ready = Vec::new();
-        for check in self.store.due_follow_ups(now)? {
-            if check.expires_at <= now {
-                self.atomically(|engine| {
-                    engine
-                        .store
-                        .expire_follow_up(&check.task_id, &check.key, now)
-                })?;
-                continue;
-            }
-            let Some(task) = self.config.tasks.get(&check.task_id) else {
-                continue;
-            };
-            if task.enabled
-                && task.follow_up
-                && self.task_stop(task).is_none()
-                && self.budgets.block(task, now).is_none()
-                && self.manual_due(&task.id).is_none()
-                && (!task.usage_defer || self.usage_block(task, now).is_none())
-                && self.store.blocking(&task.id, None)?.is_none()
-            {
-                ready.push(check);
-            }
-        }
-        Ok(ready)
     }
 
     /// Bind the origin and remove the timer together with the slot reservation.

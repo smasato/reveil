@@ -147,8 +147,8 @@ reveil task list
 | コマンド | 目的 |
 | --- | --- |
 | `reveil task list` | タスクを次回の実行時刻順に見る |
-| `reveil task show TASK` | 設定、展開後のプロンプト、次回の予定、直近 10 件の履歴を見る |
-| `reveil run TASK --dry-run` | 何も起動せずにキューに追加できるか調べる |
+| `reveil task show TASK` | 設定、展開後のプロンプト、次回の予定、[最後に確認できた時刻](#タスクの最終確認)、直近 10 件の履歴を見る |
+| `reveil run TASK --dry-run` | 起動せずにキューに追加できるか調べ、[確認した設定で実行する](#実行前の確認と条件付き操作)ための情報を得る |
 | `reveil run TASK` | 定期実行の有効・無効を問わず 1 回実行する |
 | `reveil status` | 実行枠、キュー、追跡中の実行、設定エラーを調べる |
 | `reveil attention` | 人の対応が必要な実行と、可能な操作を見る |
@@ -172,7 +172,7 @@ reveil task list
 | `reveil task enable TASK` / `reveil task disable TASK` | 定期実行を有効・無効にする |
 | `reveil task reschedule TASK --after 2h` | [次回だけ予定を変える](#次回実行の変更) |
 | `reveil task memory show TASK` | [次の実行への引き継ぎ](#引き継ぎと追加確認)を見る |
-| `reveil task memory clear TASK` | 実行履歴を残して引き継ぎを削除する |
+| `reveil task memory clear TASK` | 実行履歴を残して引き継ぎを削除する。[確認した世代だけを削除](#次の実行に判断を残す)するには `--if-source` と `--if-revision` を併用 |
 | `reveil task hold show TASK` | [保留中の PR](#保留中の-pr-を引き継ぐ) の URL、コミット、理由を見る |
 | `reveil task follow-up list TASK` | 予約済みの追加確認とそのキーを見る |
 | `reveil task follow-up cancel TASK KEY` | 指定したキーの追加確認だけを取り消す |
@@ -197,7 +197,7 @@ CLI はデーモンを暗黙に起動しません。停止中も設定の確認�
 | --- | --- |
 | 日々の作業を確認する | [Tern のダッシュボード](#tern-のダッシュボード) · [対応待ち](#対応が必要な実行を調べる) · [履歴の絞り込み](#履歴を絞り込む) · [実績と予定の分析](#実績と予定を分析する) |
 | タスクを書く | [設定](#設定) · [設定項目](#設定項目) · [タスクファイルとスニペット](#タスクファイルとスニペット) · [検証と編集](#検証と編集) |
-| 実行時刻を決める | [スケジュール](#スケジュール) · [次回だけの変更](#次回実行の変更) · [引き継ぎと追加確認](#引き継ぎと追加確認) |
+| 実行時刻を決める | [スケジュール](#スケジュール) · [開始期限](#キューの開始期限) · [最終確認](#タスクの最終確認) · [次回だけの変更](#次回実行の変更) · [引き継ぎと追加確認](#引き継ぎと追加確認) |
 | 実行回数や負荷を抑える | [起動前チェック](#起動前チェック) · [同時実行とロック](#同時実行とロック) · [タスクごとの費用予算](#タスクごとの費用予算) · [使用量に合わせた先送りと先取り](#使用量に合わせた先送りと先取り) |
 | 実行を追跡・復旧する | [Tern での実行](#tern-での実行) · [結果と復旧](#結果と復旧) · [マージ後の自動解除](#マージ後の自動解除) · [トラブルシューティング](#トラブルシューティング) |
 | CLI をスクリプトから使う | [テキストと JSON](#テキストと-json) · [条件付き操作](#実行前の確認と条件付き操作) · [エラーと保存結果](#json-のエラーと保存結果) |
@@ -213,12 +213,13 @@ Tern では `task list`、`task show`、`status`、`history`、`show` を表や�
 | --- | --- |
 | `reveil --json config show` | `settings`、タスクキーを添字にした `tasks`。各タスクの `source` は定義元 |
 | `reveil --json task list` | タスクキーごとの設定。次回を変更したタスクには `next_run_override` が付く |
-| `reveil --json task show TASK` | `task.prompt`、`next_run.at`、`next_run.override`、`memory`、`hold`、`follow_ups`、`history`。履歴の取得失敗時は `history_error` |
-| `reveil --json task memory show TASK` | 引き継ぎの内容と `source_run`、`updated_at`。未保存なら `null` |
+| `reveil --json task show TASK` | `task.prompt`、`next_run.at`、`next_run.override`、[`freshness`](#タスクの最終確認)、`memory`、`hold`、`follow_ups`、`history`。履歴の取得失敗時は `history_error` |
+| `reveil --json task memory show TASK` | 引き継ぎの内容と `source_run`、`revision`、`updated_at`。未保存なら `null` |
 | `reveil --json task follow-up list TASK` | `key`、`due_at`、`expires_at`、`attempt`、`reason`、`ref`、`source_run` などを含む配列。予約がなければ `[]` |
 | `reveil --json task show TASK --explain` | `task` はタスクキー。`fields.<設定名>.value` と `source`、順序付きの `prompt_parts`。時間の値は秒単位 |
 | `reveil --json doctor` | `checks` の各項目に `name`、`status`、`message`。必要に応じて `path`、`hint` |
-| `reveil --json status` | `runs`、`occupied_slots`、`max_concurrent`、`resources`、`overrides`、`usage`、`budgets`、[`outbox`](#通知)、`config_error`、`task_config_errors`、`dispatch_suspensions`、`dispatch_suspended`、`backend_uncertain`、`observing_since`、`last_observed_at` |
+| `reveil --json run TASK --dry-run` | `would_enqueue`、実行先やモデル、実行枠の使用状況、[設定を照合する `guard`](#実行前の確認と条件付き操作) |
+| `reveil --json status` | `runs`、`occupied_slots`、`max_concurrent`、`resources`、`overrides`、[`follow_ups`](#追加確認を予約する)、[`freshness`](#タスクの最終確認)、`usage`、`budgets`、[`outbox`](#通知)、`config_error`、`task_config_errors`、`dispatch_suspensions`、`dispatch_suspended`、`backend_uncertain`、`observing_since`、`last_observed_at` |
 | `reveil --json show RUN_ID` | `run.status`、`run.summary`、`run.approval`、`run.pr_check`、`run.artifacts`、`run.cleanup`、`run.rescheduled`、`events` |
 | `reveil --json cleanup list` | 残った worktree ごとの `id`、`task_id`、`worktree`、`branch`、`age_seconds`、`reason`、`pull_requests`、`retryable` など。該当なしなら `[]` |
 
@@ -273,7 +274,7 @@ reveil --json history --needs-action --agent-started
 - `--time-field` は絞り込みと降順の並べ替えに使う時刻です。既定は `created_at`。`finished_at` は直近の区間の終了時刻、`first_result_at` は最初に終了を記録したイベントの時刻で、再開しても変わりません。指定した時刻のない実行は除きます。
 - `--status` は列挙した状態のいずれか、`--reason` は指定した `kind` のイベントがある実行を選びます。たとえば `--reason pr_closed` は PR を再オープンした後も該当します。現在も対応が必要な実行には `--needs-action` を使います。`--agent-started` は omp を起動した実行だけを選びます。
 - 既定では条件に合う最新 20 件を配列で返します。`--limit N` で件数を変えられます。`--all` は `--limit` を無視して全件を取得します。
-- `--fields` を指定すると、必要な項目だけを取得します。実行の各項目に加え `first_result_at`、`auto_clear_candidate`、`pr_closed_unmerged`、`pr_check` を指定できます。デーモン停止中は PR 監視の 3 項目が `null` です。列名が空または不明なら、該当する実行がなくても `invalid_arguments` です。
+- `--fields` を指定すると、必要な項目だけを取得します。実行の各項目に加え `first_result_at`、[`start_deadline`](#キューの開始期限)、`auto_clear_candidate`、`pr_closed_unmerged`、`pr_check` を指定できます。デーモン停止中は開始期限と PR 監視の 3 項目が `null` です。列名が空または不明なら、該当する実行がなくても `invalid_arguments` です。
 
 大量の履歴を少しずつ取得する場合は、`--all` の代わりに `--page` を使います。次の例は最後のページです。
 
@@ -341,13 +342,30 @@ reveil --json report weekly | jq '.cost.roles, .increased, .forecast.busiest'
 
 ### 実行前の確認と条件付き操作
 
+`run --dry-run` は設定、実行停止の有無、タスクのロックを調べます。`would_enqueue: true` はキューに入れられるという意味で、すぐに実行できる保証ではありません。キューへの追加、起動前チェック、worktree の作成は行いません。
+
+確認した設定でだけ実行したい場合は、まず結果を保存し、リポジトリ、起点のブランチ、モデルなどを確認します。
+
 ```sh
-reveil --json run TASK --dry-run
+preview=$(reveil --json run readme-check --dry-run) && printf '%s\n' "$preview"
+```
+
+実行すると決めたら、同じシェルで保存済みの `guard` を渡します。この例では `jq` を使います。実行直前に `--dry-run` をやり直すと、確認後の変更を検知できません。
+
+```sh
+guard=$(printf '%s\n' "$preview" | jq -ce '.guard') &&
+  reveil --json run readme-check --if-guard "$guard"
+```
+
+- 受付時に設定が違えば `state_changed` と変更項目を返し、キューに追加しません。`reveil ui` の **Run now** は確認画面を開いたときの設定を使って照合します。
+- 受付後は `--if-guard` を省いた手動実行も起動前に照合します。待機中に設定が変われば `cancelled` にしてロックを解放し、通知します。`show RUN_ID` の `summary` で変更項目を確認してから実行し直してください。
+
+照合するのは展開後のプロンプト、起動前チェック、起点のブランチ、`timeout`、リソース、Tern セッションなどの実効値です。説明文や実行枠の空き状況は含みません。ブランチの先端のコミットや `inputs` に指定したファイルの内容を固定する機能ではありません。
+
+```sh
 reveil --json wait RUN_ID --timeout 30m
 reveil --json clear RUN_ID --if-status failed --if-segment 1
 ```
-
-`run --dry-run` は設定、実行停止の有無、タスクのロックを調べます。`would_enqueue: true` はキューに入れられるという意味で、すぐに実行できる保証ではありません。キューへの追加、起動前チェック、worktree の作成は行いません。
 
 `interrupt`、`clear`、`resume` は `--if-status` と `--if-segment` を単独でも併用でも指定できます。指定した値と操作時の状態が違えば、デーモンは操作せず `state_changed` を返します。たとえば `interrupt RUN_ID --if-status working` は、中断前の確認で承認待ちに変わっていれば `Esc` を送りません。`attention` や `show` で新しい状態を確認してから操作を選び直してください。
 
@@ -400,8 +418,8 @@ compinit
 
 | タブ | 確認できること | 行を開くと |
 | --- | --- | --- |
-| Overview | 対応が必要な実行、稼働状況、直近の予定 | 実行またはタスクの詳細 |
-| Tasks | 有効・無効、次回と直近の実行、モデルと推論レベル、説明、リポジトリ。列見出しで並べ替え、状態とリポジトリで絞り込み | タスクの設定、プロンプト、最近の実行 |
+| Overview | 対応が必要な実行、確認が滞ったタスク、追加確認の待機理由、稼働状況、直近の予定 | 実行またはタスクの詳細 |
+| Tasks | 有効・無効、次回の予定、最終確認と直近の実行、モデルと推論レベル、説明、リポジトリ。列見出しで並べ替え、状態とリポジトリで絞り込み | タスクの設定、プロンプト、最近の実行 |
 | Schedule | 有効なタスク全体で次の 20 件の予定。現地時刻で通常の予定と変更済みの予定を区別 | 選んだ予定の日時とタスクの詳細 |
 | Runs | 実行枠、待機中・実行中の件数、タスクのブロック、設定や使用量のエラー | 実行の詳細とイベント |
 | History | 読み込んだ履歴の結果、開始時刻、所要時間、ブランチ | 実行の詳細とイベント |
@@ -421,6 +439,7 @@ Insights では過去 7・14・30 日を切り替えられます。`no_changes` 
 | 先取り済みのため通常予定を見送り | `early_covered` | `skipped` |
 | 同じタスクがロック中のため見送り | `task_locked` | `skipped` |
 | タスクの費用が日次または週次の予算に到達 | `budget_exceeded` | `skipped` |
+| キューで[開始期限](#キューの開始期限)に到達 | `start_deadline_exceeded` | `skipped` |
 
 Insights の **Task outcomes and waits** では、タスクごとに次の値を確認できます。
 
@@ -441,11 +460,13 @@ Overview と Runs では、Tern の応答待ち、起動を停止した範囲と
 ツールの承認待ちだけを探すには、Runs または History の **Action** で **Needs approval** を選びます。実行詳細の **Tool approval pending** で操作と待ち時間を確認し、**Open Tern tab** で元のタブを開いて回答します。**Needs reply** フィルターには通常の返答待ちと承認待ちの両方が含まれます。`reveil ui` から承認を代行することはありません。
 
 - `Tab` / `Shift+Tab` またはクリックでタブを切り替えます。`/` で検索し、`Ctrl+U` で検索欄を空にします。`Enter` または `Esc` で検索欄から一覧に戻ります。検索条件はタブごとに保持します。
-- `↑` / `↓` と `Enter`、または行のクリックで詳細を開きます。`Esc` で戻り、一覧での `Esc`、`q` または **Quit** で終了します。画面は 5 秒ごとに更新されます。手動更新は **Refresh** です。
+- `↑` / `↓` と `Enter`、または行のクリックで詳細を開きます。`Esc` で戻り、一覧での `Esc`、`q` または **Quit** で終了します。手動更新は **Refresh** です。
 - タスクの詳細では **Run now**（`r`）、**Enable** / **Disable**（`e`）を使えます。**Disable** の確認画面には取り消す追加確認のキーが表示されます。引き継ぎは残ります。有効なタスクは次回を確認時点の 30 分後・1 時間後・1 日後に変更でき、**Restore schedule** で元に戻せます。
 - 実行の詳細では状態に応じて **Cancel run**、**Interrupt**、**Resume**、**Unblock task**（`clear`）を選べます。**Confirm** で実行し、**Cancel** または `Esc` で取り消します。確認中は自動更新が止まります。確認画面を開いたときと実行の状態や `segment` が違えば、操作を取りやめます。
 
-デーモンの停止中も Tasks、Schedule、保存済みの History、Timeline、Cleanup を参照でき、定期実行の有効・無効を変更できます。Runs と Locks のライブ情報は表示できません。
+通常の一覧は 5 秒ごとに更新します。**Refreshing…** の間も、検索、スクロール、タブの切り替え、終了ができます。**Updated** は最後に取得した時刻です。**Stale** と出ているときは前回の情報が残っているため、現在の状態は接続が戻ってから確認してください。
+
+デーモンの停止中も Tasks、Schedule、保存済みの History、Timeline、Cleanup を参照でき、定期実行の有効・無効を変更できます。Runs と Locks のライブ情報は取得できません。切断前の情報が残っていても、デーモンが必要な操作はできません。
 
 ## 設定
 
@@ -487,7 +508,9 @@ Overview と Runs では、Tern の応答待ち、起動を停止した範囲と
 | `base_branch` | 必須 | 作業の起点にするブランチ。`main` などを推測しない |
 | `base_remote` | `"origin"` | fetch するリモート |
 | `timezone` | `"Asia/Tokyo"` | [スケジュール](#スケジュール)に使う IANA タイムゾーン |
-| `timeout` | `"2h"` | 準備を含む 1 回の実行区間の制限時間 |
+| `max_start_delay` | なし | 定期実行と次回変更の予定時刻から、[キューで開始を待てる時間](#キューの開始期限) |
+| `timeout` | `"2h"` | 実行枠を確保してからの[制限時間](#タイムアウト)。準備を含む |
+| `max_unchecked` | なし | [最後にタスクを確認できてから](#タスクの最終確認)通知するまでの時間 |
 | `model` | omp の設定 | メインのモデル。使用量を判断する場合は `provider/model` 形式で指定 |
 | `thinking` | omp の設定 | `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`auto` |
 | `advisor_model` | omp の設定 | advisor のモデル。`provider/model:high` のように推論レベルも指定可 |
@@ -592,7 +615,7 @@ reveil task add weekly-check --file checks \
 
 `task set`、`task enable`、`task disable`、`task remove` は定義元のファイルを更新します。`reveil task remove TASK` は確認後に設定だけを削除し、履歴は残します。非対話で削除する場合は `--yes` が必要です。
 
-`config set` と `task set` はコメントを保持し、全ファイルを合わせて検証してから書き込みます。`model` と `thinking` は値に `""` を渡すと個別指定を外せます。`[usage]`、`resource_limits`、`resources`、`advisor_model`、両方の起動前チェック、`sources`、`usage_defer`、`pull`、`auto_clear_merged_pr` は TOML を直接編集してください。
+`config set` と `task set` はコメントを保持し、全ファイルを合わせて検証してから書き込みます。`model`、`thinking`、`max_start_delay`、`max_unchecked` は値に `""` を渡すと個別指定を外せます。継承元に値があればその値に戻ります。`[usage]`、`resource_limits`、`resources`、`advisor_model`、両方の起動前チェック、`sources`、`usage_defer`、`pull`、`auto_clear_merged_pr` は TOML を直接編集してください。
 
 デーモンはファイルの追加・削除も含めて設定を再読み込みします。`[tasks.TASK]` の中の誤字、値の型違い、無効な予定などは、そのタスクだけを停止します。`status` の `task_config_errors` にタスク名と理由が出ます。設定を直すと再読み込みで復帰します。修正中は、保存済みの引き継ぎや追加確認をタスク削除として破棄しません。
 
@@ -611,9 +634,49 @@ TOML の構文エラー、タスクキーの重複、共通設定の誤りなど
 
 `task list` は次回の予定が近い順に並び、予定がないタスクは末尾に置きます。テキストの `NEXT RUN` は `TZ`、未設定ならシステムのタイムゾーンを使い、UTC オフセットを付けます。RRULE の探索上限に達した場合は、途中までの計算を完全な予定として扱わずエラーにします。
 
-Tern の応答待ちでも、デーモンは予定時刻に実行条件を判定し、対象をキューに保存します。たとえば 9:00 の単発予定をまたいで Tern の応答が 8 秒遅れても、確認が済んでから 1 回だけ起動します。`status` の `observing_since` は問い合わせの開始時刻、`last_observed_at` は直近の確認成功時刻です。応答待ちが 5 秒以上続くと、ダッシュボードに **Tern observation pending** が表示されます。
+Tern の応答待ちでも、デーモンは予定時刻に実行条件を判定し、対象をキューに保存します。`status`、`history`、`show`、`lock list`、`cleanup list` で状況を調べられます。`status` の `observing_since` は問い合わせの開始時刻、`last_observed_at` は直近の確認成功時刻です。応答待ちが 5 秒以上続くと、ダッシュボードに **Tern observation pending** が表示されます。
 
 デーモンの停止中や Mac のスリープ中に過ぎた予定は、後からまとめて実行しません。見逃した期間を `missed` として記録します。再起動時は未開始のキューを取り消し、既存の実行と Tern の状態を照合してから新しい作業を始めます。
+
+### キューの開始期限
+
+たとえば毎朝 9:00 の確認を、9:30 までに始められなければ見送るには、対象タスクに `max_start_delay` を設定します。
+
+```sh
+reveil task set readme-check max_start_delay 30m
+reveil --json history readme-check --status queued --fields id,scheduled_at,start_deadline
+reveil --json history readme-check --reason start_deadline_exceeded --since 7d --all
+```
+
+期限は予定時刻に `max_start_delay` を足した時刻です。次回だけ時刻を変えた場合は変更後の予定から数えます。実行枠、リソース、Tern の接続を待ったまま期限に達すると、omp を起動せず `skipped` にし、タスクのロックを解放します。後から実行し直すことはありません。
+
+`reveil ui` の Runs には **Start deadline** と残り時間、Insights には見送りの件数が出ます。たとえば 9:25 に実行枠を確保できたら、9:30 を過ぎても作業を続けます。実行枠の確保後は別の制限時間 [`timeout`](#タイムアウト) を使います。
+
+未設定ならキューでの待ち時間に上限はありません。手動の `run` と `resume` には適用しません。[追加確認](#追加確認を予約する)には予約ごとの失効期限があります。
+
+### タスクの最終確認
+
+毎日の確認が 2 日間滞ったら通知する例です。週末に実行しないタスクでは、通常の予定間隔より長く設定してください。
+
+```sh
+reveil task set readme-check max_unchecked 48h
+reveil task show readme-check
+reveil --json task list --fields id,freshness
+```
+
+`task show` とタスク詳細では、予定が来たこと、omp が起動したこと、タスクを確認できたことを区別します。`--json task show TASK` の `freshness` と `--json status` の `freshness` 内のタスク別の値は次のとおりです。
+
+| フィールド | 意味 |
+| --- | --- |
+| `last_due_at` | 直近に到来した予定時刻。スリープ中に複数回見逃した場合も、復帰時刻ではなく最後の予定時刻 |
+| `last_checked_at` | 追加確認を除き、最後に `success` または `no_changes` で終わった時刻。手動実行や、`sources`・起動前チェックで変更なしと判断した場合も含む |
+| `last_omp_at` | 最後に omp の起動を確認した時刻。実行枠を確保しただけでは更新しない |
+| `last_success_at` | 追加確認を含め、最後に `success` で終わった時刻。`no_changes` は含めない |
+| `not_checked` | 最終確認後に確認できなかった実行の `run_id`、`status`、`reason`。新しいものから表示 |
+
+`max_unchecked` は最終確認から、一度も確認できていない場合は履歴に残る最初の予定時刻から数えます。有効なタスクで上限に達すると `overdue` が `true` になり、確認が滞っている間に 1 回通知します。失敗や見送り、追加確認の成功では起算時刻を更新しません。未設定でも確認日時は記録します。
+
+`reveil ui` では Tasks の **Last check** と Overview の **Tasks needing a check** を確認します。**Overdue** は上限に達したタスクです。**Unfulfilled** は、単発の予定を見逃すなど、最後の予定を確認できないまま次の予定がなくなったタスクです。後者は `max_unchecked` を設定しなくても検出します。必要なら `reveil run TASK` で手動実行してください。
 
 ### 次回実行の変更
 
@@ -685,7 +748,16 @@ omp は `success` / `no_changes` の[レポート](#レポートと片付け)に
 
 同じ会話で作業を続けても、その実行が残した引き継ぎと未開始の追加確認は、作業中や承認待ちには消えません。再開後に失敗、結果不明、`needs_attention` の報告で終わった場合は破棄します。中断や時間切れの場合は、デーモンが停止を確認するまで保持します。
 
-Tern のタスク詳細で **Task memory** を確認し、**Clear memory**、**Confirm** の順に選ぶと引き継ぎを削除できます。予約済みの追加確認、過去のレポート、指示全文、会話は消えません。認証情報や秘密は書かないでください。
+確認した引き継ぎだけを削除するには、次の 1 行目が返した `source_run` と `revision` を、それぞれ `RUN_ID` と `REVISION` に指定します。
+
+```sh
+reveil --json task memory show TASK
+reveil --json task memory clear TASK --if-source RUN_ID --if-revision REVISION
+```
+
+2 つの条件は必ず一緒に指定します。同じ会話が内容を更新した場合も `revision` が変わります。確認後に更新または削除されていれば、操作せず `state_changed` を返します。最新の内容を読み直してください。両方の条件を省くと、削除時点の引き継ぎが対象になります。
+
+`reveil ui` ではタスク詳細の **Context** で **Task memory** を確認し、**Clear memory** を選びます。確認画面の実行 ID と世代が一致する場合だけ削除します。古い履歴で世代を取得できない場合は、デーモンを更新してから読み直してください。予約済みの追加確認、過去のレポート、指示全文、会話は消えません。認証情報や秘密は書かないでください。
 
 ### 保留中の PR を引き継ぐ
 
@@ -727,11 +799,19 @@ Tern のタスク詳細で **Task memory** を確認し、**Clear memory**、**C
 
 追加確認は新しい実行です。デーモンの停止中に予定時刻を過ぎても、未開始の予約は期限内なら再起動後に実行できます。人が指定した次回の予定が残っている間や、同じタスクのロック、実行枠、使用量の制限で開始できない間は、期限まで待ちます。承認待ちの作業を自動で再開することはありません。
 
+`reveil ui` の Overview にある **Pending follow-ups** では、依頼理由（**Requested because**）と現在の待機理由（**Current wait**）を分けて表示します。残り時間を確認し、予約元の実行、タスク、開始を妨げている実行を開けます。予約を取り消すにはタスク詳細の **Schedule** で **Cancel follow-up** を選びます。
+
+`reveil --json status` の `follow_ups` は失効が近い順です。`reason` は依頼理由、`wait.kind` と `wait.reason` は現在の状態と理由、`remaining_seconds` は失効までの秒数です。たとえば `wait.kind` が `task_lock` なら `wait.blockers` にロックを保持する実行 ID が入ります。
+
+予定時刻を過ぎても開始できず、失効まで 24 時間以内になった予約には 1 回だけ予告します。まだ予定時刻が来ていない予約や、起動直前に Tern の状態を照会しているだけの予約は対象外です。開始できないまま失効したら、予告とは別に[通知](#通知)します。
+
 実行詳細の **Timeline** は予約元の実行 ID で関連付けます。後日同じキーを使っても別の案件です。各実行の結果と成果物、現在の待機理由、次回予定と失効期限、累計費用、実行時間、人の対応待ち時間を確認できます。会話を読めない場合や単価が不明な場合は、判明した分の下限と不明な分を区別します。
 
 **Human wait** には通常のマージ待ちを含めません。[PR の監視](#マージ後の自動解除)で確認不能や要手動確認になった場合は、異常を検知してから正常なマージ待ちに戻るか、人の対応待ちが終わるまでを計上します。
 
 タスクを無効にすると未開始の予約を取り消します。タスクを削除したり、プロンプトや `follow_up` などの[実行内容](#前回と同じ状態なら-omp-を起動しない)を変更したりすると、予約と引き継ぎの両方を破棄します。
+
+失効や取り消しの理由は **Timeline** と予約元の `show RUN_ID` に残ります。イベントの `data.follow_up_end` で、期限切れ（`expired`）、手動取消（`manual_cancel`）、タスクの変更・無効化・削除（`task_changed`、`task_disabled`、`task_removed`）、追加確認の無効化（`follow_ups_disabled`）、予約元の結果の撤回（`source_withdrawn`）を区別できます。
 
 実行開始時とレポートを読む時点でタスクの実行内容が違う場合、古い実行の `next_run`、`memory`、`follow_up` は反映しません。実行結果は保存し、採用しなかった理由を `reveil show RUN_ID` のイベントに残します。
 
@@ -1077,7 +1157,8 @@ reveil doctor --test-notification
 | 症状 | 確認と対処 |
 | --- | --- |
 | `config_error` がある | `reveil config check` で対象ファイルを特定して修正します。正常な設定を読み込むと新規実行を再開します。 |
-| `queued` のまま、`backend_uncertain` が `true` | Tern に接続できないか、追跡中の実行を確認できません。Tern の起動と `tern` のパスを確認します。接続が戻ればキューから開始します。 |
+| `queued` のまま、`backend_uncertain` が `true` | Tern に接続できないか、追跡中の実行を確認できません。Tern の起動と `tern` のパスを確認します。復旧前に[開始期限](#キューの開始期限)に達した予定は見送ります。 |
+| 手動実行が `state_changed` または開始前に `cancelled` | [実行時の設定](#実行前の確認と条件付き操作)が変わっていないか、エラーまたは `summary` にある項目を `reveil task show TASK --explain` で確認します。 |
 | `task_config_errors` がある | 該当タスクの設定を直し、`reveil config check` で確認します。ほかのタスクは動作を続けます。 |
 | `dispatch_suspensions` に停止理由がある | 対象のタスク、リポジトリ、共通環境のどこで起動が失敗したか確認し、原因を直して[該当範囲だけ再開](#起動失敗による停止を解除する)します。 |
 | fetch や `wt` の準備で `failed` | `setup.log` でリモート、ブランチ、認証、フックの承認を確認します。タブも worktree も作る前の失敗なら `clear` は不要です。 |
@@ -1125,7 +1206,9 @@ reveil doctor --test-notification
 
 対応待ち、失敗、中断、タイムアウト、結果不明、起動前チェックの失敗、予算への到達、自動実行の停止、Tern への接続待ちの開始、worktree の削除失敗を macOS に通知します。[自動解除を待っている PR](#マージ後の自動解除) が未マージのまま閉じたときも通知します。正常終了や作業対象なしでは通知しません。
 
-デーモンは実行状態の変更と一緒に通知を SQLite の送信待ちキュー（Outbox）に保存します。送信中も次の予定や CLI からの要求を処理します。`osascript` に渡せなければ、失敗してから順に 5 秒後、30 秒後、5 分後に再送します。初回を含めて最大 4 回です。送信前に状態を確認し、回答済みの承認や解除済みのロックなど、対応が済んだ通知は破棄します。
+[手動実行の設定変更による取消](#実行前の確認と条件付き操作)、[追加確認の失効予告と失効](#追加確認を予約する)、[`max_unchecked` による未確認の警告](#タスクの最終確認)も通知します。
+
+デーモンは実行状態の変更と一緒に通知を SQLite の送信待ちキュー（Outbox）に保存します。送信中も次の予定や CLI からの要求を処理します。`osascript` に渡せなければ、失敗してから順に 5 秒後、30 秒後、5 分後に再送します。初回を含めて最大 4 回です。送信前に状態を確認し、回答済みの承認や解除済みのロック、取り消した予約の失効予告、確認が済んだタスクの警告は破棄します。
 
 終了時は送信を最長 2 秒待ち、未送信分は次の起動時に引き継ぎます。送信成功は `osascript` が正常終了したという意味で、画面への表示や既読は確認できません。正常終了から送信記録の更新までにデーモンが停止すると、同じ通知が再送されることがあります。
 

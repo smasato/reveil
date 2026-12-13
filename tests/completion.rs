@@ -390,6 +390,8 @@ fn set_suggests_editable_fields_and_only_values_of_the_selected_field() {
             "base_branch",
             "base_remote",
             "follow_up",
+            "max_start_delay",
+            "max_unchecked",
             "model",
             "repo",
             "reschedule",
@@ -410,6 +412,8 @@ fn set_suggests_editable_fields_and_only_values_of_the_selected_field() {
             "dtstart",
             "enabled",
             "follow_up",
+            "max_start_delay",
+            "max_unchecked",
             "model",
             "prompt",
             "repo",
@@ -431,6 +435,12 @@ fn set_suggests_editable_fields_and_only_values_of_the_selected_field() {
     assert_choices(path, "reveil task set x follow_up ", &["false", "true"]);
     assert_choices(path, "reveil config set defaults follow_up t", &["true"]);
     assert_choices(path, "reveil config set defaults reschedule t", &["true"]);
+    assert_choices(
+        path,
+        "reveil config set defaults max_",
+        &["max_start_delay", "max_unchecked"],
+    );
+    assert_choices(path, "reveil task set x max_start_delay ", &[]);
     assert_choices(path, "reveil config set settings enabled ", &[]);
     assert_choices(path, "reveil task set x prompt ", &[]);
     for command in [

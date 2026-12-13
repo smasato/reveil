@@ -226,7 +226,7 @@ pub(super) struct Occurrence {
 }
 
 impl Occurrence {
-    fn matches(&self, f: &Filters) -> bool {
+    pub(super) fn matches(&self, f: &Filters) -> bool {
         let kind = self.origin.label();
         let rescheduled = self.origin != Origin::Regular;
         let selected = match f.status.as_str() {

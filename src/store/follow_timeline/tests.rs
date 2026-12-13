@@ -146,8 +146,44 @@ fn identical_timers_keep_only_one_current_reservation_and_expiry_survives_remova
             .collect::<Vec<_>>()
     };
     assert_eq!(states(&store), [CheckState::Cancelled, CheckState::Expired]);
-    store.expire_follow_up("job", "ci", expiry).unwrap();
-    assert_eq!(states(&store), [CheckState::Cancelled, CheckState::Expired]);
+    store.expire_follow_ups(expiry).unwrap();
+    let case = store.follow_timeline("source", expiry).unwrap();
+    let checks = &case.members[0].checks;
+    assert_eq!(checks[0].state, CheckState::Cancelled);
+    assert_eq!(checks[0].ended, None);
+    assert_eq!(checks[1].ended, Some((CheckEnd::Expired, expiry)));
+}
+
+#[test]
+fn legacy_expiry_notes_do_not_claim_an_already_launched_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, mut store) = database(&dir);
+    store
+        .save(&run("source", "job", at(0), RunStatus::Success), "Done")
+        .unwrap();
+    let check = request("source", 1, at(20));
+    schedule(&mut store, &check, at(1));
+    launch(&mut store, "started", &check);
+    // v8 expiry notes need not carry a reservation ID. An unattributed
+    // old expiry cannot turn the earlier launch into a cancellation.
+    store
+        .note("source", at(30), EXPIRED, json!({"key":"ci"}))
+        .unwrap();
+    schedule(&mut store, &check, at(31));
+    assert!(store.delete_follow_up("job", "ci").unwrap());
+    store
+        .note("source", at(40), EXPIRED, json!({"key":"ci"}))
+        .unwrap();
+    drop(store);
+
+    let reader = Store::open_readonly(&path).unwrap();
+    let case = reader.follow_timeline("started", at(41)).unwrap();
+    assert_eq!(ids(&case), ["source", "started"]);
+    let [check] = case.members[0].checks.as_slice() else {
+        panic!("only the second request expired")
+    };
+    assert_eq!(check.requested_at, Some(at(31)));
+    assert_eq!(check.ended, Some((CheckEnd::Expired, at(40))));
 }
 
 #[test]

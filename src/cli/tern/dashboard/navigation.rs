@@ -101,7 +101,7 @@ impl Dashboard {
         true
     }
 
-    pub(super) async fn follow_link(&mut self, paths: &Paths, key: &str) -> bool {
+    pub(super) fn follow_link(&mut self, paths: &Paths, key: &str) -> bool {
         let target = match key {
             "task-history" if self.task.is_some() && self.run.is_none() => Tab::History,
             _ if !self.browsing() => return false,
@@ -218,11 +218,15 @@ impl Dashboard {
         });
         self.tab = target;
         self.clear_feedback();
-        if (target == from && target != Tab::History) || target == Tab::Runs {
-            self.move_by(0);
+        self.refresh_error = None;
+        self.updated = if target == Tab::History {
+            None
         } else {
-            self.updated = None;
-            self.reload(paths).await;
+            self.tab_updates[target as usize]
+        };
+        self.move_by(0);
+        if target != Tab::Runs && (target != from || target == Tab::History) {
+            self.reload(paths);
         }
         true
     }

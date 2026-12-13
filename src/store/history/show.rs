@@ -11,7 +11,7 @@ use crate::store::{Store, decode_json, events::KIND};
 
 /// Every field an event has at its top level: those all events share, those
 /// a kind adds, and the `data` of a note.
-const FIELDS: [&str; 15] = [
+const FIELDS: [&str; 17] = [
     "version",
     "kind",
     "at",
@@ -22,6 +22,8 @@ const FIELDS: [&str; 15] = [
     "remaining",
     "resets_at",
     "follow_up",
+    "guard",
+    "last_due",
     "fingerprint",
     "due_at",
     "source_run",
@@ -653,8 +655,12 @@ mod tests {
             source_run: "source".into(),
             attempt: 1,
         };
+        let guard = serde_json::from_value(json!({"repo":"digest"})).unwrap();
         let events = [
             RunEvent::State,
+            RunEvent::ManualQueued { guard: &guard },
+            RunEvent::MissedInterval { last_due: at },
+            RunEvent::StartDeadlineExceeded,
             RunEvent::UsagePulledForward {
                 window: "provider/5h",
                 remaining: 1.0,
@@ -670,6 +676,7 @@ mod tests {
             RunEvent::BudgetExceeded,
             RunEvent::MergeWait,
             RunEvent::HumanWait,
+            RunEvent::OmpReady,
             RunEvent::PromptSubmissionIntent,
             RunEvent::UsageDeferred { due_at: at },
             RunEvent::EarlyCovered {

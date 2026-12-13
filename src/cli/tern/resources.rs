@@ -1,10 +1,10 @@
 //! Task constraints, budget accounts and queue capacity reported by the daemon.
 
 use super::{
-    EMPTY, attention::Category, calendar_time, format_usd, items, local_time, relative,
-    status_label, timestamp,
+    EMPTY, attention::Category, calendar_time, format_duration, format_usd, items, local_time,
+    local_time_tz, relative, status_label, timestamp,
 };
-use chrono::{DateTime, Datelike, Days, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Days, TimeDelta, TimeZone, Utc};
 use chrono_tz::{GapInfo, Tz};
 use serde_json::Value;
 use std::{
@@ -188,6 +188,22 @@ pub(super) fn schedule_constraints(
         .chain(usage_deferrals(status, now).map(|(id, ..)| (id, Constraint::Deferred)))
 }
 
+fn wait_constraint(status: &Value, task: &str, wait: &Value) -> Constraint {
+    match text(wait, "kind") {
+        "usage" => Constraint::UsageLow,
+        "budget" => budget_constraint(&status["budgets"][task]).unwrap_or(Constraint::QueueBlocked),
+        _ => Constraint::QueueBlocked,
+    }
+}
+
+pub(super) fn check_constraint(status: &Value, check: &Value) -> Option<Constraint> {
+    let wait = &check["wait"];
+    match text(wait, "kind") {
+        "" | "scheduled" | "ready" | "observing" => None,
+        _ => Some(wait_constraint(status, text(check, "task_id"), wait)),
+    }
+}
+
 pub(super) fn run_constraints(status: &Value, run: &Value) -> Constraints {
     let mut constraints = Constraints::default();
     if run["awaiting_stop"] == true {
@@ -198,12 +214,7 @@ pub(super) fn run_constraints(status: &Value, run: &Value) -> Constraints {
     }
     if run["released"] != true {
         for wait in items(&run["waiting"]) {
-            constraints.insert(match text(wait, "kind") {
-                "usage" => Constraint::UsageLow,
-                "budget" => budget_constraint(&status["budgets"][text(run, "task_id")])
-                    .unwrap_or(Constraint::QueueBlocked),
-                _ => Constraint::QueueBlocked,
-            });
+            constraints.insert(wait_constraint(status, text(run, "task_id"), wait));
         }
     }
     constraints
@@ -213,10 +224,18 @@ pub(super) fn task_constraints(
     status: &Value,
     now: DateTime<Utc>,
 ) -> impl Iterator<Item = (&str, Constraint)> {
-    schedule_constraints(status, now).chain(items(&status["runs"]).iter().flat_map(move |run| {
-        let task = text(run, "task_id");
-        run_constraints(status, run).iter().map(move |c| (task, c))
-    }))
+    schedule_constraints(status, now)
+        .chain(items(&status["runs"]).iter().flat_map(move |run| {
+            let task = text(run, "task_id");
+            run_constraints(status, run).iter().map(move |c| (task, c))
+        }))
+        .chain(
+            items(&status["follow_ups"])
+                .iter()
+                .filter_map(move |check| {
+                    Some((text(check, "task_id"), check_constraint(status, check)?))
+                }),
+        )
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -357,6 +376,45 @@ fn capacity(status: &Value, resources: &[Value], runs: &[Value], queue: &[&Value
         )
 }
 
+/// A queued run's latest permitted start, distinct from its execution timeout.
+pub(super) fn start_deadline(run: &Value) -> Option<DateTime<Utc>> {
+    if run["status"] != "queued" {
+        return None;
+    }
+    timestamp(&run["start_deadline"])
+}
+
+pub(super) fn countdown(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let left = at - now;
+    if left > TimeDelta::zero() {
+        let remaining = left.as_seconds_f64().ceil() as u64;
+        format!("{} remaining", format_duration(remaining))
+    } else if left < TimeDelta::zero() {
+        let elapsed = (-left).num_seconds() as u64;
+        if elapsed == 0 {
+            "Overdue by less than 1s".into()
+        } else {
+            format!("Overdue by {}", format_duration(elapsed))
+        }
+    } else {
+        "Deadline reached".into()
+    }
+}
+
+pub(super) fn start_deadline_cell(at: DateTime<Utc>, now: DateTime<Utc>) -> TextCell {
+    TextCell::new(format!(
+        "{} · {}",
+        countdown(at, now),
+        calendar_time(at, now)
+    ))
+    .title(local_time_tz(at))
+    .tone(if at <= now {
+        Tone::Warning
+    } else {
+        Tone::Neutral
+    })
+}
+
 /// What a wait is called in the queue, and how serious it is.
 fn wait_label(wait: &Value) -> (String, Tone) {
     let (label, tone) = match text(wait, "kind") {
@@ -374,13 +432,20 @@ fn wait_label(wait: &Value) -> (String, Tone) {
         "task" => ("Task unavailable", Tone::Error),
         "usage" => ("Usage low", Tone::Warning),
         "budget" => ("Task budget", Tone::Warning),
+        "start_deadline_exceeded" => ("Start deadline exceeded", Tone::Warning),
         // A newer daemon may know more kinds.
         other => return (status_label(other), Tone::Neutral),
     };
     (label.to_owned(), tone)
 }
 
-fn queue_row(run: &Value, tasks: &HashMap<&str, &str>, blockers: &[&str]) -> TableRow {
+fn queue_row(
+    run: &Value,
+    tasks: &HashMap<&str, &str>,
+    blockers: &[&str],
+    start_by: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> TableRow {
     let waits = items(&run["waiting"]);
     let mut labels = Vec::with_capacity(waits.len());
     let mut reasons = Vec::with_capacity(waits.len());
@@ -393,12 +458,19 @@ fn queue_row(run: &Value, tasks: &HashMap<&str, &str>, blockers: &[&str]) -> Tab
         reasons.push(text(wait, "reason"));
     }
     let (waiting, details) = if waits.is_empty() {
-        (
-            TextCell::new("Ready to dispatch")
-                .icon(Icon::Play)
-                .tone(Tone::Success),
-            "No blocker reported at this refresh".to_owned(),
-        )
+        if start_by.is_some_and(|at| at <= now) {
+            (
+                TextCell::new("Start deadline exceeded").dot(Tone::Warning),
+                "If still queued, this run will be skipped before execution".to_owned(),
+            )
+        } else {
+            (
+                TextCell::new("Ready to dispatch")
+                    .icon(Icon::Play)
+                    .tone(Tone::Success),
+                "No blocker reported at this refresh".to_owned(),
+            )
+        }
     } else {
         let details = reasons.join("; ");
         (
@@ -409,7 +481,7 @@ fn queue_row(run: &Value, tasks: &HashMap<&str, &str>, blockers: &[&str]) -> Tab
         )
     };
     let id = text(run, "id");
-    TableRow::new(id)
+    let row = TableRow::new(id)
         .cell("task", text(run, "task_id"))
         .cell("waiting", waiting)
         .cell(
@@ -422,7 +494,11 @@ fn queue_row(run: &Value, tasks: &HashMap<&str, &str>, blockers: &[&str]) -> Tab
             ),
         )
         .cell("details", details)
-        .cell("id", short_id(id))
+        .cell("id", short_id(id));
+    match start_by {
+        Some(at) => row.cell("start_deadline", start_deadline_cell(at, now)),
+        None => row,
+    }
 }
 
 fn jump_run(label: &str, id: &str) -> ui::Button<()> {
@@ -433,9 +509,10 @@ fn jump_run(label: &str, id: &str) -> ui::Button<()> {
         .on_click(())
 }
 
-fn queue(page: ui::Col<()>, runs: &[Value], queue: &[&Value]) -> ui::Col<()> {
+fn queue(page: ui::Col<()>, runs: &[Value], queue: &[&Value], now: DateTime<Utc>) -> ui::Col<()> {
     let tasks: HashMap<&str, &str> = runs.iter().map(run_ref).collect();
     let mut by_blocker: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+    let mut has_start_deadline = false;
     let rows = queue
         .iter()
         .map(|run| {
@@ -450,20 +527,26 @@ fn queue(page: ui::Col<()>, runs: &[Value], queue: &[&Value]) -> ui::Col<()> {
                     }
                 }
             }
-            queue_row(run, &tasks, &blockers)
+            let start_by = start_deadline(run);
+            has_start_deadline |= start_by.is_some();
+            queue_row(run, &tasks, &blockers, start_by, now)
         })
         .collect::<Vec<_>>();
+    let mut table = ui::table()
+        .key("queue-runs")
+        .selectable(true)
+        .col(Column::new("task", "Task").priority(6.).grow(1.))
+        .col(Column::new("waiting", "Waiting for").priority(5.));
+    if has_start_deadline {
+        table = table.col(Column::new("start_deadline", "Start deadline").priority(4.));
+    }
     let mut card = ui::card()
         .key("resource-queue")
         .head(format!("Queue · {}", rows.len()))
         .icon(Icon::ListChecks)
         .collapsible(true)
         .child(
-            ui::table()
-                .key("queue-runs")
-                .selectable(true)
-                .col(Column::new("task", "Task").priority(6.).grow(1.))
-                .col(Column::new("waiting", "Waiting for").priority(5.))
+            table
                 .col(Column::new("blockers", "Held by").priority(3.))
                 .col(Column::new("details", "Details").priority(2.).grow(2.))
                 .col(Column::new("id", "Run ID").priority(1.).mono(true))
@@ -816,7 +899,7 @@ pub(super) fn task_state(status: &Value, task: &str) -> Option<Node<()>> {
 }
 
 /// Show the configured limits even if no run is currently queued.
-pub(super) fn panel(page: ui::Col<()>, status: &Value) -> ui::Col<()> {
+pub(super) fn panel(page: ui::Col<()>, status: &Value, now: DateTime<Utc>) -> ui::Col<()> {
     let runs = items(&status["runs"]);
     // The daemon lists the queue in dispatch order.
     let queued: Vec<&Value> = runs
@@ -828,10 +911,9 @@ pub(super) fn panel(page: ui::Col<()>, status: &Value) -> ui::Col<()> {
         page = page.child(capacity(status, resources, runs, &queued));
     }
     if !queued.is_empty() {
-        page = queue(page, runs, &queued);
+        page = queue(page, runs, &queued, now);
     }
     if let Some(accounts) = status["budgets"].as_object().filter(|map| !map.is_empty()) {
-        let now = Utc::now();
         page = page.child(budgets(
             accounts
                 .iter()
@@ -848,7 +930,9 @@ mod tests {
     use tern_sdk::View;
 
     fn plain(status: &Value) -> String {
-        View::new().main(panel(ui::col(), status)).plain(200)
+        View::new()
+            .main(panel(ui::col(), status, Utc::now()))
+            .plain(200)
     }
 
     fn line<'a>(text: &'a str, start: &str) -> &'a str {
@@ -1092,6 +1176,35 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_queue_row_at_its_start_deadline_is_not_ready_to_dispatch() {
+        let now: DateTime<Utc> = "2030-04-07T09:03:12Z".parse().unwrap();
+        let mut status = json!({
+            "runs": [
+                {
+                    "id": "expired", "task_id": "expired-task", "status": "queued",
+                    "start_deadline": now, "waiting": [{
+                        "kind": "start_deadline_exceeded",
+                        "reason": "Will be skipped before execution",
+                    }],
+                },
+            ],
+        });
+        let render = |status: &Value| View::new().main(panel(ui::col(), status, now)).plain(240);
+        let page = render(&status);
+        assert!(page.contains("Start deadline"), "{page}");
+        let row = line(&page, "expired-task");
+        assert!(row.contains("Start deadline exceeded"), "{page}");
+        assert!(row.contains("Deadline reached"), "{page}");
+
+        // The UI clock can reach the deadline before the next status poll.
+        status["runs"][0]["waiting"] = json!([]);
+        let stale = render(&status);
+        let row = line(&stale, "expired-task");
+        assert!(row.contains("Start deadline exceeded"), "{stale}");
+        assert!(!row.contains("Ready to dispatch"), "{stale}");
     }
 
     #[test]

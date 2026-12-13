@@ -9,6 +9,7 @@ mod continuity;
 pub(crate) mod dispatch;
 mod events;
 pub(crate) mod follow_timeline;
+pub(crate) mod freshness;
 pub(crate) use events::{Baseline, RunEvent};
 pub mod history;
 pub(crate) mod insights;
@@ -404,11 +405,14 @@ impl Store {
             conn.execute_batch("ALTER TABLE runs ADD COLUMN approval TEXT")?;
         }
         outbox::initialize(&conn)?;
+        freshness::initialize(&conn)?;
         dispatch::initialize(&conn)?;
         pr_watch::initialize(&conn)?;
         follow_timeline::initialize(&conn)?;
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS budget_alerts (
+            "CREATE INDEX IF NOT EXISTS idx_runs_queued ON runs(manual, scheduled_at)
+                WHERE status='queued' AND released=0;
+             CREATE TABLE IF NOT EXISTS budget_alerts (
                 task_id TEXT NOT NULL,
                 period TEXT NOT NULL,
                 start TEXT NOT NULL,
@@ -567,7 +571,7 @@ impl Store {
             && !run.awaiting_stop
             && run.status.needs_recovery(run.finished_at.is_some())
         {
-            continuity::withdraw(&tx, &run.task_id, &run.id)?;
+            continuity::withdraw(&tx, &run.task_id, &run.id, run.updated_at)?;
         }
         tx.commit().wrap_err("commit save transaction")
     }
@@ -769,6 +773,19 @@ impl Store {
             .wrap_err("read tracked runs")
     }
 
+    /// Limit maintenance to the queue, without loading retained terminals.
+    pub(crate) fn queued(&self, manual: bool) -> Result<Vec<RunRecord>> {
+        self.conn
+            .prepare_cached(&format!(
+                "SELECT {} FROM runs WHERE status='queued' AND released=0 AND manual=?1
+             ORDER BY scheduled_at, rowid",
+                self.run_projection()
+            ))?
+            .query_map([manual], run_from_row)?
+            .collect::<rusqlite::Result<_>>()
+            .wrap_err("read queued runs")
+    }
+
     /// An unreleased task lock or unsettled interruption, optionally excluding
     /// the queued/resumed run whose eligibility the caller is checking.
     pub fn blocking(&self, task_id: &str, except: Option<&str>) -> Result<Option<RunRecord>> {
@@ -839,17 +856,7 @@ impl Store {
         reason: &str,
         data: serde_json::Value,
     ) -> Result<()> {
-        let event = json_string(
-            &serde_json::json!({"version": 1, "kind": "note", "at": at, "reason": reason, "data": data}),
-            "event",
-        )?;
-        self.conn
-            .execute(
-                "INSERT INTO events (run_id, at, reason, data) VALUES (?1, ?2, ?3, ?4)",
-                params![run_id, encode_time(at), reason, event],
-            )
-            .wrap_err("insert run note")?;
-        Ok(())
+        events::append_note(&self.conn, run_id, at, reason, data)
     }
 
     /// Every saved next-run override, by task.
@@ -918,7 +925,12 @@ impl Store {
 
     pub fn locks(&self) -> Result<Vec<LockRecord>> {
         self.conn
-            .prepare("SELECT name, run_id, acquired_at FROM locks ORDER BY name")
+            .prepare_cached(
+                "SELECT name, run_id, acquired_at FROM locks
+                             WHERE EXISTS (SELECT 1 FROM runs WHERE id = locks.run_id
+                                           AND status IN ('starting', 'working'))
+                             ORDER BY name",
+            )
             .wrap_err("prepare locks query")?
             .query_map([], lock_from_row)
             .wrap_err("run locks query")?
@@ -952,8 +964,8 @@ impl Store {
     pub fn release_inactive_locks(&mut self) -> Result<usize> {
         self.conn
             .execute(
-                "DELETE FROM locks WHERE run_id NOT IN \
-                 (SELECT id FROM runs WHERE status IN ('starting', 'working'))",
+                "DELETE FROM locks WHERE NOT EXISTS (SELECT 1 FROM runs WHERE id = locks.run_id
+                                                      AND status IN ('starting', 'working'))",
                 [],
             )
             .wrap_err("release inactive locks")

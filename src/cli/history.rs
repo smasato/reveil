@@ -266,7 +266,7 @@ pub(super) async fn query(command: &HistoryCmd, paths: &Paths) -> Result<Value> 
 mod tests {
     use super::*;
     use crate::model::RunRecord;
-    use crate::store::timeline::testing::run;
+    use crate::store::{RunEvent, timeline::testing::run};
     use serde_json::json;
     use std::path::Path;
 
@@ -425,6 +425,47 @@ mod tests {
             query(&command, &paths).await.unwrap(),
             json!([{"id": "unclassified"}])
         );
+    }
+
+    #[tokio::test]
+    async fn a_start_deadline_reason_composes_with_status_task_and_agent_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let mut store = Store::open(&paths.database).unwrap();
+        for (id, task) in [("expired", "job"), ("other", "other-job")] {
+            let mut expired = run(id, task, minute(2), RunStatus::Queued);
+            expired.released = false;
+            store.save(&expired, "queued").unwrap();
+            expired.status = RunStatus::Skipped;
+            expired.released = true;
+            expired.finished_at = Some(minute(3));
+            expired.updated_at = minute(3);
+            store
+                .save_event(
+                    &expired,
+                    "start deadline exceeded",
+                    RunEvent::StartDeadlineExceeded,
+                )
+                .unwrap();
+        }
+        let locked = run("locked", "job", minute(1), RunStatus::Skipped);
+        store.save(&locked, "same-task overlap skipped").unwrap();
+        drop(store);
+
+        let mut command = HistoryCmd {
+            reason: Some(" start_deadline_exceeded ".into()),
+            status: Some("skipped,success".into()),
+            task: Some("job".into()),
+            ..command()
+        };
+        assert_eq!(ids(&query(&command, &paths).await.unwrap()), ["expired"]);
+
+        command.agent_started = true;
+        assert!(ids(&query(&command, &paths).await.unwrap()).is_empty());
+
+        command.agent_started = false;
+        command.reason = Some("task_locked".into());
+        assert_eq!(ids(&query(&command, &paths).await.unwrap()), ["locked"]);
     }
 
     #[tokio::test]

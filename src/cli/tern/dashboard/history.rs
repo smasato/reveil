@@ -16,7 +16,10 @@ use chrono::{DateTime, Local, NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
 use eyre::{Result, eyre};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashSet, VecDeque};
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::Arc,
+};
 use tern_sdk::{
     Event,
     ui::{self, SelectOption, Tone},
@@ -313,8 +316,9 @@ struct Subset {
 
 struct InsightHistory {
     listing: Listing,
-    subset: Option<Subset>,
+    subset: Option<Arc<Subset>>,
     previous_history: Value,
+    previous_updated: Option<DateTime<Local>>,
 }
 
 #[derive(Default)]
@@ -338,7 +342,7 @@ impl HistoryUi {
             .map_or(&mut self.main, |insight| &mut insight.listing)
     }
 
-    fn subset(&self) -> Option<&Subset> {
+    fn subset(&self) -> Option<&Arc<Subset>> {
         self.insight
             .as_ref()
             .and_then(|insight| insight.subset.as_ref())
@@ -349,36 +353,106 @@ impl HistoryUi {
     }
 }
 
-struct Read<'a> {
-    task: Option<&'a str>,
+struct Read {
+    task: Option<String>,
     criteria: Criteria,
-    statuses: &'a StatusFilter,
-    repo: &'a str,
+    statuses: StatusFilter,
+    repo: String,
     action: ActionFilter,
-    subset: Option<&'a Subset>,
+    subset: Option<Arc<Subset>>,
+}
+
+pub(super) struct Request {
+    read: Read,
+    mode: ReadMode,
+}
+
+enum ReadMode {
+    Replace(usize),
+    More {
+        from_pending: usize,
+        cursor: Option<String>,
+        loaded: HashSet<String>,
+    },
+    Insight,
+}
+
+pub(super) struct Update {
+    page: HistoryPage,
+    apply: Apply,
+}
+
+enum Apply {
+    Replace(usize),
+    More { from_pending: usize, fetched: bool },
+    Insight(Read),
+}
+
+impl Request {
+    pub(super) async fn load(self, paths: &Paths) -> Result<Update> {
+        let (page, apply) = match self.mode {
+            ReadMode::Replace(limit) => (
+                self.read.fetch(paths, limit, None, &HashSet::new()).await?,
+                Apply::Replace(limit),
+            ),
+            ReadMode::More {
+                from_pending,
+                cursor,
+                loaded,
+            } => {
+                let fetched = cursor.is_some();
+                let page = if fetched {
+                    self.read
+                        .fetch(paths, PAGE_SIZE - from_pending, cursor, &loaded)
+                        .await?
+                } else {
+                    HistoryPage::default()
+                };
+                (
+                    page,
+                    Apply::More {
+                        from_pending,
+                        fetched,
+                    },
+                )
+            }
+            ReadMode::Insight => (
+                self.read
+                    .fetch(paths, PAGE_SIZE, None, &HashSet::new())
+                    .await?,
+                Apply::Insight(self.read),
+            ),
+        };
+        Ok(Update { page, apply })
+    }
 }
 
 fn run_id(run: &Value) -> &str {
     run["id"].as_str().unwrap_or_default()
 }
 
-impl Read<'_> {
-    async fn fetch<'a>(
+impl Read {
+    async fn fetch(
         &self,
         paths: &Paths,
         limit: usize,
         cursor: Option<String>,
-        loaded: impl Iterator<Item = &'a Value>,
+        known: &HashSet<String>,
     ) -> Result<HistoryPage> {
         let mut result = HistoryPage::default();
-        if limit == 0 || self.subset.is_some_and(|subset| subset.ids.is_empty()) {
+        if limit == 0
+            || self
+                .subset
+                .as_ref()
+                .is_some_and(|subset| subset.ids.is_empty())
+        {
             return Ok(result);
         }
         let Some(mut statuses) = self.statuses.query_statuses() else {
             return Ok(result);
         };
         let bounds = self.criteria.period.bounds();
-        let pinned_reason = self.subset.and_then(|subset| subset.reason);
+        let pinned_reason = self.subset.as_ref().and_then(|subset| subset.reason);
         let reason = match pinned_reason {
             Some(OutcomeReason::UnclassifiedNoChanges) => {
                 if !statuses.is_empty() && !statuses.contains(&RunStatus::NoChanges) {
@@ -392,7 +466,7 @@ impl Read<'_> {
             None => self.criteria.event_reason,
         };
         let mut query = HistoryQuery {
-            task_id: self.task.map(str::to_owned),
+            task_id: self.task.clone(),
             since: bounds.map(|bounds| bounds.since),
             until: bounds.map(|bounds| bounds.until),
             statuses,
@@ -405,7 +479,6 @@ impl Read<'_> {
             cursor,
             ..HistoryQuery::default()
         };
-        let known: HashSet<_> = loaded.map(run_id).collect();
         let needs_run_data = self.statuses.needs_run_data();
         let post_filter = self.subset.is_some()
             || self.action != ActionFilter::All
@@ -424,17 +497,21 @@ impl Read<'_> {
             result.runs.extend(page.runs.into_iter().filter(|run| {
                 let id = run_id(run);
                 !known.contains(id)
-                    && (self.repo.is_empty() || run["repo"].as_str() == Some(self.repo))
+                    && (self.repo.is_empty() || run["repo"].as_str() == Some(self.repo.as_str()))
                     && (!needs_run_data
                         || self
                             .statuses
                             .matches_run(run, run["status"].as_str().and_then(run_status)))
                     && self.criteria.agent.matches(run)
                     && self.action.matches(run)
-                    && self.subset.is_none_or(|subset| subset.ids.contains(id))
+                    && self
+                        .subset
+                        .as_ref()
+                        .is_none_or(|subset| subset.ids.contains(id))
             }));
             if self
                 .subset
+                .as_ref()
                 .is_some_and(|subset| result.runs.len() + known.len() == subset.ids.len())
             {
                 return Ok(result);
@@ -462,15 +539,15 @@ impl Dashboard {
             .map_or((None, PAGE_SIZE), |(task, limit)| (task.as_deref(), *limit))
     }
 
-    fn history_read(&self, criteria: Criteria) -> Read<'_> {
+    fn history_read(&self, criteria: Criteria) -> Read {
         let filters = self.filter();
         Read {
-            task: self.history_start().0,
+            task: self.history_start().0.map(str::to_owned),
             criteria,
-            statuses: &filters.statuses,
-            repo: &filters.repo,
+            statuses: filters.statuses.clone(),
+            repo: filters.repo.clone(),
             action: filters.action,
-            subset: self.history_ui.subset(),
+            subset: self.history_ui.subset().cloned(),
         }
     }
 
@@ -583,54 +660,103 @@ impl Dashboard {
         Ok(())
     }
 
-    pub(super) async fn refresh_history(&mut self, paths: &Paths) -> Result<()> {
+    pub(super) fn history_refresh(&self) -> Option<Request> {
         if self.loaded_filter.is_some() {
-            return Ok(());
+            return None;
         }
         let listing = self.history_ui.listing();
-        let limit = listing.limit.max(self.history_start().1);
-        let page = self
-            .history_read(listing.criteria)
-            .fetch(paths, limit, None, std::iter::empty())
-            .await?;
-        self.replace_history(page, limit);
-        Ok(())
+        Some(Request {
+            read: self.history_read(listing.criteria),
+            mode: ReadMode::Replace(listing.limit.max(self.history_start().1)),
+        })
     }
 
-    async fn more_history(&mut self, paths: &Paths) -> Result<()> {
+    fn more_history(&mut self, paths: &Paths) {
         let listing = self.history_ui.listing();
         if !listing.has_more() {
-            return Ok(());
+            return;
         }
         let from_pending = PAGE_SIZE.min(listing.pending.len());
-        let needed = PAGE_SIZE - from_pending;
-        let fetched = if needed > 0
-            && let Some(cursor) = &listing.cursor
-        {
-            let loaded = self.runs().iter().chain(&listing.pending);
-            Some(
-                self.history_read(listing.criteria)
-                    .fetch(paths, needed, Some(cursor.clone()), loaded)
-                    .await?,
-            )
+        let cursor = if from_pending < PAGE_SIZE {
+            listing.cursor.clone()
         } else {
             None
         };
-        if let Value::Array(runs) = &mut self.history {
-            let listing = self.history_ui.listing_mut();
-            runs.extend(listing.pending.drain(..from_pending));
-            if let Some(mut page) = fetched {
-                listing.remember_repos(&page.runs);
-                listing.pending = page.runs.split_off(needed.min(page.runs.len())).into();
-                runs.append(&mut page.runs);
-                listing.cursor = page.next_cursor;
-            }
-            listing.limit = listing.limit.max(runs.len());
-            listing.reading_older = true;
-        }
+        let loaded = if cursor.is_some() {
+            self.runs()
+                .iter()
+                .chain(&listing.pending)
+                .map(|run| run_id(run).to_owned())
+                .collect()
+        } else {
+            HashSet::new()
+        };
         self.error = None;
+        self.request_history(
+            paths,
+            Request {
+                read: self.history_read(listing.criteria),
+                mode: ReadMode::More {
+                    from_pending,
+                    cursor,
+                    loaded,
+                },
+            },
+            false,
+        );
+    }
+
+    /// Merge data into the current view. Paging extends a snapshot without
+    /// changing when its first page was read.
+    pub(super) fn apply_history(&mut self, update: Update) -> bool {
+        let Update { mut page, apply } = update;
+        let replaced = match apply {
+            Apply::Replace(limit) => {
+                self.replace_history(page, limit);
+                true
+            }
+            Apply::More {
+                from_pending,
+                fetched,
+            } => {
+                if let Value::Array(runs) = &mut self.history {
+                    let listing = self.history_ui.listing_mut();
+                    runs.extend(listing.pending.drain(..from_pending));
+                    if fetched {
+                        let needed = PAGE_SIZE - from_pending;
+                        listing.remember_repos(&page.runs);
+                        listing.pending = page.runs.split_off(needed.min(page.runs.len())).into();
+                        runs.append(&mut page.runs);
+                        listing.cursor = page.next_cursor;
+                    }
+                    listing.limit = listing.limit.max(runs.len());
+                    listing.reading_older = true;
+                }
+                false
+            }
+            Apply::Insight(read) => {
+                if let Some(task) = &read.task {
+                    self.filter_mut().selected.clone_from(task);
+                }
+                // Reason and all-task drilldowns also get independent search and selection.
+                self.insight_task = Some(read.task.unwrap_or_default());
+                self.insight_filter = Filters::default();
+                self.history_ui.insight = Some(InsightHistory {
+                    listing: Listing {
+                        criteria: read.criteria,
+                        ..Listing::default()
+                    },
+                    subset: read.subset,
+                    previous_history: std::mem::take(&mut self.history),
+                    previous_updated: self.updated,
+                });
+                self.replace_history(page, PAGE_SIZE);
+                self.clear_feedback();
+                true
+            }
+        };
         self.move_by(0);
-        Ok(())
+        replaced
     }
 
     pub(super) fn history_view(&self, mut page: ui::Col<()>, now: DateTime<Utc>) -> ui::Col<()> {
@@ -762,55 +888,36 @@ impl Dashboard {
         }
     }
 
-    pub(super) async fn insight_history(&mut self, paths: &Paths, task: &str) -> Result<()> {
-        self.open_insight_history(paths, Some(task), None).await
+    pub(super) fn insight_history(&mut self, paths: &Paths, task: &str) {
+        self.open_insight_history(paths, Some(task), None);
     }
 
-    async fn open_insight_history(
-        &mut self,
-        paths: &Paths,
-        task: Option<&str>,
-        subset: Option<Subset>,
-    ) -> Result<()> {
+    fn open_insight_history(&mut self, paths: &Paths, task: Option<&str>, subset: Option<Subset>) {
         let Some((days, [start, end])) = self.insights.history_period() else {
-            return Ok(());
+            return;
         };
         let criteria = Criteria {
             period: Period::Insights(days, Bounds::through(start, end)),
             ..Criteria::default()
         };
-        let page = Read {
-            task,
-            criteria,
-            statuses: &StatusFilter::All,
-            repo: "",
-            action: ActionFilter::All,
-            subset: subset.as_ref(),
-        }
-        .fetch(paths, PAGE_SIZE, None, std::iter::empty())
-        .await?;
-        if let Some(task) = task {
-            task.clone_into(&mut self.filter_mut().selected);
-        }
-        // A reason or all-task drilldown still uses the Insight history's
-        // navigation and independent row selection/search state.
-        self.insight_task = Some(task.unwrap_or_default().to_owned());
-        self.insight_filter = Filters::default();
-        self.history_ui.insight = Some(InsightHistory {
-            listing: Listing {
-                criteria,
-                ..Listing::default()
+        self.request_history(
+            paths,
+            Request {
+                read: Read {
+                    task: task.map(str::to_owned),
+                    criteria,
+                    statuses: StatusFilter::All,
+                    repo: String::new(),
+                    action: ActionFilter::All,
+                    subset: subset.map(Arc::new),
+                },
+                mode: ReadMode::Insight,
             },
-            subset,
-            previous_history: std::mem::take(&mut self.history),
-        });
-        self.replace_history(page, PAGE_SIZE);
-        self.clear_feedback();
-        self.move_by(0);
-        Ok(())
+            true,
+        );
     }
 
-    pub(super) async fn history_event(&mut self, paths: &Paths, event: &Event) -> Result<bool> {
+    pub(super) fn history_event(&mut self, paths: &Paths, event: &Event) -> Result<bool> {
         let (key, value) = match event {
             Event::Action(action) if action.act == "click" => (&action.id, None),
             Event::Change(change) => (&change.id, Some(&change.value)),
@@ -820,7 +927,7 @@ impl Dashboard {
         if self.tab == Tab::Insights && self.insight_task.is_none() {
             if value.is_none() {
                 if key == PERIOD_HISTORY {
-                    self.open_insight_history(paths, None, None).await?;
+                    self.open_insight_history(paths, None, None);
                     return Ok(true);
                 }
                 let subset = key
@@ -845,7 +952,7 @@ impl Dashboard {
                         })
                     });
                 if let Some(subset) = subset {
-                    self.open_insight_history(paths, None, Some(subset)).await?;
+                    self.open_insight_history(paths, None, Some(subset));
                     return Ok(true);
                 }
             }
@@ -854,14 +961,12 @@ impl Dashboard {
         let snapshot = self.loaded_filter.is_some();
         if key == MORE && value.is_none() {
             if !snapshot {
-                self.more_history(paths).await?;
+                self.more_history(paths);
             }
             return Ok(true);
         }
         let mut read = self.history_read(self.history_ui.listing().criteria);
         let criteria = &mut read.criteria;
-        let mut statuses = None;
-        let mut repo = None;
         let mut period_changed = false;
         match (key, value) {
             (CLEAR_PERIOD, None) if !snapshot && self.insight_task.is_none() => {
@@ -955,44 +1060,37 @@ impl Dashboard {
                 let Some(path) = value.as_str() else {
                     return Ok(true);
                 };
-                read.repo = path;
-                repo = Some(path);
+                path.clone_into(&mut read.repo);
             }
-            ("clear-repo", None) => {
-                read.repo = "";
-                repo = Some("");
-            }
+            ("clear-repo", None) => read.repo.clear(),
             _ if StatusScope::History.handles(key) => {
-                let mut selected = read.statuses.clone();
-                if !selected.event(StatusScope::History, event) || &selected == read.statuses {
+                if !read.statuses.event(StatusScope::History, event)
+                    || read.statuses == self.filter().statuses
+                {
                     return Ok(true);
                 }
-                read.statuses = statuses.insert(selected);
             }
             _ => return Ok(false),
         }
-        let limit = self.history_start().1;
-        let page = if snapshot {
-            None
-        } else {
-            Some(read.fetch(paths, limit, None, std::iter::empty()).await?)
-        };
-        let Read {
-            criteria, action, ..
-        } = read;
         let filters = self.filter_mut();
-        if let Some(statuses) = statuses {
-            filters.statuses = statuses;
-        }
-        if let Some(repo) = repo {
-            repo.clone_into(&mut filters.repo);
-        }
-        filters.action = action;
-        if let Some(page) = page {
+        filters.statuses.clone_from(&read.statuses);
+        filters.repo.clone_from(&read.repo);
+        filters.action = read.action;
+        if !snapshot {
+            let limit = self.history_start().1;
             let listing = self.history_ui.listing_mut();
-            listing.criteria = criteria;
-            listing.reading_older = false;
-            self.replace_history(page, limit);
+            listing.criteria = read.criteria;
+            listing.restart();
+            self.request_history(
+                paths,
+                Request {
+                    read,
+                    mode: ReadMode::Replace(limit),
+                },
+                false,
+            );
+        } else {
+            self.reads.cancel_target();
         }
         if period_changed {
             self.history_ui.date_start = None;
@@ -1007,6 +1105,7 @@ impl Dashboard {
         self.insight_task = None;
         if let Some(insight) = self.history_ui.insight.take() {
             self.history = insight.previous_history;
+            self.updated = insight.previous_updated;
             self.insight_filter = Filters::default();
             self.searching = false;
         }
@@ -1070,6 +1169,17 @@ mod tests {
         ids
     }
 
+    async fn reload_history(app: &mut Dashboard, paths: &Paths) {
+        app.reload(paths);
+        app.finish_read(paths).await;
+    }
+
+    async fn history_event(app: &mut Dashboard, paths: &Paths, event: Event) -> Result<bool> {
+        let handled = app.history_event(paths, &event)?;
+        app.finish_read(paths).await;
+        Ok(handled)
+    }
+
     #[tokio::test]
     async fn reset_refetches_history_after_each_store_filter() {
         let dir = tempfile::tempdir().unwrap();
@@ -1104,7 +1214,7 @@ mod tests {
             tab: Tab::History,
             ..Dashboard::default()
         };
-        app.refresh_history(&paths).await.unwrap();
+        reload_history(&mut app, &paths).await;
         let everything = ["closed", "old", "recent"];
         assert_eq!(sorted_ids(&app), everything);
         let reset = || tern_sdk::Input::Event(click("reset-filters"));
@@ -1115,7 +1225,7 @@ mod tests {
             (REASON, json!("preflight_unchanged"), vec!["closed"]),
         ] {
             assert!(
-                app.history_event(&paths, &change(key, value))
+                history_event(&mut app, &paths, change(key, value))
                     .await
                     .unwrap()
             );
@@ -1131,6 +1241,7 @@ mod tests {
                 )
                 .unwrap();
             assert!(app.handle(&paths, reset()).await.unwrap());
+            app.finish_read(&paths).await;
             assert!(!app.history_scope_active(), "{key} is reset");
             assert!(app.history_ui.main.criteria.is_default());
             assert!(
@@ -1143,11 +1254,11 @@ mod tests {
         }
 
         // A half-picked custom range is scope too.
-        app.history_event(&paths, &change(PERIOD, json!("dates")))
+        history_event(&mut app, &paths, change(PERIOD, json!("dates")))
             .await
             .unwrap();
         let today = now.with_timezone(&Local).date_naive().to_string();
-        app.history_event(&paths, &change(DATES, json!([today])))
+        history_event(&mut app, &paths, change(DATES, json!([today])))
             .await
             .unwrap();
         assert!(app.history_ui.date_start.is_some());
@@ -1211,7 +1322,7 @@ mod tests {
             ..Dashboard::default()
         };
         app.history_ui.main.criteria.period = Period::relative(PRESETS[0], at(13));
-        app.refresh_history(&paths).await.unwrap();
+        reload_history(&mut app, &paths).await;
         assert_eq!(ids(&app), ["newest"]);
         app.filter_mut().key(&Key {
             text: Some("wanted".into()),
@@ -1224,11 +1335,11 @@ mod tests {
             )
             .unwrap();
 
-        app.history_event(&paths, &click(MORE)).await.unwrap();
+        history_event(&mut app, &paths, click(MORE)).await.unwrap();
         assert_eq!(ids(&app), ["newest", "wanted"]);
         assert_eq!(app.selected(), "wanted");
-        app.history_event(&paths, &click(MORE)).await.unwrap();
-        app.refresh_history(&paths).await.unwrap();
+        history_event(&mut app, &paths, click(MORE)).await.unwrap();
+        reload_history(&mut app, &paths).await;
         assert_eq!(ids(&app), ["newest", "wanted"]);
         assert_eq!(
             lists::visible_runs(app.runs(), app.filter())
@@ -1272,28 +1383,32 @@ mod tests {
             history_filter: Some((None, 1)),
             ..Dashboard::default()
         };
-        app.history_event(&paths, &change(PERIOD, json!("dates")))
+        history_event(&mut app, &paths, change(PERIOD, json!("dates")))
             .await
             .unwrap();
-        app.history_event(&paths, &change(DATES, json!(["2026-12-01", null])))
+        history_event(&mut app, &paths, change(DATES, json!(["2026-12-01", null])))
             .await
             .unwrap();
-        app.history_event(&paths, &change(DATES, json!(["2026-12-01", "2026-12-01"])))
-            .await
-            .unwrap();
+        history_event(
+            &mut app,
+            &paths,
+            change(DATES, json!(["2026-12-01", "2026-12-01"])),
+        )
+        .await
+        .unwrap();
         assert_eq!(ids(&app), ["no-changes"]);
         assert_eq!(
             app.history_ui.main.criteria.period.label(),
             "Recorded on 2026-12-01"
         );
-        app.history_event(&paths, &change("status", json!("failed")))
+        history_event(&mut app, &paths, change("status", json!("failed")))
             .await
             .unwrap();
         assert_eq!(ids(&app), ["resumed"]);
-        app.history_event(&paths, &change("action", json!("needs_action")))
+        history_event(&mut app, &paths, change("action", json!("needs_action")))
             .await
             .unwrap();
-        app.history_event(&paths, &change(AGENT, json!("not-started")))
+        history_event(&mut app, &paths, change(AGENT, json!("not-started")))
             .await
             .unwrap();
         assert_eq!(ids(&app), ["pending"]);
@@ -1323,25 +1438,25 @@ mod tests {
             history_filter: Some((None, 1)),
             ..Dashboard::default()
         };
-        app.refresh_history(&paths).await.unwrap();
+        reload_history(&mut app, &paths).await;
         assert_eq!(ids(&app), ["latest"]);
         for (key, value) in [
             ("repo", "/left/repo"),
             ("status", "toggle:failed"),
             ("status", "toggle:timed_out"),
         ] {
-            app.history_event(&paths, &change(key, json!(value)))
+            history_event(&mut app, &paths, change(key, json!(value)))
                 .await
                 .unwrap();
         }
         assert_eq!(ids(&app), ["left-failure"]);
-        app.history_event(&paths, &click(MORE)).await.unwrap();
+        history_event(&mut app, &paths, click(MORE)).await.unwrap();
         assert_eq!(ids(&app), ["left-failure", "left-timeout"]);
-        app.history_event(&paths, &click("clear-run-status-failed"))
+        history_event(&mut app, &paths, click("clear-run-status-failed"))
             .await
             .unwrap();
         assert_eq!(ids(&app), ["left-timeout"]);
-        app.history_event(&paths, &click("clear-repo"))
+        history_event(&mut app, &paths, click("clear-repo"))
             .await
             .unwrap();
         assert_eq!(ids(&app), ["right-timeout"]);
@@ -1365,7 +1480,7 @@ mod tests {
             .pending
             .push_back(json!({"id": "older"}));
 
-        app.history_event(&paths, &change("repo", json!("/a/repo")))
+        history_event(&mut app, &paths, change("repo", json!("/a/repo")))
             .await
             .unwrap();
         assert_eq!(
@@ -1374,8 +1489,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["wanted"]
         );
-        app.history_event(&paths, &click(MORE)).await.unwrap();
-        app.refresh_history(&paths).await.unwrap();
+        history_event(&mut app, &paths, click(MORE)).await.unwrap();
+        reload_history(&mut app, &paths).await;
         assert_eq!(ids(&app), ["wanted", "other"]);
     }
 
@@ -1486,22 +1601,27 @@ mod tests {
         };
         app.insights.refresh(&paths, report_end).unwrap();
         app.insights.change("period", "14");
-        app.history_event(&paths, &click("insight-reason-preflight_empty"))
+        history_event(&mut app, &paths, click("insight-reason-preflight_empty"))
             .await
             .unwrap();
         assert_eq!(ids(&app), ["at-report-end", "boundary"]);
         app.clear_insight_history();
-        app.history_event(&paths, &click("insight-reason-unclassified_no_changes"))
-            .await
-            .unwrap();
+        history_event(
+            &mut app,
+            &paths,
+            click("insight-reason-unclassified_no_changes"),
+        )
+        .await
+        .unwrap();
         assert_eq!(ids(&app), ["unclassified"]);
         app.clear_insight_history();
-        app.history_event(&paths, &click("insight-count-no-changes"))
+        history_event(&mut app, &paths, click("insight-count-no-changes"))
             .await
             .unwrap();
         assert_eq!(ids(&app), ["at-report-end", "unclassified", "boundary"]);
         app.clear_insight_history();
-        app.insight_history(&paths, "job").await.unwrap();
+        app.insight_history(&paths, "job");
+        app.finish_read(&paths).await;
         assert_eq!(ids(&app), ["at-report-end", "unclassified", "boundary"]);
     }
 
@@ -1525,15 +1645,15 @@ mod tests {
             tab: Tab::History,
             ..Dashboard::default()
         };
-        app.history_event(&paths, &change(AGENT, json!("not-started")))
+        history_event(&mut app, &paths, change(AGENT, json!("not-started")))
             .await
             .unwrap();
         assert!(ids(&app).is_empty());
 
-        app.history_event(&paths, &click(MORE)).await.unwrap();
+        history_event(&mut app, &paths, click(MORE)).await.unwrap();
         assert!(ids(&app).is_empty());
         assert!(app.history_reading_older());
-        app.history_event(&paths, &click(MORE)).await.unwrap();
+        history_event(&mut app, &paths, click(MORE)).await.unwrap();
         assert_eq!(
             ids(&app),
             (1..=PAGE_SIZE)
@@ -1543,7 +1663,7 @@ mod tests {
         );
 
         // The store is exhausted, but the last match still needs a UI page.
-        app.history_event(&paths, &click(MORE)).await.unwrap();
+        history_event(&mut app, &paths, click(MORE)).await.unwrap();
         assert_eq!(
             ids(&app),
             (0..=PAGE_SIZE)
@@ -1561,7 +1681,7 @@ mod tests {
             tab: Tab::History,
             ..Dashboard::default()
         };
-        app.refresh_history(&paths).await.unwrap();
+        reload_history(&mut app, &paths).await;
         assert_eq!(app.history, json!([]));
         assert!(!paths.database.exists());
     }

@@ -2,7 +2,7 @@
 use super::operations::{self, Recovery};
 use crate::{
     cli, ipc,
-    model::{Command, RunAction, RunControls, RunGuard, RunStatus},
+    model::{Command, ManualGuard, MemoryGuard, RunAction, RunControls, RunGuard, RunStatus},
     paths::Paths,
 };
 use chrono::{DateTime, TimeDelta, Utc};
@@ -101,10 +101,11 @@ enum Operation {
         kind: Kind,
         id: String,
         expected: Option<RunGuard>,
+        manual: Option<ManualGuard>,
     },
     ClearMemory {
         task_id: String,
-        source_run: String,
+        expected: MemoryGuard,
     },
     CancelFollowUp {
         task_id: String,
@@ -300,7 +301,25 @@ impl Action {
             kind,
             id: task["id"].as_str()?.into(),
             expected: None,
+            manual: None,
         }))
+    }
+
+    pub(super) fn reviewed(mut self, preview: &Value) -> Result<Self> {
+        let Operation::Control {
+            kind: Kind::Run,
+            manual,
+            ..
+        } = &mut self.0
+        else {
+            eyre::bail!("Only a manual run can be previewed");
+        };
+        *manual = Some(ManualGuard::deserialize(&preview["guard"]).map_err(|_| {
+            eyre::eyre!(
+                "The daemon did not return a run guard. Restart it and review the task again."
+            )
+        })?);
+        Ok(self)
     }
 
     pub(super) fn clear_memory(value: &Value, online: bool) -> Option<Self> {
@@ -309,7 +328,7 @@ impl Action {
         }
         Some(Self(Operation::ClearMemory {
             task_id: value["task"]["id"].as_str()?.into(),
-            source_run: value["memory"]["source_run"].as_str()?.into(),
+            expected: MemoryGuard::deserialize(&value["memory"]).ok()?,
         }))
     }
 
@@ -350,6 +369,7 @@ impl Action {
             Some(Self(Operation::Control {
                 kind,
                 id: run["id"].as_str()?.into(),
+                manual: None,
                 expected: Some(RunGuard(
                     Some(RunStatus::deserialize(&run["status"]).ok()?),
                     Some(u32::deserialize(&run["segment"]).ok()?),
@@ -412,9 +432,10 @@ impl Action {
     pub(super) fn prompt(&self, task_detail: Option<&Value>) -> String {
         let (kind, id) = match &self.0 {
             Operation::Control { kind, id, .. } => (*kind, id),
-            Operation::ClearMemory { task_id, .. } => {
+            Operation::ClearMemory { task_id, expected } => {
                 return format!(
-                    "Clear task memory for {task_id}? Future runs won't receive this saved context. Run history is kept."
+                    "Clear task memory for {task_id} (revision {} from run {})? Future runs won't receive this saved context. Run history is kept.",
+                    expected.revision, expected.source_run
                 );
             }
             Operation::CancelFollowUp {
@@ -493,31 +514,24 @@ impl Action {
     pub(super) async fn execute(self, paths: &Paths) -> Result<(ui::Tone, String)> {
         use ui::Tone::{Success, Warning};
 
-        let (kind, id, expected) = match self.0 {
-            Operation::Control { kind, id, expected } => (kind, id, expected),
-            Operation::ClearMemory {
-                task_id,
-                source_run,
-            } => {
+        let (kind, id, expected, manual) = match self.0 {
+            Operation::Control {
+                kind,
+                id,
+                expected,
+                manual,
+            } => (kind, id, expected, manual),
+            Operation::ClearMemory { task_id, expected } => {
                 let result = ipc::call(
                     paths,
                     Command::ClearMemory {
                         task_id,
-                        expected_source: Some(source_run),
+                        expected: Some(expected),
                     },
                 )
                 .await?;
                 let task = super::field(&result, "task_id");
-                return Ok(if result["cleared"] == true {
-                    (Success, format!("Cleared task memory for {task}"))
-                } else {
-                    (
-                        Warning,
-                        format!(
-                            "Task memory for {task} changed or is already gone; no memory was cleared"
-                        ),
-                    )
-                });
+                return Ok((Success, format!("Cleared task memory for {task}")));
             }
             Operation::CancelFollowUp {
                 task_id,
@@ -632,7 +646,10 @@ impl Action {
                     ),
                 });
             }
-            Kind::Run => Command::Run { task_id: id },
+            Kind::Run => Command::RunIfCurrent {
+                task_id: id,
+                guard: manual.ok_or_else(|| eyre::eyre!("Review the task before running it."))?,
+            },
             Kind::Delay(_) | Kind::At(_) | Kind::Restore => Command::Reschedule {
                 task_id: id,
                 reason: None,
@@ -702,6 +719,20 @@ impl Action {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn confirmation_never_downgrades_to_an_unguarded_request() {
+        let task = json!({"id":"review", "enabled":true});
+        let run = Action::from_event("Run-now", Some(&task), None, false, true).unwrap();
+        assert!(run.reviewed(&json!({"would_enqueue":true})).is_err());
+        let mut value = json!({"task":task,"memory":{"source_run":"r1","decision":"Keep"}});
+        assert!(Action::clear_memory(&value, true).is_none());
+        value["memory"]["revision"] = json!(3);
+        let reviewed = Action::clear_memory(&value, true).unwrap();
+        value["memory"]["revision"] = json!(4);
+        assert!(reviewed != Action::clear_memory(&value, true).unwrap());
+        assert!(reviewed.prompt(None).contains("revision 3 from run r1"));
+    }
 
     #[test]
     fn live_attention_is_not_a_stopped_run() {

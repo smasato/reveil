@@ -293,7 +293,7 @@ impl Dashboard {
         sheet.foot(layout::toolbar().child(close).child(save))
     }
 
-    pub(super) async fn dialog_input(&mut self, paths: &Paths, input: &Input<()>) -> Result<()> {
+    pub(super) fn dialog_input(&mut self, paths: &Paths, input: &Input<()>) -> Result<()> {
         let key = match input {
             Input::Event(Event::Action(a)) if a.act == "click" => {
                 a.id.rsplit('.').next().unwrap_or_default()
@@ -375,7 +375,8 @@ impl Dashboard {
                                 .and_then(|s| s.views.values().nth(i))
                         {
                             self.apply_view(view.clone())?;
-                            self.reload(paths).await;
+                            self.move_by(0);
+                            self.reload(paths);
                             return Ok(());
                         }
                         if let Some(i) = key

@@ -1,10 +1,12 @@
 mod actions;
 mod attention;
+mod checks;
 pub(super) mod dashboard;
 pub(super) mod detail;
 mod display;
 mod facets;
 mod filters;
+pub(super) mod freshness;
 pub(super) mod insights;
 mod layout;
 mod lists;
@@ -314,7 +316,7 @@ pub(super) fn history(value: &Value) -> View {
 }
 
 pub(super) fn status(value: &Value) -> View {
-    View::new().main(lists::runs(ui::col(), value, None, Utc::now()))
+    View::new().main(lists::runs(ui::col(), value, None, Utc::now(), false))
 }
 
 pub(super) fn show(value: &Value) -> View {

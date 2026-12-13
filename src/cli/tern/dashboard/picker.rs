@@ -184,9 +184,9 @@ impl Picker {
 }
 
 impl Dashboard {
-    pub(super) async fn picker_input(&mut self, paths: &Paths, input: &Input<()>) -> Result<()> {
+    pub(super) fn picker_input(&mut self, paths: &Paths, input: &Input<()>) {
         let Some(picker) = &mut self.picker else {
-            return Ok(());
+            return;
         };
         let target = match input {
             Input::Key(k) if k.is("escape") => None,
@@ -200,40 +200,39 @@ impl Dashboard {
                         picker.move_by(0);
                     }
                 }
-                return Ok(());
+                return;
             }
             Input::Event(Event::Select(e)) if e.id == "layer.jump" => {
                 picker.filter.selected.clone_from(&e.item);
-                return Ok(());
+                return;
             }
             Input::Event(Event::Edit(e)) if e.id == "layer.jump" => {
                 picker.filter.edit(e);
                 picker.move_by(0);
-                return Ok(());
+                return;
             }
             Input::Event(Event::Activate(e)) if e.id == "layer.jump" => Some(e.item.clone()),
             Input::Event(Event::Action(e)) if e.id == "layer.jump" && e.act == "close" => None,
             Input::Event(Event::Action(e)) if e.id == "layer.jump" && e.act == "clear" => {
                 picker.filter.clear();
                 picker.move_by(0);
-                return Ok(());
+                return;
             }
-            _ => return Ok(()),
+            _ => return,
         };
         if let Some(key) = target {
             if !picker.visible().any(|row| row.key == key) {
-                return Ok(());
+                return;
             }
             self.picker = None;
             if let Some(id) = key.strip_prefix("task:") {
-                self.show_task(paths, id, None).await?;
+                self.show_task(paths, id, None);
             } else if let Some(id) = key.strip_prefix("run:") {
-                self.show_run(paths, id).await?;
+                self.show_run(paths, id);
             }
         } else {
             self.picker = None;
         }
-        Ok(())
     }
 }
 

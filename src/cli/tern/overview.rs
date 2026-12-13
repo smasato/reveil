@@ -17,7 +17,8 @@ const OUTCOME_WINDOW: TimeDelta = TimeDelta::days(1);
 
 #[derive(Default)]
 pub(super) struct Overview {
-    schedule: Upcoming,
+    schedule: Vec<Occurrence>,
+    schedule_errors: Vec<String>,
     settings: HashMap<String, TaskSettings>,
     observed_at: Option<DateTime<Utc>>,
     enabled: usize,
@@ -31,6 +32,34 @@ pub(super) struct Overview {
 struct TaskSettings {
     enabled: bool,
     model: Option<String>,
+}
+
+/// A hidden row still counts toward the search total, but builds no controls.
+pub(super) struct WatchList {
+    shown: usize,
+    total: usize,
+    pub card: Option<ui::Card<()>>,
+}
+
+impl WatchList {
+    pub fn new(title: &str, key: &str, rows: impl Iterator<Item = Option<ui::Col<()>>>) -> Self {
+        let mut card = None;
+        let mut shown = 0;
+        let mut total = 0;
+        for row in rows {
+            total += 1;
+            if let Some(row) = row {
+                let list = card.unwrap_or_else(|| layout::card(title, Icon::Clock).key(key));
+                card = Some(list.child(row));
+                shown += 1;
+            }
+        }
+        Self {
+            shown,
+            total,
+            card: card.map(|card| card.meta(format!("{shown} / {total} shown"))),
+        }
+    }
 }
 
 fn recent(paths: &Paths, now: DateTime<Utc>) -> Result<HashMap<String, i64>> {
@@ -141,7 +170,9 @@ impl Overview {
                 data.task_config_errors = task_config_errors;
                 data.enabled = config.tasks.values().filter(|t| t.enabled).count();
                 data.total = config.tasks.len();
-                data.schedule = Upcoming::new(&config, &overrides, now);
+                let schedule = Upcoming::new(&config, &overrides, now);
+                data.schedule = schedule.rows;
+                data.schedule_errors = schedule.errors;
                 let tasks = items(&status["runs"])
                     .iter()
                     .filter(|r| live(r))
@@ -180,7 +211,8 @@ impl Overview {
     pub fn upcoming(&self, f: &Filters) -> impl Iterator<Item = &Occurrence> {
         // The constraint filter focuses the overview on live state, not plans.
         self.schedule
-            .visible(f)
+            .iter()
+            .filter(move |row| row.matches(f))
             .take(if f.status.is_empty() { 3 } else { 0 })
     }
 
@@ -385,6 +417,7 @@ impl Overview {
         status: &Value,
         f: &Filters,
         now: DateTime<Utc>,
+        online: bool,
     ) -> ui::Col<()> {
         let mut totals = [0; Group::ALL.len()];
         let mut groups = [const { Vec::new() }; Group::ALL.len()];
@@ -414,11 +447,19 @@ impl Overview {
             .collect::<Vec<_>>();
         let plans = self.upcoming(f).collect::<Vec<_>>();
         let focused = !f.status.is_empty();
-        let total =
-            totals.iter().sum::<usize>() + scheduled_constraints.len() + self.schedule.rows.len();
-        let shown =
-            groups.iter().map(Vec::len).sum::<usize>() + constraint_rows.len() + plans.len();
-        let online = !status.is_null();
+        let cached = !online && !status.is_null();
+        let checks = super::checks::panel(status, now, f, online);
+        let freshness = super::freshness::panel(status, now, f);
+        let total = totals.iter().sum::<usize>()
+            + scheduled_constraints.len()
+            + self.schedule.len()
+            + checks.total
+            + freshness.total;
+        let shown = groups.iter().map(Vec::len).sum::<usize>()
+            + constraint_rows.len()
+            + plans.len()
+            + checks.shown
+            + freshness.shown;
         let controls = (online || focused).then(|| {
             layout::toolbar().child(
                 ui::select()
@@ -440,13 +481,15 @@ impl Overview {
             .collect();
         let summary = Group::ALL.into_iter().map(|group| {
             let count = totals[group as usize];
-            let value = if online {
+            let value = if online || cached {
                 count.to_string()
             } else {
                 EMPTY.to_owned()
             };
             let scope = if online {
                 "All tracked runs"
+            } else if cached {
+                "Last known runs"
             } else {
                 "Daemon offline"
             };
@@ -498,9 +541,15 @@ impl Overview {
         );
         if !online {
             page = page.child(layout::empty(
-                "Live runs and constraints unavailable while offline",
+                if cached {
+                    "Showing last known runs and constraints"
+                } else {
+                    "Live runs and constraints unavailable while offline"
+                },
                 Icon::Server,
-                if focused {
+                if cached {
+                    "Refresh when the daemon reconnects. Wait reasons and task checks may have changed."
+                } else if focused {
                     "Choose All under Constraints to see scheduled runs."
                 } else {
                     "Start the daemon, then refresh to load live data."
@@ -509,6 +558,8 @@ impl Overview {
         }
         page = page
             .children(operations::observation(status, now))
+            .children(checks.card)
+            .children(freshness.card)
             .children(operations::dispatch_suspensions(status, now, online))
             .children(if online {
                 operations::task_config_errors(status)
@@ -560,7 +611,7 @@ impl Overview {
                     ),
             );
         }
-        for error in self.config_error.iter().chain(&self.schedule.errors) {
+        for error in self.config_error.iter().chain(&self.schedule_errors) {
             page = page.child(ui::text(error).tone(Tone::Error));
         }
         if self.config_error.is_none() && !focused && (!searching || !plans.is_empty()) {
@@ -572,7 +623,7 @@ impl Overview {
                     format!(
                         "{} / {} shown · Local time",
                         plans.len(),
-                        self.schedule.rows.len()
+                        self.schedule.len()
                     )
                 })
                 .end(layout::card_link("View in Schedule", "all-schedule"));
@@ -633,7 +684,7 @@ rrule = "FREQ=DAILY;COUNT=1"
         )
         .unwrap();
         let overview = Overview {
-            schedule: Upcoming::new(&config, &BTreeMap::new(), now),
+            schedule: Upcoming::new(&config, &BTreeMap::new(), now).rows,
             ..Overview::default()
         };
         let status = json!({
@@ -650,7 +701,7 @@ rrule = "FREQ=DAILY;COUNT=1"
             text: Some("show".into()),
             ..Key::named("paste")
         });
-        let page = ui::Node::from(overview.view(ui::col(), &status, &filters, now));
+        let page = ui::Node::from(overview.view(ui::col(), &status, &filters, now, true));
 
         for (key, meta) in [
             ("overview-attention", "1 / 1 shown"),
@@ -699,7 +750,7 @@ rrule = "FREQ=DAILY;COUNT=1"
         f.status = "Budget reached".into();
         assert_eq!(overview.ids(&status, &f).collect::<Vec<_>>(), ["report"]);
         let text = View::new()
-            .main(overview.view(ui::col(), &status, &f, now))
+            .main(overview.view(ui::col(), &status, &f, now, true))
             .plain(160);
         assert!(
             text.lines().any(|row| {
@@ -721,7 +772,13 @@ rrule = "FREQ=DAILY;COUNT=1"
         let overview = Overview::default();
         let render = |status: &Value| {
             View::new()
-                .main(overview.view(ui::col(), status, &Filters::default(), now))
+                .main(overview.view(
+                    ui::col(),
+                    status,
+                    &Filters::default(),
+                    now,
+                    !status.is_null(),
+                ))
                 .plain(160)
         };
         assert!(!render(&Value::Null).contains("Test notification"));
@@ -773,7 +830,7 @@ rrule = "FREQ=DAILY;COUNT=1"
         });
         let status = json!({"runs": runs});
         let f = Filters::default();
-        let page = ui::Node::from(overview.view(ui::col(), &status, &f, now));
+        let page = ui::Node::from(overview.view(ui::col(), &status, &f, now, true));
         let count = |key: &str| {
             &page
                 .child_nodes()

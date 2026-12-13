@@ -5,6 +5,7 @@ mod inspector;
 mod navigation;
 mod picker;
 mod preferences;
+mod refresh;
 mod reports;
 
 use preferences::Dialog;
@@ -21,11 +22,7 @@ use super::{
     tasks::Tasks,
     upcoming::{Effect, Upcoming},
 };
-use crate::{
-    cli, ipc,
-    model::{Command, CommandError},
-    paths::Paths,
-};
+use crate::{cli, paths::Paths};
 use chrono::{DateTime, Local, Utc};
 use eyre::{Result, eyre};
 use serde_json::Value;
@@ -82,10 +79,15 @@ struct Dashboard {
     insight_filter: Filters,
     tasks: Tasks,
     upcoming: Upcoming,
+    offline: bool,
     status: Value,
     status_error: Option<String>,
     updated: Option<DateTime<Local>>,
-    refresh_failed: bool,
+    tab_updates: [Option<DateTime<Local>>; TABS.len()],
+    list_updated: Option<DateTime<Local>>,
+    task_updated: Option<DateTime<Local>>,
+    refresh_error: Option<String>,
+    reads: refresh::Reads,
     paused_at: Option<DateTime<Utc>>,
     last_analysis: Option<Instant>,
     settings: preferences::Settings,
@@ -177,7 +179,7 @@ impl Dashboard {
                 && self.history_scope_active())
     }
 
-    async fn clear_list_filters(&mut self, paths: &Paths) {
+    fn clear_list_filters(&mut self, paths: &Paths) {
         // Capacity and Waits share a bucket, not the list's search and filters.
         if self.tab == Tab::Schedule && !self.upcoming.searchable() {
             self.upcoming.clear_bucket();
@@ -192,7 +194,7 @@ impl Dashboard {
             let effect = calendar.clear_filters();
             self.clear_feedback();
             if effect == Effect::Reload {
-                self.reload(paths).await;
+                self.reload(paths);
             } else {
                 self.move_by(0);
             }
@@ -219,7 +221,7 @@ impl Dashboard {
         self.clear_feedback();
         if history && (self.clear_history_scope() || reload_history) {
             self.restart_history();
-            self.reload(paths).await;
+            self.reload(paths);
         } else if changed || loaded {
             self.move_by(0);
         }
@@ -303,6 +305,7 @@ impl Dashboard {
         };
         if id != self.selected() {
             let id = id.to_owned();
+            self.reads.cancel_target();
             if let Some(task) = &mut self.task {
                 task.selected = id;
             } else {
@@ -311,140 +314,22 @@ impl Dashboard {
         }
     }
 
-    async fn refresh(&mut self, paths: &Paths) -> Result<()> {
-        if let Some(run) = &mut self.run {
-            self.timeline.refresh(paths, run).await?;
-        } else if let Some(task) = &mut self.task {
-            task.value = detail::load_dashboard(paths, &field(&task.value["task"], "id")).await?;
-        } else {
-            match self.tab {
-                Tab::Overview => self.overview = Overview::load(paths, &self.status, Utc::now()),
-                Tab::Insights if self.insight_task.is_none() => {
-                    if self.reports.analytics() {
-                        self.insights.refresh(paths, Utc::now())?;
-                    }
-                }
-                Tab::Tasks | Tab::Schedule => {
-                    let (config, _) = dashboard_config(paths)?;
-                    let overrides = cli::task_overrides(paths, &config);
-                    if self.tab == Tab::Schedule {
-                        self.upcoming.reload(paths, &config, &overrides, Utc::now());
-                    } else {
-                        self.tasks.load(
-                            cli::task_rows(config.tasks, &overrides, |path| {
-                                path.display().to_string()
-                            }),
-                            paths,
-                        )?;
-                        self.tasks.update_status(&self.status);
-                    }
-                }
-                Tab::Runs => (), // The common header already loaded the tracked runs.
-                Tab::History | Tab::Insights => self.refresh_history(paths).await?,
-                Tab::Cleanup => self.cleanup.refresh(paths).await?,
-                Tab::Locks => {
-                    self.locks = Value::Null;
-                    if !self.status.is_null() {
-                        self.locks = ipc::call(paths, Command::LockList).await?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    async fn refresh_status(&mut self, paths: &Paths) {
-        // Never trust a cached online state when the status request fails.
-        let status = ipc::call_opt(paths, Command::Status).await;
-        self.status_error = status
-            .as_ref()
-            .err()
-            .map(|e| format!("Daemon unavailable: {e:#}"));
-        self.status = status.ok().flatten().unwrap_or_default();
-        operations::hide_brief_observation(&mut self.status, Utc::now());
-    }
-
     fn reading_older(&self) -> bool {
         self.browsing()
             && (self.tab == Tab::History || self.insight_task.is_some())
             && (self.loaded_filter.is_some() || self.history_reading_older())
     }
 
-    async fn tick(&mut self, paths: &Paths) {
-        if self.paused_at.is_some()
-            || self.dialog.is_some()
-            || self.pending.is_some()
-            || self.picker.is_some()
-        {
-            return;
-        }
-        // Retain the figures' own timestamp while the live status keeps moving.
-        let forecast = self.browsing() && self.tab == Tab::Schedule && !self.upcoming.searchable();
-        if self.reading_older() || (self.reports_open() && !self.reports.analytics()) {
-            self.refresh_status(paths).await;
-        } else if (self.reports_open() || forecast)
-            && self
-                .last_analysis
-                .is_some_and(|t| t.elapsed() < ANALYSIS_REFRESH)
-        {
-            self.refresh_status(paths).await;
-            if self.reports_open() && self.reports.analytics() {
-                self.insights.refresh_usage();
-            }
-        } else {
-            self.reload(paths).await;
-        }
+    fn show_task(&mut self, paths: &Paths, task_id: &str, occurrence: Option<DateTime<Utc>>) {
+        self.request_open(
+            paths,
+            refresh::Open::Task(task_id.to_owned(), occurrence),
+            None,
+        );
     }
 
-    async fn reload(&mut self, paths: &Paths) {
-        self.refresh_status(paths).await;
-        self.inspector.invalidate();
-        self.error = self
-            .refresh(paths)
-            .await
-            .err()
-            .map(|e| format!("Refresh failed: {e:#}"));
-        self.refresh_failed = self.error.is_some();
-        if !self.searchable() {
-            self.searching = false;
-        }
-        if !self.refresh_failed {
-            self.updated = Some(Local::now());
-            if self.paused_at.is_some() {
-                self.paused_at = Some(Utc::now());
-            }
-            if self.reports_open() || (self.browsing() && self.tab == Tab::Schedule) {
-                self.last_analysis = Some(Instant::now());
-            }
-            if self.searchable() || self.task.is_some() {
-                self.move_by(0);
-            }
-        }
-    }
-
-    async fn show_task(
-        &mut self,
-        paths: &Paths,
-        task_id: &str,
-        occurrence: Option<DateTime<Utc>>,
-    ) -> Result<()> {
-        let value = detail::load_dashboard(paths, task_id).await?;
-        self.run = None;
-        self.task = Some(TaskDetail {
-            value,
-            next_run: detail::NextRun::default(),
-            occurrence,
-            selected: String::new(),
-        });
-        self.move_by(0);
-        self.clear_feedback();
-        Ok(())
-    }
-
-    async fn show_run(&mut self, paths: &Paths, id: &str) -> Result<()> {
-        self.run = Some(self.timeline.open(paths, id).await?);
-        self.clear_feedback();
-        Ok(())
+    fn show_run(&mut self, paths: &Paths, id: &str) {
+        self.request_open(paths, refresh::Open::Run(id.to_owned()), None);
     }
 
     fn take_clipboard(&mut self) -> Option<String> {
@@ -511,50 +396,36 @@ impl Dashboard {
         }
     }
 
-    async fn open_row(&mut self, paths: &Paths, clicked: Option<&str>) -> Result<()> {
+    fn open_row(&mut self, paths: &Paths, clicked: Option<&str>) {
         let id = clicked.unwrap_or_else(|| self.selected());
         if self.run.is_some() || id.is_empty() {
-            return Ok(());
+            return;
         }
         if self.tab == Tab::Cleanup && self.browsing() {
             if self.cleanup.inspected().is_none()
                 && self.cleanup.ids(self.filter()).any(|row| row == id)
             {
-                let id = id.to_owned();
-                self.cleanup.inspect(paths, &id).await?;
-                self.filter_mut().selected = id;
-                self.clear_feedback();
+                self.request_open(paths, refresh::Open::Cleanup(id.to_owned()), None);
             }
-            return Ok(());
+            return;
         }
         if self.reports_open() {
             if self.reports.analytics()
                 && self.insights.visible(self.filter()).any(|task| task == id)
             {
                 let task = id.to_owned();
-                self.insight_history(paths, &task).await?;
+                self.insight_history(paths, &task);
             }
-            return Ok(());
+            return;
         }
-        if let Some((task_id, at)) = self.task_row(id) {
-            let task = task_id.to_owned();
-            self.show_task(paths, &task, at).await?;
-        } else if let Some(run_id) = self.run_row(id) {
-            let run = run_id.to_owned();
-            self.show_run(paths, &run).await?;
+        let request = if let Some((task, at)) = self.task_row(id) {
+            refresh::Open::Task(task.to_owned(), at)
+        } else if let Some(run) = self.run_row(id) {
+            refresh::Open::Run(run.to_owned())
         } else {
-            return Ok(());
-        }
-        if let Some(clicked) = clicked {
-            if self.run.is_some()
-                && let Some(task) = &mut self.task
-            {
-                clicked.clone_into(&mut task.selected);
-            } else {
-                clicked.clone_into(&mut self.filter_mut().selected);
-            }
-        }
-        Ok(())
+            return;
+        };
+        self.request_open(paths, request, clicked.map(str::to_owned));
     }
 
     fn rescheduled(&self) -> bool {
@@ -597,44 +468,8 @@ impl Dashboard {
         }
     }
 
-    async fn begin_action(&mut self, paths: &Paths, action: Action) {
-        self.clear_feedback();
-        self.preview = None;
-        if let Some(task) = action.manual_task() {
-            let request = Command::RunPreview {
-                task_id: task.to_owned(),
-            };
-            match ipc::call(paths, request).await {
-                Ok(value) if value["would_enqueue"] == true => self.preview = Some(value),
-                Ok(_) => {
-                    self.notice = Some((
-                        Tone::Error,
-                        "The daemon did not confirm this run can queue.".into(),
-                    ));
-                    return;
-                }
-                Err(error) => {
-                    let message = if let Some(cmd_err) = error.downcast_ref::<CommandError>() {
-                        self.blocker.clone_from(&cmd_err.blocking_run_id);
-                        // IPC adds CLI command context to daemon rejections.
-                        let reason = cmd_err
-                            .message
-                            .strip_prefix("daemon rejected run --dry-run: ")
-                            .unwrap_or(&cmd_err.message);
-                        format!("Cannot queue {task}: {reason}")
-                    } else {
-                        format!("Cannot queue {task}: {error:#}")
-                    };
-                    self.notice = Some((Tone::Error, message));
-                    return;
-                }
-            }
-        }
-        self.pending = Some(action);
-    }
-
-    async fn run_selected(&mut self, paths: &Paths, row: Option<&str>) -> Result<()> {
-        if self.status.is_null() {
+    fn run_selected(&mut self, paths: &Paths, row: Option<&str>) -> Result<()> {
+        if !self.online() {
             self.notice = Some((
                 Tone::Warning,
                 "Start the daemon before queuing a run.".into(),
@@ -648,12 +483,13 @@ impl Dashboard {
         if let Some(action) =
             Action::from_event("Run-now", Some(&snapshot["task"]), None, false, true)
         {
-            self.begin_action(paths, action).await;
+            self.begin_action(paths, action);
         }
         Ok(())
     }
 
-    async fn navigate(&mut self, paths: &Paths, tab: Tab) {
+    fn navigate(&mut self, paths: &Paths, tab: Tab) {
+        self.reads.cancel();
         self.exit_loaded();
         while self.restore_link() {
             self.exit_loaded();
@@ -664,8 +500,10 @@ impl Dashboard {
         self.cleanup.close();
         self.clear_insight_history();
         self.clear_feedback();
-        self.updated = None;
-        self.reload(paths).await;
+        self.updated = self.tab_updates[tab as usize];
+        self.refresh_error = None;
+        self.move_by(0);
+        self.reload(paths);
     }
 
     async fn handle(&mut self, paths: &Paths, input: Input<()>) -> Result<bool> {
@@ -677,7 +515,7 @@ impl Dashboard {
             other => other,
         };
         if self.dialog.is_some() {
-            self.dialog_input(paths, &input).await?;
+            self.dialog_input(paths, &input)?;
             return Ok(true);
         }
         match &input {
@@ -695,7 +533,7 @@ impl Dashboard {
             _ => (),
         }
         if self.picker.is_some() {
-            self.picker_input(paths, &input).await?;
+            self.picker_input(paths, &input);
             return Ok(true);
         }
         let control = match &input {
@@ -720,7 +558,7 @@ impl Dashboard {
                 self.run
                     .as_ref()
                     .and_then(|shown| {
-                        actions::run_shortcut_key(&shown["run"], &k.name, !self.status.is_null())
+                        actions::run_shortcut_key(&shown["run"], &k.name, self.online())
                     })
                     .unwrap_or_default()
             }
@@ -754,7 +592,7 @@ impl Dashboard {
                         .await
                         .unwrap_or_else(|e| (Tone::Error, format!("Action failed: {e:#}"))),
                 );
-                self.reload(paths).await;
+                self.reload(paths);
             } else if clicked == "layer.confirm-sheet.foot.cancel"
                 || matches!(&input, Input::Key(k) if k.is("escape"))
             {
@@ -767,18 +605,30 @@ impl Dashboard {
             && let Input::Event(Event::Action(a)) = &input
             && a.act == "click"
         {
+            if self.tab == Tab::Overview {
+                // Everything after the button's prefix is the ID; tasks may contain dots.
+                if let Some((_, id)) = a.id.split_once(".watch-run-") {
+                    self.show_run(paths, id);
+                    return Ok(true);
+                }
+                if let Some((_, id)) = a.id.split_once(".watch-task-") {
+                    self.show_task(paths, id, None);
+                    return Ok(true);
+                }
+            }
             if matches!(self.tab, Tab::Overview | Tab::Runs) {
                 if control == operations::TEST_NOTIFICATION {
-                    if !self.status.is_null() {
-                        self.begin_action(paths, Action::test_notification()).await;
+                    if self.online() {
+                        self.begin_action(paths, Action::test_notification());
                     }
                     return Ok(true);
                 }
                 if control.starts_with(operations::RESUME_PREFIX) {
-                    if let Some(recovery) = operations::Recovery::from_click(&self.status, control)
+                    if self.online()
+                        && let Some(recovery) =
+                            operations::Recovery::from_click(&self.status, control)
                     {
-                        self.begin_action(paths, Action::resume_dispatch(recovery))
-                            .await;
+                        self.begin_action(paths, Action::resume_dispatch(recovery));
                     }
                     return Ok(true);
                 }
@@ -797,12 +647,12 @@ impl Dashboard {
                 {
                     if control == operations::action_key(cleanup::OPEN_RUN, id) {
                         let id = id.to_owned();
-                        self.show_run(paths, &id).await?;
+                        self.show_run(paths, &id);
                     } else if control == operations::action_key(cleanup::RETRY, id)
-                        && cleanup::can_retry(row, !self.status.is_null(), !self.refresh_failed)
+                        && cleanup::can_retry(row, self.online(), self.refresh_error.is_none())
                         && let Some(action) = Action::retry_cleanup(row)
                     {
-                        self.begin_action(paths, action).await;
+                        self.begin_action(paths, action);
                     }
                 }
                 return Ok(true);
@@ -817,8 +667,9 @@ impl Dashboard {
             "pause" => {
                 if self.paused_at.take().is_none() {
                     self.paused_at = Some(Utc::now());
+                    self.reads.cancel_automatic();
                 } else {
-                    self.tick(paths).await;
+                    self.tick(paths);
                 }
                 return Ok(true);
             }
@@ -829,18 +680,19 @@ impl Dashboard {
                 if self.browsing() {
                     self.loaded_filter = None;
                 }
-                self.reload(paths).await;
+                self.reload(paths);
                 return Ok(true);
             }
             "clear-history-task" if self.browsing() && self.tab == Tab::History => {
                 self.history_task = None;
                 self.restart_history();
                 self.searching = false;
-                self.reload(paths).await;
+                self.reload(paths);
                 return Ok(true);
             }
             "reset-filters" if self.browsing() => {
-                self.clear_list_filters(paths).await;
+                self.reads.cancel_target();
+                self.clear_list_filters(paths);
                 return Ok(true);
             }
             "filters-more" if self.browsing() => {
@@ -851,24 +703,32 @@ impl Dashboard {
             _ => (),
         }
         if self.dialog.is_some() {
+            self.reads.cancel();
             self.searching = false;
             self.more_menu_open = false;
             return Ok(true);
         }
-        if (control.starts_with("summary-")
-            || matches!(control, "all-schedule" | "all-attention" | "task-history"))
-            && self.follow_link(paths, control).await
+        if control.starts_with("summary-")
+            || matches!(control, "all-schedule" | "all-attention" | "task-history")
         {
-            return Ok(true);
+            let sequence = self.reads.sequence();
+            if self.follow_link(paths, control) {
+                if self.reads.sequence() == sequence {
+                    self.reads.cancel();
+                }
+                return Ok(true);
+            }
         }
         if matches!(&input, Input::Key(k) if k.is("ctrl+k"))
             || matches!(&input, Input::Event(Event::Action(a)) if a.id == "main.nav.jump" && a.act == "click")
         {
+            self.reads.cancel();
             self.more_menu_open = false;
             self.searching = false;
             self.picker = Some(picker::Picker::load(paths, &self.status));
             return Ok(true);
         }
+        let analytics = self.reports.analytics();
         if self.reports_open()
             && !(self.searching && matches!(input, Input::Key(_)))
             && self.reports.handle(paths, &input)
@@ -882,72 +742,77 @@ impl Dashboard {
             }
             self.searching = false;
             if self.reports.analytics() {
-                self.reload(paths).await;
+                self.reload(paths);
+            } else if analytics {
+                self.reads.cancel();
             }
             return Ok(true);
         }
         if let Input::Event(event) = &input {
             if let Event::Action(a) = event {
-                if let Some((_, target)) = a.id.split_once(".jump-") {
+                if a.act == "click"
+                    && let Some((_, target)) = a.id.split_once(".jump-")
+                {
                     if let Some(id) = target.strip_prefix("run-") {
-                        self.show_run(paths, id).await?;
+                        self.show_run(paths, id);
                         return Ok(true);
                     }
                     if let Some(id) = target.strip_prefix("task-") {
-                        self.show_task(paths, id, None).await?;
+                        self.show_task(paths, id, None);
                         return Ok(true);
                     }
                 }
                 if let Some(row) = &a.item {
                     match a.act.as_str() {
                         "Open details" => {
-                            self.open_row(paths, Some(row)).await?;
+                            self.open_row(paths, Some(row));
                             return Ok(true);
                         }
                         "Run now…" => {
-                            self.run_selected(paths, Some(row)).await?;
+                            self.run_selected(paths, Some(row))?;
                             return Ok(true);
                         }
                         _ => (),
                     }
                 }
             }
-            if let Some(run) = &mut self.run
-                && self.timeline.event(paths, run, event).await?
-            {
-                return Ok(true);
+            if let Some(run) = &self.run {
+                let step = self.timeline.event(run, event)?;
+                if self.timeline_input(paths, step) {
+                    return Ok(true);
+                }
             }
             if self.browsing()
                 && self.tab == Tab::Runs
                 && lists::run_filter_event(self.filter_mut(), event)
             {
                 self.searching = false;
+                self.reads.cancel_target();
                 self.move_by(0);
                 return Ok(true);
             }
             if self.browsing()
                 && matches!(self.tab, Tab::History | Tab::Insights)
                 && (!self.reports_open() || self.reports.analytics())
-                && self.history_event(paths, event).await?
+                && self.history_event(paths, event)?
             {
                 return Ok(true);
             }
         }
+        let online = self.online();
         if self.run.is_none()
             && let Some(task) = &mut self.task
             && let Input::Event(event) = &input
         {
-            match task
-                .next_run
-                .event(event, &task.value, !self.status.is_null(), Utc::now())
-            {
+            match task.next_run.event(event, &task.value, online, Utc::now()) {
                 detail::Step::Ignored => (),
                 detail::Step::Edited => {
+                    self.reads.cancel_target();
                     self.move_by(0);
                     return Ok(true);
                 }
                 detail::Step::Confirm(action) => {
-                    self.begin_action(paths, action).await;
+                    self.begin_action(paths, action);
                     return Ok(true);
                 }
             }
@@ -962,17 +827,18 @@ impl Dashboard {
                 Effect::None => (),
                 Effect::Open => {
                     self.searching = false;
-                    self.open_row(paths, None).await?;
+                    self.open_row(paths, None);
                     return Ok(true);
                 }
                 Effect::Redraw => {
                     self.searching = false;
+                    self.reads.cancel_target();
                     self.move_by(0);
                     return Ok(true);
                 }
                 Effect::Reload => {
                     self.searching = false;
-                    self.reload(paths).await;
+                    self.reload(paths);
                     return Ok(true);
                 }
             }
@@ -987,6 +853,7 @@ impl Dashboard {
                 _ => return Ok(true),
             }
             self.searching = false;
+            self.reads.cancel_target();
             self.move_by(0);
             return Ok(true);
         }
@@ -1005,11 +872,16 @@ impl Dashboard {
             }
             Input::Key(k) if k.is("q") => return Ok(false),
             Input::Key(k) if k.is("escape") => back = true,
-            Input::Key(k) if k.is("/") && self.searchable() => self.searching = true,
+            Input::Key(k) if k.is("/") && self.searchable() => {
+                self.reads.cancel_target();
+                self.searching = true;
+            }
             Input::Key(k) if !self.browsing() && (k.is("tab") || k.is("shift+tab")) => {
-                if let Some(run) = &mut self.run {
-                    self.timeline.switch(paths, run, k.shift).await?;
+                if let Some(run) = &self.run {
+                    let step = self.timeline.switch(run, k.shift)?;
+                    self.timeline_input(paths, step);
                 } else if let Some(task) = &mut self.task {
+                    self.reads.cancel_target();
                     task.next_run.switch(k.shift);
                     self.move_by(0);
                 }
@@ -1025,9 +897,7 @@ impl Dashboard {
             Input::Key(k) if k.is("down") || k.is("up") => {
                 self.move_by(if k.is("down") { 1 } else { -1 })
             }
-            Input::Key(k) if k.is("enter") && self.run.is_none() => {
-                self.open_row(paths, None).await?
-            }
+            Input::Key(k) if k.is("enter") && self.run.is_none() => self.open_row(paths, None),
             Input::Event(Event::Change(e)) if e.id == "main.browser" => {
                 self.inspector.share = e.value[0].as_f64();
             }
@@ -1042,8 +912,10 @@ impl Dashboard {
                 "drill" => {
                     self.task = None;
                     self.run = None;
+                    self.updated = self.list_updated;
+                    self.refresh_error = None;
                     self.clear_feedback();
-                    self.reload(paths).await;
+                    self.reload(paths);
                 }
                 "task" if self.run.is_some() => back = true,
                 _ => (),
@@ -1055,14 +927,18 @@ impl Dashboard {
                     .map(|(tab, _)| *tab)
             }
             Input::Event(Event::Select(e) | Event::Activate(e))
-                if e.id.ends_with(".queue-runs") =>
+                if self.browsing()
+                    && matches!(self.tab, Tab::Schedule | Tab::Runs)
+                    && e.id.ends_with(".queue-runs") =>
             {
-                self.show_run(paths, &e.item).await?;
+                self.show_run(paths, &e.item);
             }
             Input::Event(Event::Select(e) | Event::Activate(e))
-                if e.id.ends_with(".forecast-tasks") =>
+                if self.browsing()
+                    && self.tab == Tab::Schedule
+                    && e.id.ends_with(".forecast-tasks") =>
             {
-                self.show_task(paths, &e.item, None).await?;
+                self.show_task(paths, &e.item, None);
             }
             Input::Event(event @ (Event::Select(e) | Event::Activate(e)))
                 if (e.id.ends_with(".cleanup-runs")
@@ -1087,13 +963,17 @@ impl Dashboard {
             {
                 if matches!(event, Event::Select(_)) && self.split(self.inspector.cols) {
                     self.searching = false;
+                    if self.selected() != e.item {
+                        self.reads.cancel_target();
+                    }
                     self.filter_mut().selected.clone_from(&e.item);
                     self.move_by(0);
                 } else {
-                    self.open_row(paths, Some(&e.item)).await?;
+                    self.open_row(paths, Some(&e.item));
                 }
             }
             Input::Event(Event::Focus(e)) if search_field(&e.id) && self.searchable() => {
+                self.reads.cancel_target();
                 self.searching = true
             }
             Input::Event(Event::Edit(e)) if search_field(&e.id) && self.searchable() => {
@@ -1143,8 +1023,8 @@ impl Dashboard {
             _ => match control {
                 "quit" => return Ok(false),
                 "scheduler-health" => tab = Some(Tab::Runs),
-                "open-selected" => self.open_row(paths, None).await?,
-                "run-selected" => self.run_selected(paths, None).await?,
+                "open-selected" => self.open_row(paths, None),
+                "run-selected" => self.run_selected(paths, None)?,
                 "open-tab" => {
                     if let Some(shown) = &self.run {
                         self.notice = Some(run_detail::open_tab(paths, &shown["run"]).await);
@@ -1153,7 +1033,6 @@ impl Dashboard {
                 "" | "back" | cleanup::BACK => (),
                 act => {
                     let task = self.task.as_ref().filter(|_| self.run.is_none());
-                    let online = !self.status.is_null();
                     let action = if act == detail::CLEAR_MEMORY {
                         task.and_then(|task| Action::clear_memory(&task.value, online))
                     } else {
@@ -1166,21 +1045,26 @@ impl Dashboard {
                         )
                     };
                     if let Some(action) = action {
-                        self.begin_action(paths, action).await;
+                        self.begin_action(paths, action);
                     }
                 }
             },
         }
         if let Some(tab) = tab {
-            self.navigate(paths, tab).await;
+            self.navigate(paths, tab);
         } else if back {
-            if self.run.take().is_none() && self.task.take().is_none() {
-                if self.tab == Tab::Cleanup && self.cleanup.close() {
-                    self.clear_feedback();
-                    self.move_by(0);
-                    return Ok(true);
-                }
-                if self.exit_loaded() {
+            self.reads.cancel_target();
+            if self.run.take().is_some() {
+                self.updated = if self.task.is_some() {
+                    self.task_updated
+                } else {
+                    self.list_updated
+                };
+            } else if self.task.take().is_some() {
+                self.updated = self.list_updated;
+            } else {
+                if (self.tab == Tab::Cleanup && self.cleanup.close()) || self.exit_loaded() {
+                    self.reads.cancel();
                     self.clear_feedback();
                     self.move_by(0);
                     return Ok(true);
@@ -1192,13 +1076,15 @@ impl Dashboard {
                     return Ok(true);
                 }
             }
+            self.reads.cancel();
+            self.refresh_error = None;
             self.clear_feedback();
-            if self.paused_at.is_some() || self.reading_older() {
-                self.move_by(0);
-            } else {
-                self.reload(paths).await;
+            self.move_by(0);
+            if self.paused_at.is_none() && !self.reading_older() {
+                self.reload(paths);
             }
         } else if changed {
+            self.reads.cancel_target();
             self.move_by(0);
         }
         Ok(true)
@@ -1274,8 +1160,9 @@ pub(in crate::cli) async fn open(paths: &Paths, start: Start) -> Result<()> {
     if styles {
         app.upcoming.enable_calendar();
     }
+    app.reads.set_waker(session.waker());
     app.load_settings(paths);
-    app.reload(paths).await;
+    app.reload(paths);
     let mut refresh = Instant::now() + REFRESH;
     let mut density = "";
     let mut focused = None;
@@ -1341,27 +1228,18 @@ pub(in crate::cli) async fn open(paths: &Paths, start: Start) -> Result<()> {
             session.focus(surface, focused)?;
         }
         let input = loop {
-            if app.reports.poll() {
+            if app.poll_read(paths) | app.reports.poll() {
                 break None;
             }
             let remaining = refresh.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                let previous = app.update_label().0;
-                let tick = app.tick(paths);
-                tokio::pin!(tick);
-                tokio::select! {
-                    biased;
-                    () = &mut tick => (),
-                    () = tokio::time::sleep(Duration::from_millis(150)) => {
-                        update_indicator(&mut session, surface, "Refreshing…".into())?;
-                        tick.await;
-                        update_indicator(&mut session, surface, previous)?;
-                    }
-                }
                 refresh = Instant::now() + REFRESH;
-                break None;
+                if app.tick(paths) {
+                    break None;
+                }
+                continue;
             }
-            let wait = if app.reports.busy() {
+            let wait = if app.reports.busy() || app.reads.needs_polling() {
                 remaining.min(Duration::from_millis(80))
             } else {
                 remaining
@@ -1377,33 +1255,17 @@ pub(in crate::cli) async fn open(paths: &Paths, start: Start) -> Result<()> {
                 if matches!(e.sheet.as_deref(), Some("calendar" | "calendar-scale")) =>
             {
                 if app.upcoming.disable_calendar() && app.tab == Tab::Schedule && app.browsing() {
-                    app.reload(paths).await;
+                    app.reload(paths);
                 }
             }
             Some(input) => {
-                let manual = match &input {
-                    Input::Key(k) => {
-                        k.is("ctrl+r")
-                            || (app.paused_at.is_some() && k.is("p") && app.focus().is_none())
-                    }
-                    Input::Event(Event::Action(a)) | Input::Msg(_, Event::Action(a)) => {
-                        a.id == "main.nav.refresh"
-                            || (app.paused_at.is_some() && a.id == "main.nav.pause")
-                    }
-                    _ => false,
-                } && app.pending.is_none()
-                    && app.dialog.is_none()
-                    && app.picker.is_none();
-                if manual {
-                    update_indicator(&mut session, surface, "Refreshing…".into())?;
-                }
+                let sequence = app.reads.sequence();
                 match app.handle(paths, input).await {
                     Ok(false) => break,
                     Err(e) => app.error = Some(format!("{e:#}")),
                     Ok(true) => (),
                 }
-                if manual {
-                    update_indicator(&mut session, surface, app.update_label().0)?;
+                if app.reads.sequence() != sequence {
                     refresh = Instant::now() + REFRESH;
                 }
             }
@@ -1414,22 +1276,8 @@ pub(in crate::cli) async fn open(paths: &Paths, start: Start) -> Result<()> {
             app.notice = Some((Tone::Error, format!("Clipboard copy failed: {e}")));
         }
     }
+    app.reads.cancel();
     session.close()?;
-    Ok(())
-}
-
-// Avoid building a second full calendar just to change one status segment.
-// Always restore the text before returning to the diff-based renderer.
-fn update_indicator(session: &mut Session, surface: tern_sdk::Surface, text: String) -> Result<()> {
-    use tern_sdk::wire::{Op, TextMode};
-    session.send(
-        surface,
-        vec![Op::Text {
-            id: "dock.health.updated".into(),
-            mode: TextMode::Replace,
-            text,
-        }],
-    )?;
     Ok(())
 }
 
@@ -1438,6 +1286,36 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tern_sdk::Key;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{UnixListener, UnixStream},
+    };
+
+    async fn read_request(listener: &UnixListener) -> (UnixStream, Value) {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut line = String::new();
+        stream.read_to_string(&mut line).await.unwrap();
+        (stream, serde_json::from_str(&line).unwrap())
+    }
+
+    async fn respond(mut stream: UnixStream, request: &Value, mut body: Value) {
+        body["id"] = request["id"].clone();
+        stream
+            .write_all(format!("{body}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    async fn reply(listener: &UnixListener, command: Value, body: Value) {
+        let (stream, request) = read_request(listener).await;
+        assert_eq!(request["command"], command);
+        respond(stream, &request, body).await;
+    }
+
+    async fn reload(app: &mut Dashboard, paths: &Paths) {
+        app.reload(paths);
+        app.finish_read(paths).await;
+    }
 
     fn keyboard_hints(app: &Dashboard) -> Vec<(String, String)> {
         let view = app.view(180);
@@ -1647,25 +1525,6 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_retries_only_the_inspected_target_and_refreshes_on_rejection() {
-        use tokio::{
-            io::{AsyncReadExt, AsyncWriteExt},
-            net::UnixListener,
-        };
-
-        async fn reply(listener: &UnixListener, command: Value, body: Value) {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut line = String::new();
-            stream.read_to_string(&mut line).await.unwrap();
-            let request: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(request["command"], command);
-            let mut response = body;
-            response["id"] = request["id"].clone();
-            stream
-                .write_all(format!("{response}\n").as_bytes())
-                .await
-                .unwrap();
-        }
-
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(
             Some(dir.path().join("config.toml")),
@@ -1700,11 +1559,12 @@ mod tests {
                     reply(&listener, inspect.clone(), json!({"result":first})).await;
                 },
                 async {
-                    app.reload(&paths).await;
+                    reload(&mut app, &paths).await;
                     assert_eq!(app.selected(), "first.repo");
                     app.handle(&paths, Input::Key(Key::named("enter")))
                         .await
                         .unwrap();
+                    app.finish_read(&paths).await;
                     assert_eq!(app.cleanup.inspected().unwrap()["id"], "first.repo");
                 },
             );
@@ -1752,6 +1612,7 @@ mod tests {
                     app.handle(&paths, click("layer.confirm-sheet.foot.confirm"))
                         .await
                         .unwrap();
+                    app.finish_read(&paths).await;
                 },
             );
         })
@@ -1856,7 +1717,7 @@ rrule = "FREQ=DAILY"
             tab: Tab::Tasks,
             ..Default::default()
         };
-        app.reload(&paths).await;
+        reload(&mut app, &paths).await;
         app.prepare_inspector(&paths, 160);
         let select = || {
             Input::Event(Event::Select(tern_sdk::wire::Select {
@@ -1906,6 +1767,7 @@ rrule = "FREQ=DAILY"
         app.handle(&paths, Input::Key(Key::named("enter")))
             .await
             .unwrap();
+        app.finish_read(&paths).await;
         assert_eq!(app.task.as_ref().unwrap().value["task"]["id"], "first");
         app.handle(&paths, Input::Key(Key::named("escape")))
             .await
@@ -1915,6 +1777,7 @@ rrule = "FREQ=DAILY"
         app.handle(&paths, Input::Key(Key::named("enter")))
             .await
             .unwrap();
+        app.finish_read(&paths).await;
         assert_eq!(
             app.task.as_ref().unwrap().value["task"]["id"],
             "second.task"
@@ -1931,6 +1794,7 @@ rrule = "FREQ=DAILY"
         )
         .await
         .unwrap();
+        app.finish_read(&paths).await;
         assert!(app.run.is_none());
         assert_eq!(app.task.unwrap().value["task"]["id"], "first");
     }
@@ -2033,7 +1897,8 @@ rrule = "FREQ=DAILY"
         app.handle(&paths, click_control("summary-history-failures"))
             .await
             .unwrap();
-        app.tick(&paths).await;
+        app.tick(&paths);
+        app.finish_read(&paths).await;
         let ids = lists::visible_runs(app.runs(), app.filter())
             .map(|r| r["id"].as_str().unwrap())
             .collect::<Vec<_>>();
@@ -2094,7 +1959,8 @@ rrule = "FREQ=DAILY"
         assert!(app.tab == Tab::Schedule);
         assert_eq!(app.upcoming.mode_key(), "schedule");
         assert!(app.filter().text().is_empty());
-        app.navigate(&paths, Tab::Schedule).await;
+        app.navigate(&paths, Tab::Schedule);
+        app.finish_read(&paths).await;
         assert!(app.upcoming.calendar().is_some());
         assert_eq!(app.filter().text(), "deploy");
     }
@@ -2136,17 +2002,20 @@ rrule = "FREQ=DAILY"
             ..Default::default()
         };
         app.filter_mut().set_text("other");
-        app.reload(&paths).await;
+        reload(&mut app, &paths).await;
         assert_eq!(app.selected(), "other");
-        app.show_task(&paths, "build", None).await.unwrap();
+        app.show_task(&paths, "build", None);
+        app.finish_read(&paths).await;
         app.handle(&paths, click_control("task-history"))
             .await
             .unwrap();
+        app.finish_read(&paths).await;
         assert_eq!(app.selected(), "build");
         assert_eq!(app.runs().len(), 1);
         app.handle(&paths, click_control("clear-history-task"))
             .await
             .unwrap();
+        app.finish_read(&paths).await;
         assert_eq!(app.runs().len(), 2);
         app.handle(&paths, click_control("back")).await.unwrap();
         assert_eq!(app.task.as_ref().unwrap().value["task"]["id"], "build");
@@ -2173,10 +2042,12 @@ rrule = "FREQ=DAILY"
         app.handle(&paths, Input::Key(Key::named("p")))
             .await
             .unwrap();
-        app.tick(&paths).await;
+        app.tick(&paths);
+        app.finish_read(&paths).await;
         assert_eq!(app.runs()[0]["id"], "old");
         assert!(app.update_label().0.starts_with("Paused"));
         app.handle(&paths, click_control("refresh")).await.unwrap();
+        app.finish_read(&paths).await;
         assert!(app.runs().is_empty());
         assert!(app.paused_at.is_some());
         app.handle(&paths, Input::Key(Key::named("/")))
@@ -2208,6 +2079,7 @@ rrule = "FREQ=DAILY"
         app.handle(&paths, Input::Key(Key::named("p")))
             .await
             .unwrap();
+        app.finish_read(&paths).await;
         assert!(app.paused_at.is_none());
         assert!(app.update_label().0.starts_with("Updated"));
     }
@@ -2240,7 +2112,7 @@ rrule = "FREQ=DAILY"
             tab: Tab::Tasks,
             ..Default::default()
         };
-        app.reload(&paths).await;
+        reload(&mut app, &paths).await;
         app.filter_mut().set_text("build");
         app.filter_mut().repo = "/tmp/two/org/check".into();
         app.filter_mut().status = "Disabled".into();
@@ -2271,13 +2143,15 @@ rrule = "FREQ=DAILY"
         app.handle(&paths, click_control("views-close"))
             .await
             .unwrap();
-        app.navigate(&paths, Tab::Tasks).await;
+        app.navigate(&paths, Tab::Tasks);
+        app.finish_read(&paths).await;
         app.handle(&paths, click_control("saved-views"))
             .await
             .unwrap();
         app.handle(&paths, click_control("views-open-0"))
             .await
             .unwrap();
+        app.finish_read(&paths).await;
         assert_eq!(app.selected(), "build_two");
         assert_eq!(app.tasks.visible(app.filter()).len(), 1);
         assert_eq!(app.filter().text(), "build");
@@ -2347,17 +2221,9 @@ rrule = "FREQ=DAILY"
     }
 
     #[tokio::test]
-    async fn blocked_manual_run_offers_the_blocker_instead_of_confirmation() {
-        use tokio::{
-            io::{AsyncReadExt, AsyncWriteExt},
-            net::UnixListener,
-        };
+    async fn manual_run_requires_a_guard_and_confirms_the_exact_reviewed_request() {
         let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::new(
-            Some(dir.path().join("config.toml")),
-            Some(dir.path().into()),
-        )
-        .unwrap();
+        let paths = dashboard_paths(&dir);
         let listener = UnixListener::bind(&paths.socket).unwrap();
         let mut app = Dashboard {
             status: json!({"runs":[]}),
@@ -2369,57 +2235,350 @@ rrule = "FREQ=DAILY"
             }),
             ..Default::default()
         };
-        for blocked in [true, false] {
-            let daemon = async {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut line = String::new();
-                stream.read_to_string(&mut line).await.unwrap();
-                let req: Value = serde_json::from_str(&line).unwrap();
-                assert_eq!(
-                    req["command"],
-                    json!({"method":"run_preview","task_id":"build"})
-                );
-                let response = if blocked {
-                    json!({"id":req["id"],"error":"Task is locked","blocking_run_id":"build.1"})
+        let preview = json!({
+            "would_enqueue":true,"repo":"/work/checked","resources":["gpu"],"timeout_secs":1800
+        });
+        let guard = json!({"repo":"test-digest"});
+        let mut reviewed = preview.clone();
+        reviewed["guard"] = guard.clone();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for response in [
+                json!({"error":"Task is locked","blocking_run_id":"build.1"}),
+                json!({"result":preview}),
+                json!({"result":reviewed}),
+            ] {
+                let blocked = response["error"].is_string();
+                let guarded = response["result"]["guard"].is_object();
+                app.handle(&paths, Input::Key(Key::named("r")))
+                    .await
+                    .unwrap();
+                assert!(app.pending.is_none());
+                reply(
+                    &listener,
+                    json!({"method":"run_preview","task_id":"build"}),
+                    response,
+                )
+                .await;
+                app.finish_read(&paths).await;
+                let view = app.view(150);
+                if blocked {
+                    assert!(view.regions()[2].is_none());
+                    let dock = view.regions()[1].unwrap();
+                    let text = dock.to_json().to_string();
+                    assert!(text.contains("Task is locked") && !text.contains("run --dry-run"));
+                    assert!(dock.child_nodes().iter().any(|row| {
+                        row.kind() == "row"
+                            && row.child_nodes().iter().any(|node| {
+                                node.kind() == "button" && node.props()["key"] == "jump-run-build.1"
+                            })
+                    }));
+                } else if !guarded {
+                    assert!(view.regions()[2].is_none());
+                    assert!(view.plain(150).contains("did not return a run guard"));
                 } else {
-                    json!({"id":req["id"],"result":{"would_enqueue":true,"repo":"/work/checked","resources":["gpu"],"timeout_secs":1800}})
-                };
-                stream
-                    .write_all(format!("{response}\n").as_bytes())
-                    .await
-                    .unwrap();
-            };
-            let (_, result) = tokio::join!(daemon, app.handle(&paths, Input::Key(Key::named("r"))));
-            result.unwrap();
-            let view = app.view(150);
-            if blocked {
-                assert!(view.regions()[2].is_none());
-                let dock = view.regions()[1].unwrap();
-                let text = dock.to_json().to_string();
-                assert!(text.contains("Task is locked"));
-                assert!(!text.contains("run --dry-run"));
-                assert!(dock.child_nodes().iter().any(|row| {
-                    row.kind() == "row"
-                        && row.child_nodes().iter().any(|node| {
-                            node.kind() == "button"
-                                && node.props().get("key").and_then(Value::as_str)
-                                    == Some("jump-run-build.1")
-                        })
-                }));
-            } else {
-                let sheet = view.regions()[2].unwrap().to_json().to_string();
-                assert!(sheet.contains("/work/checked") && sheet.contains("gpu"));
-                assert!(
-                    view.plain(150)
-                        .lines()
-                        .any(|line| line.split_whitespace().eq(["Timeout", "30m"]))
-                );
-                app.handle(&paths, Input::Key(Key::named("escape")))
-                    .await
-                    .unwrap();
-                assert!(app.pending.is_none() && app.preview.is_none());
+                    let sheet = view.regions()[2].unwrap().to_json().to_string();
+                    assert!(sheet.contains("/work/checked") && sheet.contains("gpu"));
+                    assert!(
+                        view.plain(150)
+                            .lines()
+                            .any(|line| line.split_whitespace().eq(["Timeout", "30m"]))
+                    );
+                }
             }
-        }
+            let (_, result) = tokio::join!(
+                reply(
+                    &listener,
+                    json!({"method":"run_if_current","task_id":"build","guard":guard}),
+                    json!({"result":{"id":"build-1"}})
+                ),
+                app.handle(&paths, click("layer.confirm-sheet.foot.confirm")),
+            );
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(app.pending.is_none() && app.preview.is_none());
+        assert_eq!(
+            app.notice.unwrap(),
+            (Tone::Success, "Queued run build-1".to_owned())
+        );
+    }
+
+    fn dashboard_paths(dir: &tempfile::TempDir) -> Paths {
+        Paths::new(
+            Some(dir.path().join("config.toml")),
+            Some(dir.path().to_owned()),
+        )
+        .unwrap()
+    }
+
+    fn tab_click(label: &str) -> Input<()> {
+        Input::Event(Event::Select(tern_sdk::wire::Select {
+            id: "main.nav.tabs".into(),
+            item: label.into(),
+            ..Default::default()
+        }))
+    }
+
+    #[tokio::test]
+    async fn slow_history_refresh_keeps_rows_and_preserves_live_search_caret_and_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = dashboard_paths(&dir);
+        let listener = UnixListener::bind(&paths.socket).unwrap();
+        let at = Local::now() - chrono::TimeDelta::minutes(3);
+        let first = json!({"id":"first","task_id":"build","status":"success"});
+        let second = json!({"id":"second","task_id":"build","status":"success"});
+        let mut app = Dashboard {
+            tab: Tab::History,
+            history: json!([first, second]),
+            updated: Some(at),
+            ..Default::default()
+        };
+        app.move_by(0);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            app.handle(
+                &paths,
+                Input::Key(Key {
+                    ctrl: true,
+                    ..Key::named("r")
+                }),
+            )
+            .await
+            .unwrap();
+            reply(
+                &listener,
+                json!({"method":"status"}),
+                json!({"result":{"runs":[]}}),
+            )
+            .await;
+            let (stream, request) = read_request(&listener).await;
+            assert_eq!(request["command"]["method"], "history_page");
+            assert!(app.update_label().0.contains("Refreshing…"));
+            assert_eq!(app.updated, Some(at));
+            assert_eq!(app.selected(), "first");
+
+            app.handle(&paths, Input::Key(Key::named("down")))
+                .await
+                .unwrap();
+            app.handle(&paths, Input::Key(Key::named("/")))
+                .await
+                .unwrap();
+            app.handle(
+                &paths,
+                Input::Event(Event::Edit(tern_sdk::wire::Edit {
+                    id: SEARCH.into(),
+                    text: "build".into(),
+                    cursor: 3,
+                    ..Default::default()
+                })),
+            )
+            .await
+            .unwrap();
+            assert_eq!(app.selected(), "second");
+            assert_eq!(app.focus(), Some(SEARCH));
+            respond(
+                stream,
+                &request,
+                json!({"result":{"runs":[
+                    {"id":"new","task_id":"build","status":"success"}, second, first
+                ]}}),
+            )
+            .await;
+            app.finish_read(&paths).await;
+        })
+        .await
+        .unwrap();
+        assert_ne!(app.updated, Some(at));
+        assert_eq!(app.runs()[0]["id"], "new");
+        assert_eq!(app.selected(), "second");
+        assert_eq!(app.filter().text(), "build");
+        assert_eq!(app.filter().caret(), 3);
+        assert_eq!(app.focus(), Some(SEARCH));
+    }
+
+    #[tokio::test]
+    async fn late_history_reply_cannot_replace_a_snapshot_after_tab_switch_and_quit() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = dashboard_paths(&dir);
+        let listener = UnixListener::bind(&paths.socket).unwrap();
+        let mut app = Dashboard {
+            tab: Tab::History,
+            history: json!([{"id":"kept"}]),
+            ..Default::default()
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            assert!(app.tick(&paths));
+            let online = json!({"result":{"runs":[]}});
+            reply(&listener, json!({"method":"status"}), online.clone()).await;
+            let (old_stream, old_request) = read_request(&listener).await;
+            assert_eq!(old_request["command"]["method"], "history_page");
+            // Buffer a result on the obsolete socket without applying it to the UI.
+            respond(
+                old_stream,
+                &old_request,
+                json!({"result":{"runs":[{"id":"discarded"}]}}),
+            )
+            .await;
+            assert!(app.handle(&paths, tab_click("Locks")).await.unwrap());
+            reply(&listener, json!({"method":"status"}), online).await;
+            let (_waiting_for_locks, request) = read_request(&listener).await;
+            assert_eq!(request["command"]["method"], "lock_list");
+            assert!(app.tab == Tab::Locks);
+            assert_eq!(app.history[0]["id"], "kept");
+            assert!(app.update_label().0.contains("Refreshing…"));
+            assert!(
+                !app.handle(&paths, Input::Key(Key::named("q")))
+                    .await
+                    .unwrap()
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_delayed_event_page_does_not_trap_the_dashboard_in_run_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = dashboard_paths(&dir);
+        let listener = UnixListener::bind(&paths.socket).unwrap();
+        let mut app = Dashboard {
+            run: Some(json!({"run":{"id":"audit.run","task_id":"build","status":"success"}})),
+            ..Default::default()
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            app.handle(&paths, Input::Key(Key::named("tab")))
+                .await
+                .unwrap();
+            let (_waiting_for_events, request) = read_request(&listener).await;
+            assert_eq!(request["command"]["method"], "show_page");
+            assert_eq!(request["command"]["run_id"], "audit.run");
+            assert!(app.update_label().0.contains("Loading…"));
+            app.handle(&paths, Input::Key(Key::named("escape")))
+                .await
+                .unwrap();
+            assert!(app.browsing());
+            assert!(
+                !app.handle(&paths, Input::Key(Key::named("q")))
+                    .await
+                    .unwrap()
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn broken_status_keeps_last_tracked_runs_but_disables_live_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = dashboard_paths(&dir);
+        let listener = UnixListener::bind(&paths.socket).unwrap();
+        let at = Local::now() - chrono::TimeDelta::minutes(1);
+        let mut app = Dashboard {
+            tab: Tab::Runs,
+            updated: Some(at),
+            status: json!({"runs":[{"id":"saved-run","task_id":"build","status":"queued"}]}),
+            ..Default::default()
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            app.reload(&paths);
+            reply(
+                &listener,
+                json!({"method":"status"}),
+                json!({"error":"Connection broken"}),
+            )
+            .await;
+            app.finish_read(&paths).await;
+        })
+        .await
+        .unwrap();
+        assert_eq!(app.updated, Some(at));
+        assert_eq!(app.runs()[0]["id"], "saved-run");
+        assert!(!app.online());
+        let view = app.view(150).plain(150);
+        assert!(
+            view.contains("Daemon unavailable") && view.contains("build") && view.contains("Stale")
+        );
+        app.handle(&paths, click_control(operations::TEST_NOTIFICATION))
+            .await
+            .unwrap();
+        assert!(app.pending.is_none());
+    }
+
+    #[tokio::test]
+    async fn overview_watch_links_preserve_dotted_ids_and_respect_modal_and_tab_scope() {
+        use crate::{
+            model::RunStatus,
+            store::{Store, timeline::testing::run},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = dashboard_paths(&dir);
+        std::fs::write(
+            &paths.config,
+            r#"
+[tasks."review.docs"]
+repo = "/tmp"
+base_branch = "main"
+prompt = "Check"
+enabled = false
+dtstart = "2026-01-01T09:00:00"
+rrule = "FREQ=DAILY"
+"#,
+        )
+        .unwrap();
+        Store::open(&paths.database)
+            .unwrap()
+            .save(
+                &run("watch.run", "review.docs", Utc::now(), RunStatus::Success),
+                "finished",
+            )
+            .unwrap();
+
+        let mut app = Dashboard {
+            status: json!({"follow_ups":[{
+                "task_id":"review.docs", "key":"ci", "source_run":"watch.run",
+                "reservation":"reviewed", "expires_at":Utc::now() + chrono::TimeDelta::hours(1),
+            }]}),
+            ..Default::default()
+        };
+        let doc = tern_sdk::reconcile::Doc::from_view(app.view(160)).unwrap();
+        let find_click = |key: &str| {
+            let mut nodes = vec![doc.regions()[0].as_ref().unwrap()];
+            while let Some(node) = nodes.pop() {
+                if node.props().get("key").and_then(Value::as_str) == Some(key) {
+                    return click(node.id());
+                }
+                nodes.extend(node.children());
+            }
+            panic!("missing watch button {key}");
+        };
+        let task = || find_click("watch-task-review.docs");
+        let saved = || find_click("watch-run-watch.run");
+        app.handle(&paths, Input::Key(Key::named("?")))
+            .await
+            .unwrap();
+        app.handle(&paths, task()).await.unwrap();
+        app.finish_read(&paths).await;
+        assert!(app.dialog.is_some() && app.browsing());
+        app.handle(&paths, Input::Key(Key::named("escape")))
+            .await
+            .unwrap();
+        app.handle(&paths, task()).await.unwrap();
+        app.finish_read(&paths).await;
+        assert_eq!(
+            app.task.as_ref().unwrap().value["task"]["id"],
+            "review.docs"
+        );
+        app.handle(&paths, click_control("back")).await.unwrap();
+        app.handle(&paths, saved()).await.unwrap();
+        app.finish_read(&paths).await;
+        assert_eq!(app.run.as_ref().unwrap()["run"]["id"], "watch.run");
+        app.handle(&paths, tab_click("History")).await.unwrap(); // Tab strip is not active in detail.
+        assert_eq!(app.run.as_ref().unwrap()["run"]["id"], "watch.run");
+        app.navigate(&paths, Tab::History);
+        app.handle(&paths, task()).await.unwrap();
+        app.finish_read(&paths).await;
+        assert!(app.tab == Tab::History && app.browsing());
     }
 
     #[tokio::test]
@@ -2450,7 +2609,7 @@ rrule = "FREQ=DAILY"
             ]}),
             ..Default::default()
         };
-        app.refresh(&paths).await.unwrap();
+        app.overview = Overview::load(&paths, &app.status, Utc::now());
         app.move_by(0);
         assert_eq!(app.selected(), "failed");
         app.move_by(1);
@@ -2459,8 +2618,10 @@ rrule = "FREQ=DAILY"
         assert_eq!(app.selected(), "pr");
         app.move_by(1);
         let occurrence = app.overview.upcoming(app.filter()).next().unwrap().at;
-        app.reload(&paths).await;
-        app.open_row(&paths, None).await.unwrap();
+        reload(&mut app, &paths).await;
+        assert!(!app.online());
+        app.open_row(&paths, None);
+        app.finish_read(&paths).await;
         let detail = app.task.unwrap();
         assert_eq!(detail.value["task"]["id"], "daily");
         assert_eq!(detail.occurrence, Some(occurrence));
@@ -2516,6 +2677,7 @@ rrule = "FREQ=DAILY"
         app.handle(&paths, Input::Key(Key::named("enter")))
             .await
             .unwrap();
+        app.finish_read(&paths).await;
         assert_eq!(
             app.task.as_ref().unwrap().occurrence,
             Some(now + TimeDelta::hours(1))
@@ -2539,6 +2701,7 @@ rrule = "FREQ=DAILY"
         )
         .await
         .unwrap();
+        app.finish_read(&paths).await;
         assert_eq!(app.run.as_ref().unwrap()["run"]["id"], "earlier");
         assert_eq!(app.selected(), saved);
     }
@@ -2568,7 +2731,7 @@ rrule = "FREQ=DAILY"
             tab: Tab::Schedule,
             ..Default::default()
         };
-        app.reload(&paths).await;
+        reload(&mut app, &paths).await;
         app.prepare_inspector(&paths, 120);
         let (id, at) = app
             .upcoming
@@ -2593,6 +2756,7 @@ rrule = "FREQ=DAILY"
         app.handle(&paths, Input::Key(Key::named("enter")))
             .await
             .unwrap();
+        app.finish_read(&paths).await;
         assert_eq!(app.task.as_ref().unwrap().occurrence, Some(at));
         app.handle(&paths, Input::Key(Key::named("escape")))
             .await
@@ -2629,6 +2793,7 @@ rrule = "FREQ=DAILY"
         app.handle(&paths, select("main.body.upcoming"))
             .await
             .unwrap();
+        app.finish_read(&paths).await;
         assert_eq!(app.task.as_ref().unwrap().occurrence, Some(at));
     }
 
@@ -2679,7 +2844,7 @@ rrule = "FREQ=DAILY"
             task: Some(TaskDetail {
                 value: json!({
                     "task": {"id": "report", "enabled": true},
-                    "memory": {"source_run": "report-1", "decision": "Wait for CI"},
+                    "memory": {"source_run": "report-1", "revision": 1, "decision": "Wait for CI"},
                 }),
                 next_run: detail::NextRun::default(),
                 occurrence: None,
@@ -2715,7 +2880,8 @@ rrule = "FREQ=DAILY"
         app.handle(&paths, clear()).await.unwrap();
         let view = app.view(180);
         let text = view.regions()[2].unwrap().to_json().to_string();
-        assert!(text.contains("Clear task memory for report?") && text.contains("Clear memory"));
+        assert!(text.contains("Clear task memory for report") && text.contains("Clear memory"));
+        assert!(text.contains("revision 1") && text.contains("report-1"));
 
         app.handle(&paths, Input::Key(Key::named("escape")))
             .await

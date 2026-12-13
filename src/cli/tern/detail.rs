@@ -3,8 +3,8 @@
 use super::{
     EMPTY, OMP_DEFAULT,
     actions::{Action, OFFLINE},
-    field, format_duration, items, layout, local_time, model_name, relative, run_table, run_tone,
-    status_label, timestamp,
+    field, format_duration, freshness, items, layout, local_time, model_name, relative, run_table,
+    run_tone, status_label, timestamp,
     upcoming::Origin,
 };
 use crate::{
@@ -113,10 +113,24 @@ fn snapshot(paths: &Paths, task: &Task, task_value: Value, guarded: bool) -> Res
         "memory": null,
         "hold": null,
         "follow_ups": [],
+        "freshness": null,
     });
+    if let Ok(store) = &store {
+        match crate::store::freshness::snapshot(
+            store.as_ref(),
+            &task.id,
+            task.enabled,
+            task.max_unchecked_secs,
+            next,
+            now,
+        ) {
+            Ok(data) => value["freshness"] = serde_json::to_value(data)?,
+            Err(error) => value["freshness_error"] = format!("{error:#}").into(),
+        }
+    }
     match store {
         Ok(Some(store)) => {
-            match store.task_memory(task) {
+            match store.memory_snapshot(task) {
                 Ok(memory) => value["memory"] = serde_json::to_value(memory)?,
                 Err(error) => value["memory_error"] = format!("{error:#}").into(),
             }
@@ -493,13 +507,14 @@ fn identity(task: &Value, interactive: bool) -> ui::Card<()> {
 }
 
 fn overview(
-    task: &Value,
-    next: &Value,
+    value: &Value,
     last: StatItem,
     occurrence: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
     interactive: bool,
 ) -> ui::Card<()> {
+    let task = &value["task"];
+    let next = &value["next_run"];
     let mut overview = if interactive {
         layout::card("Task overview", Icon::Gauge).key("task-overview")
     } else {
@@ -521,6 +536,13 @@ fn overview(
             last,
             StatItem::new("Timeout", timeout),
         ])))
+        .child(freshness::details(
+            &value["freshness"],
+            value["freshness_error"]
+                .as_str()
+                .or(value["task_state_error"].as_str()),
+            now,
+        ))
         .child(
             ui::kv()
                 .item("Model", model)
@@ -650,6 +672,9 @@ fn memory_card(value: &Value, online: Option<bool>) -> ui::Card<()> {
         for url in items(&memory["watch"]).iter().filter_map(Value::as_str) {
             info = info.item("Watch", reference(url));
         }
+        if let Some(revision) = memory["revision"].as_i64() {
+            info = info.item("Revision", revision.to_string());
+        }
         card.child(
             info.item("Source run", field(memory, "source_run"))
                 .item("Updated", super::run_field(memory, "updated_at")),
@@ -667,10 +692,12 @@ fn memory_card(value: &Value, online: Option<bool>) -> ui::Card<()> {
         card.child(
             layout::toolbar()
                 .children(source_run_button(memory))
-                .child(if online {
-                    button.on_click(())
-                } else {
+                .child(if !online {
                     button.disabled("Start the daemon to clear saved memory.")
+                } else if !memory["revision"].is_i64() {
+                    button.disabled("Reload task memory to review its current revision.")
+                } else {
+                    button.on_click(())
                 }),
         )
     } else {
@@ -815,16 +842,17 @@ fn settings(value: &Value) -> ui::Kv<()> {
     } else {
         sources["advisor_model"].as_str()
     };
+    for (key, origin, label) in [
+        ("timeout_secs", "timeout", "Timeout"),
+        ("max_start_delay_secs", "max_start_delay", "Max start delay"),
+        ("max_unchecked_secs", "max_unchecked", "Max unchecked"),
+    ] {
+        let text = task[key]
+            .as_u64()
+            .map_or_else(|| EMPTY.to_owned(), duration);
+        settings = settings.item(label, sourced(origin, text));
+    }
     settings = settings
-        .item(
-            "Timeout",
-            sourced(
-                "timeout",
-                task["timeout_secs"]
-                    .as_u64()
-                    .map_or_else(|| EMPTY.to_owned(), duration),
-            ),
-        )
         .item("Model", sourced("model", model.to_owned()))
         .item("Effort", sourced(effort_key, effort))
         .item(
@@ -987,8 +1015,7 @@ fn render(
     if shown(Section::Overview) {
         page = page
             .child(overview(
-                task,
-                next,
+                value,
                 last_stat(runs, history_error.is_some(), now),
                 occurrence,
                 now,
@@ -1563,13 +1590,13 @@ mod tests {
         let config = dir.path().join("config.toml");
         std::fs::write(
             &config,
-            "[defaults]\nrepo = '/tmp'\nbase_branch = 'main'\ntimeout = '2h'\n",
+            "[defaults]\nrepo = '/tmp'\nbase_branch = 'main'\ntimeout = '2h'\nmax_unchecked = '2d'\n",
         )
         .unwrap();
         std::fs::create_dir(dir.path().join("tasks")).unwrap();
         std::fs::write(
             dir.path().join("tasks/reviews.toml"),
-            "[defaults]\ntimeout = '30m'\n[tasks.review]\nbase_branch = 'stable'\nprompt = 'Check reports'\nrrule = 'FREQ=DAILY'\ndtstart = '2030-04-07T09:00:00'\n",
+            "[defaults]\ntimeout = '30m'\n[tasks.review]\nbase_branch = 'stable'\nprompt = 'Check reports'\nrrule = 'FREQ=DAILY'\ndtstart = '2030-04-07T09:00:00'\nmax_start_delay = '90s'\n",
         ).unwrap();
         let paths = Paths::new(Some(config), Some(dir.path().to_owned())).unwrap();
         let value = load_dashboard(&paths, "review").await.unwrap();
@@ -1578,16 +1605,23 @@ mod tests {
             ..NextRun::default()
         };
         let text = page(ui::col(), &value, None, None, &form, false, None).plain(240);
-        for (value, origin) in [
-            ("/tmp", "config.toml:2 (main defaults)"),
-            ("30m", "tasks/reviews.toml:2 (task-file defaults)"),
-            ("stable", "tasks/reviews.toml:4 (task)"),
-            ("Asia/Tokyo", "reveil built-in"),
-            ("omp default", "omp settings"),
+        for (label, value, origin) in [
+            ("Repo", "/tmp", "config.toml:2 (main defaults)"),
+            (
+                "Timeout",
+                "30m",
+                "tasks/reviews.toml:2 (task-file defaults)",
+            ),
+            ("Base branch", "stable", "tasks/reviews.toml:4 (task)"),
+            ("Max start delay", "1m 30s", "tasks/reviews.toml:8 (task)"),
+            ("Max unchecked", "2d", "config.toml:5 (main defaults)"),
+            ("Timezone", "Asia/Tokyo", "reveil built-in"),
+            ("Model", "omp default", "omp settings"),
         ] {
             assert!(
-                text.lines()
-                    .any(|line| line.contains(value) && line.contains(origin)),
+                text.lines().any(|line| line.contains(label)
+                    && line.contains(value)
+                    && line.contains(origin)),
                 "{text}"
             );
         }

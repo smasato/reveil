@@ -25,6 +25,14 @@ pub(crate) enum Notice {
         finished: bool,
         approval_at: Option<DateTime<Utc>>,
     },
+    FollowUp {
+        task_id: String,
+        key: String,
+        source_run: String,
+        reservation: String,
+        fingerprint: String,
+        expired: bool,
+    },
     ClosedPr {
         id: String,
         segment: u32,
@@ -45,6 +53,10 @@ pub(crate) enum Notice {
         task: String,
         period: String,
         start: NaiveDate,
+    },
+    Freshness {
+        task: String,
+        stretch: super::freshness::Stretch,
     },
     TernWait,
     Suspended,
@@ -80,6 +92,7 @@ impl Notice {
                     && run.finished_at.is_some() == *finished
                     && run.approval.as_ref().map(|a| a.requested_at) == *approval_at
             }
+            Self::FollowUp { .. } => false,
             Self::ClosedPr { segment, .. } | Self::PrCheck { segment, .. } => {
                 run.segment == *segment
                     && run.status == RunStatus::Attention
@@ -94,6 +107,7 @@ impl Notice {
                         .is_some_and(|s| s.starts_with("failed: "))
             }
             Self::Budget { .. }
+            | Self::Freshness { .. }
             | Self::TernWait
             | Self::Suspended
             | Self::ScopedSuspended { .. } => false,

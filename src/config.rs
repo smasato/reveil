@@ -17,6 +17,8 @@
 //! base_remote = "origin"
 //! timezone = "Asia/Tokyo"
 //! timeout = "2h"
+//! # max_start_delay = "30m" skips a scheduled run that cannot start in time
+//! # max_unchecked = "48h" flags a task that goes too long without a check
 //! # model / "thinking" optional; omission means omp native inheritance
 //! # advisor_model = "anthropic/claude-opus-5-5:high" sets omp's advisor role
 //! # for the run (file-only, like preflight)
@@ -114,6 +116,8 @@ pub(crate) const COMMON_FIELDS: &[&str] = &[
     "base_branch",
     "timezone",
     "timeout",
+    "max_start_delay",
+    "max_unchecked",
     "model",
     "thinking",
     "reschedule",
@@ -141,6 +145,8 @@ pub(crate) const TASK_FIELDS: &[&str] = &[
     "base_branch",
     "timezone",
     "timeout",
+    "max_start_delay",
+    "max_unchecked",
     "model",
     "thinking",
     "reschedule",
@@ -232,6 +238,8 @@ struct RawDefaults {
     base_branch: Option<String>,
     timezone: Option<String>,
     timeout: Option<RawDuration>,
+    max_start_delay: Option<RawDuration>,
+    max_unchecked: Option<RawDuration>,
     model: Option<String>,
     thinking: Option<String>,
     advisor_model: Option<String>,
@@ -274,6 +282,8 @@ struct RawTask {
     base_branch: Option<String>,
     timezone: Option<String>,
     timeout: Option<RawDuration>,
+    max_start_delay: Option<RawDuration>,
+    max_unchecked: Option<RawDuration>,
     model: Option<String>,
     thinking: Option<String>,
     advisor_model: Option<String>,
@@ -656,6 +666,8 @@ fn build_config(
 fn check_defaults(defaults: &RawDefaults, limits: &BTreeMap<String, usize>) -> Result<()> {
     for (field, value) in [
         ("timeout", &defaults.timeout),
+        ("max_start_delay", &defaults.max_start_delay),
+        ("max_unchecked", &defaults.max_unchecked),
         ("reschedule_min", &defaults.reschedule_min),
         ("reschedule_max", &defaults.reschedule_max),
     ] {
@@ -1067,10 +1079,14 @@ fn build_task(
         .transpose()
         .map_err(|e| fail(&e.to_string()))?
         .unwrap_or_else(|| "Asia/Tokyo".to_string());
-    let timeout_secs = match pick!(timeout) {
-        None => 2 * 60 * 60,
-        Some(value) => duration_secs("timeout", value).map_err(|e| fail(&e.to_string()))?,
+    let duration = |field: &str, value: Option<&RawDuration>| {
+        value
+            .map(|value| duration_secs(field, value).map_err(|e| fail(&e.to_string())))
+            .transpose()
     };
+    let timeout_secs = duration("timeout", pick!(timeout))?.unwrap_or(2 * 60 * 60);
+    let max_start_delay_secs = duration("max_start_delay", pick!(max_start_delay))?;
+    let max_unchecked_secs = duration("max_unchecked", pick!(max_unchecked))?;
     let model = pick!(model, Omp)
         .map(|s| check_nonempty("model", s))
         .transpose()
@@ -1110,15 +1126,10 @@ fn build_task(
         validate_budget(own).wrap_err_with(|| format!("task '{id}'"))?;
     }
     let reschedule = if pick!(reschedule).copied().unwrap_or(false) {
-        let bound = |field: &str, value: Option<&RawDuration>| {
-            value
-                .map(|value| duration_secs(field, value).map_err(|e| fail(&e.to_string())))
-                .transpose()
-        };
         let min_secs =
-            bound("reschedule_min", pick!(reschedule_min))?.unwrap_or(RESCHEDULE_MIN_SECS);
+            duration("reschedule_min", pick!(reschedule_min))?.unwrap_or(RESCHEDULE_MIN_SECS);
         let max_secs =
-            bound("reschedule_max", pick!(reschedule_max))?.unwrap_or(RESCHEDULE_MAX_SECS);
+            duration("reschedule_max", pick!(reschedule_max))?.unwrap_or(RESCHEDULE_MAX_SECS);
         if min_secs > max_secs {
             return Err(fail(&format!(
                 "reschedule_min ({}) must not exceed reschedule_max ({})",
@@ -1160,6 +1171,8 @@ fn build_task(
         base_branch,
         timezone,
         timeout_secs,
+        max_start_delay_secs,
+        max_unchecked_secs,
         model,
         thinking,
         advisor_model,
@@ -1257,28 +1270,27 @@ fn check_model_ref(value: &str) -> Result<String> {
     }
 }
 
-/// A duration field (`timeout`, `reschedule_min`, `reschedule_max`) accepts a
-/// humantime duration ("2h", "90m", "3600s") or a bare integer meaning
-/// seconds. Returns the normalized file spelling and seconds.
-fn parse_duration(field: &str, value: &str) -> Result<(String, u64)> {
+/// Parse a humantime duration or bare integer seconds. Return the seconds
+/// and the trimmed spelling when it already contains units.
+fn parse_duration<'a>(field: &str, value: &'a str) -> Result<(u64, Option<&'a str>)> {
     let trimmed = value.trim();
-    let (normalized, secs) = if trimmed.chars().all(|c| c.is_ascii_digit()) {
-        let secs: u64 = trimmed
+    let (secs, spelling) = if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let secs = trimmed
             .parse()
             .wrap_err_with(|| format!("{field} is out of range"))?;
-        (format!("{secs}s"), secs)
+        (secs, None)
     } else {
         let d = humantime::parse_duration(trimmed)
             .map_err(|_| eyre!("{field} '{value}' is not a duration like 2h or 30m"))?;
-        (trimmed.to_string(), d.as_secs())
+        (d.as_secs(), Some(trimmed))
     };
     check_duration_secs(field, secs, Utc::now())?;
-    Ok((normalized, secs))
+    Ok((secs, spelling))
 }
 
 fn duration_secs(field: &str, value: &RawDuration) -> Result<u64> {
     match value {
-        RawDuration::String(text) => parse_duration(field, text).map(|(_, secs)| secs),
+        RawDuration::String(text) => parse_duration(field, text).map(|(secs, _)| secs),
         RawDuration::Seconds(n) if *n > 0 => {
             let secs = u64::try_from(*n).map_err(|_| eyre!("{field} is out of range"))?;
             check_duration_secs(field, secs, Utc::now())?;
@@ -1286,11 +1298,6 @@ fn duration_secs(field: &str, value: &RawDuration) -> Result<u64> {
         }
         RawDuration::Seconds(n) => Err(eyre!("{field} must be positive, got {n}")),
     }
-}
-
-#[cfg(test)]
-fn check_timeout_secs(secs: u64, now: DateTime<Utc>) -> Result<()> {
-    check_duration_secs("timeout", secs, now)
 }
 
 fn check_duration_secs(field: &str, secs: u64, now: DateTime<Utc>) -> Result<()> {
@@ -1372,14 +1379,17 @@ max_concurrent = 2
 tern_session = "reveil"
 
 # Shared task defaults. Only these fields may live here:
-# repo / base_remote / base_branch / timezone / timeout / model / thinking /
-# reschedule / reschedule_min / reschedule_max / follow_up
+# repo / base_remote / base_branch / timezone / timeout / max_start_delay /
+# max_unchecked / model / thinking / reschedule / reschedule_min /
+# reschedule_max / follow_up
 [defaults]
 # repo = "~/src/example"
 # base_branch = "main"          # required per task, here or in the task
 base_remote = "origin"
 timezone = "Asia/Tokyo"
 timeout = "2h"
+# max_start_delay = "30m"      # omit to allow scheduled runs to wait
+# max_unchecked = "48h"        # omit to disable overdue-check alerts
 # model = "claude-opus-4.1"     # omit to inherit normal omp settings
 # thinking = "medium"           # off|minimal|low|medium|high|xhigh|max|auto
 
@@ -1529,12 +1539,15 @@ fn atomic_write(target: &Path, contents: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Build the `Item` for a field/value pair, or `None` when the value clears
-/// the field (empty string on `model`/`thinking` only).
+/// Build the `Item` for a field/value pair, or `None` when an empty value
+/// removes an optional field.
 fn scalar_item(scope_label: &str, field: &str, value: &str) -> Result<Option<toml_edit::Item>> {
     use toml_edit::{Item, Value};
 
-    let optional = field == "model" || field == "thinking";
+    let optional = matches!(
+        field,
+        "model" | "thinking" | "max_start_delay" | "max_unchecked"
+    );
     if value.is_empty() {
         return if optional {
             Ok(None)
@@ -1565,10 +1578,13 @@ fn scalar_item(scope_label: &str, field: &str, value: &str) -> Result<Option<tom
             }
             Item::Value(Value::from(n))
         }
-        "timeout" | "reschedule_min" | "reschedule_max" => {
-            let (normalized, _) =
-                parse_duration(field, value).map_err(|e| eyre!("{scope_label}.{}", e))?;
-            Item::Value(Value::from(normalized))
+        "timeout" | "max_start_delay" | "max_unchecked" | "reschedule_min" | "reschedule_max" => {
+            let (secs, spelling) =
+                parse_duration(field, value).map_err(|e| eyre!("{scope_label}.{e}"))?;
+            Item::Value(match spelling {
+                Some(spelling) => Value::from(spelling),
+                None => Value::from(format!("{secs}s")),
+            })
         }
         "timezone" => {
             let canonical =
@@ -1696,9 +1712,10 @@ fn table_for_write<'a>(
 ///
 /// `scope` is `settings`, `defaults`, or `task` (`tasks` accepted). `task_id`
 /// must be `Some` exactly for the `task` scope. `value` is a typed scalar
-/// spelling (bool/integer/duration/IANA tz/etc.); an empty `value` clears
-/// `model`/`thinking` and is an error for every other field. Unknown fields
-/// and scopes are rejected before any write.
+/// spelling (bool/integer/duration/IANA tz/etc.); an empty `value` removes
+/// `model`, `thinking`, `max_start_delay` or `max_unchecked`, falling back
+/// to any inherited value. Unknown fields and scopes are rejected before
+/// any write.
 pub fn set_value(
     path: &Path,
     scope: &str,
@@ -2157,7 +2174,7 @@ enabled = true
     }
 
     #[test]
-    fn timeout_validation_uses_chrono_duration_and_deadline_ranges() {
+    fn duration_validation_uses_chrono_duration_and_deadline_ranges() {
         use chrono::TimeZone;
 
         let now = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
@@ -2167,13 +2184,15 @@ enabled = true
                 .num_seconds(),
         )
         .unwrap();
-        assert!(check_timeout_secs(last_seconds, now).is_ok());
-        assert!(check_timeout_secs(last_seconds + 1, now).is_err());
-        assert!(
-            check_timeout_secs(u64::try_from(TimeDelta::MAX.num_seconds()).unwrap(), now).is_err()
-        );
-        assert!(check_timeout_secs(u64::try_from(i64::MAX).unwrap(), now).is_err());
-        assert!(check_timeout_secs(u64::MAX, now).is_err());
+        assert!(check_duration_secs("timeout", last_seconds, now).is_ok());
+        for secs in [
+            last_seconds + 1,
+            u64::try_from(TimeDelta::MAX.num_seconds()).unwrap(),
+            u64::try_from(i64::MAX).unwrap(),
+            u64::MAX,
+        ] {
+            assert!(check_duration_secs("timeout", secs, now).is_err());
+        }
 
         let dir = dir();
         let path = base_file(dir.path());
@@ -2192,6 +2211,78 @@ enabled = true
         // Large but representable durations are accepted, without a product limit.
         set_value(&path, "defaults", None, "timeout", "31536000000").unwrap();
         assert_eq!(load(&path).unwrap().tasks["a"].timeout_secs, 31_536_000_000);
+    }
+
+    #[test]
+    fn optional_durations_reject_nonpositive_and_out_of_range_values() {
+        let dir = dir();
+        let path = base_file(dir.path());
+        let original = std::fs::read_to_string(&path).unwrap();
+        for field in ["max_start_delay", "max_unchecked"] {
+            for spelling in [
+                "0",
+                "-1",
+                "'0s'",
+                "'500ms'",
+                "''",
+                "'invalid'",
+                "9223372036854775807",
+                "'18446744073709551615s'",
+            ] {
+                for text in [
+                    format!("[defaults]\n{field} = {spelling}\n"),
+                    format!("{original}{field} = {spelling}\n"),
+                ] {
+                    let error = parse(&text).unwrap_err();
+                    assert!(format!("{error:#}").contains(field), "{error:#}");
+                }
+                let value = spelling.trim_matches('\'');
+                if !value.is_empty() {
+                    for (scope, id) in [("defaults", None), ("task", Some("a"))] {
+                        let error = set_value(&path, scope, id, field, value).unwrap_err();
+                        assert!(format!("{error:#}").contains(field), "{error:#}");
+                    }
+                }
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn optional_durations_resolve_main_task_file_and_task_values() {
+        let dir = dir();
+        let path = base_file(dir.path());
+        set_value(&path, "defaults", None, "max_start_delay", "3600").unwrap();
+        set_value(&path, "defaults", None, "max_unchecked", "2d").unwrap();
+        let tasks = tasks_dir(&path);
+        std::fs::create_dir(&tasks).unwrap();
+        std::fs::write(
+            tasks.join("report.toml"),
+            r#"[defaults]
+max_start_delay = 900
+max_unchecked = "12h"
+
+[tasks.report]
+prompt = "Review reports"
+rrule = "FREQ=DAILY"
+dtstart = "2025-01-01T08:00:00"
+max_start_delay = "1m"
+"#,
+        )
+        .unwrap();
+
+        let config = load(&path).unwrap();
+        assert_eq!(config.tasks["a"].max_start_delay_secs, Some(3600));
+        assert_eq!(config.tasks["a"].max_unchecked_secs, Some(172800));
+        assert_eq!(config.tasks["report"].max_start_delay_secs, Some(60));
+        assert_eq!(config.tasks["report"].max_unchecked_secs, Some(43200));
+
+        set_value(&path, "task", Some("report"), "max_start_delay", "").unwrap();
+        set_value(&path, "defaults", None, "max_unchecked", "").unwrap();
+        let config = load(&path).unwrap();
+        assert_eq!(config.tasks["report"].max_start_delay_secs, Some(900));
+        assert_eq!(config.tasks["report"].max_unchecked_secs, Some(43200));
+        assert_eq!(config.tasks["a"].max_unchecked_secs, None);
     }
 
     #[test]
@@ -2357,7 +2448,7 @@ enabled = true
         );
         assert_eq!(load(&path).unwrap().tasks["a"].timeout_secs, 3600);
 
-        // Empty clears model/thinking only.
+        // An empty value clears the explicit override.
         set_value(&path, "task", Some("a"), "model", "claude").unwrap();
         set_value(&path, "task", Some("a"), "model", "").unwrap();
         let text = std::fs::read_to_string(&path).unwrap();

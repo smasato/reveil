@@ -29,14 +29,26 @@ fn id(row: &Value) -> &str {
     row["id"].as_str().unwrap_or_default()
 }
 
+/// List only while Cleanup is visible. Inspection is requested on demand,
+/// not when moving selection or refreshing the table.
+pub(super) async fn inventory(paths: &Paths) -> Result<Vec<Value>> {
+    let Value::Array(mut rows) = cli::cleanup_inventory(paths, None).await? else {
+        bail!("Cleanup list did not return an inventory");
+    };
+    rows.retain(|row| !id(row).is_empty());
+    Ok(rows)
+}
+
+pub(super) async fn inspect(paths: &Paths, run_id: &str) -> Result<Value> {
+    let inspected = cli::cleanup_inventory(paths, Some(run_id)).await?;
+    if id(&inspected) != run_id {
+        bail!("Cleanup inspection did not return run {run_id}");
+    }
+    Ok(inspected)
+}
+
 impl Cleanup {
-    /// List only while Cleanup is visible. Inspection is requested on demand,
-    /// not when moving selection or refreshing the table.
-    pub(super) async fn refresh(&mut self, paths: &Paths) -> Result<()> {
-        let Value::Array(mut rows) = cli::cleanup_inventory(paths, None).await? else {
-            bail!("Cleanup list did not return an inventory");
-        };
-        rows.retain(|row| !id(row).is_empty());
+    pub(super) fn replace(&mut self, rows: Vec<Value>) {
         self.rows = rows;
         if self
             .inspected
@@ -45,7 +57,6 @@ impl Cleanup {
         {
             self.inspected = None;
         }
-        Ok(())
     }
 
     pub(super) fn row(&self, run_id: &str) -> Option<&Value> {
@@ -77,17 +88,14 @@ impl Cleanup {
         self.inspected.take().is_some()
     }
 
-    pub(super) async fn inspect(&mut self, paths: &Paths, run_id: &str) -> Result<()> {
-        let Some(row) = self.rows.iter_mut().find(|row| id(row) == run_id) else {
-            return Ok(());
-        };
-        let inspected = cli::cleanup_inventory(paths, Some(run_id)).await?;
-        if id(&inspected) != run_id {
-            bail!("Cleanup inspection did not return run {run_id}");
-        }
+    pub(super) fn set_inspected(&mut self, run_id: String, inspected: Value) {
+        let row = self
+            .rows
+            .iter_mut()
+            .find(|row| id(row) == run_id)
+            .expect("inspection belongs to the current inventory");
         *row = inspected;
-        self.inspected = Some(run_id.to_owned());
-        Ok(())
+        self.inspected = Some(run_id);
     }
 
     pub(super) fn view(

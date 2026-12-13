@@ -2,7 +2,7 @@
 //! Only events written before `kind` existed are identified by their old text.
 
 use super::{Store, encode_time, json_string, run_from_row};
-use crate::model::{RunRecord, RunStatus, RunTrigger};
+use crate::model::{ManualGuard, RunRecord, RunStatus, RunTrigger};
 use crate::usage;
 use chrono::{DateTime, Utc};
 use eyre::{Context, Result};
@@ -14,6 +14,13 @@ use serde_json::Value;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum RunEvent<'a> {
     State,
+    ManualQueued {
+        guard: &'a ManualGuard,
+    },
+    MissedInterval {
+        last_due: DateTime<Utc>,
+    },
+    StartDeadlineExceeded,
     UsagePulledForward {
         window: &'a str,
         remaining: f64,
@@ -29,6 +36,7 @@ pub(crate) enum RunEvent<'a> {
     BudgetExceeded,
     MergeWait,
     HumanWait,
+    OmpReady,
     PromptSubmissionIntent,
     UsageDeferred {
         due_at: DateTime<Utc>,
@@ -82,8 +90,26 @@ pub(super) fn append_snapshot(
         },
         "event",
     )?;
+    append(conn, &run.id, at, reason, &data)
+}
+
+pub(super) fn append_note(
+    conn: &Connection,
+    run_id: &str,
+    at: DateTime<Utc>,
+    reason: &str,
+    data: Value,
+) -> Result<()> {
+    let event = json_string(
+        &serde_json::json!({"version": 1, "kind": "note", "at": at, "reason": reason, "data": data}),
+        "event",
+    )?;
+    append(conn, run_id, at, reason, &event)
+}
+
+fn append(conn: &Connection, id: &str, at: DateTime<Utc>, reason: &str, data: &str) -> Result<()> {
     conn.prepare_cached("INSERT INTO events (run_id, at, reason, data) VALUES (?1, ?2, ?3, ?4)")?
-        .execute(params![run.id, encode_time(at), reason, data])
+        .execute(params![id, encode_time(at), reason, data])
         .wrap_err("insert run event")?;
     Ok(())
 }
@@ -125,8 +151,11 @@ impl RunEvent<'_> {
 
 /// Every `kind` an event carries: the [`RunEvent`] variants, and `note` for
 /// what [`Store::note`] appends.
-pub(super) const KINDS: [&str; 22] = [
+pub(super) const KINDS: [&str; 26] = [
     "state",
+    "manual_queued",
+    "missed_interval",
+    "start_deadline_exceeded",
     PULLED_KIND,
     FOLLOW_UP_KIND,
     "launch",
@@ -134,6 +163,7 @@ pub(super) const KINDS: [&str; 22] = [
     "budget_exceeded",
     "merge_wait",
     "human_wait",
+    "omp_ready",
     "prompt_submission_intent",
     "usage_deferred",
     "early_covered",
@@ -183,6 +213,17 @@ pub(crate) struct Baseline {
 }
 
 impl Store {
+    /// Only the original queue event owns the reviewed settings. Waiting
+    /// for a resource may append later snapshots to this run.
+    pub(crate) fn manual_guard(&self, id: &str) -> Result<Option<ManualGuard>> {
+        let raw: Option<String> = self.conn.prepare_cached(
+            "SELECT json_extract(data, '$.guard') FROM events WHERE run_id=?1 ORDER BY id LIMIT 1"
+        )?.query_row([id], |row| row.get(0))?;
+        raw.as_deref()
+            .map(|json| super::decode_json(json, "manual run guard"))
+            .transpose()
+    }
+
     /// Compare the latest attempt, not the latest *matching* attempt. A failed
     /// run or a new task definition must not reveal an older cached decision.
     /// Key-only tasks keep their original last-keyed-run semantics.
@@ -334,7 +375,11 @@ mod tests {
             source_run: "source".into(),
             attempt: 1,
         };
+        let guard = serde_json::from_value(serde_json::json!({"repo": "digest"})).unwrap();
         let events = [
+            RunEvent::ManualQueued { guard: &guard },
+            RunEvent::MissedInterval { last_due: at },
+            RunEvent::StartDeadlineExceeded,
             RunEvent::FollowUpQueued {
                 follow_up: &follow_up,
             },
@@ -351,6 +396,7 @@ mod tests {
                 remaining: 1.0,
                 resets_at: at,
             },
+            RunEvent::OmpReady,
             RunEvent::PromptSubmissionIntent,
             RunEvent::UsageDeferred { due_at: at },
             RunEvent::EarlyCovered {
@@ -375,6 +421,9 @@ mod tests {
             // or `history --reason` rejects its kind.
             match event {
                 RunEvent::State
+                | RunEvent::ManualQueued { .. }
+                | RunEvent::MissedInterval { .. }
+                | RunEvent::StartDeadlineExceeded
                 | RunEvent::UsagePulledForward { .. }
                 | RunEvent::FollowUpQueued { .. }
                 | RunEvent::Launch { .. }
@@ -382,6 +431,7 @@ mod tests {
                 | RunEvent::BudgetExceeded
                 | RunEvent::MergeWait
                 | RunEvent::HumanWait
+                | RunEvent::OmpReady
                 | RunEvent::PromptSubmissionIntent
                 | RunEvent::UsageDeferred { .. }
                 | RunEvent::EarlyCovered { .. }

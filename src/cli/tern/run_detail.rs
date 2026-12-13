@@ -5,8 +5,8 @@ mod follow;
 use super::{
     EMPTY,
     attention::{self, Category},
-    field, format_duration, items, layout, local_time, local_time_tz, run_field, run_tone,
-    status_label, timestamp,
+    field, format_duration, items, layout, local_time, local_time_tz, resources, run_field,
+    run_tone, status_label, timestamp,
 };
 use crate::{
     cli::{history::show, plural},
@@ -44,7 +44,7 @@ const RUN_DETAILS: &[(&str, &str)] = &[
     ("scheduled_at", "Scheduled"),
     ("started_at", "Started"),
     ("finished_at", "Finished"),
-    ("deadline", "Deadline"),
+    ("deadline", "Execution deadline"),
     ("repo", "Repository"),
     ("branch", "Branch"),
     ("worktree", "Worktree"),
@@ -328,24 +328,67 @@ fn outcome(run: &Value, interactive: bool) -> Option<ui::Card<()>> {
     Some(card.children(summary.map(ui::text::<()>)).children(notice))
 }
 
+fn queue_card(
+    run: &Value,
+    status: &Value,
+    now: DateTime<Utc>,
+    interactive: bool,
+) -> Option<ui::Card<()>> {
+    if run["status"] != "queued" {
+        return None;
+    }
+
+    let mut card = if interactive {
+        layout::card("Waiting to start", Icon::Clock).key("run-queue")
+    } else {
+        ui::card().head("Waiting to start")
+    };
+    let deadline = resources::start_deadline(run);
+    if let Some(at) = deadline {
+        let reached = now >= at;
+        card = card
+            .child(
+                ui::kv()
+                    .item("Start deadline", local_time_tz(at))
+                    .item("Time to start", resources::countdown(at, now)),
+            )
+            .child(
+                ui::text(if reached {
+                    "If still queued, this run will be skipped before starting the agent."
+                } else {
+                    "If this run does not start by its start deadline, it is skipped without starting the agent."
+                })
+                .tone(if reached { Tone::Warning } else { Tone::Muted }),
+            );
+    }
+
+    let waits = run["waiting"].as_array().or_else(|| {
+        let id = nonblank(&run["id"])?;
+        items(&status["runs"])
+            .iter()
+            .find(|queued| queued["id"] == id && queued["status"] == "queued")?["waiting"]
+            .as_array()
+    });
+    if let Some(waits) = waits {
+        if waits.is_empty() && deadline.is_none_or(|at| now < at) {
+            card = card.child(ui::text("No blocker reported at this refresh.").tone(Tone::Muted));
+        } else {
+            card = card.children(waits.iter().filter_map(|wait| {
+                nonblank(&wait["reason"]).map(|reason| ui::text(reason).tone(Tone::Muted))
+            }));
+        }
+    } else if deadline.is_none() {
+        card = card
+            .child(ui::text("Waiting for the scheduler to dispatch this run.").tone(Tone::Muted));
+    }
+    Some(card)
+}
+
 fn deadline_countdown(run: &Value, now: DateTime<Utc>) -> Option<String> {
     if !matches!(run["status"].as_str(), Some("starting" | "working")) {
         return None;
     }
-    let left = timestamp(&run["deadline"])? - now;
-    Some(if left > chrono::TimeDelta::zero() {
-        let remaining = left.as_seconds_f64().ceil() as u64;
-        format!("{} remaining", format_duration(remaining))
-    } else if left < chrono::TimeDelta::zero() {
-        let elapsed = (-left).num_seconds() as u64;
-        if elapsed == 0 {
-            "Overdue by less than 1s".into()
-        } else {
-            format!("Overdue by {}", format_duration(elapsed))
-        }
-    } else {
-        "Deadline reached".into()
-    })
+    Some(resources::countdown(timestamp(&run["deadline"])?, now))
 }
 
 fn pr_check_card(run: &Value) -> Option<ui::Card<()>> {
@@ -438,12 +481,15 @@ pub(super) fn view(value: &Value) -> View {
     let run = &value["run"];
     let mut page = ui::col()
         .children(outcome(run, false))
+        .children(queue_card(run, &Value::Null, Utc::now(), false))
         .children(approval_card(run, false))
         .children(artifact_card(run, false));
 
     let mut info = ui::kv().item("Run ID", field(run, "id"));
     for &(key, label) in RUN_DETAILS {
-        info = info.item(label, run_field(run, key));
+        if key != "deadline" || run["status"] != "queued" {
+            info = info.item(label, run_field(run, key));
+        }
     }
     page = page.child(ui::card().head("Run details").child(info));
     let events = items(&value["events"]);
@@ -523,6 +569,20 @@ struct RunLog {
 }
 
 impl RunLog {
+    async fn load(paths: &Paths, id: &str) -> Result<Vec<Self>> {
+        let directory = paths.run_dir(id);
+        Ok(tokio::task::spawn_blocking(move || {
+            let mut logs = fs::read_dir(directory)
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry.ok().and_then(Self::read))
+                .collect::<Vec<_>>();
+            logs.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            logs
+        })
+        .await?)
+    }
+
     fn read(entry: fs::DirEntry) -> Option<Self> {
         let name = entry.file_name().into_string().ok()?;
         if !name.ends_with(".log") || !entry.file_type().ok()?.is_file() {
@@ -559,6 +619,91 @@ impl RunLog {
     }
 }
 
+pub(super) enum TimelineInput {
+    Ignored,
+    Changed,
+    Read(TimelineRead),
+}
+
+/// One read against the open run, independent of the live controls.
+pub(super) struct TimelineRead {
+    id: String,
+    cursor: Option<String>,
+    kind: ReadKind,
+}
+
+enum ReadKind {
+    Refresh(Option<Box<follow::Panel>>),
+    LatestEvents,
+    OlderEvents(String),
+    Timeline(Box<follow::Panel>),
+    Logs,
+}
+
+pub(super) struct TimelineUpdate {
+    id: String,
+    after: Option<String>,
+    change: Change,
+}
+
+struct Snapshot {
+    run: show::RunSnapshot,
+    logs: Vec<RunLog>,
+}
+
+enum Change {
+    Refresh(Snapshot, Option<Box<follow::Panel>>),
+    LatestEvents(show::EventPage, Option<Snapshot>),
+    OlderEvents(show::EventPage),
+    Timeline(Box<follow::Panel>),
+    Logs(Vec<RunLog>),
+}
+
+impl Snapshot {
+    async fn load(paths: &Paths, id: &str, cursor: Option<&str>) -> Result<Self> {
+        let run = show::snapshot(paths, id, cursor).await?;
+        let logs = RunLog::load(paths, id).await?;
+        Ok(Self { run, logs })
+    }
+}
+
+impl TimelineRead {
+    pub(super) async fn load(self, paths: &Paths) -> Result<TimelineUpdate> {
+        let Self { id, cursor, kind } = self;
+        let change = match kind {
+            ReadKind::Refresh(mut follow) => {
+                let snapshot = Snapshot::load(paths, &id, cursor.as_deref()).await?;
+                if let Some(follow) = &mut follow {
+                    follow.refresh(paths, &id).await?;
+                }
+                Change::Refresh(snapshot, follow)
+            }
+            ReadKind::LatestEvents => {
+                let page = show::event_page(paths, &id, None, HISTORY_PAGE).await?;
+                let snapshot = if page.first_cursor != cursor {
+                    Some(Snapshot::load(paths, &id, cursor.as_deref()).await?)
+                } else {
+                    None
+                };
+                Change::LatestEvents(page, snapshot)
+            }
+            ReadKind::OlderEvents(before) => Change::OlderEvents(
+                show::event_page(paths, &id, Some(&before), HISTORY_PAGE).await?,
+            ),
+            ReadKind::Timeline(mut follow) => {
+                follow.refresh(paths, &id).await?;
+                Change::Timeline(follow)
+            }
+            ReadKind::Logs => Change::Logs(RunLog::load(paths, &id).await?),
+        };
+        Ok(TimelineUpdate {
+            id,
+            after: cursor,
+            change,
+        })
+    }
+}
+
 /// An open run's latest state and an independent, explicitly paged audit view.
 #[derive(Default)]
 pub(super) struct Timeline {
@@ -573,139 +718,177 @@ pub(super) struct Timeline {
 }
 
 impl Timeline {
-    pub(super) async fn switch(
-        &mut self,
-        paths: &Paths,
-        shown: &mut Value,
-        backwards: bool,
-    ) -> Result<()> {
+    pub(super) fn switch(&mut self, shown: &Value, backwards: bool) -> Result<TimelineInput> {
         let count = Section::ALL.len();
         let step = if backwards { count - 1 } else { 1 };
         let section = Section::ALL[(self.section as usize + step) % count];
-        self.select(paths, shown, section).await
+        self.select(shown, section)
     }
 
-    async fn select(&mut self, paths: &Paths, shown: &mut Value, section: Section) -> Result<()> {
-        match section {
-            Section::Events if self.history.is_none() => self.latest_events(paths, shown).await?,
-            Section::Timeline => self.follow.refresh(paths, run_id(shown)?).await?,
-            Section::Execution => self.load_logs(paths, run_id(shown)?),
-            _ => (),
+    fn select(&mut self, shown: &Value, section: Section) -> Result<TimelineInput> {
+        if self.section == section {
+            return Ok(TimelineInput::Changed);
         }
-        self.section = section;
-        Ok(())
-    }
-
-    async fn latest_events(&mut self, paths: &Paths, shown: &mut Value) -> Result<()> {
-        let page = show::event_page(paths, run_id(shown)?, None, HISTORY_PAGE).await?;
-        if page.first_cursor != self.cursor {
-            self.refresh(paths, shown).await?;
-        }
-        self.history = Some(History {
-            head: page.first_cursor.clone(),
-            page,
-        });
-        Ok(())
+        let read = match section {
+            Section::Events if self.history.is_none() => ReadKind::LatestEvents,
+            Section::Timeline => ReadKind::Timeline(Box::new(self.follow.reader())),
+            Section::Execution => ReadKind::Logs,
+            _ => {
+                self.section = section;
+                return Ok(TimelineInput::Changed);
+            }
+        };
+        Ok(TimelineInput::Read(self.read(shown, read)?))
     }
 
     pub(super) async fn open(&mut self, paths: &Paths, id: &str) -> Result<Value> {
-        let show::RunSnapshot {
-            run,
+        let Snapshot {
+            run:
+                show::RunSnapshot {
+                    run,
+                    origin,
+                    update,
+                    cursor,
+                },
+            logs,
+        } = Snapshot::load(paths, id, None).await?;
+        self.adopt_open(Self {
+            cursor,
             origin,
             update,
-            cursor,
-        } = show::snapshot(paths, id, None).await?;
-        *self = Self {
-            cursor,
-            origin,
-            update,
-            selected_log: self.selected_log.take(),
+            logs,
             ..Self::default()
-        };
-        self.load_logs(paths, id);
+        });
         Ok(Value::from_iter([("run", run)]))
     }
 
-    pub(super) async fn refresh(&mut self, paths: &Paths, shown: &mut Value) -> Result<()> {
-        let id = run_id(shown)?;
-        let snapshot = show::snapshot(paths, id, self.cursor.as_deref()).await?;
-        self.load_logs(paths, id);
-        if snapshot.cursor.is_some() {
-            self.cursor = snapshot.cursor;
-        }
-        if snapshot.origin.is_some() {
-            self.origin = snapshot.origin;
-        }
-        if snapshot.update.is_some() {
-            self.update = snapshot.update;
-        }
-        shown["run"] = snapshot.run;
-        if self.section == Section::Timeline {
-            self.follow.refresh(paths, run_id(shown)?).await?;
-        }
-        Ok(())
+    pub(super) fn adopt_open(&mut self, mut loaded: Self) {
+        loaded.selected_log = self.selected_log.take();
+        loaded.reconcile_log_selection();
+        *self = loaded;
     }
 
-    fn load_logs(&mut self, paths: &Paths, id: &str) {
-        let mut logs = fs::read_dir(paths.run_dir(id))
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| entry.ok().and_then(RunLog::read))
-            .collect::<Vec<_>>();
-        logs.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        if !logs
+    fn read(&self, shown: &Value, kind: ReadKind) -> Result<TimelineRead> {
+        Ok(TimelineRead {
+            id: run_id(shown)?.to_owned(),
+            cursor: self.cursor.clone(),
+            kind,
+        })
+    }
+
+    pub(super) fn refresh_request(&self, shown: &Value) -> Result<TimelineRead> {
+        let follow = (self.section == Section::Timeline).then(|| Box::new(self.follow.reader()));
+        self.read(shown, ReadKind::Refresh(follow))
+    }
+
+    pub(super) fn apply_read(&mut self, shown: &mut Value, update: TimelineUpdate) {
+        // A newer audit read or an open to a different run can win the race.
+        if shown["run"]["id"] != update.id.as_str() || self.cursor != update.after {
+            return;
+        }
+        match update.change {
+            Change::Refresh(snapshot, follow) => {
+                self.apply_snapshot(shown, snapshot);
+                if let Some(follow) = follow {
+                    self.follow = *follow;
+                }
+            }
+            Change::LatestEvents(page, snapshot) => {
+                if let Some(snapshot) = snapshot {
+                    self.apply_snapshot(shown, snapshot);
+                }
+                self.history = Some(History {
+                    head: page.first_cursor.clone(),
+                    page,
+                });
+                self.section = Section::Events;
+            }
+            Change::OlderEvents(page) => {
+                self.history
+                    .as_mut()
+                    .expect("paging previously loaded events")
+                    .page = page;
+            }
+            Change::Timeline(follow) => {
+                self.follow = *follow;
+                self.section = Section::Timeline;
+            }
+            Change::Logs(logs) => {
+                self.logs = logs;
+                self.reconcile_log_selection();
+                self.section = Section::Execution;
+            }
+        }
+    }
+
+    fn apply_snapshot(&mut self, shown: &mut Value, snapshot: Snapshot) {
+        self.logs = snapshot.logs;
+        self.reconcile_log_selection();
+        let run = snapshot.run;
+        if run.cursor.is_some() {
+            self.cursor = run.cursor;
+        }
+        if run.origin.is_some() {
+            self.origin = run.origin;
+        }
+        if run.update.is_some() {
+            self.update = run.update;
+        }
+        shown["run"] = run.run;
+    }
+
+    fn reconcile_log_selection(&mut self) {
+        if !self
+            .logs
             .iter()
             .any(|log| self.selected_log.as_deref() == Some(log.name.as_str()))
         {
-            self.selected_log = logs.first().map(|log| log.name.clone());
+            self.selected_log = self.logs.first().map(|log| log.name.clone());
         }
-        self.logs = logs;
     }
 
-    pub(super) async fn event(
-        &mut self,
-        paths: &Paths,
-        shown: &mut Value,
-        event: &Event,
-    ) -> Result<bool> {
+    pub(super) fn event(&mut self, shown: &Value, event: &Event) -> Result<TimelineInput> {
         if let Event::Select(tab) = event {
             let key = tab.id.rsplit('.').next();
             if self.section == Section::Execution && key == Some(LOG_SELECT) {
-                self.selected_log = Some(tab.item.clone());
-                return Ok(true);
+                self.selected_log
+                    .get_or_insert_with(String::new)
+                    .clone_from(&tab.item);
+                return Ok(TimelineInput::Changed);
             }
             if key == Some(SECTION)
                 && let Some(section) = Section::ALL.into_iter().find(|s| s.tab().0 == tab.item)
-                && self.section != section
             {
-                self.select(paths, shown, section).await?;
-                return Ok(true);
+                return self.select(shown, section);
             }
         }
 
         let Event::Action(action) = event else {
-            return Ok(false);
+            return Ok(TimelineInput::Ignored);
         };
         if self.section != Section::Events || action.act != "click" {
-            return Ok(false);
+            return Ok(TimelineInput::Ignored);
         }
-        match action.id.rsplit('.').next().unwrap_or_default() {
-            LATEST_EVENTS => self.latest_events(paths, shown).await?,
+        let kind = match action.id.rsplit('.').next().unwrap_or_default() {
+            LATEST_EVENTS => ReadKind::LatestEvents,
             OLDER_EVENTS => {
-                if let Some(history) = &mut self.history
-                    && let Some(before) = history.page.next_cursor.as_deref()
-                {
-                    history.page =
-                        show::event_page(paths, run_id(shown)?, Some(before), HISTORY_PAGE).await?;
-                }
+                let Some(before) = self
+                    .history
+                    .as_ref()
+                    .and_then(|history| history.page.next_cursor.clone())
+                else {
+                    return Ok(TimelineInput::Ignored);
+                };
+                ReadKind::OlderEvents(before)
             }
-            _ => return Ok(false),
-        }
-        Ok(true)
+            _ => return Ok(TimelineInput::Ignored),
+        };
+        Ok(TimelineInput::Read(self.read(shown, kind)?))
     }
 
-    pub(super) fn page(&self, header: ui::Col<()>, shown: &Value) -> View {
+    pub(super) fn page(&self, header: ui::Col<()>, shown: &Value, status: &Value) -> View {
         let run = &shown["run"];
+        let now = Utc::now();
         let page = ui::col()
             .gap("md")
             .child(identity(run, true))
@@ -717,15 +900,17 @@ impl Timeline {
             ));
         let page = match self.section {
             Section::Overview => page
+                .children(queue_card(run, status, now, true))
                 .children(approval_card(run, true))
                 .children(outcome(run, true))
                 .children(pr_check_card(run))
                 .children(artifact_card(run, true))
-                .child(self.details(run)),
+                .child(self.details(run, now)),
             Section::Events => page.child(self.activity()),
-            Section::Timeline => {
-                page.child(self.follow.view(run["id"].as_str().unwrap_or_default()))
-            }
+            Section::Timeline => page.child(
+                self.follow
+                    .view(run["id"].as_str().unwrap_or_default(), status),
+            ),
             Section::Execution => page
                 .child(
                     layout::card("Execution details", Icon::Gear)
@@ -770,7 +955,7 @@ impl Timeline {
         }
     }
 
-    fn details(&self, run: &Value) -> ui::Card<()> {
+    fn details(&self, run: &Value, now: DateTime<Utc>) -> ui::Card<()> {
         let trigger = self
             .origin
             .as_ref()
@@ -786,7 +971,7 @@ impl Timeline {
         for (label, value) in facts(run, RUN_DETAILS) {
             info = info.item(label, value.into_owned());
         }
-        if let Some(countdown) = deadline_countdown(run, Utc::now()) {
+        if let Some(countdown) = deadline_countdown(run, now) {
             info = info.item("Execution budget", countdown);
         }
         let mut details = layout::card("Run details", Icon::Info)
@@ -901,7 +1086,7 @@ mod tests {
     const BUTTON: &str = "[Open Tern tab]";
 
     fn page(shown: &Value) -> View {
-        Timeline::default().page(ui::col(), shown)
+        Timeline::default().page(ui::col(), shown, &Value::Null)
     }
 
     fn render(run: Value) -> String {
@@ -924,6 +1109,42 @@ mod tests {
             act: "click".into(),
             ..Default::default()
         })
+    }
+
+    async fn drive(
+        timeline: &mut Timeline,
+        paths: &Paths,
+        shown: &mut Value,
+        input: TimelineInput,
+    ) -> bool {
+        match input {
+            TimelineInput::Ignored => false,
+            TimelineInput::Changed => true,
+            TimelineInput::Read(read) => {
+                timeline.apply_read(shown, read.load(paths).await.unwrap());
+                true
+            }
+        }
+    }
+
+    async fn event(
+        timeline: &mut Timeline,
+        paths: &Paths,
+        shown: &mut Value,
+        event: &Event,
+    ) -> bool {
+        let input = timeline.event(shown, event).unwrap();
+        drive(timeline, paths, shown, input).await
+    }
+
+    async fn switch(timeline: &mut Timeline, paths: &Paths, shown: &mut Value, backwards: bool) {
+        let input = timeline.switch(shown, backwards).unwrap();
+        drive(timeline, paths, shown, input).await;
+    }
+
+    async fn refresh(timeline: &mut Timeline, paths: &Paths, shown: &mut Value) {
+        let read = timeline.refresh_request(shown).unwrap();
+        drive(timeline, paths, shown, TimelineInput::Read(read)).await;
     }
 
     fn pick_section(section: Section) -> Event {
@@ -1080,6 +1301,35 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_run_shows_its_own_start_deadline_and_live_blockers() {
+        let now: DateTime<Utc> = "2030-04-07T09:03:12Z".parse().unwrap();
+        let mut run = json!({
+            "id": "review",
+            "status": "queued",
+            "start_deadline": now + chrono::TimeDelta::seconds(15),
+        });
+        let status = json!({"runs": [
+            {"id": "elsewhere", "status": "queued", "waiting": [{"reason": "Unrelated"}]},
+            {"id": "review", "status": "queued", "waiting": [{"reason": "All slots are in use"}]},
+        ]});
+        let render = |run: &Value| {
+            View::new()
+                .main(queue_card(run, &status, now, true).unwrap())
+                .plain(180)
+        };
+        let waiting = render(&run);
+        assert!(waiting.contains("Start deadline") && waiting.contains("15s remaining"));
+        assert!(waiting.contains("All slots are in use") && !waiting.contains("Unrelated"));
+        assert!(waiting.contains("skipped without starting the agent"));
+        assert!(!waiting.contains("Execution deadline"));
+
+        run["start_deadline"] = json!(now);
+        assert!(render(&run).contains("Deadline reached"));
+        run["status"] = json!("working");
+        assert!(queue_card(&run, &status, now, true).is_none());
+    }
+
+    #[test]
     fn execution_budget_counts_down_to_the_stored_deadline_only_while_active() {
         let deadline: DateTime<Utc> = "2030-04-07T09:03:12Z".parse().unwrap();
         let mut run = json!({"status": "starting", "deadline": deadline});
@@ -1171,13 +1421,13 @@ mod tests {
 
         let mut timeline = Timeline::default();
         let mut shown = timeline.open(&paths, &original.id).await.unwrap();
-        let overview = timeline.page(ui::col(), &shown).plain(180);
+        let overview = timeline.page(ui::col(), &shown, &Value::Null).plain(180);
         assert!(overview.contains("[Overview]") && overview.contains("Timeline"));
         assert!(!overview.contains("Active execution"));
 
         let select = pick_section(Section::Timeline);
-        timeline.event(&paths, &mut shown, &select).await.unwrap();
-        let case = timeline.page(ui::col(), &shown);
+        event(&mut timeline, &paths, &mut shown, &select).await;
+        let case = timeline.page(ui::col(), &shown, &Value::Null);
         let text = case.plain(180);
         assert!(text.contains("[Timeline]") && text.contains("Follow-up case"));
         assert!(text.contains("CI checks were pending"));
@@ -1200,14 +1450,14 @@ mod tests {
                 json!({"follow_up_resolved": true}),
             )
             .unwrap();
-        timeline.refresh(&paths, &mut shown).await.unwrap();
-        let text = timeline.page(ui::col(), &shown).plain(180);
+        refresh(&mut timeline, &paths, &mut shown).await;
+        let text = timeline.page(ui::col(), &shown, &Value::Null).plain(180);
         assert!(text.contains("Resolved"));
         assert_eq!(text.matches("https://example.test/checks/3").count(), 1);
 
         let mut shown = timeline.open(&paths, &child.id).await.unwrap();
-        timeline.event(&paths, &mut shown, &select).await.unwrap();
-        let case = timeline.page(ui::col(), &shown);
+        event(&mut timeline, &paths, &mut shown, &select).await;
+        let case = timeline.page(ui::col(), &shown, &Value::Null);
         let wire = case.regions()[0].unwrap().to_json().to_string();
         assert!(case.plain(180).contains("CI checks were pending"));
         assert!(wire.contains("jump-run-original"));
@@ -1230,8 +1480,13 @@ mod tests {
         let mut value = timeline.open(&paths, &run.id).await.unwrap();
         assert!(has_tab(&value["run"]));
         for _ in Section::ALL {
-            assert!(timeline.page(ui::col(), &value).plain(180).contains(BUTTON));
-            timeline.switch(&paths, &mut value, false).await.unwrap();
+            assert!(
+                timeline
+                    .page(ui::col(), &value, &Value::Null)
+                    .plain(180)
+                    .contains(BUTTON)
+            );
+            switch(&mut timeline, &paths, &mut value, false).await;
         }
         assert!(!view(&value).plain(180).contains(BUTTON));
 
@@ -1309,14 +1564,9 @@ mod tests {
         let mut timeline = Timeline::default();
         let mut shown = timeline.open(&paths, &run.id).await.unwrap();
         let execution = pick_section(Section::Execution);
-        assert!(
-            timeline
-                .event(&paths, &mut shown, &execution)
-                .await
-                .unwrap()
-        );
+        assert!(event(&mut timeline, &paths, &mut shown, &execution).await);
 
-        let text = timeline.page(ui::col(), &shown).plain(240);
+        let text = timeline.page(ui::col(), &shown, &Value::Null).plain(240);
         let preflight_tab = text.find("[preflight.log (17 B)]").unwrap();
         assert!(preflight_tab < text.find("setup.log (").unwrap());
         assert!(text.contains("Preflight passed"));
@@ -1329,13 +1579,8 @@ mod tests {
                 ..Default::default()
             })
         };
-        assert!(
-            timeline
-                .event(&paths, &mut shown, &pick_log("setup.log"))
-                .await
-                .unwrap()
-        );
-        let text = timeline.page(ui::col(), &shown).plain(240);
+        assert!(event(&mut timeline, &paths, &mut shown, &pick_log("setup.log")).await);
+        let text = timeline.page(ui::col(), &shown, &Value::Null).plain(240);
         assert!(text.contains("Setup complete"));
         assert!(text.contains("setup.log (showing tail)"));
         assert!(!text.contains("Start setup") && !text.contains("Preflight passed"));
@@ -1345,42 +1590,45 @@ mod tests {
         );
 
         fs::write(&setup, b"Setup refreshed\n").unwrap();
-        timeline.refresh(&paths, &mut shown).await.unwrap();
-        let text = timeline.page(ui::col(), &shown).plain(240);
+        refresh(&mut timeline, &paths, &mut shown).await;
+        let text = timeline.page(ui::col(), &shown, &Value::Null).plain(240);
         assert!(text.contains("Setup refreshed"));
         assert!(!text.contains("showing tail"));
 
         assert!(
-            timeline
-                .event(&paths, &mut shown, &pick_log("preflight.log"))
-                .await
-                .unwrap()
+            event(
+                &mut timeline,
+                &paths,
+                &mut shown,
+                &pick_log("preflight.log")
+            )
+            .await
         );
-        let text = timeline.page(ui::col(), &shown).plain(240);
+        let text = timeline.page(ui::col(), &shown, &Value::Null).plain(240);
         assert!(text.contains("[preflight.log (17 B)]"));
         assert!(text.contains("Preflight passed"));
         assert!(!text.contains("Setup refreshed"));
 
         fs::write(&preflight, b"").unwrap();
-        timeline.refresh(&paths, &mut shown).await.unwrap();
-        let text = timeline.page(ui::col(), &shown).plain(240);
+        refresh(&mut timeline, &paths, &mut shown).await;
+        let text = timeline.page(ui::col(), &shown, &Value::Null).plain(240);
         assert!(text.contains("[preflight.log (0 B)]"));
         assert!(text.contains("This log is empty."));
 
         fs::remove_file(preflight).unwrap();
-        timeline.refresh(&paths, &mut shown).await.unwrap();
+        refresh(&mut timeline, &paths, &mut shown).await;
         assert!(
             timeline
-                .page(ui::col(), &shown)
+                .page(ui::col(), &shown, &Value::Null)
                 .plain(240)
                 .contains("Setup refreshed")
         );
 
         fs::remove_file(setup).unwrap();
-        timeline.refresh(&paths, &mut shown).await.unwrap();
+        refresh(&mut timeline, &paths, &mut shown).await;
         assert!(
             timeline
-                .page(ui::col(), &shown)
+                .page(ui::col(), &shown, &Value::Null)
                 .plain(240)
                 .contains("No log files for this run")
         );
@@ -1514,72 +1762,76 @@ mod tests {
 
         let mut timeline = Timeline::default();
         let mut shown = timeline.open(&paths, &run.id).await.unwrap();
-        let snapshot = timeline.page(ui::col(), &shown).plain(180);
+        let snapshot = timeline.page(ui::col(), &shown, &Value::Null).plain(180);
         assert!(snapshot.contains("Follow-up check"));
         assert!(snapshot.contains("Follow-up requested because CI checks were pending"));
         assert!(snapshot.contains("Open source run"));
         assert!(!snapshot.contains("Audit entry 0"));
 
         assert!(
-            timeline
-                .event(&paths, &mut shown, &pick_section(Section::Events))
-                .await
-                .unwrap()
+            event(
+                &mut timeline,
+                &paths,
+                &mut shown,
+                &pick_section(Section::Events)
+            )
+            .await
         );
-        let newest = timeline.page(ui::col(), &shown).plain(180);
+        let newest = timeline.page(ui::col(), &shown, &Value::Null).plain(180);
         assert!(newest.contains("[Events]"));
         assert!(!newest.contains("Open source run"));
         assert!(newest.contains("Audit entry 0"));
         assert!(newest.contains("Older events"));
-        timeline
-            .event(&paths, &mut shown, &click(OLDER_EVENTS))
-            .await
-            .unwrap();
+        event(&mut timeline, &paths, &mut shown, &click(OLDER_EVENTS)).await;
         assert!(
             !timeline
-                .page(ui::col(), &shown)
+                .page(ui::col(), &shown, &Value::Null)
                 .plain(180)
                 .contains("Audit entry 0")
         );
 
+        let stale = timeline
+            .refresh_request(&shown)
+            .unwrap()
+            .load(&paths)
+            .await
+            .unwrap();
         run.status = RunStatus::Working;
         store.save(&run, "Agent started").unwrap();
-        timeline.refresh(&paths, &mut shown).await.unwrap();
-        let historical = timeline.page(ui::col(), &shown).plain(180);
+        refresh(&mut timeline, &paths, &mut shown).await;
+        timeline.apply_read(&mut shown, stale);
+        let historical = timeline.page(ui::col(), &shown, &Value::Null).plain(180);
         assert!(historical.contains("[Working]"));
         assert!(historical.contains("[Events]"));
         assert!(historical.contains("New events are available"));
         assert!(!historical.contains("Agent started"));
 
-        timeline.switch(&paths, &mut shown, true).await.unwrap();
-        let overview = timeline.page(ui::col(), &shown).plain(180);
+        switch(&mut timeline, &paths, &mut shown, true).await;
+        let overview = timeline.page(ui::col(), &shown, &Value::Null).plain(180);
         assert!(overview.contains("[Overview]"));
         assert!(overview.contains("Local time"));
         assert!(overview.contains("Agent started"));
         assert!(!overview.contains("New events are available"));
 
-        timeline.switch(&paths, &mut shown, true).await.unwrap();
-        let execution = timeline.page(ui::col(), &shown).plain(180);
+        switch(&mut timeline, &paths, &mut shown, true).await;
+        let execution = timeline.page(ui::col(), &shown, &Value::Null).plain(180);
         assert!(execution.contains("[Execution]"));
         assert!(execution.contains("Local time"));
         assert!(execution.contains("Execution segment"));
         assert!(!execution.contains("Run details"));
 
-        timeline.switch(&paths, &mut shown, false).await.unwrap();
-        timeline.switch(&paths, &mut shown, false).await.unwrap();
+        switch(&mut timeline, &paths, &mut shown, false).await;
+        switch(&mut timeline, &paths, &mut shown, false).await;
         assert!(timeline.open(&paths, "missing").await.is_err());
         assert!(
             timeline
-                .page(ui::col(), &shown)
+                .page(ui::col(), &shown, &Value::Null)
                 .plain(180)
                 .contains("New events are available")
         );
 
-        timeline
-            .event(&paths, &mut shown, &click(LATEST_EVENTS))
-            .await
-            .unwrap();
-        let refreshed = timeline.page(ui::col(), &shown).plain(180);
+        event(&mut timeline, &paths, &mut shown, &click(LATEST_EVENTS)).await;
+        let refreshed = timeline.page(ui::col(), &shown, &Value::Null).plain(180);
         assert!(refreshed.contains("[Events]"));
         assert!(refreshed.contains("Agent started"));
         assert!(!refreshed.contains("New events are available"));
@@ -1587,12 +1839,12 @@ mod tests {
         let other = recorded("report.other", "report", at, RunStatus::Queued);
         store.save(&other, "Another run queued").unwrap();
         let mut shown = timeline.open(&paths, &other.id).await.unwrap();
-        let overview = timeline.page(ui::col(), &shown).plain(180);
+        let overview = timeline.page(ui::col(), &shown, &Value::Null).plain(180);
         assert!(overview.contains("[Overview]"));
         assert!(overview.contains("report.other"));
 
-        timeline.switch(&paths, &mut shown, false).await.unwrap();
-        let events = timeline.page(ui::col(), &shown).plain(180);
+        switch(&mut timeline, &paths, &mut shown, false).await;
+        let events = timeline.page(ui::col(), &shown, &Value::Null).plain(180);
         assert!(events.contains("Another run queued"));
         assert!(!events.contains("Agent started"));
     }

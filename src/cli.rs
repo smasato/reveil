@@ -15,7 +15,9 @@ mod preview;
 mod reports;
 mod tern;
 
-use crate::model::{Command as Rpc, CommandError, ErrorCode, RunGuard, RunStatus, Task};
+use crate::model::{
+    Command as Rpc, CommandError, ErrorCode, MemoryGuard, RunGuard, RunStatus, Task,
+};
 use crate::paths::Paths;
 use crate::{config, daemon, ipc, schedule, service, store::Store};
 use eyre::{Context, Result, bail, eyre};
@@ -184,10 +186,10 @@ enum ConfigSub {
     ///
     /// FIELD is the TOML key: settings accepts max_concurrent and
     /// tern_session; defaults accepts repo, base_remote, base_branch,
-    /// timezone, timeout, model, thinking, reschedule, reschedule_min,
-    /// reschedule_max and follow_up. Durations take humantime ("2h") or
-    /// seconds ("7200"); an empty VALUE removes optional fields like model
-    /// or thinking.
+    /// timezone, timeout, max_start_delay, max_unchecked, model, thinking,
+    /// reschedule, reschedule_min, reschedule_max and follow_up.
+    /// Durations take humantime ("2h") or seconds ("7200"); an empty VALUE
+    /// removes model, thinking, max_start_delay or max_unchecked.
     Set(ConfigSet),
     /// Open the config file in $VISUAL or $EDITOR, then validate it.
     Edit,
@@ -237,8 +239,9 @@ enum TaskSub {
     /// Add a disabled task; enable it separately with `task enable`.
     Add(Box<TaskAdd>),
     /// Set one field on a task: description, prompt, enabled, repo,
-    /// base_remote, base_branch, timezone, timeout, model, thinking,
-    /// reschedule, reschedule_min, reschedule_max, follow_up, rrule or dtstart.
+    /// base_remote, base_branch, timezone, timeout, max_start_delay,
+    /// max_unchecked, model, thinking, reschedule, reschedule_min,
+    /// reschedule_max, follow_up, rrule or dtstart.
     Set(TaskSet),
     /// Remove a task from the config; its history is kept.
     Remove(TaskRemove),
@@ -273,7 +276,20 @@ enum TaskMemorySub {
     /// Show a task's saved context, even when the daemon is stopped.
     Show(TaskRef),
     /// Clear a task's saved context without deleting run history. Needs the running daemon.
-    Clear(TaskRef),
+    Clear(ClearMemoryCmd),
+}
+
+#[derive(Debug, Args)]
+struct ClearMemoryCmd {
+    /// Task key.
+    #[usage(value_name = "TASK", complete = completion::tasks)]
+    task: String,
+    /// Require the source_run returned by task memory show, with --if-revision.
+    #[usage(long)]
+    if_source: Option<String>,
+    /// Require this exact memory revision, with --if-source.
+    #[usage(long)]
+    if_revision: Option<i64>,
 }
 
 #[derive(Debug, Args)]
@@ -389,7 +405,7 @@ struct TaskSet {
     /// Field name on the task.
     #[usage(complete = completion::fields)]
     field: String,
-    /// New value, typed according to the field; "" removes model/thinking.
+    /// New value; "" removes model, thinking, max_start_delay or max_unchecked.
     #[usage(complete = completion::values)]
     value: String,
     /// Validate and show effective changes without saving or reloading.
@@ -466,6 +482,9 @@ struct RunCmd {
     /// Ask the daemon if the task can be queued, without running any checks or work.
     #[usage(long)]
     dry_run: bool,
+    /// Only queue the reviewed settings. Pass the guard object from --json run --dry-run.
+    #[usage(long, value_name = "JSON")]
+    if_guard: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -593,7 +612,7 @@ struct ListCmd {
     /// Omit prompts; include next run and last status.
     #[usage(long)]
     summary: bool,
-    /// Comma-separated task fields, including next_run and last_status.
+    /// Comma-separated task fields, including next_run, last_status and freshness.
     #[usage(long)]
     fields: Option<String>,
 }
@@ -621,7 +640,7 @@ struct HistoryCmd {
     /// Comma-separated run statuses.
     #[usage(long)]
     status: Option<String>,
-    /// Filter by event kind, e.g. preflight_unchanged.
+    /// Filter by event kind, e.g. preflight_unchanged or start_deadline_exceeded.
     #[usage(long)]
     reason: Option<String>,
     /// Only runs that started the agent.
@@ -847,10 +866,25 @@ async fn execute(cli: Cli) -> Result<()> {
         Some(Commands::Task(command)) => task_command(command, &paths, json).await,
         Some(Commands::Run(command)) => {
             let task_id = command.task;
-            let request = if command.dry_run {
-                Rpc::RunPreview { task_id }
-            } else {
-                Rpc::Run { task_id }
+            let request = match (command.dry_run, command.if_guard) {
+                (true, None) => Rpc::RunPreview { task_id },
+                (false, None) => Rpc::Run { task_id },
+                (false, Some(raw)) => Rpc::RunIfCurrent {
+                    task_id,
+                    guard: serde_json::from_str(&raw).map_err(|error| {
+                        CommandError::new(
+                            ErrorCode::InvalidArguments,
+                            format!("--if-guard: {error}"),
+                        )
+                    })?,
+                },
+                (true, Some(_)) => {
+                    return Err(CommandError::new(
+                        ErrorCode::InvalidArguments,
+                        "--dry-run and --if-guard cannot be combined",
+                    )
+                    .into());
+                }
             };
             dispatch(&paths, request, json).await
         }
@@ -1255,6 +1289,15 @@ async fn task_command(command: TaskCmd, paths: &Paths, json: bool) -> Result<()>
             emit(json, &value, || {
                 print_value(&value["task"]);
                 outln!("next run: {}", field(&value["next_run"], "label"));
+                if let Some(error) = value["freshness_error"].as_str() {
+                    outln!("Freshness unavailable: {error}");
+                } else {
+                    for (name, detail) in
+                        tern::freshness::lines(&value["freshness"], chrono::Utc::now())
+                    {
+                        outln!("{name}: {detail}");
+                    }
+                }
                 if let Some(error) = value["task_state_error"].as_str() {
                     outln!("Task memory, held pull request and follow-ups unavailable: {error}");
                 } else {
@@ -1378,15 +1421,30 @@ async fn task_memory_command(command: TaskMemoryCmd, paths: &Paths, json: bool) 
     match command.command {
         None => Ok(()),
         Some(TaskMemorySub::Show(TaskRef { task })) => {
-            let memory = serde_json::to_value(read_task_state(paths, &task, Store::task_memory)?)?;
+            let memory =
+                serde_json::to_value(read_task_state(paths, &task, Store::memory_snapshot)?)?;
             emit(json, &memory, || print_task_memory(&memory))
         }
-        Some(TaskMemorySub::Clear(TaskRef { task })) => {
+        Some(TaskMemorySub::Clear(cmd)) => {
+            let expected = match (cmd.if_source, cmd.if_revision) {
+                (Some(source_run), Some(revision)) => Some(MemoryGuard {
+                    source_run,
+                    revision,
+                }),
+                (None, None) => None,
+                _ => {
+                    return Err(CommandError::new(
+                        ErrorCode::InvalidArguments,
+                        "use --if-source and --if-revision together",
+                    )
+                    .into());
+                }
+            };
             let result = ipc::call(
                 paths,
-                crate::model::Command::ClearMemory {
-                    task_id: task,
-                    expected_source: None,
+                Rpc::ClearMemory {
+                    task_id: cmd.task,
+                    expected,
                 },
             )
             .await?;
@@ -1470,6 +1528,9 @@ fn print_task_memory(memory: &Value) {
         }
     }
     outln!("  Source run: {}", field(memory, "source_run"));
+    if let Some(revision) = memory["revision"].as_i64() {
+        outln!("  Revision: {revision}");
+    }
     outln!("  Updated: {}", local_time(&field(memory, "updated_at")));
 }
 
@@ -1647,6 +1708,7 @@ struct TaskRow {
     description: String,
     enabled: bool,
     timeout_secs: u64,
+    max_unchecked_secs: Option<u64>,
     next: Option<chrono::DateTime<chrono::Utc>>,
     label: String,
     rescheduled: bool,
@@ -1726,8 +1788,15 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
         return Ok(());
     }
     let rows = task_rows(config.tasks, &overrides, repo_label);
+    let now = chrono::Utc::now();
+    let freshness = task_store(paths)
+        .and_then(|store| tern::tasks::load_freshness(&rows, store.as_ref(), now))
+        .unwrap_or_else(|error| {
+            eprintln!("reveil: task freshness unavailable: {error:#}");
+            Default::default()
+        });
     if let Some(session) = tern::connect()? {
-        return tern::render(session, tern::tasks::tasks_view(&rows));
+        return tern::render(session, tern::tasks::tasks_view(&rows, &freshness, now));
     }
     let rows = rows
         .into_iter()
@@ -1737,10 +1806,14 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
                 .get(&row.id)
                 .map(|file| source_label(paths, file))
                 .unwrap_or_default();
+            let checked = freshness
+                .get(&row.id)
+                .map_or_else(|| "-".to_owned(), |data| tern::freshness::label(data, now));
             vec![
                 row.id,
                 row.enabled.to_string(),
                 row.label,
+                checked,
                 source,
                 row.repo,
                 row.timeout,
@@ -1753,6 +1826,7 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
             "ID",
             "ENABLED",
             "NEXT RUN",
+            "LAST CHECK",
             "FILE",
             "REPO",
             "TIMEOUT",
@@ -1782,6 +1856,7 @@ fn task_rows(
                 description: task.description,
                 enabled: task.enabled,
                 timeout_secs: task.timeout_secs,
+                max_unchecked_secs: task.max_unchecked_secs,
                 next,
                 label,
                 rescheduled: scheduled.is_some(),
@@ -2152,21 +2227,17 @@ fn print_run_array(items: &[Value]) {
         return;
     }
     if items.iter().all(looks_like_run) {
-        let rows = items.iter().map(run_row).collect::<Vec<_>>();
-        print_table(
-            &[
-                "ID",
-                "TASK",
-                "STATUS",
-                "BRANCH",
-                "SCHEDULED",
-                "STARTED",
-                "DEADLINE",
-                "RELEASED",
-            ],
-            &rows,
-            "",
-        );
+        let show_start_deadline = items.iter().any(|run| !run["start_deadline"].is_null());
+        let mut columns = vec!["ID", "TASK", "STATUS", "BRANCH", "SCHEDULED"];
+        if show_start_deadline {
+            columns.push("START DEADLINE");
+        }
+        columns.extend(["STARTED", "DEADLINE", "RELEASED"]);
+        let rows = items
+            .iter()
+            .map(|run| run_row(run, show_start_deadline))
+            .collect::<Vec<_>>();
+        print_table(&columns, &rows, "");
     } else {
         for item in items {
             outln!("{}", compact(item));
@@ -2174,7 +2245,7 @@ fn print_run_array(items: &[Value]) {
     }
 }
 
-fn run_row(run: &Value) -> Vec<String> {
+fn run_row(run: &Value, show_start_deadline: bool) -> Vec<String> {
     let mut row = ["id", "task_id", "status"]
         .iter()
         .map(|key| truncate(&field(run, key), 30))
@@ -2187,8 +2258,9 @@ fn run_row(run: &Value) -> Vec<String> {
         branch
     });
     row.extend(
-        ["scheduled_at", "started_at", "deadline", "released"]
-            .iter()
+        std::iter::once("scheduled_at")
+            .chain(show_start_deadline.then_some("start_deadline"))
+            .chain(["started_at", "deadline", "released"])
             .map(|key| truncate(&field(run, key), 30)),
     );
     row
@@ -2219,6 +2291,7 @@ fn print_run_detail(run: &Value) {
         "status",
         "manual",
         "scheduled_at",
+        "start_deadline",
         "created_at",
         "first_started_at",
         "started_at",
@@ -2281,6 +2354,7 @@ fn print_object(map: &serde_json::Map<String, Value>) {
                     }
                 }
             }
+            Value::Object(_) if key == "guard" && map.contains_key("would_enqueue") => {}
             Value::Object(_) => outln!("{key}: {}", compact(value)),
             _ => {}
         }
@@ -2438,6 +2512,7 @@ dtstart = "2026-01-01T00:00:00"
         }
 
         let value = tern::detail::load(&paths, "report").await.unwrap();
+        let revision = value["memory"]["revision"].as_i64().unwrap();
         assert_eq!(
             value["memory"],
             json!({
@@ -2445,6 +2520,7 @@ dtstart = "2026-01-01T00:00:00"
                 "watch": [url],
                 "next_check": "Review the report after CI",
                 "source_run": "report-run",
+                "revision": revision,
                 "updated_at": at,
             })
         );

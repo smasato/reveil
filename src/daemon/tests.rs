@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 mod budgets;
 mod cleanup;
 mod continuity;
+mod dispatch;
 mod outbox;
 mod pr_watch;
 mod preflight;
@@ -12,6 +13,17 @@ mod suspensions;
 
 fn fixed_time() -> DateTime<Utc> {
     "2026-10-01T23:00:04Z".parse().unwrap()
+}
+
+impl Engine {
+    fn enqueue(&mut self, task: &Task, at: DateTime<Utc>, manual: bool) -> Result<RunRecord> {
+        let source = if manual {
+            queue::Source::Manual(task.manual_guard(&self.config.settings))
+        } else {
+            queue::Source::Scheduled
+        };
+        self.queue(task, at, source)
+    }
 }
 
 fn fixture() -> (tempfile::TempDir, Engine, Task) {
@@ -34,6 +46,8 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         base_branch: "main".into(),
         timezone: "Asia/Tokyo".into(),
         timeout_secs: 7200,
+        max_unchecked_secs: None,
+        max_start_delay_secs: None,
         model: None,
         thinking: None,
         advisor_model: None,
@@ -92,11 +106,11 @@ fn engine_for(paths: Paths, config: Config) -> Engine {
         notifications: JoinSet::new(),
         workers: HashMap::new(),
         worker_tx,
-        backend_uncertain: false,
+        observation_failed: false,
         queue_waiting: 0,
         task_config_errors: BTreeMap::new(),
         suspensions: Vec::new(),
-        status_rx: mpsc::channel(1).1,
+        query_rx: mpsc::channel(1).1,
         observing_since: None,
         last_observed_at: None,
         last_tick: Utc::now(),
@@ -573,17 +587,19 @@ async fn human_attention_frees_capacity_but_manual_resume_is_counted() {
     assert!(engine.enqueue(&task, fixed_time(), false).is_err());
     let attention = engine.record(&run.id).unwrap();
     assert!(attention.deadline.is_none());
-    Arc::make_mut(&mut engine.config)
+    let settings = Arc::make_mut(&mut engine.config)
         .tasks
         .get_mut(&task.id)
-        .unwrap()
-        .timeout_secs = 180;
+        .unwrap();
+    settings.timeout_secs = 180;
+    settings.max_start_delay_secs = Some(1);
     engine
         .apply_observation(&run.id, native("working"))
         .await
         .unwrap();
     let resumed = engine.record(&run.id).unwrap();
     assert_eq!(resumed.segment, run.segment + 1);
+    assert!(engine.start_deadline(&resumed).is_none());
     assert_eq!(
         resumed.first_started_at, run.first_started_at,
         "a resume must not move the first start"
@@ -1753,7 +1769,9 @@ async fn a_rescheduled_run_looks_again_despite_an_unchanged_key() {
     let first = scheduled_start(&mut engine, &task);
     report_key(&mut engine, &first, "same").await;
     finish(&mut engine, &first, RunStatus::NoChanges, "nothing new");
-    let mut second = engine.queue(&task, fixed_time(), false, true).unwrap();
+    let mut second = engine
+        .queue(&task, fixed_time(), queue::Source::Rescheduled)
+        .unwrap();
     begin_segment(&mut second, Utc::now()).unwrap();
     engine.persist(&mut second, "test setup started").unwrap();
     assert_eq!(report_key(&mut engine, &second, "same").await, None);
@@ -1869,7 +1887,9 @@ async fn guarded_interrupt_observes_a_new_approval_before_sending_escape() {
 #[tokio::test]
 async fn cancelling_a_queued_run_cannot_interrupt_it_after_dispatch() {
     let (_root, mut engine, task) = fixture();
-    let mut run = engine.queue(&task, fixed_time(), false, true).unwrap();
+    let mut run = engine
+        .queue(&task, fixed_time(), queue::Source::Rescheduled)
+        .unwrap();
     let cancel = Command::Interrupt {
         run_id: run.id.clone(),
         expected: Some(RunGuard(Some(RunStatus::Queued), Some(run.segment))),
@@ -2706,34 +2726,45 @@ async fn an_early_run_older_than_the_lookahead_covers_nothing() {
 async fn a_stopping_daemon_refuses_accepted_requests_instead_of_dropping_them() {
     let root = tempfile::tempdir().unwrap();
     let socket = root.path().join("daemon.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
+    let listener = SocketGuard::bind(&socket).unwrap();
     let (requests_tx, requests_rx) = mpsc::channel::<Incoming>(64);
     let (stop_tx, stop_rx) = oneshot::channel();
-    let (status_tx, _status_rx) = mpsc::channel(1);
-    let server = tokio::spawn(serve(listener, requests_tx, status_tx, stop_rx));
+    let (query_tx, mut query_rx) = mpsc::channel(1);
+    let server = tokio::spawn(serve(listener, requests_tx, query_tx, stop_rx));
 
-    // A request the main loop accepted into its queue but never handled.
-    let mut client = UnixStream::connect(&socket).await.unwrap();
-    let request = RpcRequest {
-        id: "probe".into(),
-        command: Command::Doctor,
-    };
-    let mut frame = serde_json::to_vec(&request).unwrap();
-    frame.push(b'\n');
-    client.write_all(&frame).await.unwrap();
-    while requests_rx.is_empty() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    let mut clients = Vec::new();
+    for (id, command) in [("doctor", Command::Doctor), ("status", Command::Status)] {
+        let mut client = UnixStream::connect(&socket).await.unwrap();
+        let mut frame = serde_json::to_vec(&RpcRequest {
+            id: id.into(),
+            command,
+        })
+        .unwrap();
+        frame.push(b'\n');
+        client.write_all(&frame).await.unwrap();
+        clients.push((id, client));
     }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while requests_rx.is_empty() || query_rx.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 
+    refuse_pending(&mut query_rx).await;
     stop_serving(server, stop_tx, requests_rx).await;
 
-    let mut reply = String::new();
-    BufReader::new(client).read_line(&mut reply).await.unwrap();
-    let response: RpcResponse = serde_json::from_str(&reply).expect("a reply, not a silent close");
-    assert_eq!(response.id, "probe");
-    assert_eq!(response.error.as_deref(), Some(STOPPING));
-    let refused = UnixStream::connect(&socket).await.unwrap_err();
-    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+    for (id, client) in clients {
+        let mut reply = String::new();
+        BufReader::new(client).read_line(&mut reply).await.unwrap();
+        let response: RpcResponse =
+            serde_json::from_str(&reply).expect("a reply, not a silent close");
+        assert_eq!(response.id, id);
+        assert_eq!(response.error.as_deref(), Some(STOPPING));
+    }
+    assert!(!socket.try_exists().unwrap());
+    assert!(UnixStream::connect(&socket).await.is_err());
 }
 
 #[tokio::test]
@@ -2752,7 +2783,7 @@ async fn the_queue_waits_while_tern_is_down_and_starts_once_it_answers() {
         assert_eq!(saved.status, RunStatus::Queued);
         assert_eq!(saved.worktree, None);
         assert!(engine.suspensions.is_empty());
-        assert!(engine.backend_uncertain);
+        assert!(engine.backend_uncertain());
     }
     // The wait is announced once, not every round.
     engine.stop_notifications().await;
@@ -2765,7 +2796,7 @@ async fn the_queue_waits_while_tern_is_down_and_starts_once_it_answers() {
     engine.observe_all().await.unwrap();
     engine.dispatch().await.unwrap();
 
-    assert!(!engine.backend_uncertain);
+    assert!(!engine.backend_uncertain());
     assert_eq!(engine.record(&run.id).unwrap().status, RunStatus::Starting);
     assert!(engine.workers.contains_key(&run.id));
 }
@@ -2784,7 +2815,7 @@ async fn the_wait_is_announced_once_when_a_tracked_run_loses_tern() {
     for _ in 0..3 {
         engine.observe_all().await.unwrap();
         engine.dispatch().await.unwrap();
-        assert!(engine.backend_uncertain);
+        assert!(engine.backend_uncertain());
         assert_eq!(engine.record(&queued.id).unwrap().status, RunStatus::Queued);
         assert_eq!(
             engine.record(&tracked.id).unwrap().status,
@@ -3411,7 +3442,7 @@ fn status_names_every_gate_and_the_runs_dispatch_will_not_start() {
         reason: "3 runs failed to start".into(),
         since: fixed_time(),
     });
-    engine.backend_uncertain = true;
+    engine.observation_failed = true;
 
     let status = engine.status().unwrap();
     assert_eq!(status["resources"], json!([]));
@@ -3435,7 +3466,7 @@ fn status_names_every_gate_and_the_runs_dispatch_will_not_start() {
 
     engine.config_error = None;
     engine.suspensions.clear();
-    engine.backend_uncertain = false;
+    engine.observation_failed = false;
     let status = engine.status().unwrap();
     assert!(wait_kinds(&status, &first).is_empty());
     assert_eq!(wait_kinds(&status, &second), ["global"]);

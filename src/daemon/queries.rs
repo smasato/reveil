@@ -1,0 +1,72 @@
+//! Queries that can run on the daemon thread while its writer awaits Tern.
+use super::*;
+
+impl Command {
+    pub(super) fn is_query(&self) -> bool {
+        matches!(
+            self,
+            Self::Status
+                | Self::HistoryPage(_)
+                | Self::History { .. }
+                | Self::ShowPage(_)
+                | Self::RunState { .. }
+                | Self::CleanupList
+                | Self::CleanupInspect { .. }
+                | Self::LockList
+                | Self::RunPreview { .. }
+        )
+    }
+}
+
+impl Engine {
+    pub(super) fn reply_query(&self, request: Incoming) {
+        let result = self
+            .query(request.command)
+            .map_err(|error| CommandError::from_report(error, ErrorCode::DaemonRejected));
+        let _ = request.reply.send(result);
+    }
+
+    pub(super) fn query(&self, command: Command) -> Result<Value> {
+        let render = |run: &RunRecord| Ok(serde_json::to_value(self.flagged(run)?)?);
+        match command {
+            Command::Status => self.status(),
+            Command::CleanupList => self.store.cleanup_list(),
+            Command::CleanupInspect { run_id } => self.store.cleanup_inspect(&run_id),
+            Command::HistoryPage(query) => self.store.history_page(&query, render),
+            Command::ShowPage(query) => self.store.show_page(&query, render),
+            Command::RunState { run_id } => render(&self.record(&run_id)?),
+            Command::History { task_id, limit } => self
+                .store
+                .history(task_id.as_deref(), limit)?
+                .iter()
+                .map(render)
+                .collect::<Result<Vec<_>>>()
+                .map(Value::Array),
+            Command::LockList => Ok(json!({"locks": self.store.locks()?})),
+            Command::RunPreview { task_id } => self.preview_run(&task_id),
+            _ => bail!("request requires the daemon command loop"),
+        }
+    }
+
+    fn preview_run(&self, id: &str) -> Result<Value> {
+        // A reload would also update cursors and discard overrides. Validate
+        // the same on-disk inputs without changing any daemon state.
+        let (config, invalid) = config::load_for_scheduler(&self.paths.config)
+            .map_err(|e| CommandError::from_report(e, ErrorCode::ConfigInvalid))?;
+        let task = self.manual_task(&config, &invalid, id)?;
+        self.check_unlocked(id, None)?;
+        Ok(json!({
+            "task_id": task.id, "dry_run": true, "would_enqueue": true,
+            "enabled": task.enabled, "repo": task.repo, "base_branch": task.base_branch,
+            "base_remote": task.base_remote, "tern_session": config.settings.tern_session,
+            "model": task.model, "thinking": task.thinking, "advisor_model": task.advisor_model,
+            "timeout_secs": task.timeout_secs,
+            "preflight_checks": task.preflight.len(),
+            "worktree_preflight_checks": task.worktree_preflight.len(),
+            "resources": task.resources, "occupied_slots": self.slots()?,
+            "max_concurrent": config.settings.max_concurrent,
+            "backend_uncertain": self.backend_uncertain(),
+            "guard": task.manual_guard(&config.settings),
+        }))
+    }
+}

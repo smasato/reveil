@@ -61,6 +61,7 @@ pub(super) fn reason_label(reason: OutcomeReason) -> &'static str {
         OutcomeReason::EarlyCovered => "Covered by an early run",
         OutcomeReason::TaskLocked => "Skipped because the task was locked",
         OutcomeReason::BudgetExceeded => "Task budget reached",
+        OutcomeReason::StartDeadlineExceeded => "Start deadline exceeded",
         OutcomeReason::AgentNoChanges => "Agent reported no changes",
         OutcomeReason::UnclassifiedNoChanges => "Unclassified no changes",
     }
@@ -1877,6 +1878,52 @@ mod tests {
         assert!(
             !shown(&insights, &Filters::default()).contains("Consider adding a preflight check")
         );
+    }
+
+    #[test]
+    fn a_start_deadline_skip_keeps_its_reason_and_does_not_count_as_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let mut store = Store::open(&paths.database).unwrap();
+        let mut run = record("expired", "review", 1, RunStatus::Queued);
+        run.released = false;
+        store.save(&run, "queued").unwrap();
+
+        run.status = RunStatus::Skipped;
+        run.released = true;
+        run.updated_at = run.created_at + TimeDelta::minutes(10);
+        run.finished_at = Some(run.updated_at);
+        store
+            .save_event(
+                &run,
+                "start deadline exceeded",
+                RunEvent::StartDeadlineExceeded,
+            )
+            .unwrap();
+        store.save(&run, "later state update").unwrap();
+        store
+            .save_event(
+                &record("budget", "review", 2, RunStatus::Skipped),
+                "task budget reached",
+                RunEvent::BudgetExceeded,
+            )
+            .unwrap();
+
+        let mut insights = Insights::default();
+        insights.refresh(&paths, at()).unwrap();
+        assert!(shown(&insights, &Filters::default()).contains("Start deadline exceeded: 1"));
+        assert_eq!(
+            insights
+                .reason_ids(OutcomeReason::StartDeadlineExceeded)
+                .collect::<Vec<_>>(),
+            ["expired"]
+        );
+        let cli = reported(&paths, 7, None, false);
+        assert_eq!(cli["reasons"]["start_deadline_exceeded"], 1);
+        assert_eq!(cli["reasons"]["budget_exceeded"], 1);
+        assert_eq!(cli["overall"]["executions"], 0);
+        assert_eq!(cli["overall"]["sessions"], 0);
+        assert_eq!(cli["overall"]["preflight_failed"], 0);
     }
 
     #[test]

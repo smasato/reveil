@@ -208,7 +208,7 @@ impl Engine {
     }
 
     pub(super) fn check_pending_prs(&mut self, checks: &mut JoinSet<Check>) -> Result<()> {
-        if self.config_error.is_some() || self.backend_uncertain || !checks.is_empty() {
+        if self.config_error.is_some() || self.backend_uncertain() || !checks.is_empty() {
             return Ok(());
         }
         let mut tern = None;
@@ -236,7 +236,7 @@ impl Engine {
     }
 
     fn current_pr_run(&self, id: &str, updated_at: DateTime<Utc>) -> Result<Option<RunRecord>> {
-        if self.config_error.is_some() || self.backend_uncertain {
+        if self.config_error.is_some() || self.backend_uncertain() {
             return Ok(None);
         }
         let Some(run) = self.store.get(id)? else {

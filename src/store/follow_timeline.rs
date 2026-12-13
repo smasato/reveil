@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use eyre::{Context, Result};
-use rusqlite::{Connection, Row, Statement, params};
+use rusqlite::{Connection, Statement, params};
 
+pub(crate) use super::continuity::CheckEnd;
+use super::continuity::{EXPIRED, FollowUpReservation, SCHEDULED, read_reservation};
 use super::events::KIND;
 use super::periodic::WaitKind;
 use super::{Store, decode_json, decode_status, decode_time, encode_time};
@@ -36,6 +38,8 @@ pub(crate) struct Check {
     pub request: FollowUp,
     pub requested_at: Option<DateTime<Utc>>,
     pub state: CheckState,
+    pub ended: Option<(CheckEnd, DateTime<Utc>)>,
+    pub reservation: Option<String>,
     pub order: i64,
 }
 
@@ -197,29 +201,15 @@ fn links(conn: &Connection, root: &RunRecord) -> Result<Vec<Link>> {
     Ok(links)
 }
 
-fn read_pending(row: &Row<'_>, task: &str) -> Result<FollowUp> {
-    Ok(FollowUp {
-        task_id: task.into(),
-        key: row.get(0)?,
-        source_run: row.get(1)?,
-        due_at: decode_time(row.get(2)?)?,
-        expires_at: decode_time(row.get(3)?)?,
-        attempt: row.get(4)?,
-        reason: row.get(5)?,
-        reference: row.get(6)?,
-    })
-}
-
 struct Request {
     event: i64,
     at: DateTime<Utc>,
     check: FollowUp,
-    expired: bool,
+    reservation: Option<String>,
+    ended: Option<(CheckEnd, DateTime<Utc>)>,
     launched: bool,
 }
 
-const SCHEDULED: &str = "follow-up scheduled";
-const EXPIRED: &str = "follow-up expired";
 const IGNORED: &str = "follow_up ignored: ";
 
 // Reservations and queued origins round-trip through SQLite microseconds;
@@ -235,7 +225,43 @@ fn same_check(left: &FollowUp, right: &FollowUp) -> bool {
         && left.reference == right.reference
 }
 
-type Pending = BTreeMap<String, FollowUp>;
+type Pending = BTreeMap<String, FollowUpReservation>;
+
+fn mark_launched(requests: &mut [Request], child: &Link) {
+    if let Some(request) = requests.iter_mut().rev().find(|request| {
+        request.event < child.event
+            && !request.launched
+            && request.ended.is_none()
+            && same_check(&request.check, &child.origin)
+    }) {
+        request.launched = true;
+    }
+}
+
+fn mark_ended(
+    requests: &mut [Request],
+    key: &str,
+    reservation: Option<&str>,
+    end: CheckEnd,
+    at: DateTime<Utc>,
+) {
+    let active = |request: &Request| {
+        !request.launched && request.ended.is_none() && request.check.key == key
+    };
+    let exact = reservation.and_then(|id| {
+        requests
+            .iter()
+            .rposition(|request| active(request) && request.reservation.as_deref() == Some(id))
+    });
+    let legacy = || {
+        requests.iter().rposition(|request| {
+            active(request) && (reservation.is_none() || request.reservation.is_none())
+        })
+    };
+    if let Some(index) = exact.or_else(legacy) {
+        requests[index].ended = Some((end, at));
+    }
+}
 
 fn audit_query() -> String {
     format!(
@@ -244,9 +270,12 @@ fn audit_query() -> String {
           json_extract(data, '$.run.prompt_submitted') IS TRUE,
           json_extract(data, '$.run.native_session'), json_extract(data, '$.run.artifacts'),
           json_extract(data, '$.data.follow_up'), json_extract(data, '$.data.key'),
-          json_type(data, '$.data.follow_up_resolved') IS 'true'
+          json_type(data, '$.data.follow_up_resolved') IS 'true',
+          json_extract(data, '$.data.reservation'),
+          json_quote(json_extract(data, '$.data.follow_up_end'))
          FROM events WHERE run_id = ?1 AND (
             json_type(data, '$.status') = 'text' OR
+            json_type(data, '$.data.follow_up_end') = 'text' OR
             reason IN ('{SCHEDULED}', '{EXPIRED}', 'follow-up resolved') OR reason GLOB '{IGNORED}*'
          ) ORDER BY id"
     )
@@ -289,8 +318,12 @@ fn member(
     let mut reason = None;
     let mut order = None;
     let mut rows = events.query([&run.id])?;
+    let mut children = children.iter().copied().peekable();
     while let Some(row) = rows.next()? {
         let event = row.get(0)?;
+        while let Some(child) = children.next_if(|child| child.event < event) {
+            mark_launched(&mut requests, child);
+        }
         order.get_or_insert(event);
         let kind = row.get_ref(3)?.as_str_or_null()?;
         let line = row.get_ref(2)?.as_str()?;
@@ -336,6 +369,22 @@ fn member(
                 artifacts.extend(decode_json::<Vec<String>>(data, "event artifacts")?);
             }
         } else if kind == Some("note") {
+            let disposition = serde_json::from_str::<Option<CheckEnd>>(row.get_ref(13)?.as_str()?)
+                .ok()
+                .flatten()
+                .or((line == EXPIRED).then_some(CheckEnd::Expired));
+            if let Some(disposition) = disposition
+                && let Some(key) = row.get_ref(10)?.as_str_or_null()?
+            {
+                mark_ended(
+                    &mut requests,
+                    key,
+                    row.get_ref(12)?.as_str_or_null()?,
+                    disposition,
+                    decode_time(row.get(1)?)?,
+                );
+                continue;
+            }
             match line {
                 SCHEDULED => {
                     let check = decode_json(row.get_ref(9)?.as_str()?, "scheduled follow-up")?;
@@ -343,20 +392,11 @@ fn member(
                         event,
                         at: decode_time(row.get(1)?)?,
                         check,
-                        expired: false,
+                        reservation: row.get(12)?,
+                        ended: None,
                         launched: false,
                     });
                     end = None;
-                }
-                EXPIRED => {
-                    let key = row.get_ref(10)?.as_str()?;
-                    if let Some(request) = requests
-                        .iter_mut()
-                        .rev()
-                        .find(|request| request.check.key == key)
-                    {
-                        request.expired = true;
-                    }
                 }
                 "follow-up resolved" if row.get::<_, bool>(11)? => {
                     end = Some(End::Resolved);
@@ -389,13 +429,7 @@ fn member(
     evidence.settle(usage);
 
     for child in children {
-        if let Some(request) = requests.iter_mut().rev().find(|request| {
-            request.event < child.event
-                && same_check(&request.check, &child.origin)
-                && !request.launched
-        }) {
-            request.launched = true;
-        }
+        mark_launched(&mut requests, child);
     }
     let mut checks = Vec::new();
     // A key can have been cancelled and then scheduled again by a resumed run.
@@ -405,28 +439,44 @@ fn member(
         .rev()
         .filter(|request| !request.launched)
     {
-        let state = if request.expired {
-            CheckState::Expired
-        } else if pending
-            .get(&request.check.key)
-            .is_some_and(|current| same_check(current, &request.check))
-        {
-            pending_state(&pending.remove(&request.check.key).unwrap(), now)
+        let current = if request.ended.is_none()
+            && pending.get(&request.check.key).is_some_and(|current| {
+                same_check(&current.check, &request.check)
+                    && request
+                        .reservation
+                        .as_ref()
+                        .zip(current.reservation.as_ref())
+                        .is_none_or(|(left, right)| left == right)
+            }) {
+            pending.remove(&request.check.key)
         } else {
-            CheckState::Cancelled
+            None
+        };
+        let state = match request.ended {
+            Some((CheckEnd::Expired, _)) => CheckState::Expired,
+            Some(_) => CheckState::Cancelled,
+            None => current.as_ref().map_or(CheckState::Cancelled, |saved| {
+                pending_state(&saved.check, now)
+            }),
         };
         checks.push(Check {
             request: request.check,
             requested_at: Some(request.at),
             state,
+            ended: request.ended,
+            reservation: current
+                .and_then(|saved| saved.reservation)
+                .or(request.reservation),
             order: request.event,
         });
     }
     checks.reverse();
-    checks.extend(pending.into_values().map(|check| Check {
-        state: pending_state(&check, now),
-        request: check,
+    checks.extend(pending.into_values().map(|saved| Check {
+        state: pending_state(&saved.check, now),
+        request: saved.check,
         requested_at: None,
+        ended: None,
+        reservation: saved.reservation,
         order: i64::MAX,
     }));
     Ok(Member {
@@ -493,19 +543,17 @@ impl Store {
         }
         let mut pending: HashMap<String, Pending> = HashMap::new();
         if self.has_continuity {
-            let mut stmt = snapshot.prepare_cached(
-                "SELECT key, source_run, due_at, expires_at, attempt, reason, reference
-                 FROM follow_ups WHERE task_id = ?1",
-            )?;
+            let mut stmt =
+                snapshot.prepare_cached("SELECT * FROM follow_ups WHERE task_id = ?1")?;
             let mut rows = stmt.query([&root.task_id])?;
             while let Some(row) = rows.next()? {
-                let source = row.get_ref(1)?.as_str()?;
+                let source = row.get_ref("source_run")?.as_str()?;
                 if source == root.id || links.iter().any(|link| link.member == source) {
-                    let check = read_pending(row, &root.task_id)?;
+                    let saved = read_reservation(row)?;
                     pending
-                        .entry(check.source_run.clone())
+                        .entry(saved.check.source_run.clone())
                         .or_default()
-                        .insert(check.key.clone(), check);
+                        .insert(saved.check.key.clone(), saved);
                 }
             }
         }

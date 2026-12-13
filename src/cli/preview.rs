@@ -423,7 +423,7 @@ mod tests {
         let candidate = root(
             &home.path().join("candidate"),
             &format!(
-                "{DEFAULTS}{}{}{kept}description = \"New description\"\n",
+                "{DEFAULTS}{}{}{kept}max_start_delay = '30m'\nmax_unchecked = '2d'\n",
                 definition("disabled", "Keep watch.", false),
                 definition("edited", "New prompt.", true),
             ),
@@ -520,8 +520,29 @@ mod tests {
                 "held_pr": null,
             }])
         );
+        let preview = set(&paths, "kept", "max_start_delay", "30m").unwrap();
+        assert_eq!(preview["lost_context"], json!([]));
+        assert_eq!(preview["next_runs"], json!([]));
+        assert_eq!(
+            preview["tasks"][0]["fields"],
+            json!([{"field": "max_start_delay_secs", "before": null, "after": 1800}])
+        );
+
         // An edited prompt forgets its decisions but not the pull request it left open.
         let preview = diff(&paths, &candidate.config).unwrap();
+        let kept = preview["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["task"] == "kept")
+            .unwrap();
+        assert_eq!(
+            kept["fields"],
+            json!([
+                {"field": "max_start_delay_secs", "before": null, "after": 1800},
+                {"field": "max_unchecked_secs", "before": null, "after": 172800},
+            ])
+        );
         assert_eq!(
             preview["lost_context"],
             json!([

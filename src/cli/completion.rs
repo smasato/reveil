@@ -355,6 +355,8 @@ pub(super) fn fields<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
                 "base_branch" => "Starting branch",
                 "timezone" => "IANA time zone",
                 "timeout" => "Per-run time budget",
+                "max_start_delay" => "Maximum wait before a scheduled run starts",
+                "max_unchecked" => "Maximum time without a completed check",
                 "model" => "omp model",
                 "thinking" => "omp thinking level",
                 "reschedule" => "Allow agent rescheduling",

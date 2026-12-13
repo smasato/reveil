@@ -407,6 +407,8 @@ mod tests {
             base_branch: "main".into(),
             timezone: timezone.into(),
             timeout_secs: 7200,
+            max_unchecked_secs: None,
+            max_start_delay_secs: None,
             model: None,
             thinking: None,
             advisor_model: None,

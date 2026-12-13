@@ -51,6 +51,17 @@ dtstart = "2026-01-01T00:00:00"
     assert_eq!(data["history"], json!([]));
     assert!(data.get("history_error").is_none());
     assert_eq!(data["task"]["follow_up"], false);
+    for field in ["max_start_delay_secs", "max_unchecked_secs"] {
+        assert_eq!(data["task"].get(field), Some(&Value::Null));
+    }
+    let explained: Value =
+        serde_json::from_slice(&explain(&config, &state, "report", true)).unwrap();
+    for field in ["max_start_delay", "max_unchecked"] {
+        assert_eq!(
+            explained["fields"][field],
+            json!({"value": null, "source": {"scope": "built_in"}})
+        );
+    }
     assert_eq!(data.get("memory"), Some(&Value::Null));
     assert_eq!(data["follow_ups"], json!([]));
 
@@ -245,6 +256,7 @@ fn explain_resolves_overrides_and_reports_the_winning_scope_for_a_dotted_id() {
             "sources = ['.env']\n",
             "reschedule = true\n",
             "reschedule_max = '2d'\n",
+            "max_unchecked = '3h'\n",
         ),
     )
     .unwrap();
@@ -265,6 +277,7 @@ fn explain_resolves_overrides_and_reports_the_winning_scope_for_a_dotted_id() {
             "reschedule_max = '4d'\n",
             "rrule = 'FREQ=DAILY'\n",
             "dtstart = '2026-01-01T00:00:00'\n",
+            "max_start_delay = 600\n",
         ),
     )
     .unwrap();
@@ -288,6 +301,20 @@ fn explain_resolves_overrides_and_reports_the_winning_scope_for_a_dotted_id() {
             "task_file_defaults",
             "tasks/report.toml",
             4,
+        ),
+        (
+            "max_start_delay",
+            json!(600),
+            "task",
+            "tasks/report.toml",
+            14,
+        ),
+        (
+            "max_unchecked",
+            json!(10800),
+            "main_defaults",
+            "config.toml",
+            11,
         ),
         ("resources", json!([]), "task", "tasks/report.toml", 8),
         ("sources", json!([]), "task", "tasks/report.toml", 9),
@@ -320,6 +347,70 @@ fn explain_resolves_overrides_and_reports_the_winning_scope_for_a_dotted_id() {
             fields[field],
             json!({"value": null, "source": {"scope": "omp"}})
         );
+    }
+    assert!(!state.exists());
+}
+
+#[test]
+fn queue_and_freshness_limits_can_be_previewed_edited_and_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let state = dir.path().join("state");
+    let original = concat!(
+        "[defaults]\nrepo = '/tmp'\nbase_branch = 'main'\n",
+        "[tasks.report]\nprompt = 'Review daily reports'\nrrule = 'FREQ=DAILY'\n",
+        "dtstart = '2026-01-01T00:00:00'\n",
+    );
+    std::fs::write(&config, original).unwrap();
+    let cli = |args: &[&str]| -> Value {
+        let out = reveil(&config, &state)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let edit = [
+        "task",
+        "set",
+        "report",
+        "max_start_delay",
+        "900",
+        "--dry-run",
+    ];
+    let preview = cli(&edit);
+    assert_eq!(preview["file_changed"], true);
+    assert_eq!(
+        preview["tasks"],
+        json!([{
+            "task": "report",
+            "change": "changed",
+            "fields": [{"field": "max_start_delay_secs", "before": null, "after": 900}],
+        }])
+    );
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+    cli(&edit[..edit.len() - 1]);
+    cli(&["config", "set", "defaults", "max_unchecked", "2h"]);
+
+    let expected = json!({"max_start_delay_secs": 900, "max_unchecked_secs": 7200});
+    let listed = cli(&[
+        "task",
+        "list",
+        "--fields",
+        "max_start_delay_secs,max_unchecked_secs",
+    ]);
+    assert_eq!(listed["report"], expected);
+    let checked = cli(&["config", "check"]);
+    let shown = cli(&["task", "show", "report"]);
+    for (key, value) in expected.as_object().unwrap() {
+        assert_eq!(checked["tasks"]["report"][key], *value);
+        assert_eq!(shown["task"][key], *value);
     }
     assert!(!state.exists());
 }

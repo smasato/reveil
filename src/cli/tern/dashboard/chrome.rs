@@ -27,9 +27,10 @@ impl Tab {
 
 impl Dashboard {
     pub(super) fn update_label(&self) -> (String, Tone) {
-        if self.reports_open() && self.reports.busy() && !self.reports.analytics() {
-            return ("Refreshing…".into(), Tone::Info);
-        }
+        let refreshing = self.reads.label().or_else(|| {
+            (self.reports_open() && self.reports.busy() && !self.reports.analytics())
+                .then_some("Refreshing…")
+        });
         let time = self
             .updated
             .map_or_else(|| EMPTY.to_owned(), |at| at.format("%H:%M:%S").to_string());
@@ -40,26 +41,40 @@ impl Dashboard {
             } else {
                 REFRESH
             };
-        let stale = self.refresh_failed
+        let stale = self.refresh_error.is_some()
             || self.status_error.is_some()
+            || (self.offline && !self.status.is_null())
             || (!snapshot
                 && self.paused_at.is_none()
                 && self.updated.is_some_and(|at| {
                     (Utc::now() - at.to_utc()).num_seconds() > 2 * interval.as_secs() as i64
                 }));
-        match (self.paused_at.is_some(), stale, snapshot) {
+        let (label, tone) = match (self.paused_at.is_some(), stale, snapshot) {
             (true, true, _) => (format!("Paused · Stale · {time}"), Tone::Warning),
             (true, _, _) => (format!("Paused · {time}"), Tone::Warning),
             (_, true, _) => (format!("Stale · {time}"), Tone::Warning),
             (_, _, true) => (format!("Snapshot · {time}"), Tone::Muted),
+            _ if self.updated.is_none() => ("No snapshot yet".into(), Tone::Muted),
             _ => (format!("Updated {time}"), Tone::Muted),
+        };
+        if let Some(refreshing) = refreshing {
+            (
+                format!("{refreshing} · {label}"),
+                if tone == Tone::Warning {
+                    tone
+                } else {
+                    Tone::Info
+                },
+            )
+        } else {
+            (label, tone)
         }
     }
 
     fn status_bar(&self) -> ui::StatusBar<()> {
         let status = &self.status;
         let mut bar = ui::status().key("health");
-        if status.is_null() {
+        if !self.online() {
             let state = if self.status_error.is_some() {
                 "Daemon unavailable"
             } else {
@@ -246,7 +261,8 @@ impl Dashboard {
         let status = &self.status;
         if let Some(message) = &self.status_error {
             page = page.child(ui::text(message).tone(Tone::Error));
-        } else if (!self.browsing() || self.tab != Tab::Runs)
+        } else if self.online()
+            && (!self.browsing() || self.tab != Tab::Runs)
             && (operations::has_suspensions(status)
                 || status["task_config_errors"]
                     .as_object()
@@ -310,7 +326,7 @@ impl Dashboard {
             if run_detail::has_tab(&run["run"]) {
                 row = row.child(hint("o", "Open tab"));
             }
-            for (key, label) in actions::run_shortcut_hints(&run["run"], !self.status.is_null()) {
+            for (key, label) in actions::run_shortcut_hints(&run["run"], self.online()) {
                 row = row.child(hint(key, label));
             }
             row = row.child(hint("esc", "Back"));
@@ -319,7 +335,7 @@ impl Dashboard {
             if task.next_run.shows_runs() && !task.selected.is_empty() {
                 row = row.child(hint("enter", "Open run"));
             }
-            if !self.status.is_null() {
+            if self.online() {
                 row = row.child(hint("r", "Run now"));
             }
             row = row
@@ -460,7 +476,7 @@ impl Dashboard {
 
     pub(super) fn view(&self, cols: u32) -> View {
         let mut dock = ui::col().gap("sm");
-        let online = !self.status.is_null();
+        let online = self.online();
         let page = self.header(cols);
         let f = self.filter();
         let now = self.paused_at.unwrap_or_else(Utc::now);
@@ -470,7 +486,11 @@ impl Dashboard {
                 online,
                 self.more_menu_open,
             ));
-            self.timeline.page(page, value)
+            self.timeline.page(
+                page,
+                value,
+                if online { &self.status } else { &Value::Null },
+            )
         } else if let Some(task) = &self.task {
             let config = &task.value["task"];
             dock = dock.child(actions::task_buttons(
@@ -510,14 +530,17 @@ impl Dashboard {
         } else {
             let list = ui::col().gap("md");
             let list = match self.tab {
-                Tab::Overview => self.overview.view(list, &self.status, f, now),
+                Tab::Overview => self.overview.view(list, &self.status, f, now, online),
                 Tab::Tasks => self.tasks.view(list, f, now, self.list_cols(cols)),
                 Tab::Schedule => self.upcoming.view(list, f, now, cols),
-                Tab::Runs if online => lists::runs(list, &self.status, Some(f), now),
+                Tab::Runs if !self.status.is_null() => {
+                    lists::runs(list, &self.status, Some(f), now, online)
+                }
                 Tab::History | Tab::Insights => self.history_view(list, now),
-                Tab::Cleanup => self
-                    .cleanup
-                    .view(list, f, online, !self.refresh_failed, now),
+                Tab::Cleanup => {
+                    self.cleanup
+                        .view(list, f, online, self.refresh_error.is_none(), now)
+                }
                 Tab::Locks if !self.locks.is_null() => {
                     lists::locks(list, self.locks(), items(&self.status["runs"]), f, now)
                 }
@@ -549,7 +572,7 @@ impl Dashboard {
             }
             dock = dock.child(row);
         }
-        if let Some(error) = &self.error {
+        for error in self.error.iter().chain(&self.refresh_error) {
             dock = dock.child(feedback(&Tone::Error, error));
         }
         let view = view.dock(dock.child(self.hints(cols, false)).child(self.status_bar()));
@@ -602,9 +625,18 @@ impl Dashboard {
 }
 
 fn preview_details(preview: &Value) -> ui::Col<()> {
+    let branch = field(preview, "base_branch");
+    let branch = if let Some(remote) = preview["base_remote"]
+        .as_str()
+        .filter(|remote| !remote.is_empty())
+    {
+        format!("{remote}/{branch}")
+    } else {
+        branch
+    };
     let mut info = ui::kv()
         .item("Repository", field(preview, "repo"))
-        .item("Branch", field(preview, "base_branch"))
+        .item("Branch", branch)
         .item("Model", model_name(preview["model"].as_str()))
         .item(
             "Timeout",

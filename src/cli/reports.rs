@@ -3,7 +3,6 @@ use crate::{
     ipc,
     model::{Command, CommandError, ErrorCode, RunStatus},
     paths::Paths,
-    store::Store,
 };
 use chrono::Utc;
 use eyre::{Result, eyre};
@@ -57,17 +56,21 @@ pub(super) fn tasks(paths: &Paths, cmd: ListCmd) -> Result<Value> {
         .as_deref()
         .unwrap_or("id,enabled,model,next_run,last_status,source");
     let wants = |field| fields.split(',').any(|name| name.trim() == field);
-    let latest = if wants("last_status") && paths.database.try_exists()? {
-        Store::open_readonly(&paths.database)?
-            .latest_runs(config.tasks.keys().map(String::as_str))?
+    let last = wants("last_status");
+    let freshness = wants("freshness");
+    let store = if last || freshness {
+        super::task_store(paths)?
     } else {
-        Default::default()
+        None
+    };
+    let latest = match &store {
+        Some(store) if last => store.latest_runs(config.tasks.keys().map(String::as_str))?,
+        _ => Default::default(),
     };
     let now = Utc::now();
     let mut tasks = serde_json::Map::new();
     let next = wants("next_run");
     let include_override = wants("next_run_override");
-    let last = wants("last_status");
     let summary_only = fields.split(',').map(str::trim).all(|key| {
         matches!(
             key,
@@ -75,6 +78,7 @@ pub(super) fn tasks(paths: &Paths, cmd: ListCmd) -> Result<Value> {
                 | "model"
                 | "next_run"
                 | "last_status"
+                | "freshness"
                 | "source"
                 | "next_run_override"
         )
@@ -89,8 +93,21 @@ pub(super) fn tasks(paths: &Paths, cmd: ListCmd) -> Result<Value> {
             task_json(task, &config, paths)
         };
         let scheduled = overrides.get(id).filter(|value| value.is_future_at(now));
-        if next {
-            value["next_run"] = json!(task_next(task, scheduled, now).0);
+        if next || freshness {
+            let due = task_next(task, scheduled, now).0;
+            if next {
+                value["next_run"] = json!(due);
+            }
+            if freshness {
+                value["freshness"] = serde_json::to_value(crate::store::freshness::snapshot(
+                    store.as_ref(),
+                    id,
+                    task.enabled,
+                    task.max_unchecked_secs,
+                    due,
+                    now,
+                )?)?;
+            }
         }
         if include_override {
             value["next_run_override"] = json!(scheduled);

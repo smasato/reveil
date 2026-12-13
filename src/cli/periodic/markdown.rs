@@ -149,6 +149,8 @@ fn reason_label(reason: &str) -> &str {
         "task_locked" => "同じタスクの run が残っていた",
         "usage_deferred" => "使用量の残りが少なく延期",
         "budget_exceeded" => "予算の上限を超過",
+        "start_deadline_exceeded" => "開始期限を超過",
+        "missed_interval" => "予定を見逃した",
         "early_covered" => "先取りした実行が済ませていた",
         "unrecorded" => "記録なし",
         other => other,
@@ -1055,7 +1057,7 @@ mod tests {
                 "wait_secs": 0.0,
             },
             "tasks": {},
-            "reasons": {"skipped": {"budget_exceeded": 2}},
+            "reasons": {"skipped": {"budget_exceeded": 1, "start_deadline_exceeded": 1}},
             "cost": {
                 "cost_usd": 1.5,
                 "partial": true,
@@ -1104,7 +1106,8 @@ mod tests {
             page.contains("| 本体 | anthropic/main | 4 | $1.50 | 100% |"),
             "{page}"
         );
-        assert!(page.contains("- skipped: 予算の上限を超過 2 件"), "{page}");
+        assert!(page.contains("予算の上限を超過 1 件"), "{page}");
+        assert!(page.contains("開始期限を超過 1 件"), "{page}");
         assert!(
             page.contains("## preflight の取りこぼし\n\nなし\n"),
             "{page}"

@@ -1,12 +1,17 @@
 //! Mutable task context, separate from the append-only history of each run.
 
 use super::{Store, decode_json, decode_time, encode_time, json_string};
-use crate::model::{CommandError, ErrorCode, FollowUp, Task, TaskHold, TaskMemory};
+use crate::model::{CommandError, ErrorCode, FollowUp, MemoryGuard, Task, TaskHold, TaskMemory};
 use chrono::{DateTime, Utc};
 use eyre::{Context, Result, bail};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use std::collections::BTreeMap;
+
+mod checks;
+
+pub(crate) use checks::CheckEnd;
+pub(super) use checks::{EXPIRED, SCHEDULED, read_reservation};
 
 // These two tables extend v8 without changing a run, event or cursor. Old
 // histories stay readable even before the first writable open.
@@ -41,10 +46,10 @@ macro_rules! knows_hold {
     };
 }
 
-fn has_reservation_ids(conn: &Connection) -> Result<bool> {
+fn has_check_column(conn: &Connection, name: &str) -> Result<bool> {
     Ok(conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('follow_ups') WHERE name='reservation')",
-        [],
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('follow_ups') WHERE name=?1)",
+        [name],
         |row| row.get(0),
     )?)
 }
@@ -52,7 +57,8 @@ fn has_reservation_ids(conn: &Connection) -> Result<bool> {
 pub(super) fn initialize(conn: &Connection) -> Result<()> {
     if available(conn)?
         && has_table(conn, "task_holds")?
-        && has_reservation_ids(conn)?
+        && has_check_column(conn, "reservation")?
+        && has_check_column(conn, "expiry_warned")?
         && has_table(conn, "task_memory_fences")?
     {
         return Ok(());
@@ -89,7 +95,7 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
             reason TEXT
         );",
     )?;
-    if !has_reservation_ids(&tx)? {
+    if !has_check_column(&tx, "reservation")? {
         // Give every insertion a new identity, even when all the visible fields
         // are identical to a cancelled row. The trigger covers older writers too.
         tx.execute_batch(
@@ -100,6 +106,12 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
                  UPDATE follow_ups SET reservation=hex(randomblob(16))
                  WHERE task_id=NEW.task_id AND key=NEW.key;
              END;",
+        )?;
+    }
+    if !has_check_column(&tx, "expiry_warned")? {
+        tx.execute_batch(
+            "ALTER TABLE follow_ups ADD COLUMN expiry_warned INTEGER NOT NULL DEFAULT 0;
+             CREATE INDEX IF NOT EXISTS idx_follow_ups_expiry ON follow_ups(expires_at);",
         )?;
     }
     if !has_table(&tx, "task_memory_fences")? {
@@ -136,7 +148,12 @@ fn record_memory_discard(conn: &Connection, task_id: &str, source_run: Option<&s
 
 /// A run whose success was withdrawn no longer vouches for what it left to
 /// later runs. Joins the caller's save.
-pub(super) fn withdraw(conn: &Connection, task_id: &str, run: &str) -> Result<()> {
+pub(super) fn withdraw(
+    conn: &Connection,
+    task_id: &str,
+    run: &str,
+    at: DateTime<Utc>,
+) -> Result<()> {
     if conn.execute(
         "DELETE FROM task_memory WHERE task_id=?1 AND source_run=?2",
         params![task_id, run],
@@ -144,13 +161,12 @@ pub(super) fn withdraw(conn: &Connection, task_id: &str, run: &str) -> Result<()
     {
         record_memory_discard(conn, task_id, Some(run))?;
     }
-    for sql in [
-        "DELETE FROM follow_ups WHERE task_id=?1 AND source_run=?2",
+    checks::withdraw(conn, task_id, run, at)?;
+    conn.execute(
         "UPDATE task_holds SET pr=NULL, head=NULL, reason=NULL, recorded_event=(SELECT max(id) FROM events)
          WHERE task_id=?1 AND source_run=?2 AND pr IS NOT NULL",
-    ] {
-        conn.execute(sql, params![task_id, run])?;
-    }
+        params![task_id, run],
+    )?;
     Ok(())
 }
 
@@ -178,38 +194,48 @@ pub(crate) struct FollowUpReservation {
     pub(crate) reservation: Option<String>,
 }
 
-fn read_follow_up(row: &Row<'_>) -> Result<FollowUp> {
-    Ok(FollowUp {
-        task_id: row.get("task_id")?,
-        key: row.get("key")?,
-        source_run: row.get("source_run")?,
-        due_at: decode_time(row.get("due_at")?)?,
-        expires_at: decode_time(row.get("expires_at")?)?,
-        attempt: row.get("attempt")?,
-        reason: row.get("reason")?,
-        reference: row.get("reference")?,
-    })
+#[derive(Serialize)]
+pub(crate) struct SavedMemory {
+    #[serde(flatten)]
+    pub(crate) value: TaskMemory,
+    /// Old read-only stores have no fence until the first writable open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) revision: Option<i64>,
 }
 
 impl Store {
     pub(crate) fn task_memory(&self, task: &Task) -> Result<Option<TaskMemory>> {
+        Ok(self.memory_snapshot(task)?.map(|saved| saved.value))
+    }
+
+    pub(crate) fn memory_snapshot(&self, task: &Task) -> Result<Option<SavedMemory>> {
         if !self.has_continuity {
             return Ok(None);
         }
-        let row = self.conn.query_row(
-            "SELECT fingerprint, source_run, updated_at, memory FROM task_memory WHERE task_id=?1",
-            [&task.id], |row| Ok((row.get::<_, String>(0)?,row.get(1)?,row.get(2)?,row.get::<_, String>(3)?)),
-        ).optional()?;
-        let Some((fingerprint, source_run, at, data)) = row else {
+        // Read the decision and its revision in one SQLite snapshot. Every
+        // accepted report records a new event before advancing this fence.
+        let sql = if has_table(&self.conn, "task_memory_fences")? {
+            "SELECT m.fingerprint, m.source_run, m.updated_at, m.memory, f.recorded_event
+             FROM task_memory m LEFT JOIN task_memory_fences f USING(task_id, source_run)
+             WHERE m.task_id=?1"
+        } else {
+            "SELECT fingerprint, source_run, updated_at, memory, NULL FROM task_memory WHERE task_id=?1"
+        };
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        let mut rows = stmt.query([&task.id])?;
+        let Some(row) = rows.next()? else {
             return Ok(None);
         };
-        if fingerprint != task.execution_fingerprint() {
+        if row.get_ref(0)?.as_str()? != task.execution_fingerprint() {
             return Ok(None);
         }
-        Ok(Some(TaskMemory {
-            memory: decode_json(&data, "task memory")?,
-            source_run,
-            updated_at: decode_time(at)?,
+        Ok(Some(SavedMemory {
+            value: TaskMemory {
+                memory: decode_json(row.get_ref(3)?.as_str()?, "task memory")?,
+                source_run: row.get(1)?,
+                updated_at: decode_time(row.get(2)?)?,
+            },
+            revision: row.get(4)?,
         }))
     }
 
@@ -243,16 +269,37 @@ impl Store {
                     json_string(&value.memory, "task memory")?
                 ],
             )?;
+            // Even identical consecutive decisions advance the event clock.
+            // The next write cannot reuse the revision observed by this one.
+            super::events::append_note(
+                &tx,
+                &value.source_run,
+                value.updated_at,
+                "task memory updated",
+                serde_json::json!({}),
+            )?;
         }
         tx.commit()?;
         Ok(recorded)
     }
 
-    pub(crate) fn clear_memory(&mut self, task_id: &str, expected: Option<&str>) -> Result<bool> {
+    pub(crate) fn clear_memory(
+        &mut self,
+        task_id: &str,
+        expected: Option<&MemoryGuard>,
+    ) -> Result<bool> {
         let tx = self.conn.savepoint()?;
         let cleared = tx.execute(
-            "DELETE FROM task_memory WHERE task_id=?1 AND (?2 IS NULL OR source_run=?2)",
-            params![task_id, expected],
+            "DELETE FROM task_memory WHERE task_id=?1 AND
+             (?2 IS NULL OR (source_run=?2 AND EXISTS (
+                SELECT 1 FROM task_memory_fences
+                WHERE task_id=?1 AND source_run=?2 AND recorded_event=?3
+             )))",
+            params![
+                task_id,
+                expected.map(|v| &v.source_run),
+                expected.map(|v| v.revision)
+            ],
         )? != 0;
         if cleared {
             record_memory_discard(&tx, task_id, None)?;
@@ -343,138 +390,6 @@ impl Store {
             != 0)
     }
 
-    /// Expiry and its audit event join the caller's report or dispatch transaction.
-    pub(crate) fn expire_follow_up(
-        &mut self,
-        task: &str,
-        key: &str,
-        now: DateTime<Utc>,
-    ) -> Result<()> {
-        let source: Option<String> = self.conn.query_row(
-            "DELETE FROM follow_ups WHERE task_id=?1 AND key=?2 AND expires_at<=?3 RETURNING source_run",
-            params![task, key, encode_time(now)], |row| row.get(0)
-        ).optional()?;
-        if let Some(source) = source {
-            self.note(
-                &source,
-                now,
-                "follow-up expired",
-                serde_json::json!({"key": key}),
-            )?;
-        }
-        Ok(())
-    }
-
-    /// A later regular run cannot postpone a pending check indefinitely or
-    /// restart its attempt counter. The first unexpired request for a key wins.
-    pub(crate) fn put_follow_up(
-        &mut self,
-        task: &Task,
-        check: &FollowUp,
-        now: DateTime<Utc>,
-    ) -> Result<bool> {
-        self.expire_follow_up(&task.id, &check.key, now)?;
-        Ok(self.conn.execute(
-            "INSERT INTO follow_ups(task_id, key, fingerprint, source_run, due_at, expires_at, attempt, reason, reference) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(task_id, key) DO NOTHING",
-            params![task.id, check.key, task.execution_fingerprint(), check.source_run,
-                encode_time(check.due_at), encode_time(check.expires_at), check.attempt, check.reason, check.reference],
-        )? != 0)
-    }
-
-    pub(crate) fn delete_follow_up(&mut self, task: &str, key: &str) -> Result<bool> {
-        Ok(self.conn.execute(
-            "DELETE FROM follow_ups WHERE task_id=?1 AND key=?2",
-            params![task, key],
-        )? != 0)
-    }
-
-    pub(crate) fn cancel_follow_up(
-        &mut self,
-        task: &Task,
-        key: &str,
-        reservation: &str,
-        now: DateTime<Utc>,
-    ) -> Result<()> {
-        if task.enabled
-            && task.follow_up
-            && self.conn.execute(
-                "DELETE FROM follow_ups WHERE task_id=?1 AND key=?2 AND reservation=?3 \
-                 AND expires_at>?4 AND fingerprint=?5",
-                params![
-                    task.id,
-                    key,
-                    reservation,
-                    encode_time(now),
-                    task.execution_fingerprint()
-                ],
-            )? != 0
-        {
-            return Ok(());
-        }
-        Err(CommandError::new(
-            ErrorCode::StateChanged,
-            format!("follow-up {key} changed or is no longer pending; review it before cancelling"),
-        )
-        .into())
-    }
-
-    pub(crate) fn follow_ups(&self, task: &Task) -> Result<Vec<FollowUp>> {
-        self.task_pending_checks(task, read_follow_up)
-    }
-
-    pub(crate) fn follow_up_reservations(&self, task: &Task) -> Result<Vec<FollowUpReservation>> {
-        self.task_pending_checks(task, |row| {
-            let reservation = match row.get("reservation") {
-                Ok(reservation) => reservation,
-                Err(rusqlite::Error::InvalidColumnName(_)) => None,
-                Err(error) => return Err(error.into()),
-            };
-            Ok(FollowUpReservation {
-                check: read_follow_up(row)?,
-                reservation,
-            })
-        })
-    }
-
-    fn task_pending_checks<T>(
-        &self,
-        task: &Task,
-        read: impl Fn(&Row<'_>) -> Result<T>,
-    ) -> Result<Vec<T>> {
-        if !self.has_continuity || !task.enabled || !task.follow_up {
-            return Ok(Vec::new());
-        }
-        self.checks(
-            "SELECT * FROM follow_ups WHERE task_id=?1 AND fingerprint=?2 AND expires_at>?3 ORDER BY due_at, key",
-            params![task.id, task.execution_fingerprint(), encode_time(Utc::now())],
-            read,
-        )
-    }
-
-    pub(crate) fn due_follow_ups(&self, now: DateTime<Utc>) -> Result<Vec<FollowUp>> {
-        self.checks(
-            "SELECT * FROM follow_ups WHERE due_at<=?1 ORDER BY due_at, task_id, key",
-            [encode_time(now)],
-            read_follow_up,
-        )
-    }
-
-    fn checks<T>(
-        &self,
-        sql: &str,
-        values: impl rusqlite::Params,
-        read: impl Fn(&Row<'_>) -> Result<T>,
-    ) -> Result<Vec<T>> {
-        let mut stmt = self.conn.prepare_cached(sql)?;
-        let mut rows = stmt.query(values)?;
-        let mut checks = Vec::new();
-        while let Some(row) = rows.next()? {
-            checks.push(read(row)?);
-        }
-        Ok(checks)
-    }
-
     /// Only context usable with `before` and newly discarded by `after`.
     /// Read the memory's presence and pending keys in one snapshot, never
     /// their contents. Started checks live with their runs, not in this table.
@@ -535,14 +450,20 @@ impl Store {
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
         let states = tx.prepare(
-            "SELECT task_id, fingerprint FROM task_memory UNION SELECT task_id, fingerprint FROM follow_ups"
+            "SELECT task_id, fingerprint FROM task_memory
+             UNION SELECT task_id, fingerprint FROM follow_ups
+             UNION SELECT json_extract(notice, '$.task_id'), json_extract(notice, '$.fingerprint')
+             FROM notification_outbox WHERE notice IS NOT NULL AND
+                 json_extract(notice, '$.kind')='follow_up' AND json_extract(notice, '$.expired')=1"
         )?.query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let now = Utc::now();
         for (id, saved) in states {
             if invalid.contains_key(&id) {
                 continue;
             }
-            let (memory, follow_ups) = context_discard(tasks.get(&id), &saved);
+            let task = tasks.get(&id);
+            let (memory, follow_ups) = context_discard(task, &saved);
             if memory
                 && tx.execute(
                     "DELETE FROM task_memory WHERE task_id=?1 AND fingerprint=?2",
@@ -552,10 +473,13 @@ impl Store {
                 record_memory_discard(&tx, &id, None)?;
             }
             if follow_ups {
-                tx.execute(
-                    "DELETE FROM follow_ups WHERE task_id=?1 AND fingerprint=?2",
-                    params![id, saved],
-                )?;
+                let end = match task {
+                    None => CheckEnd::TaskRemoved,
+                    Some(task) if !task.enabled => CheckEnd::TaskDisabled,
+                    Some(task) if !task.follow_up => CheckEnd::FollowUpsDisabled,
+                    Some(_) => CheckEnd::TaskChanged,
+                };
+                checks::discard_definition(&tx, &id, &saved, now, end)?;
             }
         }
         // A hold points at open work, not at a decision of one definition.

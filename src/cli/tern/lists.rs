@@ -140,68 +140,75 @@ fn build_run_table<'a>(
     now: DateTime<Utc>,
 ) -> ui::Table<()> {
     let ids = RunIds::new(runs.clone().map(|r| text(r, "id")));
-    let rows = runs.map(|run| {
-        let status = text(run, "status");
-        let started = timestamp(&run["started_at"]);
-        // Resuming resets started_at, so measure only the current segment.
-        let end = timestamp(&run["finished_at"])
-            .or_else(|| matches!(status, "working" | "starting").then_some(now));
-        let duration = started
-            .zip(end)
-            .and_then(|(from, to)| (to - from).to_std().ok())
-            .map(|d| format_duration(d.as_secs()))
-            .unwrap_or_else(|| EMPTY.into());
-        let id = text(run, "id");
-        let date = |at: Option<DateTime<Utc>>| {
-            at.map_or_else(|| TextCell::new(EMPTY), |t| time_cell(t, now))
-        };
-        let scheduled = timestamp(&run["scheduled_at"]);
-        let time = if started.is_some() || active {
-            date(started)
-        } else {
-            timestamp(&run["created_at"])
-                .map(|at| (at, "Created"))
-                .or(scheduled.map(|at| (at, "Scheduled")))
-                .map_or_else(
-                    || TextCell::new(EMPTY),
-                    |(at, source)| {
-                        TextCell::new(format!(
-                            "{} · {}",
-                            calendar_time(at, now),
-                            relative(at, now)
-                        ))
-                        .title(format!("{source}: {} (not started)", local_time(at)))
-                    },
-                )
-        };
-        let row = TableRow::new(id)
-            .menu("Open details")
-            .cell("id", ids.cell(id))
-            .cell("task", field(run, "task_id"))
-            .cell(
-                "status",
-                TextCell::new(status_label(status)).dot(run_tone(status)),
-            )
-            .cell("action", action_cell(run))
-            .cell("pr", pr_cell(run))
-            .cell("summary", summary_cell(run))
-            .cell("started", time)
-            .cell("duration", duration)
-            .cell("branch", field(run, "branch"))
-            .cell("scheduled", date(scheduled))
-            .cell("deadline", date(timestamp(&run["deadline"])));
-        if let Some(repos) = repos {
-            let path = text(run, "repo");
-            let repo = if path.is_empty() {
-                TextCell::new(EMPTY)
-            } else {
-                TextCell::new(repos.label(path)).title(path)
+    let mut has_start_deadline = false;
+    let rows = runs
+        .map(|run| {
+            let status = text(run, "status");
+            let started = timestamp(&run["started_at"]);
+            // Resuming resets started_at, so measure only the current segment.
+            let end = timestamp(&run["finished_at"])
+                .or_else(|| matches!(status, "working" | "starting").then_some(now));
+            let duration = started
+                .zip(end)
+                .and_then(|(from, to)| (to - from).to_std().ok())
+                .map(|d| format_duration(d.as_secs()))
+                .unwrap_or_else(|| EMPTY.into());
+            let id = text(run, "id");
+            let date = |at: Option<DateTime<Utc>>| {
+                at.map_or_else(|| TextCell::new(EMPTY), |t| time_cell(t, now))
             };
-            row.cell("repo", repo)
-        } else {
-            row
-        }
-    });
+            let scheduled = timestamp(&run["scheduled_at"]);
+            let time = if started.is_some() || active {
+                date(started)
+            } else {
+                timestamp(&run["created_at"])
+                    .map(|at| (at, "Created"))
+                    .or(scheduled.map(|at| (at, "Scheduled")))
+                    .map_or_else(
+                        || TextCell::new(EMPTY),
+                        |(at, source)| {
+                            TextCell::new(format!(
+                                "{} · {}",
+                                calendar_time(at, now),
+                                relative(at, now)
+                            ))
+                            .title(format!("{source}: {} (not started)", local_time(at)))
+                        },
+                    )
+            };
+            let mut row = TableRow::new(id)
+                .menu("Open details")
+                .cell("id", ids.cell(id))
+                .cell("task", field(run, "task_id"))
+                .cell(
+                    "status",
+                    TextCell::new(status_label(status)).dot(run_tone(status)),
+                )
+                .cell("action", action_cell(run))
+                .cell("pr", pr_cell(run))
+                .cell("summary", summary_cell(run))
+                .cell("started", time)
+                .cell("duration", duration)
+                .cell("branch", field(run, "branch"))
+                .cell("scheduled", date(scheduled))
+                .cell("deadline", date(timestamp(&run["deadline"])));
+            if let Some(at) = resources::start_deadline(run) {
+                has_start_deadline = true;
+                row = row.cell("start_deadline", resources::start_deadline_cell(at, now));
+            }
+            if let Some(repos) = repos {
+                let path = text(run, "repo");
+                let repo = if path.is_empty() {
+                    TextCell::new(EMPTY)
+                } else {
+                    TextCell::new(repos.label(path)).title(path)
+                };
+                row.cell("repo", repo)
+            } else {
+                row
+            }
+        })
+        .collect::<Vec<_>>();
     let table =
         ui::table()
             .col(Column::new("task", "Task").priority(8.))
@@ -227,13 +234,18 @@ fn build_run_table<'a>(
             .col(Column::new("id", "Run ID").priority(4.).mono(true))
             .col(Column::new("branch", "Branch").priority(3.))
             .col(Column::new("scheduled", "Scheduled").priority(2.))
-            .col(Column::new("deadline", "Deadline").priority(1.));
+            .col(Column::new("deadline", "Execution deadline").priority(1.));
+    let table = if has_start_deadline {
+        table.col(Column::new("start_deadline", "Start deadline").priority(6.9))
+    } else {
+        table
+    };
     let table = if repos.is_some() {
         table.col(Column::new("repo", "Repo").priority(3.5))
     } else {
         table
     };
-    table.empty(empty).rows(rows.collect::<Vec<_>>())
+    table.empty(empty).rows(rows)
 }
 
 /// A live choice stays available when the last matching run leaves. History
@@ -451,9 +463,11 @@ pub(super) fn runs(
     value: &Value,
     filters: Option<&Filters>,
     now: DateTime<Utc>,
+    interactive: bool,
 ) -> ui::Col<()> {
     let runs = items(&value["runs"]);
     let standalone = filters.is_none();
+    let interactive = interactive && !standalone;
     let mut blocked = BTreeSet::new();
     let mut working = 0;
     let mut queued = 0;
@@ -506,9 +520,9 @@ pub(super) fn runs(
     }
     page = page
         .children(operations::observation(value, now))
-        .children(operations::dispatch_suspensions(value, now, !standalone))
+        .children(operations::dispatch_suspensions(value, now, interactive))
         .children(operations::task_config_errors(value))
-        .children(operations::notifications(value, now, !standalone));
+        .children(operations::notifications(value, now, interactive));
     page = match filters {
         Some(f) => {
             let summary = layout::summary([
@@ -532,7 +546,7 @@ pub(super) fn runs(
             ]);
             let repo = Repositories::new(runs.iter().map(|run| text(run, "repo")), &f.repo);
             let page = filtered_runs(page.child(summary), repo, Vec::new(), runs, f, None, now);
-            resources::panel(page, value)
+            resources::panel(page, value, now)
         }
         None => page.child(run_table(runs.iter(), "No tracked runs", true, now)),
     };
@@ -737,6 +751,26 @@ mod tests {
     }
 
     #[test]
+    fn an_offline_status_snapshot_keeps_health_details_without_daemon_controls() {
+        let now = REPORTED.parse().unwrap();
+        let status = json!({
+            "dispatch_suspended": "Tern did not answer",
+            "outbox": {"pending": 2},
+        });
+        let filters = Filters::default();
+        let render = |interactive| {
+            View::new()
+                .main(runs(ui::col(), &status, Some(&filters), now, interactive))
+                .plain(200)
+        };
+        let live = render(true);
+        assert!(live.contains("[Resume dispatch]") && live.contains("[Test notification]"));
+        let offline = render(false);
+        assert!(offline.contains("Tern did not answer") && offline.contains("2 pending"));
+        assert!(!offline.contains("[Resume dispatch]") && !offline.contains("[Test notification]"));
+    }
+
+    #[test]
     fn a_category_filter_follows_what_the_run_waits_for_not_its_status() {
         let runs = json!([
             {"id": "merge", "status": "attention", "finished_at": REPORTED,
@@ -929,6 +963,29 @@ mod tests {
             format!("{}…", "é".repeat(SUMMARY_TITLE))
         );
         assert_eq!(summary_cell(&runs[1]).title, None);
+    }
+
+    #[test]
+    fn run_rows_show_a_start_deadline_countdown_only_for_queued_runs() {
+        let starts_by = "2030-04-07T09:10:00Z";
+        let now = "2030-04-07T09:09:14.300Z".parse().unwrap();
+        let runs = json!([
+            {"id": "r1", "task_id": "queued-task", "status": "queued", "start_deadline": starts_by},
+            {"id": "r2", "task_id": "working-task", "status": "working", "start_deadline": starts_by,
+                "deadline": REPORTED},
+            {"id": "r3", "task_id": "unlimited-task", "status": "queued"},
+        ]);
+        let table = run_table(items(&runs).iter(), "none", true, now);
+        let text = View::new().main(table).plain(400);
+        assert!(text.contains("Start deadline") && text.contains("Execution deadline"));
+        let row = |task| {
+            text.lines()
+                .find(|line| line.trim_start().starts_with(task))
+                .unwrap()
+        };
+        assert!(row("queued-task").contains("46s remaining"), "{text}");
+        assert!(!row("working-task").contains("remaining"), "{text}");
+        assert!(!row("unlimited-task").contains("remaining"), "{text}");
     }
 
     #[test]

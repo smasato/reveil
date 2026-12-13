@@ -290,6 +290,47 @@ async fn stale_commands_do_not_mutate_a_later_segment_and_preview_never_enqueues
 }
 
 #[tokio::test]
+async fn guarded_manual_runs_reject_changed_work_and_allow_a_fresh_review() {
+    let fixture = Fixture::new();
+    let _daemon = fixture.start().await;
+    let preview = || fixture.json(&["run", "review", "--dry-run"], 0);
+    let guard = preview()["guard"].to_string();
+    assert!(!guard.contains("Prompt must not appear"));
+    let config = std::fs::read_to_string(&fixture.paths.config).unwrap();
+    std::fs::write(&fixture.paths.config, config.replace("main", "release")).unwrap();
+    let stale = fixture.json(&["run", "review", "--if-guard", &guard], 1);
+    assert_eq!(stale["error"]["code"], "state_changed");
+    assert!(
+        stale["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("base_branch")
+    );
+    assert_eq!(fixture.json(&["history"], 0), json!([]));
+    let guard = preview()["guard"].to_string();
+    let queued = fixture.json(&["run", "review", "--if-guard", &guard], 0);
+    assert_eq!(queued["status"], "queued");
+    assert_eq!(queued["manual"], true);
+}
+
+#[test]
+fn partial_review_guards_are_never_treated_as_unconditional_requests() {
+    let fixture = Fixture::new();
+    for args in [
+        &["run", "review", "--dry-run", "--if-guard", "{}"][..],
+        &["run", "review", "--if-guard", "not json"],
+        &["task", "memory", "clear", "review", "--if-source", "old"],
+        &["task", "memory", "clear", "review", "--if-revision", "7"],
+    ] {
+        assert_eq!(
+            fixture.json(args, 1)["error"]["code"],
+            "invalid_arguments",
+            "{args:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn history_cursor_keeps_ties_and_ignores_later_inserts() {
     let fixture = Fixture::new();
     fixture.save("a", "success", true);

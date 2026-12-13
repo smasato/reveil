@@ -107,7 +107,7 @@ impl Dashboard {
         }
         if self.tab == Tab::Cleanup {
             return self.cleanup.row(id).map_or(pane, |row| {
-                cleanup::details(row, !self.status.is_null(), !self.refresh_failed, true, now)
+                cleanup::details(row, self.online(), self.refresh_error.is_none(), true, now)
             });
         }
         let open = button("Open details", "open-selected")
@@ -127,7 +127,7 @@ impl Dashboard {
                 }
             };
             let mut actions = layout::toolbar().child(open);
-            if !self.status.is_null() {
+            if self.online() {
                 actions = actions.child(button("Run now", "run-selected").icon(Icon::Play));
             }
             let config = &task["task"];

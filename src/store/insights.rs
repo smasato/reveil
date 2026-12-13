@@ -20,12 +20,13 @@ pub(crate) enum OutcomeReason {
     EarlyCovered,
     TaskLocked,
     BudgetExceeded,
+    StartDeadlineExceeded,
     AgentNoChanges,
     UnclassifiedNoChanges,
 }
 
 impl OutcomeReason {
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::PreflightEmpty,
         Self::PreflightUnchanged,
         Self::SourcesUnchanged,
@@ -33,6 +34,7 @@ impl OutcomeReason {
         Self::EarlyCovered,
         Self::TaskLocked,
         Self::BudgetExceeded,
+        Self::StartDeadlineExceeded,
         Self::AgentNoChanges,
         Self::UnclassifiedNoChanges,
     ];
@@ -48,6 +50,7 @@ impl OutcomeReason {
             Self::EarlyCovered => "early_covered",
             Self::TaskLocked => "task_locked",
             Self::BudgetExceeded => "budget_exceeded",
+            Self::StartDeadlineExceeded => "start_deadline_exceeded",
             Self::AgentNoChanges => "agent_no_changes",
             Self::UnclassifiedNoChanges => "unclassified_no_changes",
         }
@@ -56,10 +59,16 @@ impl OutcomeReason {
     /// The status of a run that ended for this reason.
     fn status(self) -> RunStatus {
         match self {
-            Self::UsageDeferred | Self::EarlyCovered | Self::TaskLocked | Self::BudgetExceeded => {
-                RunStatus::Skipped
-            }
-            _ => RunStatus::NoChanges,
+            Self::UsageDeferred
+            | Self::EarlyCovered
+            | Self::TaskLocked
+            | Self::BudgetExceeded
+            | Self::StartDeadlineExceeded => RunStatus::Skipped,
+            Self::PreflightEmpty
+            | Self::PreflightUnchanged
+            | Self::SourcesUnchanged
+            | Self::AgentNoChanges
+            | Self::UnclassifiedNoChanges => RunStatus::NoChanges,
         }
     }
 
