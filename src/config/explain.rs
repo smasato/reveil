@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use eyre::{Context, Result, eyre};
 use toml_edit::Document;
 
-use crate::model::Task;
+use crate::model::{CommandError, Task};
 
 pub(crate) struct Explanation {
     pub(crate) task: Task,
@@ -67,7 +67,7 @@ pub(crate) fn load(path: &Path, id: &str) -> Result<Explanation> {
     let task = config
         .tasks
         .remove(id)
-        .ok_or_else(|| eyre!("no task {id} in {}", path.display()))?;
+        .ok_or_else(|| CommandError::task_not_found(id))?;
     let task_file = config.sources.remove(id).expect("task has a defining file");
     trace.finish(path, task_file, task)
 }

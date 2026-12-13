@@ -5,6 +5,7 @@
 
 mod events;
 pub(crate) use events::{Baseline, RunEvent};
+pub mod history;
 pub(crate) mod insights;
 pub(crate) mod timeline;
 
@@ -24,6 +25,10 @@ use crate::model::{LockRecord, NativeSession, Override, RunRecord, RunStatus, Te
 const SCHEMA_VERSION: u32 = 8;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A submitted first prompt or a later segment proves omp started. Use the
+/// same criterion for history filters and scheduled launch estimates.
+const AGENT_STARTED: &str = "(prompt_submitted = 1 OR segment > 0)";
 
 /// The fields Tasks displays from the head of a task's history.
 pub(crate) struct LatestRun {

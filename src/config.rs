@@ -65,7 +65,8 @@
 //! order, and quoting; every mutation locks a stable sibling sidecar (`fs2`),
 //! opens and re-reads the target under the lock, validates the merged result
 //! of all files, then atomically replaces the symlink-resolved target and
-//! syncs it.
+//! syncs it. A preview runs the same checks and the same edit in memory and
+//! stops before the lock and the write.
 
 pub(crate) mod explain;
 
@@ -79,7 +80,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use crate::model::{Reschedule, Settings, Task};
+use crate::model::{CommandError, ErrorCode, Reschedule, Settings, Task};
 use crate::usage::{Pull, UsagePolicy, WindowPolicy};
 use explain::{IncludedSnippet, PromptPartKind, Scope, Trace};
 
@@ -288,6 +289,17 @@ fn load_with(
     replace: Option<(&Path, &str)>,
     mut trace: Option<&mut Trace<'_>>,
 ) -> Result<Config> {
+    let (raw, files) = read_files(path, replace, trace.as_deref_mut())?;
+    let mut snippets = Snippets::new(Some(snippets_dir(path)));
+    build_config(path, &raw, &files, &mut snippets, trace)
+}
+
+/// Read and parse the main config and every task file, in merge order.
+fn read_files(
+    path: &Path,
+    replace: Option<(&Path, &str)>,
+    mut trace: Option<&mut Trace<'_>>,
+) -> Result<(RawFile, Vec<(PathBuf, RawTaskFile)>)> {
     let read = |file: &Path| -> Result<String> {
         let target = resolve(file)?;
         if let Some((replaced, text)) = replace
@@ -318,8 +330,7 @@ fn load_with(
         }
         files.push((file, parsed));
     }
-    let mut snippets = Snippets::new(Some(snippets_dir(path)));
-    build_config(path, &raw, &files, &mut snippets, trace)
+    Ok((raw, files))
 }
 
 /// Parse main config text alone (no task files) into a validated `Config`.
@@ -445,6 +456,35 @@ impl Snippets {
     }
 }
 
+/// A snippet name is the stem of its file in the snippet directory.
+fn valid_snippet_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// The snippet that an include line names; `None` for any other line.
+fn include_name(line: &str) -> Result<Option<&str>> {
+    if !line.contains(INCLUDE_MARK) {
+        return Ok(None);
+    }
+    line.trim()
+        .strip_prefix(INCLUDE_MARK)
+        .and_then(|rest| rest.strip_suffix("}}"))
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+        .map(str::trim)
+        .filter(|name| valid_snippet_name(name))
+        .map(Some)
+        .ok_or_else(|| {
+            eyre!(
+                "an include must be a line of its own, `{{{{include NAME}}}}` with NAME \
+                 made of ASCII letters, digits, '-' or '_'; got: {}",
+                line.trim()
+            )
+        })
+}
+
 /// Append a prompt part, replacing every `{{include <name>}}` line.
 fn expand_includes(
     prompt: &str,
@@ -460,29 +500,10 @@ fn expand_includes(
         if index > 0 {
             out.push('\n');
         }
-        if !line.contains(INCLUDE_MARK) {
+        let Some(name) = include_name(line)? else {
             out.push_str(line);
             continue;
-        }
-        let name = line
-            .trim()
-            .strip_prefix(INCLUDE_MARK)
-            .and_then(|rest| rest.strip_suffix("}}"))
-            .filter(|rest| rest.starts_with(char::is_whitespace))
-            .map(str::trim)
-            .filter(|name| {
-                !name.is_empty()
-                    && name
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            })
-            .ok_or_else(|| {
-                eyre!(
-                    "an include must be a line of its own, `{{{{include NAME}}}}` with NAME \
-                     made of ASCII letters, digits, '-' or '_'; got: {}",
-                    line.trim()
-                )
-            })?;
+        };
         let snippet = snippets.get(name)?;
         out.push_str(&snippet.text[snippet.start..]);
         if let Some(includes) = includes.as_deref_mut() {
@@ -612,6 +633,32 @@ fn check_defaults(defaults: &RawDefaults, limits: &BTreeMap<String, usize>) -> R
     Ok(())
 }
 
+/// The parts of a task prompt in prompt order: its file's header, its own
+/// text and its file's footer. A blank shared part is absent; next to a
+/// shared part the task's text loses its surrounding newlines.
+fn prompt_parts<'a>(
+    prompt: &'a str,
+    shared: Option<&'a RawPrompt>,
+) -> [(PromptPartKind, Option<&'a str>); 3] {
+    fn shared_part(part: Option<&str>) -> Option<&str> {
+        part.map(|text| text.trim_matches('\n'))
+            .filter(|text| !text.trim().is_empty())
+    }
+
+    let header = shared_part(shared.and_then(|shared| shared.header.as_deref()));
+    let footer = shared_part(shared.and_then(|shared| shared.footer.as_deref()));
+    let body = if header.is_some() || footer.is_some() {
+        prompt.trim_matches('\n')
+    } else {
+        prompt
+    };
+    [
+        (PromptPartKind::Header, header),
+        (PromptPartKind::Body, Some(body)),
+        (PromptPartKind::Footer, footer),
+    ]
+}
+
 /// Join the prompt parts one blank line apart, expanding includes in order.
 /// With no shared parts the task prompt keeps its original surrounding lines.
 fn render_prompt(
@@ -620,35 +667,21 @@ fn render_prompt(
     snippets: &mut Snippets,
     mut trace: Option<&mut Trace<'_>>,
 ) -> Result<String> {
-    fn shared_part(part: Option<&str>) -> Option<&str> {
-        part.map(|text| text.trim_matches('\n'))
-            .filter(|text| !text.trim().is_empty())
-    }
-
-    let header = shared_part(shared.and_then(|shared| shared.header.as_deref()));
-    let footer = shared_part(shared.and_then(|shared| shared.footer.as_deref()));
-    let wrapped = header.is_some() || footer.is_some();
-    if !wrapped && !prompt.contains(INCLUDE_MARK) {
+    let parts @ [(_, header), _, (_, footer)] = prompt_parts(&prompt, shared);
+    if header.is_none() && footer.is_none() && !prompt.contains(INCLUDE_MARK) {
         if let Some(trace) = trace {
             trace.prompt_part(PromptPartKind::Body);
         }
         return Ok(prompt);
     }
-    let body = if wrapped {
-        prompt.trim_matches('\n')
-    } else {
-        &prompt
-    };
     let mut out = String::with_capacity(
-        body.len()
-            + header.map_or(0, |text| text.len() + 2)
-            + footer.map_or(0, |text| text.len() + 2),
+        parts
+            .iter()
+            .flat_map(|(_, part)| *part)
+            .map(|part| part.len() + 2)
+            .sum(),
     );
-    for (kind, part) in [
-        (PromptPartKind::Header, header),
-        (PromptPartKind::Body, Some(body)),
-        (PromptPartKind::Footer, footer),
-    ] {
+    for (kind, part) in parts {
         let Some(part) = part else { continue };
         if !out.is_empty() {
             out.push_str("\n\n");
@@ -657,6 +690,66 @@ fn render_prompt(
         expand_includes(part, snippets, &mut out, includes)?;
     }
     Ok(out)
+}
+
+/// Where one snippet is used.
+pub(crate) struct SnippetUse {
+    /// The valid config the uses were read from.
+    pub(crate) config: Config,
+    /// The snippet file.
+    pub(crate) file: PathBuf,
+    /// Each task whose prompt includes the snippet, with the prompt parts
+    /// that include it, in prompt order.
+    pub(crate) tasks: BTreeMap<String, Vec<PromptPartKind>>,
+}
+
+/// Find the tasks whose prompt includes snippet `name`, in their own text
+/// or through the header or footer of their file. The config must be valid
+/// and the snippet usable, so the include lines counted are exactly the ones
+/// a load expands. A name that is no usable snippet is an argument error.
+pub(crate) fn snippet_use(path: &Path, name: &str) -> Result<SnippetUse> {
+    if !valid_snippet_name(name) {
+        let message = format!(
+            "snippet name '{name}' is invalid; give the NAME of `{{{{include NAME}}}}`, \
+             made of ASCII letters, digits, '-' or '_'"
+        );
+        return Err(CommandError::new(ErrorCode::InvalidArguments, message).into());
+    }
+    let (raw, files) = read_files(path, None, None)?;
+    let mut snippets = Snippets::new(Some(snippets_dir(path)));
+    let config = build_config(path, &raw, &files, &mut snippets, None)?;
+    // The load read only the snippets that a task includes, so a failure
+    // here is about a snippet that no task uses.
+    snippets
+        .get(name)
+        .map_err(|error| CommandError::from_report(error, ErrorCode::InvalidArguments))?;
+    let includes = |part: &str| {
+        part.split('\n')
+            .any(|line| matches!(include_name(line), Ok(Some(included)) if included == name))
+    };
+    let main = raw.tasks.iter().map(|task| (task, None));
+    let filed = files.iter().flat_map(|(_, file)| {
+        file.tasks
+            .iter()
+            .map(move |task| (task, Some(&file.prompt)))
+    });
+    let mut tasks = BTreeMap::new();
+    for ((id, task), shared) in main.chain(filed) {
+        let prompt = task.prompt.as_deref().expect("a loaded task has a prompt");
+        let parts: Vec<_> = prompt_parts(prompt, shared)
+            .into_iter()
+            .filter(|(_, part)| part.is_some_and(includes))
+            .map(|(kind, _)| kind)
+            .collect();
+        if !parts.is_empty() {
+            tasks.insert(id.clone(), parts);
+        }
+    }
+    Ok(SnippetUse {
+        file: snippets.path(name)?,
+        config,
+        tasks,
+    })
 }
 
 fn build_settings(raw: &RawSettings, usage: Option<&RawUsage>) -> Result<Settings> {
@@ -1259,8 +1352,21 @@ fn edit_locked(
     target: &Path,
     mutate: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>,
 ) -> Result<()> {
-    // Open only after acquiring the sidecar lock: a waiting editor must not
-    // retain the inode that the preceding editor replaces.
+    let (_, out, _) = edited(config, target, mutate)?;
+    atomic_write(target, out.as_bytes())
+}
+
+/// Apply `mutate` to the text of `target` in memory. Returns the text before
+/// and after, and the valid config that the new text gives with every other
+/// file.
+fn edited(
+    config: &Path,
+    target: &Path,
+    mutate: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>,
+) -> Result<(String, String, Config)> {
+    // A writer opens the file only here, after acquiring the sidecar lock: a
+    // waiting editor must not retain the inode that the preceding editor
+    // replaces.
     let mut text = String::new();
     std::fs::File::open(target)
         .and_then(|mut file| file.read_to_string(&mut text))
@@ -1275,10 +1381,9 @@ fn edit_locked(
     // The mutated file must still load, with every other file, as a fully
     // valid config before write.
     let out = doc.to_string();
-    load_with(config, Some((target, &out)), None)
+    let merged = load_with(config, Some((target, &out)), None)
         .wrap_err("refusing to write: resulting config is invalid")?;
-
-    atomic_write(target, out.as_bytes())
+    Ok((text, out, merged))
 }
 
 /// Same-filesystem atomic replace: sibling temp file, flush+sync, rename.
@@ -1508,6 +1613,51 @@ pub fn set_value(
     field: &str,
     value: &str,
 ) -> Result<()> {
+    let (file, mutate) = planned_set(path, scope, task_id, field, value)?;
+    edit(path, &file, mutate)
+}
+
+/// What a `set_value` call would do.
+pub(crate) struct SetPreview {
+    /// The file it would rewrite.
+    pub(crate) file: PathBuf,
+    /// Whether the text of that file would change.
+    pub(crate) file_changed: bool,
+    /// The effective config afterwards.
+    pub(crate) config: Config,
+}
+
+/// Run the checks and the edit of `set_value` in memory only: no lock is
+/// taken and nothing is written. Fails whenever `set_value` would refuse
+/// the change.
+pub(crate) fn preview_set_value(
+    path: &Path,
+    scope: &str,
+    task_id: Option<&str>,
+    field: &str,
+    value: &str,
+) -> Result<SetPreview> {
+    let (file, mutate) = planned_set(path, scope, task_id, field, value)?;
+    let (before, after, config) = edited(path, &resolve(&file)?, mutate)?;
+    Ok(SetPreview {
+        file,
+        file_changed: before != after,
+        config,
+    })
+}
+
+/// Check a `set_value` request; returns the file it edits and the edit to
+/// make there.
+fn planned_set(
+    path: &Path,
+    scope: &str,
+    task_id: Option<&str>,
+    field: &str,
+    value: &str,
+) -> Result<(
+    PathBuf,
+    impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>,
+)> {
     match scope {
         "task" | "tasks" => {
             if task_id.is_none() {
@@ -1550,7 +1700,7 @@ pub fn set_value(
         ("task" | "tasks", Some(id)) => task_file(path, id)?,
         _ => path.to_path_buf(),
     };
-    edit(path, &file, |doc| {
+    let mutate = move |doc: &mut toml_edit::DocumentMut| -> Result<()> {
         match scope {
             "settings" | "defaults" => {
                 let table = table_for_write(doc, scope)?;
@@ -1565,19 +1715,20 @@ pub fn set_value(
                 let task_table = tasks
                     .get_mut(id)
                     .and_then(|i| i.as_table_mut())
-                    .ok_or_else(|| eyre!("task '{id}' does not exist"))?;
+                    .ok_or_else(|| CommandError::task_not_found(id))?;
                 put_value(task_table, field, item);
             }
         }
         Ok(())
-    })
+    };
+    Ok((file, mutate))
 }
 
 /// The file that defines task `id`: the main config at `path` or a task
 /// file. Only TOML syntax is required, so a task can still be edited while
 /// another part of the config is invalid.
 pub fn task_file(path: &Path, id: &str) -> Result<PathBuf> {
-    find_task_file(path, id)?.ok_or_else(|| eyre!("task '{id}' does not exist"))
+    find_task_file(path, id)?.ok_or_else(|| CommandError::task_not_found(id).into())
 }
 
 fn find_task_file(path: &Path, id: &str) -> Result<Option<PathBuf>> {
@@ -1711,7 +1862,7 @@ pub fn remove_task(path: &Path, id: &str) -> Result<()> {
             .and_then(|i| i.as_table_mut())
             .ok_or_else(|| eyre!("config is missing a [tasks] table"))?;
         if !tasks.contains_key(id) {
-            return Err(eyre!("task '{id}' does not exist"));
+            return Err(CommandError::task_not_found(id).into());
         }
         remove_value(tasks, id);
         Ok(())

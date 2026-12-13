@@ -31,17 +31,34 @@ impl OutcomeReason {
         Self::UnclassifiedNoChanges,
     ];
 
-    fn from_event(status: RunStatus, kind: Option<&str>) -> Option<Self> {
-        match (status, kind) {
-            (RunStatus::NoChanges, Some("preflight_empty")) => Some(Self::PreflightEmpty),
-            (RunStatus::NoChanges, Some("preflight_unchanged")) => Some(Self::PreflightUnchanged),
-            (RunStatus::NoChanges, Some("sources_unchanged")) => Some(Self::SourcesUnchanged),
-            (RunStatus::Skipped, Some("usage_deferred")) => Some(Self::UsageDeferred),
-            (RunStatus::Skipped, Some("early_covered")) => Some(Self::EarlyCovered),
-            (RunStatus::NoChanges, Some("agent_no_changes")) => Some(Self::AgentNoChanges),
-            (RunStatus::NoChanges, _) => Some(Self::UnclassifiedNoChanges),
-            _ => None,
+    /// The name the reason's event records as its `kind`. No event records
+    /// an unclassified outcome.
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::PreflightEmpty => "preflight_empty",
+            Self::PreflightUnchanged => "preflight_unchanged",
+            Self::SourcesUnchanged => "sources_unchanged",
+            Self::UsageDeferred => "usage_deferred",
+            Self::EarlyCovered => "early_covered",
+            Self::AgentNoChanges => "agent_no_changes",
+            Self::UnclassifiedNoChanges => "unclassified_no_changes",
         }
+    }
+
+    /// The status of a run that ended for this reason.
+    fn status(self) -> RunStatus {
+        match self {
+            Self::UsageDeferred | Self::EarlyCovered => RunStatus::Skipped,
+            _ => RunStatus::NoChanges,
+        }
+    }
+
+    fn from_event(status: RunStatus, kind: Option<&str>) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|reason| reason.status() == status && Some(reason.key()) == kind)
+            // A run without changes has a reason, recorded or not.
+            .or((status == RunStatus::NoChanges).then_some(Self::UnclassifiedNoChanges))
     }
 }
 
@@ -72,7 +89,7 @@ impl Store {
         // take the transition in the current segment, not later cleanup.
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT task_id, created_at, first_started_at, started_at, finished_at, status, \
                  native_session, CASE \
                  WHEN status = 'attention' THEN 1 \
@@ -81,24 +98,14 @@ impl Store {
                  AND json_extract(data, '$.status') = 'attention') \
                  ELSE 0 END, \
                  CASE WHEN status IN ('no_changes', 'skipped') THEN ( \
-                   SELECT CASE \
-                     WHEN json_type(data, '$.kind') IS NULL THEN CASE reason \
-                       WHEN 'preflight reported nothing to do; omp not started' THEN 'preflight_empty' \
-                       WHEN 'preflight key unchanged since the last no_changes run; omp not started' THEN 'preflight_unchanged' \
-                       WHEN 'occurrence deferred for usage' THEN 'usage_deferred' \
-                       WHEN 'occurrence covered by an early run' THEN 'early_covered' \
-                       WHEN 'business result and native session committed before tab cleanup' THEN 'agent_no_changes' \
-                     END \
-                     WHEN json_type(data, '$.kind') = 'text' \
-                       AND json_extract(data, '$.version') = 1 THEN json_extract(data, '$.kind') \
-                   END \
-                   FROM events WHERE run_id = runs.id \
+                   SELECT {kind} FROM events WHERE run_id = runs.id \
                      AND json_extract(data, '$.status') = runs.status \
                      AND json_extract(data, '$.run.segment') = runs.segment \
                    ORDER BY id LIMIT 1 \
                  ) END \
                  FROM runs WHERE created_at >= ?1",
-            )
+                kind = super::events::KIND,
+            ))
             .wrap_err("prepare insights query")?;
         let mut rows = stmt
             .query([encode_time(since)])

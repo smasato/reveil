@@ -40,8 +40,9 @@ pub(super) fn answer(argv: &[OsString]) -> Option<String> {
                 answer.candidates = repo_dirs(prefix, attached.is_some());
             }
         } else if answer.files == Some(Files::Any)
-            && input.pending_flag != Some("config")
+            && !matches!(input.pending_flag, Some("config" | "against"))
             && !split.prefix.starts_with("--config=")
+            && !split.prefix.starts_with("--against=")
         {
             // Don't let an empty dynamic result fall back to unrelated files.
             answer.files = None;
@@ -235,7 +236,7 @@ pub(super) fn tasks<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
 
 pub(super) fn runs<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
     let selection = match command(ctx) {
-        "show" => RunSelection::History,
+        "show" | "wait" => RunSelection::History,
         "resume" => RunSelection::Resumable,
         "interrupt" => RunSelection::Interruptible,
         "clear" => RunSelection::Clearable,

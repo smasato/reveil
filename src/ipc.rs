@@ -5,7 +5,7 @@
 //! response whose `id` echoes the request's is accepted, so stray bytes on a
 //! shared socket can never be mistaken for an answer.
 
-use crate::model::{Command, RpcRequest, RpcResponse};
+use crate::model::{Command, CommandError, ErrorCode, RpcRequest, RpcResponse};
 use crate::paths::Paths;
 use eyre::{Context, Result, bail, eyre};
 use serde_json::Value;
@@ -28,10 +28,10 @@ const MAX_FOREIGN_LINES: u64 = 16;
 pub async fn call(paths: &Paths, command: Command) -> Result<Value> {
     match call_opt(paths, command).await? {
         Some(value) => Ok(value),
-        None => Err(eyre!(
+        None => Err(CommandError::new(ErrorCode::DaemonUnavailable, format!(
             "reveil daemon is not running (no listener on {}); start it with `reveil daemon run` or `reveil service install`",
             paths.socket.display()
-        )),
+        )).into()),
     }
 }
 
@@ -97,7 +97,12 @@ async fn exchange(stream: UnixStream, command: Command) -> Result<Value> {
                 match serde_json::from_str::<RpcResponse>(&line) {
                     Ok(response) if response.id == request.id => {
                         if let Some(error) = response.error {
-                            bail!("daemon rejected {}: {error}", method(&request.command));
+                            let mut failure = CommandError::new(
+                                response.error_code.unwrap_or(ErrorCode::DaemonRejected),
+                                format!("daemon rejected {}: {error}", method(&request.command)),
+                            );
+                            failure.blocking_run_id = response.blocking_run_id;
+                            return Err(failure.into());
                         }
                         return Ok(response.result.unwrap_or(Value::Null));
                     }
@@ -134,10 +139,12 @@ fn method(command: &Command) -> &'static str {
         Command::Status => "status",
         Command::Doctor => "doctor",
         Command::Run { .. } => "run",
+        Command::RunPreview { .. } => "run --dry-run",
+        Command::RunState { .. } => "wait",
         Command::Resume { .. } => "resume",
         Command::Interrupt { .. } => "interrupt",
         Command::Clear { .. } => "clear",
-        Command::History { .. } => "history",
+        Command::History { .. } | Command::HistoryPage(_) => "history",
         Command::Show { .. } => "show",
         Command::Reload => "reload",
         Command::Stop => "stop",
@@ -225,7 +232,16 @@ mod tests {
                 stream.write_all(reply.as_bytes()).await.unwrap();
                 stream.write_all(b"\n").await.unwrap();
             },
-            async |p| call_opt(&p, Command::Resume { run_id: "r".into() }).await,
+            async |p| {
+                call_opt(
+                    &p,
+                    Command::Resume {
+                        run_id: "r".into(),
+                        expected: None,
+                    },
+                )
+                .await
+            },
         )
         .await;
         let message = format!("{}", error.unwrap_err());

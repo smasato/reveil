@@ -7,7 +7,7 @@ use eyre::{Context, Result};
 use rusqlite::params;
 
 use super::events::PULLED;
-use super::{Store, encode_time};
+use super::{AGENT_STARTED, Store, encode_time};
 
 /// How a task's recent scheduled occurrences turned out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -40,10 +40,10 @@ impl Store {
             .prepare(&format!(
                 "SELECT COUNT(*) - COALESCE(SUM(pulled), 0), COALESCE(SUM(launched), 0), \
                  COUNT(duration), COALESCE(SUM(duration), 0) FROM ( \
-                 SELECT (prompt_submitted = 1 OR segment > 0) AS launched, \
+                 SELECT {AGENT_STARTED} AS launched, \
                  EXISTS (SELECT 1 FROM events WHERE run_id = runs.id \
                   AND {PULLED}) AS pulled, \
-                 CASE WHEN (prompt_submitted = 1 OR segment > 0) AND finished_at >= started_at \
+                 CASE WHEN {AGENT_STARTED} AND finished_at >= started_at \
                  THEN finished_at - started_at END AS duration \
                  FROM runs WHERE task_id = ?1 AND manual = 0 AND created_at >= ?2 \
                  AND status NOT IN ('queued', 'starting', 'working', 'missed') \

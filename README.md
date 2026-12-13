@@ -122,8 +122,13 @@ reveil task list
 | 設定、展開後のプロンプト、次回の予定、直近 10 件の履歴を見る | `reveil task show TASK` |
 | 設定値の継承元とプロンプトの組み立て順を調べる | `reveil task show TASK --explain` |
 | 設定、常駐環境、ツール、Tern の接続を[診断する](#トラブルシューティング) | `reveil doctor` |
+| 実行をキューに入れられるか、何も起動せず調べる | `reveil run TASK --dry-run` |
 | 有効・無効を問わず 1 回実行する | `reveil run TASK` |
 | 実行枠、キュー、追跡中の実行、設定エラーを調べる | `reveil status` |
+| 人の対応が必要な実行と、可能な操作を見る | `reveil attention` |
+| 実行の結果または人の対応待ちになるまで待つ | `reveil wait RUN_ID --timeout 30m` |
+| 直近 7 日間の実績と費用を前の 7 日間と比べる | `reveil insights --days 7 --compare previous` |
+| 今後 24 時間の予定と時間帯ごとの負荷を見る | `reveil schedule --next 24h --group-by hour --estimate-load` |
 | 新しい順に履歴を見る。既定は 20 件 | `reveil history [TASK] [--limit N]` |
 | 結果、作業場所、成果物、時系列のイベントを見る | `reveil show RUN_ID` |
 | 未開始なら取り消し、開始後なら中断する | `reveil interrupt RUN_ID` |
@@ -135,7 +140,7 @@ reveil task list
 | デーモンを正常終了する。実行中の omp は止めない | `reveil daemon stop` |
 | 起動の連続失敗で停止した自動実行を再開する | `reveil daemon resume` |
 
-CLI はデーモンを暗黙に起動しません。停止中も設定の確認・編集と保存済みの `history` / `show` は使えます。実行操作、`status`、次回の変更、名前付きロックの操作にはデーモンが必要です。
+CLI はデーモンを暗黙に起動しません。停止中も設定の確認・編集、`schedule`、`insights` と保存済みの履歴を使えます。実行操作、`run --dry-run`、`status`、次回の変更、名前付きロックの操作にはデーモンが必要です。CLI の更新後は、新しい操作を使う前に[常駐版も更新](#常駐版の更新)してください。
 
 ### テキストと JSON
 
@@ -156,6 +161,90 @@ Tern では `task list`、`task show`、`status`、`history`、`show` を表や�
 実行の理由を集計するには、表示文の `events[].reason` ではなく `events[].version` と `events[].kind` を使います。バージョン `1` では、たとえば `usage_pulled_forward` に先取りの判断に使った `window`、残量の百分率 `remaining`、リセット時刻 `resets_at` が付きます。次回の変更が使用量による先送りかどうかは `next_run.override.usage_deferred` で判別できます。
 
 [マージ後の自動解除](#マージ後の自動解除)を使う場合、デーモン稼働中の `status`、`history`、`show` では、マージ待ちの実行に `auto_clear_candidate: true` が付きます。未マージで閉じたことを確認すると `auto_clear_candidate` は `false` になり、`pr_closed_unmerged: true` が付きます。`show` の `events[].kind` には、閉じたときに `pr_closed`、再オープンを確認したときに `pr_reopened` を記録します。
+
+### 対応が必要な実行を調べる
+
+```sh
+reveil --json attention
+reveil --json show RUN_ID --events-only
+reveil --json task list --summary
+reveil --json task list --fields id,enabled,model,next_run
+```
+
+`attention` は Tern の **Needs action** と同じ基準で実行を選びます。各行の `run_id`、`task_id`、`status`、`segment`、`summary`、`artifacts` に加えて、`blocks_task` で次の実行を妨げているか、`available_actions` で操作候補を確認できます。デーモン停止中は保存済みの状態を使い、操作候補は空になります。
+
+`category` は `needs_reply`（返答や判断待ち）、`needs_recovery`（失敗などからの復旧待ち）、`pr_closed`（未マージで終了）、`unclassified`（返答待ちかマージ待ちか未確認）のいずれかです。`attention --all` は追跡中の `waiting_for_merge`（マージ待ち）と `released`（解除済み）も含めます。
+
+`show --events-only` は時系列のイベント配列だけを返します。`task list --summary` はタスクキーごとに `id`、`enabled`、`model`、`next_run`、`last_status`、`source` を返し、プロンプトを省きます。`--fields` で必要な項目だけを選べます。
+
+### 履歴を絞り込む
+
+```sh
+reveil --json history --since 7d --status failed,timed_out --all --fields id,task_id,status,summary
+reveil --json history TASK --time-field first_result_at --since 2026-11-01T00:00:00Z --until 2026-12-01T00:00:00Z
+reveil --json history --reason preflight_unchanged --all
+reveil --json history --needs-action --agent-started
+```
+
+- `--since` は指定時刻を含み、`--until` は含みません。RFC 3339 の時刻か、現在からさかのぼる期間（`7d`、`90m` など）を指定します。
+- `--time-field` は絞り込みと降順の並べ替えに使う時刻です。既定は `created_at`。`finished_at` は直近の区間の終了時刻、`first_result_at` は最初に終了を記録したイベントの時刻で、再開しても変わりません。指定した時刻のない実行は除きます。
+- `--status` は列挙した状態のいずれか、`--reason` は指定した `kind` のイベントがある実行を選びます。たとえば `--reason pr_closed` は PR を再オープンした後も該当します。現在も対応が必要な実行には `--needs-action` を使います。`--agent-started` は omp を起動した実行だけを選びます。
+- 既定では条件に合う最新 20 件を配列で返します。`--limit N` で件数を変えられます。`--all` は `--limit` を無視して全件を取得します。
+
+大量の履歴を少しずつ取得する場合は、`--all` の代わりに `--page` を使います。次の例は最後のページです。
+
+```sh
+reveil --json history --page --limit 100 --fields id,status
+```
+
+```json
+{"runs":[{"id":"01KEXAMPLE","status":"success"}],"next_cursor":null}
+```
+
+`next_cursor` が文字列なら、同じ条件に `--cursor` とその値を付けて続きを取得します。取得中に対象期間を動かしたくない場合は、`--since` と `--until` に絶対時刻を指定してください。
+
+### 実績と予定を分析する
+
+```sh
+reveil --json insights --days 14 --group-by task --compare previous
+reveil --json insights --days 30 --group-by model
+reveil --json schedule --next 24h
+reveil --json schedule --next 7d --group-by hour --estimate-load
+```
+
+`insights` は実行の作成時刻で集計します。`--days` は 1〜365 日、既定は 7 日です。`runs` は記録した総数、`overall` は実行数、成功数、失敗率、対応待ちの割合、平均秒数、費用など、`reasons` は変更なしや見送りの理由別件数です。`--compare previous` は直前の同じ日数を `previous` に返します。
+
+内訳は `tasks`（タスク別）、`models`（モデル別）、`roles`（`main`、`advisor`、`subagent`、`utility`）です。`--group-by task` はタスク別だけ、`--group-by model` はモデル別と役割別だけを残します。割合は 0〜1 です。会話を読めない場合や単価が不明な場合、`partial: true` の `cost_usd` は確認できた分の下限です。金額や割合が分からない場合は `null` になります。
+
+`schedule` は有効なタスクの予定を `occurrences` に返します。`--next` は 1 秒〜366 日、既定は `24h` です。`kind` は `regular`（通常）、`manual`（手動変更）、`agent`（omp の指定）、`usage`（使用量による先送り）です。`--group-by hour` または `day` を付けると、一覧の代わりに端末の現地時刻で集計した `buckets` を返します。予定を計算できなかったタスクは集計から除き、`errors` に載せます。
+
+`--estimate-load` は過去 30 日間の各タスクの直近最大 50 件から、起動率と平均実行時間を使って負荷を見積もります。`expected_secs` は予想実行秒数の合計、`slot_use` は時間帯の実行枠に占める割合です。`unestimated` が 0 でなければ推定できた分だけの値で、全件が推定不能なら `null` です。根拠は `load.tasks` で確認できます。
+
+### 実行前の確認と条件付き操作
+
+```sh
+reveil --json run TASK --dry-run
+reveil --json wait RUN_ID --timeout 30m
+reveil --json clear RUN_ID --if-status failed --if-segment 1
+```
+
+`run --dry-run` は設定、実行停止の有無、タスクのロックを調べます。`would_enqueue: true` はキューに入れられるという意味で、すぐに実行できる保証ではありません。キューへの追加、起動前チェック、worktree の作成は行いません。
+
+`interrupt`、`clear`、`resume` は `--if-status` と `--if-segment` を単独でも併用でも指定できます。`attention` や `show` で読んだ値と操作時の状態が違えば、デーモンは操作せず `state_changed` を返します。新しい状態を確認してから操作を選び直してください。
+
+`wait` は停止処理が終わるまで待ち、実行レコードを返します。終了コードは `success` / `no_changes` なら 0、`attention` なら 4、その他の結果は 1 です。制限時間（既定 30 分）を超えると `wait_timeout` で 124 を返します。待つのをやめるだけで、実行は中断しません。
+
+### JSON のエラーと保存結果
+
+`--json` で操作に失敗した場合は、標準出力の `error.code` で原因を判別できます。たとえばタスクがロックされている場合は `blocking_run_id` で先行する実行を調べられます。
+
+```json
+{"error":{"code":"task_locked","message":"daemon rejected run: task review is locked by run r1 (Failed); inspect or explicitly clear it","blocking_run_id":"r1","retryable":false}}
+```
+
+ほかに `task_not_found`、`run_not_found`、`daemon_unavailable`、`config_invalid`、`resource_exhausted` などがあります。引数の解析エラーは終了コード 2、通常の操作エラーは 1 です。`retryable` は同じ要求を後で再試行できるかを示します。
+
+設定を保存するコマンドでは、`saved: true` とデーモンへの反映結果を別々に確認してください。`reload` は `reloaded`（反映済み）、`not_running`（次の起動時に反映）、`not_requested`（再読み込みを要求せず）、`failed`（反映失敗）のいずれかです。保存後の再読み込みに失敗しても保存は取り消されず、終了コードは 0 です。`reload_error` を確認し、同じ変更を繰り返さずに原因を調べてください。
 
 ### シェル補完
 
@@ -316,6 +405,18 @@ reveil task set readme-check timeout 15m
 ```
 
 `config show` はメイン設定、タスクファイル、スニペットの原文を表示します。`--json config show` と `task show TASK` では、既定値とスニペットを反映した内容を確認できます。
+
+書き込む前に、変更後の実効値や予定への影響を確認できます。次の 3 コマンドは設定を書き換えず、デーモンの再読み込みも行いません。
+
+```sh
+reveil --json task set docs-review timeout 15m --dry-run
+reveil --json config diff --against ./candidate/config.toml
+reveil --json config affected --snippet read-only
+```
+
+`task set --dry-run` は実際の編集と同じ検証を行います。`file_changed` はファイルの内容が変わるか、`changed` は実効値が変わるかを示します。`config diff` は現在の設定を `before`、比較先を `after` として、それぞれの設定ファイルの隣にある `tasks/` と `snippets/` も読みます。両コマンドとも `settings` と `tasks` に差分、`next_runs` に次回予定の変更、`lost_overrides` に取り消される次回指定とその理由を返します。
+
+`config affected` には拡張子を除いたスニペット名を指定します。無効なタスクも含め、参照しているタスクの定義元 `source` と、取り込み箇所 `parts`（`header`、`body`、`footer`）を確認できます。
 
 意図した設定が反映されないときは、`--explain` で各項目の実効値と採用元を確認します。たとえば上の例では、`timeout` は `tasks/review.toml` の `[defaults]`、`sources` はタスク自身の値です。
 

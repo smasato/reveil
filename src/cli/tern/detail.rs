@@ -7,7 +7,7 @@ use super::{
 use crate::cli::{load_history, plural, task_data, task_json, task_next};
 use crate::paths::Paths;
 use chrono::{DateTime, Local, NaiveDate, TimeZone, Timelike, Utc};
-use eyre::{Result, bail};
+use eyre::Result;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tern_sdk::ui::{self, SelectOption, StatItem, Tone};
@@ -21,7 +21,7 @@ const HISTORY_LIMIT: usize = 10;
 pub(crate) async fn load(paths: &Paths, id: &str) -> Result<Value> {
     let (config, overrides) = task_data(paths)?;
     let Some(task) = config.tasks.get(id) else {
-        bail!("no task {id} in {}", paths.config.display());
+        return Err(crate::model::CommandError::task_not_found(id).into());
     };
     let scheduled = overrides.get(id);
     let (next, label) = task_next(task, scheduled, Utc::now());

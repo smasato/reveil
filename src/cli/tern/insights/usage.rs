@@ -117,7 +117,7 @@ pub(super) struct Stamp {
     name: String,
     len: u64,
     /// Nanoseconds since the Unix epoch.
-    modified: u64,
+    pub(super) modified: u64,
 }
 
 #[derive(Deserialize)]

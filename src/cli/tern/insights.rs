@@ -5,6 +5,9 @@
 //! What a run spent comes from its omp transcripts, which another thread
 //! reads: a figure that depends on usage not read yet, or on a transcript
 //! that is gone, is shown as missing or as a lower bound, never as zero.
+//!
+//! `reveil insights` gives the same figures once, as JSON, without Tern or
+//! the daemon: it reads the transcripts itself before it answers.
 
 mod ledger;
 mod metrics;
@@ -12,15 +15,17 @@ mod usage;
 
 use super::{EMPTY, Filters};
 use crate::cli::plural;
+use crate::model::{CommandError, ErrorCode};
 use crate::paths::Paths;
 use crate::store::{
     Store,
     insights::{OutcomeReason, RunFacts},
 };
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use eyre::Result;
 use ledger::{Ledger, Reading, Want};
 use metrics::{Report, Tally};
+use serde_json::{Map, Value, json};
 use std::cmp::Ordering;
 use std::time::Duration;
 use tern_sdk::View;
@@ -31,6 +36,9 @@ use usage::{Role, Spend};
 
 /// The periods offered, in days.
 const PERIODS: [u32; 3] = [7, 14, 30];
+
+/// The most days `reveil insights` reports on.
+const MAX_DAYS: u32 = 365;
 
 /// The file in the state directory that keeps what finished runs spent.
 const CACHE: &str = "insights-usage.json";
@@ -406,18 +414,44 @@ fn spending(now: &Tally, earlier: Option<&Tally>) -> ui::Stats<()> {
     ])
 }
 
+/// The runs recorded from `since` on, or `None` before the first run, when
+/// there is no database to read.
+fn recorded(paths: &Paths, since: DateTime<Utc>) -> Result<Option<Vec<RunFacts>>> {
+    if !paths.database.try_exists()? {
+        return Ok(None);
+    }
+    Store::open_readonly(&paths.database)?
+        .run_facts(since)
+        .map(Some)
+}
+
+/// The conversations of `runs` that omp saved as a transcript.
+fn wants(runs: &[RunFacts]) -> Vec<Want> {
+    runs.iter()
+        .filter_map(|run| {
+            Some(Want {
+                transcript: run.transcript.clone()?,
+                live: run.finished_at.is_none(),
+            })
+        })
+        .collect()
+}
+
 impl Insights {
     /// Read the runs again and ask for their usage without waiting for it:
     /// a later refresh shows what was read meanwhile.
     pub fn refresh(&mut self, paths: &Paths, now: DateTime<Utc>) -> Result<()> {
-        let asked = if paths.database.try_exists()? {
-            let since = now - TimeDelta::days(2 * i64::from(PERIODS[2]));
-            self.runs = Store::open_readonly(&paths.database)?.run_facts(since)?;
-            self.ask(paths)
-        } else {
+        let [_, since] = metrics::starts(PERIODS[2], now);
+        let asked = match recorded(paths, since)? {
+            Some(runs) => {
+                self.runs = runs;
+                self.ask(paths)
+            }
             // Nothing ran yet: there is nothing to read, and nothing is written.
-            self.runs.clear();
-            Ok(())
+            None => {
+                self.runs.clear();
+                Ok(())
+            }
         };
         self.read_at = Some(now);
         self.summarize(now);
@@ -428,16 +462,7 @@ impl Insights {
     /// Ask for the usage of the runs' conversations, starting the reader
     /// with the first of them.
     fn ask(&mut self, paths: &Paths) -> Result<()> {
-        let wanted: Vec<_> = self
-            .runs
-            .iter()
-            .filter_map(|run| {
-                Some(Want {
-                    transcript: run.transcript.clone()?,
-                    live: run.finished_at.is_none(),
-                })
-            })
-            .collect();
+        let wanted = wants(&self.runs);
         if self.usage.is_none() && !wanted.is_empty() {
             self.usage = Some(Ledger::open(paths.state_dir.join(CACHE))?);
         }
@@ -488,7 +513,7 @@ impl Insights {
         if !self.report.models.is_empty() {
             page = page.child(self.costs());
         }
-        let bar = f.bar("Search tasks", rows.len(), self.report.tasks.len());
+        let bar = f.bar("Search tasks", rows.len(), self.report.tasks[0].len());
         View::new().main(page.child(bar).child(self.table(rows, f)))
     }
 
@@ -514,9 +539,7 @@ impl Insights {
     /// The tasks `f` lets through, sorted.
     fn rows(&self, f: &Filters) -> Vec<(&str, &Tally)> {
         let (column, descending) = self.order();
-        let mut rows: Vec<_> = self
-            .report
-            .tasks
+        let mut rows: Vec<_> = self.report.tasks[0]
             .iter()
             .filter(|(task, _)| f.matches([task.as_str()]))
             .map(|(task, tally)| (task.as_str(), tally))
@@ -574,7 +597,7 @@ impl Insights {
     fn outcome_reasons(&self) -> Option<ui::Row<()>> {
         let mut counts = OutcomeReason::ALL
             .into_iter()
-            .zip(&self.report.reasons)
+            .zip(&self.report.reasons[0])
             .filter(|&(_, count)| *count > 0)
             .peekable();
         counts.peek()?;
@@ -638,12 +661,7 @@ impl Insights {
     /// Who was paid: the roles of a run, and the models behind them.
     fn costs(&self) -> ui::Card<()> {
         let models = &self.report.models;
-        let paid = |period: usize, role: Role| -> Spend {
-            models
-                .values()
-                .map(|periods| periods[period][role.index()])
-                .sum()
-        };
+        let paid = |period: usize, role: Role| self.report.paid(period, role);
         let priced: f64 = Role::ALL.iter().map(|&role| paid(0, role).cost).sum();
         let roles = Role::ALL.map(|role| {
             let (now, before) = (paid(0, role), paid(1, role));
@@ -746,7 +764,7 @@ impl Insights {
             .col(figure("avoided", "Preflight avoided", 1.))
             .col(figure("failed", "Failure rate", 3.))
             .col(figure("attention", "Attention rate", 2.))
-            .empty(if self.report.tasks.is_empty() {
+            .empty(if self.report.tasks[0].is_empty() {
                 format!("No runs in the last {} days", self.days)
             } else {
                 "No matching tasks".to_owned()
@@ -759,12 +777,191 @@ impl Insights {
     }
 }
 
+/// What a report breaks a period down by.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Task,
+    Model,
+}
+
+/// The last `days` in figures for `reveil insights`: the whole of them, then
+/// by task and by model unless `group_by` keeps one of the two, with the
+/// `days` before them under `previous` when `compare` is set.
+///
+/// The runs are read from the store and their usage from the transcripts
+/// before this returns; neither the daemon nor Tern takes part. A figure
+/// that is not known is null, never zero, and `partial` marks a cost that
+/// leaves something out.
+pub(in crate::cli) fn report_json(
+    paths: &Paths,
+    days: u32,
+    group_by: Option<&str>,
+    compare: bool,
+) -> Result<Value> {
+    report_at(paths, days, group_by, compare, Utc::now())
+}
+
+fn report_at(
+    paths: &Paths,
+    days: u32,
+    group_by: Option<&str>,
+    compare: bool,
+    now: DateTime<Utc>,
+) -> Result<Value> {
+    if !(1..=MAX_DAYS).contains(&days) {
+        return Err(invalid(format!(
+            "--days must be between 1 and {MAX_DAYS}, got {days}"
+        )));
+    }
+    let group = match group_by {
+        None => None,
+        Some("task") => Some(Group::Task),
+        Some("model") => Some(Group::Model),
+        Some(other) => {
+            return Err(invalid(format!(
+                "--group-by must be task or model, got {other}"
+            )));
+        }
+    };
+    let [start, before] = metrics::starts(days, now);
+    let needed = if compare { before } else { start };
+    let runs = recorded(paths, needed)?.unwrap_or_default();
+    let [_, shown] = metrics::starts(PERIODS[2], now);
+    let sessions = ledger::read_now(&paths.state_dir.join(CACHE), &wants(&runs), shown);
+    let report = Report::new(&runs, |transcript| sessions.reading(transcript), days, now);
+    let mut json = Map::new();
+    json.insert("days".into(), days.into());
+    json.extend(period_json(&report, 0, group, [start, now]));
+    if compare {
+        let previous = period_json(&report, 1, group, [before, start]);
+        json.insert("previous".into(), previous.into());
+    }
+    Ok(json.into())
+}
+
+fn invalid(message: String) -> eyre::Report {
+    CommandError::new(ErrorCode::InvalidArguments, message).into()
+}
+
+/// One period of `report` in figures, from its start to its end, by task and
+/// by model as far as `group` keeps them.
+fn period_json(
+    report: &Report,
+    period: usize,
+    group: Option<Group>,
+    [from, to]: [DateTime<Utc>; 2],
+) -> Map<String, Value> {
+    let all = &report.periods[period];
+    let mut json = Map::new();
+    json.insert("from".into(), json!(from));
+    json.insert("to".into(), json!(to));
+    // Every run recorded, whatever became of it: the tasks leave out the
+    // runs that never got as far as a pre-run check.
+    json.insert("runs".into(), all.occurrences.into());
+    json.insert("overall".into(), tally_json(all));
+    json.insert(
+        "reasons".into(),
+        OutcomeReason::ALL
+            .into_iter()
+            .zip(report.reasons[period])
+            .map(|(reason, count)| (reason.key(), count))
+            .collect(),
+    );
+    if group != Some(Group::Model) {
+        json.insert(
+            "tasks".into(),
+            report.tasks[period]
+                .iter()
+                .map(|(task, tally)| (task.clone(), tally_json(tally)))
+                .collect(),
+        );
+    }
+    if group != Some(Group::Task) {
+        // A session that is not read may have paid any model in any role.
+        let unread = all.read < all.sessions;
+        json.insert(
+            "roles".into(),
+            Role::ALL
+                .into_iter()
+                .map(|role| (role.key(), spend_json(report.paid(period, role), unread)))
+                .collect(),
+        );
+        json.insert(
+            "models".into(),
+            report
+                .models
+                .iter()
+                .filter_map(|(model, periods)| {
+                    let by_role = &periods[period];
+                    let total: Spend = by_role.iter().copied().sum();
+                    // A model without a request was paid in the other period.
+                    (total.requests > 0).then(|| {
+                        let mut paid = spend_json(total, unread);
+                        paid["roles"] = Role::ALL
+                            .into_iter()
+                            .filter(|&role| by_role[role.index()].requests > 0)
+                            .map(|role| (role.key(), spend_json(by_role[role.index()], unread)))
+                            .collect();
+                        (model.clone(), paid)
+                    })
+                })
+                .collect(),
+        );
+    }
+    json
+}
+
+/// The figures of `tally`: a rate of nothing and a cost nobody read are
+/// null. The cost per change counts the read sessions only.
+fn tally_json(tally: &Tally) -> Value {
+    json!({
+        "executions": tally.executions,
+        "changes": tally.changes,
+        "failed": tally.failed,
+        "attention": tally.asked,
+        "preflight_avoided": tally.avoided,
+        "preflight_failed": tally.check_failures,
+        "success_rate": metrics::ratio(tally.changes, tally.executions),
+        "failure_rate": tally.failure_rate(),
+        "attention_rate": tally.attention_rate(),
+        "preflight_avoidance_rate": tally.avoidance(),
+        "mean_duration_secs": tally.mean_secs(),
+        "sessions": tally.sessions,
+        "sessions_read": tally.read,
+        "requests": tally.spend.requests,
+        "unpriced_requests": tally.spend.unpriced,
+        "cost_usd": dollars(tally.cost(), tally.partial()),
+        "cost_per_change_usd": dollars(tally.cost_per_change(), tally.unpriced()),
+        "partial": tally.partial(),
+    })
+}
+
+/// What `spend` is known to have cost. `unread` says that sessions of its
+/// period are not read, which leaves every amount of the period a lower
+/// bound.
+fn spend_json(spend: Spend, unread: bool) -> Value {
+    let partial = unread || spend.unpriced > 0;
+    json!({
+        "requests": spend.requests,
+        "unpriced_requests": spend.unpriced,
+        "cost_usd": dollars(Some(spend.cost), partial),
+        "partial": partial,
+    })
+}
+
+/// Dollars as far as they are known. A lower `bound` of nothing says
+/// nothing, so it is unknown rather than zero.
+fn dollars(amount: Option<f64>, bound: bool) -> Option<f64> {
+    amount.filter(|&amount| amount > 0.0 || !bound)
+}
+
 #[cfg(test)]
 mod tests {
     use super::usage::fixtures::{reply, side_request};
     use super::*;
     use crate::model::{NativeSession, RunRecord, RunStatus};
     use crate::store::RunEvent;
+    use chrono::TimeDelta;
     use std::path::{Path, PathBuf};
     use tern_sdk::Key;
 
@@ -1140,5 +1337,327 @@ mod tests {
         }
         assert_eq!(insights.visible(&f).count(), 0);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// What `reveil insights` reports of the `days` before `at`.
+    fn reported(paths: &Paths, days: u32, group_by: Option<&str>, compare: bool) -> Value {
+        report_at(paths, days, group_by, compare, at()).unwrap()
+    }
+
+    #[test]
+    fn a_report_gives_both_periods_by_task_and_by_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        // Recorded a second before the period began.
+        let mut earlier = record("r3", "docs", 7, RunStatus::Success);
+        earlier.created_at -= TimeDelta::seconds(1);
+        let paths = state(
+            dir.path(),
+            &[
+                // Older than both periods, and still shown by the dashboard.
+                executed(
+                    started(record("r0", "old", 40, RunStatus::Success), 5),
+                    &sessions,
+                ),
+                executed(
+                    started(record("r1", "deps", 1, RunStatus::Success), 10),
+                    &sessions,
+                ),
+                // Recorded the moment the period began.
+                executed(
+                    started(record("r2", "deps", 7, RunStatus::NoChanges), 20),
+                    &sessions,
+                ),
+                executed(started(earlier, 30), &sessions),
+            ],
+        );
+        let mut store = Store::open(&paths.database).unwrap();
+        let spared = started(record("r4", "deps", 3, RunStatus::NoChanges), 0);
+        store
+            .save_event(&spared, "outcome recorded", RunEvent::PreflightEmpty)
+            .unwrap();
+        store
+            .save_event(
+                &record("r5", "docs", 10, RunStatus::Skipped),
+                "outcome recorded",
+                RunEvent::UsageDeferred { due_at: at() },
+            )
+            .unwrap();
+        std::fs::write(
+            sessions.join("r1.jsonl"),
+            reply("anthropic/main", 100, 6.0) + &side_request("anthropic/small", 0.5),
+        )
+        .unwrap();
+        // The advisor's transcript lies beside the run's own.
+        std::fs::create_dir(sessions.join("r1")).unwrap();
+        std::fs::write(
+            sessions.join("r1").join("__advisor.jsonl"),
+            reply("openai/advisor", 100, 2.0),
+        )
+        .unwrap();
+        for (run, dollars) in [("r0", 9.0), ("r2", 1.5), ("r3", 4.0)] {
+            let transcript = sessions.join(format!("{run}.jsonl"));
+            std::fs::write(&transcript, reply("anthropic/main", 100, dollars)).unwrap();
+            std::fs::File::open(transcript)
+                .unwrap()
+                .set_modified(at().into())
+                .unwrap();
+        }
+
+        let all = reported(&paths, 7, None, true);
+        let before = &all["previous"];
+        let week = TimeDelta::days(7);
+        assert_eq!(all["days"], 7);
+        assert_eq!(
+            json!([all["from"], all["to"], before["from"], before["to"]]),
+            json!([at() - week, at(), at() - week * 2, at() - week])
+        );
+        let figures = |tally: &Value| {
+            json!([
+                tally["executions"],
+                tally["changes"],
+                tally["preflight_avoided"],
+                tally["mean_duration_secs"],
+                tally["cost_usd"],
+                tally["cost_per_change_usd"],
+                tally["partial"],
+            ])
+        };
+        // The run the period began with is in it; the one a second older and
+        // the one older than both periods are not.
+        assert_eq!(all["runs"], 3);
+        assert_eq!(
+            figures(&all["overall"]),
+            json!([2, 1, 1, 900.0, 10.0, 10.0, false])
+        );
+        assert_eq!(before["runs"], 2);
+        assert_eq!(
+            figures(&before["overall"]),
+            json!([1, 1, 0, 1800.0, 4.0, 4.0, false])
+        );
+        let reasons = |period: &Value, reason: &str| period["reasons"][reason].clone();
+        assert_eq!(
+            json!([
+                reasons(&all, "preflight_empty"),
+                reasons(&all, "usage_deferred"),
+                reasons(before, "usage_deferred"),
+            ]),
+            json!([1, 0, 1])
+        );
+
+        // The tasks of a period are those that ran in it.
+        let tasks = |period: &Value| {
+            let tasks = period["tasks"].as_object().unwrap();
+            tasks.keys().cloned().collect::<Vec<_>>()
+        };
+        assert_eq!(tasks(&all), ["deps"]);
+        assert_eq!(tasks(before), ["docs"]);
+        assert_eq!(figures(&all["tasks"]["deps"]), figures(&all["overall"]));
+
+        let paid = |cost: f64, requests: u64| {
+            json!({
+                "requests": requests,
+                "unpriced_requests": 0,
+                "cost_usd": cost,
+                "partial": false,
+            })
+        };
+        assert_eq!(
+            all["roles"],
+            json!({
+                "main": paid(7.5, 2),
+                "advisor": paid(2.0, 1),
+                "subagent": paid(0.0, 0),
+                "utility": paid(0.5, 1),
+            })
+        );
+        // A model is listed with the roles it was paid in.
+        let by = |role: &str, cost: f64, requests: u64| {
+            let mut spent = paid(cost, requests);
+            spent["roles"] = json!({role: paid(cost, requests)});
+            spent
+        };
+        assert_eq!(
+            all["models"],
+            json!({
+                "anthropic/main": by("main", 7.5, 2),
+                "anthropic/small": by("utility", 0.5, 1),
+                "openai/advisor": by("advisor", 2.0, 1),
+            })
+        );
+        assert_eq!(
+            before["models"],
+            json!({"anthropic/main": by("main", 4.0, 1)})
+        );
+
+        // A short report must not scan the dashboard's entire 60-day window.
+        let kept = std::fs::read_to_string(dir.path().join(CACHE)).unwrap();
+        assert!(!kept.contains("r0.jsonl"), "{kept}");
+
+        // A grouping keeps its own breakdown, and nothing is compared unasked.
+        let by_task = reported(&paths, 7, Some("task"), false);
+        assert_eq!(by_task["tasks"], all["tasks"]);
+        // A narrower window doesn't evict a recent, already-cached session.
+        assert!(
+            std::fs::read_to_string(dir.path().join(CACHE))
+                .unwrap()
+                .contains("r3.jsonl")
+        );
+        for dropped in ["roles", "models", "previous"] {
+            assert!(by_task.get(dropped).is_none(), "{dropped}");
+        }
+        let by_model = reported(&paths, 7, Some("model"), true);
+        assert_eq!(by_model["models"], all["models"]);
+        assert_eq!(by_model["previous"]["roles"], before["roles"]);
+        assert!(by_model.get("tasks").is_none());
+        assert!(by_model["previous"].get("tasks").is_none());
+    }
+
+    #[test]
+    fn what_a_report_cannot_know_is_null_and_its_cost_is_marked_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        let paths = state(
+            dir.path(),
+            &[
+                executed(
+                    started(record("r1", "deps", 1, RunStatus::Success), 10),
+                    &sessions,
+                ),
+                // The transcripts of these two are gone.
+                executed(
+                    started(record("r2", "deps", 1, RunStatus::Success), 10),
+                    &sessions,
+                ),
+                executed(
+                    started(record("r3", "docs", 1, RunStatus::NoChanges), 10),
+                    &sessions,
+                ),
+                // The worktree could not be prepared, so omp never ran.
+                started(record("r4", "lint", 1, RunStatus::Failed), 0),
+                // The only run of the period before: read, and without a price.
+                executed(
+                    started(record("r5", "deps", 10, RunStatus::Success), 10),
+                    &sessions,
+                ),
+            ],
+        );
+        std::fs::write(
+            sessions.join("r1.jsonl"),
+            reply("anthropic/main", 100, 2.0) + &reply("openai/new", 4000, 0.0),
+        )
+        .unwrap();
+        std::fs::write(sessions.join("r5.jsonl"), reply("openai/new", 4000, 0.0)).unwrap();
+
+        // The report does not wait for transcripts that are gone.
+        let report = reported(&paths, 7, None, true);
+        let cost = |tally: &Value| {
+            json!([
+                tally["cost_usd"],
+                tally["cost_per_change_usd"],
+                tally["partial"],
+            ])
+        };
+        let overall = &report["overall"];
+        assert_eq!(
+            json!([
+                overall["sessions"],
+                overall["sessions_read"],
+                overall["unpriced_requests"],
+            ]),
+            json!([3, 1, 1])
+        );
+        // A lower bound, over the one session that is read.
+        assert_eq!(cost(overall), json!([2.0, 2.0, true]));
+        assert_eq!(cost(&report["tasks"]["deps"]), json!([2.0, 2.0, true]));
+        // No session of `docs` is read; `lint` never reached omp, so it is
+        // known to have spent nothing.
+        assert_eq!(cost(&report["tasks"]["docs"]), json!([null, null, true]));
+        assert_eq!(cost(&report["tasks"]["lint"]), json!([0.0, null, false]));
+        // A request without a price cost something, so no amount stands
+        // for it alone.
+        assert_eq!(
+            cost(&report["previous"]["overall"]),
+            json!([null, null, true])
+        );
+
+        let paid = |requests: u64, unpriced: u64, cost: Option<f64>, partial: bool| {
+            json!({
+                "requests": requests,
+                "unpriced_requests": unpriced,
+                "cost_usd": cost,
+                "partial": partial,
+            })
+        };
+        assert_eq!(
+            report["models"]["openai/new"]["roles"]["main"],
+            paid(1, 1, None, true)
+        );
+        // A session that is not read may have consulted an advisor; where
+        // every session is read, none did.
+        assert_eq!(report["roles"]["advisor"], paid(0, 0, None, true));
+        assert_eq!(
+            report["previous"]["roles"]["advisor"],
+            paid(0, 0, Some(0.0), false)
+        );
+    }
+
+    #[test]
+    fn before_the_first_run_a_report_has_no_rates_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let report = reported(&paths(dir.path()), 7, None, true);
+        for period in [&report, &report["previous"]] {
+            assert_eq!(period["runs"], 0);
+            assert_eq!(
+                period["overall"],
+                json!({
+                    "executions": 0,
+                    "changes": 0,
+                    "failed": 0,
+                    "attention": 0,
+                    "preflight_avoided": 0,
+                    "preflight_failed": 0,
+                    // A rate of nothing is no rate.
+                    "success_rate": null,
+                    "failure_rate": null,
+                    "attention_rate": null,
+                    "preflight_avoidance_rate": null,
+                    "mean_duration_secs": null,
+                    "sessions": 0,
+                    "sessions_read": 0,
+                    "requests": 0,
+                    "unpriced_requests": 0,
+                    // Nothing ran, so nothing was spent.
+                    "cost_usd": 0.0,
+                    "cost_per_change_usd": null,
+                    "partial": false,
+                })
+            );
+            assert_eq!(period["tasks"], json!({}));
+            assert_eq!(period["models"], json!({}));
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_report_refuses_a_period_or_a_grouping_it_does_not_offer() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let refused = |days: u32, group_by: Option<&str>| {
+            let error = report_at(&paths, days, group_by, true, at()).unwrap_err();
+            matches!(
+                error.downcast_ref::<CommandError>(),
+                Some(CommandError {
+                    code: ErrorCode::InvalidArguments,
+                    ..
+                })
+            )
+        };
+        // No date reaches back as many days as the last of these.
+        assert!(refused(0, None) && refused(MAX_DAYS + 1, None) && refused(u32::MAX, None));
+        assert!(refused(7, Some("role")));
+        assert!(report_at(&paths, MAX_DAYS, Some("model"), true, at()).is_ok());
     }
 }

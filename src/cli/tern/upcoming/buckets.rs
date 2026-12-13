@@ -104,6 +104,16 @@ impl Buckets {
         self.list.iter().position(|bucket| bucket.id == id)
     }
 
+    /// The instant hour bucket `index` starts at. A day has none to give:
+    /// it is a date of the local calendar, whose midnight a clock change
+    /// can skip or repeat.
+    pub fn hour(&self, index: usize) -> Option<DateTime<Utc>> {
+        match self.grid {
+            Grid::Hours(first) => Some(first + TimeDelta::seconds(index as i64 * HOUR)),
+            Grid::None | Grid::Days(_) => None,
+        }
+    }
+
     /// Seconds in a whole bucket. The first and last buckets of a range are
     /// cut by its ends, and a day with a clock change still counts 24 hours.
     pub fn secs(&self) -> i64 {
@@ -140,6 +150,8 @@ mod tests {
         assert_eq!(buckets.list[24].label, "Mon 20:00");
         assert_eq!(buckets.list[0].title, "2026-12-13 20:00 – 21:00");
         assert_eq!(buckets.secs(), 3600);
+        assert_eq!(buckets.hour(0), Some(at("2026-12-13T11:00:00Z")));
+        assert_eq!(buckets.hour(24), Some(at("2026-12-14T11:00:00Z")));
 
         // The first instant after now, both edges of an hour, and the end.
         assert_eq!(buckets.index(now, &Tokyo), 0);
@@ -197,6 +209,7 @@ mod tests {
             buckets.list[0].id,
             at("2026-12-13T10:30:00Z").timestamp().to_string()
         );
+        assert_eq!(buckets.hour(1), Some(at("2026-12-13T11:30:00Z")));
         assert_eq!(buckets.index(at("2026-12-13T11:29:59Z"), &Kolkata), 0);
         assert_eq!(buckets.index(at("2026-12-13T11:30:00Z"), &Kolkata), 1);
     }
@@ -214,6 +227,7 @@ mod tests {
         assert_eq!(buckets.list[7].id, "2026-12-20");
         assert_eq!(buckets.list[1].title, "Monday 2026-12-14");
         assert_eq!(buckets.secs(), 86_400);
+        assert_eq!(buckets.hour(0), None);
 
         // 23:59:59 and 00:00:00 in Tokyo are different days, not one UTC day.
         assert_eq!(buckets.index(at("2026-12-13T14:59:59Z"), &Tokyo), 0);

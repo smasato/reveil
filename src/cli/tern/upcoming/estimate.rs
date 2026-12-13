@@ -73,7 +73,8 @@ pub(super) fn span(secs: f64) -> String {
 /// Estimates by task, read from the store at most once per [`MAX_AGE`].
 #[derive(Default)]
 pub(super) struct Estimates {
-    by_task: HashMap<String, Estimate>,
+    /// The sample of each task with history, beside what it says.
+    by_task: HashMap<String, (LaunchHistory, Option<Estimate>)>,
     read_at: Option<DateTime<Utc>>,
 }
 
@@ -101,7 +102,7 @@ impl Estimates {
             self.by_task.extend(
                 history
                     .into_iter()
-                    .filter_map(|(task, history)| Some((task, Estimate::new(history)?))),
+                    .map(|(task, history)| (task, (history, Estimate::new(history)))),
             );
         }
         self.read_at = Some(now);
@@ -109,7 +110,16 @@ impl Estimates {
     }
 
     pub fn get(&self, task: &str) -> Option<Estimate> {
-        self.by_task.get(task).copied()
+        self.by_task.get(task)?.1
+    }
+
+    /// The runs behind a task's estimate, or behind its lack of one; empty
+    /// for a task without history.
+    pub fn sample(&self, task: &str) -> LaunchHistory {
+        self.by_task
+            .get(task)
+            .map(|(sample, _)| *sample)
+            .unwrap_or_default()
     }
 }
 
@@ -193,10 +203,12 @@ mod tests {
             .refresh(&paths, ["job"], now + TimeDelta::seconds(60))
             .unwrap();
         assert_eq!(estimates.get("job").unwrap().load_secs(), 3600.0);
+        assert_eq!(estimates.sample("job").launched, 1);
 
         std::fs::write(&paths.database, "not a database").unwrap();
         let later = now + TimeDelta::minutes(5);
         assert!(estimates.refresh(&paths, ["job"], later).is_err());
         assert_eq!(estimates.get("job"), None);
+        assert_eq!(estimates.sample("job"), LaunchHistory::default());
     }
 }
