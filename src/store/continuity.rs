@@ -1,7 +1,7 @@
 //! Mutable task context, separate from the append-only history of each run.
 
 use super::{Store, decode_json, decode_time, encode_time, json_string};
-use crate::model::{CommandError, ErrorCode, FollowUp, Task, TaskMemory};
+use crate::model::{CommandError, ErrorCode, FollowUp, Task, TaskHold, TaskMemory};
 use chrono::{DateTime, Utc};
 use eyre::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -20,8 +20,29 @@ pub(super) fn available(conn: &Connection) -> Result<bool> {
     }
 }
 
+/// Held pull requests came later. A database that no daemon knowing them has
+/// opened yet is complete without their table and holds none.
+fn has_holds(conn: &Connection) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_holds')",
+        )?
+        .query_row([], |row| row.get(0))?)
+}
+
+/// Whether run `?2` may change a saved hold: it recorded that hold itself, or
+/// it launched after the hold was recorded and so was shown it. `events.id`
+/// only grows, so the order does not depend on a clock.
+macro_rules! knows_hold {
+    () => {
+        "(task_holds.source_run = ?2 OR task_holds.recorded_event < \
+         (SELECT min(id) FROM events \
+          WHERE run_id = ?2 AND json_extract(data, '$.kind') = 'launch'))"
+    };
+}
+
 pub(super) fn initialize(conn: &Connection) -> Result<()> {
-    if available(conn)? {
+    if available(conn)? && has_holds(conn)? {
         return Ok(());
     }
     let tx = conn.unchecked_transaction()?;
@@ -45,9 +66,47 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
             reference TEXT,
             PRIMARY KEY (task_id, key)
         );
-        CREATE INDEX IF NOT EXISTS idx_follow_ups_due ON follow_ups(due_at, task_id, key);",
+        CREATE INDEX IF NOT EXISTS idx_follow_ups_due ON follow_ups(due_at, task_id, key);
+        CREATE TABLE IF NOT EXISTS task_holds (
+            task_id TEXT PRIMARY KEY,
+            source_run TEXT NOT NULL REFERENCES runs(id),
+            updated_at INTEGER NOT NULL,
+            recorded_event INTEGER NOT NULL,
+            pr TEXT,
+            head TEXT,
+            reason TEXT
+        );",
     )?;
     tx.commit().wrap_err("initialize task state")
+}
+
+/// A run whose success was withdrawn no longer vouches for what it left to
+/// later runs. Joins the caller's save.
+pub(super) fn withdraw(conn: &Connection, task_id: &str, run: &str) -> Result<()> {
+    for sql in [
+        "DELETE FROM task_memory WHERE task_id=?1 AND source_run=?2",
+        "DELETE FROM follow_ups WHERE task_id=?1 AND source_run=?2",
+        "UPDATE task_holds SET pr=NULL, head=NULL, reason=NULL, recorded_event=(SELECT max(id) FROM events)
+         WHERE task_id=?1 AND source_run=?2 AND pr IS NOT NULL",
+    ] {
+        conn.execute(sql, params![task_id, run])?;
+    }
+    Ok(())
+}
+
+/// What a configuration change would discard of a task's saved state.
+#[derive(Debug, Default)]
+pub(crate) struct ContextLoss {
+    pub memory: bool,
+    pub follow_up_keys: Vec<String>,
+    /// URL of the pull request the task would stop holding.
+    pub held_pr: Option<String>,
+}
+
+impl ContextLoss {
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.memory && self.follow_up_keys.is_empty() && self.held_pr.is_none()
+    }
 }
 
 impl Store {
@@ -102,6 +161,82 @@ impl Store {
             .into());
         }
         Ok(cleared)
+    }
+
+    /// The pull request an earlier run left held for `task`, as that run
+    /// reported it. Unlike memory it is not tied to the task's definition: it
+    /// points at open work, which an edited prompt does not close.
+    pub(crate) fn task_hold(&self, task: &Task) -> Result<Option<TaskHold>> {
+        if !self.has_continuity || !has_holds(&self.conn)? {
+            return Ok(None);
+        }
+        let row = self
+            .conn
+            .prepare_cached(
+                "SELECT pr, head, reason, source_run, updated_at FROM task_holds WHERE task_id=?1 AND pr IS NOT NULL",
+            )?
+            .query_row([&task.id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })
+            .optional()?;
+        let Some((pr, head, reason, source_run, at)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(TaskHold {
+            pr,
+            head,
+            reason,
+            source_run,
+            updated_at: decode_time(at)?,
+        }))
+    }
+
+    /// Save `hold` as the task's held pull request, unless its source run
+    /// could not know the one saved now: a resumed old run must not replace
+    /// what a later run recorded.
+    pub(crate) fn put_hold(&mut self, task_id: &str, hold: &TaskHold) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(concat!(
+                "INSERT INTO task_holds(task_id, source_run, updated_at, recorded_event, pr, head, reason) \
+                 VALUES (?1, ?2, ?3, (SELECT coalesce(max(id), 0) FROM events), ?4, ?5, ?6) \
+                 ON CONFLICT(task_id) DO UPDATE SET source_run=excluded.source_run, \
+                 updated_at=excluded.updated_at, recorded_event=excluded.recorded_event, \
+                 pr=excluded.pr, head=excluded.head, reason=excluded.reason WHERE ",
+                knows_hold!()
+            ))?
+            .execute(params![
+                task_id,
+                hold.source_run,
+                encode_time(hold.updated_at),
+                hold.pr,
+                hold.head,
+                hold.reason
+            ])?
+            != 0)
+    }
+
+    /// Forget the hold on `pr` when `run`, which must know that hold, reports
+    /// it resolved. Keep just the source and event fence: a run that never saw
+    /// the resolution must not resurrect the old hold on a later resume.
+    pub(crate) fn resolve_hold(&mut self, task_id: &str, run: &str, pr: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(concat!(
+                "UPDATE task_holds SET pr=NULL, head=NULL, reason=NULL, source_run=?2, \
+                 recorded_event=(SELECT max(id) FROM events), \
+                 updated_at=(SELECT updated_at FROM runs WHERE id=?2) \
+                 WHERE task_id=?1 AND pr=?3 AND ",
+                knows_hold!()
+            ))?
+            .execute(params![task_id, run, pr])?
+            != 0)
     }
 
     /// Expiry and its audit event join the caller's report or dispatch transaction.
@@ -187,20 +322,29 @@ impl Store {
     /// Only context usable with `before` and newly discarded by `after`.
     /// Read the memory's presence and pending keys in one snapshot, never
     /// their contents. Started checks live with their runs, not in this table.
+    /// A hold outlives edits of its task and ends only with the task itself.
     pub(crate) fn context_loss(
         &self,
         before: &Task,
         after: Option<&Task>,
         now: DateTime<Utc>,
-    ) -> Result<(bool, Vec<String>)> {
+    ) -> Result<ContextLoss> {
+        let mut loss = ContextLoss::default();
         if !self.has_continuity {
-            return Ok((false, Vec::new()));
+            return Ok(loss);
+        }
+        if after.is_none() && has_holds(&self.conn)? {
+            loss.held_pr = self
+                .conn
+                .prepare_cached("SELECT pr FROM task_holds WHERE task_id=?1 AND pr IS NOT NULL")?
+                .query_row([&before.id], |row| row.get(0))
+                .optional()?;
         }
         let saved = before.execution_fingerprint();
         let (memory, follow_ups) = context_discard(after, &saved);
         let follow_ups = follow_ups && before.enabled && before.follow_up;
         if !memory && !follow_ups {
-            return Ok((false, Vec::new()));
+            return Ok(loss);
         }
         let mut stmt = self.conn.prepare_cached(
             "SELECT NULL AS key FROM task_memory
@@ -217,14 +361,13 @@ impl Store {
             follow_ups,
             encode_time(now)
         ])?;
-        let (mut memory, mut keys) = (false, Vec::new());
         while let Some(row) = rows.next()? {
             match row.get::<_, Option<String>>(0)? {
-                Some(key) => keys.push(key),
-                None => memory = true,
+                Some(key) => loss.follow_up_keys.push(key),
+                None => loss.memory = true,
             }
         }
-        Ok((memory, keys))
+        Ok(loss)
     }
 
     /// Invalidate on reload, not just at read time: restoring an old prompt
@@ -249,6 +392,14 @@ impl Store {
                     params![id, saved],
                 )?;
             }
+        }
+        // A hold points at open work, not at a decision of one definition.
+        let held = tx
+            .prepare("SELECT task_id FROM task_holds")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in held.iter().filter(|id| !tasks.contains_key(*id)) {
+            tx.execute("DELETE FROM task_holds WHERE task_id=?1", [id])?;
         }
         tx.commit().wrap_err("reconcile task state")
     }

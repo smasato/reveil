@@ -555,3 +555,217 @@ async fn low_usage_and_busy_resources_delay_a_check_without_deferring_the_regula
             .any(|s| s == "follow-up expired")
     );
 }
+
+const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn pr(number: u32) -> String {
+    format!("https://github.com/OWNER/REPO/pull/{number}")
+}
+
+/// The `hold` of a report that leaves pull request `number` to a later run.
+fn held(number: u32) -> Value {
+    json!({"pr": pr(number), "head": SHA, "reason": "Release PR #9 is open"})
+}
+
+/// A report whose only optional field is `hold`.
+fn hold_report(outcome: &str, hold: Value) -> String {
+    json!({"outcome": outcome, "summary": "checked the pull request", "hold": hold}).to_string()
+}
+
+#[tokio::test]
+async fn a_hold_outlives_restarts_and_prompt_edits_until_a_run_reports_it_resolved() {
+    let (_root, mut engine, task) = fixture();
+    let first = active_run(&mut engine, &task);
+    let mut body: Value = serde_json::from_str(HANDOFF).unwrap();
+    body["hold"] = json!({
+        "pr": pr(1), "head": SHA.to_uppercase(), "reason": "Release PR #9 is open"
+    });
+    let done = report(&mut engine, &first, &body.to_string()).await;
+    let saved = Some(TaskHold {
+        pr: pr(1),
+        head: SHA.into(),
+        reason: "Release PR #9 is open".into(),
+        source_run: first.id.clone(),
+        updated_at: done.finished_at.unwrap(),
+    });
+
+    let mut engine = engine_for(engine.paths.clone(), (*engine.config).clone());
+    engine.recover().await.unwrap();
+    assert_eq!(engine.store.task_hold(&task).unwrap(), saved);
+    // An edited prompt forgets its decisions, not the pull request left open.
+    let task = {
+        let task = Arc::make_mut(&mut engine.config)
+            .tasks
+            .get_mut(&task.id)
+            .unwrap();
+        task.prompt = "Different work".into();
+        task.clone()
+    };
+    engine
+        .store
+        .reconcile_context(&engine.config.tasks)
+        .unwrap();
+    assert!(engine.store.task_memory(&task).unwrap().is_none());
+
+    // Neither silence, another pull request's name nor a bad field ends it.
+    for (hold, why) in [
+        (Value::Null, None),
+        (json!({"resolved": pr(2)}), Some("the task holds")),
+        (
+            json!({"pr": pr(2), "head": &SHA[..12], "reason": "Wait"}),
+            Some("hold.head"),
+        ),
+    ] {
+        let run = active_run(&mut engine, &task);
+        let done = report(&mut engine, &run, &hold_report("success", hold)).await;
+        assert_eq!(done.status, RunStatus::Success);
+        assert_eq!(engine.store.task_hold(&task).unwrap(), saved);
+        let ignored = event_reasons(&engine, &run)
+            .into_iter()
+            .find(|note| note.starts_with("hold ignored: "));
+        assert_eq!(ignored.is_some(), why.is_some(), "{ignored:?}");
+        assert!(
+            ignored
+                .zip(why)
+                .is_none_or(|(note, why)| note.contains(why))
+        );
+    }
+
+    let last = active_run(&mut engine, &task);
+    report(
+        &mut engine,
+        &last,
+        &hold_report("success", json!({"resolved": pr(1)})),
+    )
+    .await;
+    assert!(engine.store.task_hold(&task).unwrap().is_none());
+    assert!(
+        engine
+            .store
+            .events(&last.id)
+            .unwrap()
+            .iter()
+            .any(|event| event["data"]["hold_resolved"] == pr(1))
+    );
+
+    // A resolution is also newer information than the first run saw.
+    engine
+        .apply_observation(&first.id, native("working"))
+        .await
+        .unwrap();
+    report(&mut engine, &first, &hold_report("success", held(1))).await;
+    assert!(engine.store.task_hold(&task).unwrap().is_none());
+    assert!(
+        event_reasons(&engine, &first)
+            .iter()
+            .any(|reason| reason.contains("already withdrew or resolved"))
+    );
+
+    // Only a successful outcome may leave something to later runs.
+    let failed = active_run(&mut engine, &task);
+    let done = report(&mut engine, &failed, &hold_report("failed", held(3))).await;
+    assert_eq!(done.status, RunStatus::Failed);
+    assert!(engine.store.task_hold(&task).unwrap().is_none());
+    assert!(
+        event_reasons(&engine, &failed)
+            .iter()
+            .any(|note| note.starts_with("hold ignored: only success"))
+    );
+    engine.stop_notifications().await;
+}
+
+#[tokio::test]
+async fn a_resumed_older_run_can_neither_replace_nor_end_a_newer_hold() {
+    let (_root, mut engine, task) = fixture();
+    let old = active_run(&mut engine, &task);
+    report(&mut engine, &old, &hold_report("success", held(1))).await;
+    // The next run was shown the first hold, so it may replace it.
+    let new = active_run(&mut engine, &task);
+    report(&mut engine, &new, &hold_report("success", held(2))).await;
+    let current = engine.store.task_hold(&task).unwrap();
+    assert_eq!(
+        current
+            .as_ref()
+            .map(|hold| (hold.pr.as_str(), &hold.source_run)),
+        Some((pr(2).as_str(), &new.id))
+    );
+
+    let stale = [
+        json!({"pr": pr(1), "head": SHA, "reason": "Still waiting for the release"}),
+        json!({"resolved": pr(2)}),
+    ];
+    for (seen, hold) in stale.into_iter().enumerate() {
+        engine
+            .apply_observation(&old.id, native("working"))
+            .await
+            .unwrap();
+        let done = report(&mut engine, &old, &hold_report("success", hold)).await;
+        assert_eq!(done.status, RunStatus::Success);
+        assert_eq!(engine.store.task_hold(&task).unwrap(), current);
+        let refusals = event_reasons(&engine, &old)
+            .iter()
+            .filter(|note| note.starts_with("hold ignored: ") && note.contains(&new.id))
+            .count();
+        assert_eq!(refusals, seen + 1);
+    }
+
+    // Withdrawing the older run's success takes back only what that run left.
+    engine
+        .apply_observation(&old.id, native("working"))
+        .await
+        .unwrap();
+    report(
+        &mut engine,
+        &old,
+        r#"{"outcome":"failed","summary":"gave up"}"#,
+    )
+    .await;
+    assert_eq!(engine.store.task_hold(&task).unwrap(), current);
+    // The run that recorded the hold vouches for it until its own outcome falls.
+    engine
+        .apply_observation(&new.id, native("working"))
+        .await
+        .unwrap();
+    assert_eq!(engine.store.task_hold(&task).unwrap(), current);
+    report(
+        &mut engine,
+        &new,
+        r#"{"outcome":"failed","summary":"the pull request was closed"}"#,
+    )
+    .await;
+    assert!(engine.store.task_hold(&task).unwrap().is_none());
+    engine.stop_notifications().await;
+}
+
+#[tokio::test]
+async fn a_store_from_before_holds_reads_as_holding_nothing_until_a_daemon_opens_it() {
+    let (_root, mut engine, task) = fixture();
+    let run = active_run(&mut engine, &task);
+    report(&mut engine, &run, &hold_report("success", held(1))).await;
+    let (paths, config) = (engine.paths.clone(), (*engine.config).clone());
+    drop(engine);
+    rusqlite::Connection::open(&paths.database)
+        .unwrap()
+        .execute_batch("DROP TABLE task_holds")
+        .unwrap();
+
+    let reader = Store::open_readonly(&paths.database).unwrap();
+    assert!(reader.task_hold(&task).unwrap().is_none());
+    assert!(
+        reader
+            .context_loss(&task, None, Utc::now())
+            .unwrap()
+            .held_pr
+            .is_none()
+    );
+    drop(reader);
+
+    // The first daemon that knows holds adds their table to the same store.
+    let mut engine = engine_for(paths, config);
+    let next = active_run(&mut engine, &task);
+    report(&mut engine, &next, &hold_report("success", held(2))).await;
+    assert_eq!(
+        engine.store.task_hold(&task).unwrap().unwrap().source_run,
+        next.id
+    );
+}

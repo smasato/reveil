@@ -19,18 +19,20 @@ pub(crate) enum OutcomeReason {
     UsageDeferred,
     EarlyCovered,
     TaskLocked,
+    BudgetExceeded,
     AgentNoChanges,
     UnclassifiedNoChanges,
 }
 
 impl OutcomeReason {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::PreflightEmpty,
         Self::PreflightUnchanged,
         Self::SourcesUnchanged,
         Self::UsageDeferred,
         Self::EarlyCovered,
         Self::TaskLocked,
+        Self::BudgetExceeded,
         Self::AgentNoChanges,
         Self::UnclassifiedNoChanges,
     ];
@@ -45,6 +47,7 @@ impl OutcomeReason {
             Self::UsageDeferred => "usage_deferred",
             Self::EarlyCovered => "early_covered",
             Self::TaskLocked => "task_locked",
+            Self::BudgetExceeded => "budget_exceeded",
             Self::AgentNoChanges => "agent_no_changes",
             Self::UnclassifiedNoChanges => "unclassified_no_changes",
         }
@@ -53,7 +56,9 @@ impl OutcomeReason {
     /// The status of a run that ended for this reason.
     fn status(self) -> RunStatus {
         match self {
-            Self::UsageDeferred | Self::EarlyCovered | Self::TaskLocked => RunStatus::Skipped,
+            Self::UsageDeferred | Self::EarlyCovered | Self::TaskLocked | Self::BudgetExceeded => {
+                RunStatus::Skipped
+            }
             _ => RunStatus::NoChanges,
         }
     }

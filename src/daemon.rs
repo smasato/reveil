@@ -27,6 +27,7 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
+mod budget;
 mod capacity;
 mod continuity;
 mod merged_pr;
@@ -120,6 +121,14 @@ enum WorkerEvent {
         base_sha: Option<String>,
         ack: oneshot::Sender<Result<Option<Baseline>, String>>,
     },
+    /// The checks could not tell what they saw, or reveil could not keep
+    /// it. Nothing is compared, and no later run may reuse a decision
+    /// through this one.
+    Inconclusive {
+        run_id: String,
+        reason: String,
+        ack: oneshot::Sender<Result<(), String>>,
+    },
     Failed {
         run_id: String,
         error: String,
@@ -203,6 +212,7 @@ pub async fn run(paths: Paths) -> Result<()> {
     let (usage_tx, mut usage_rx) = mpsc::channel(1);
     let mut engine = Engine {
         store: Store::open(&paths.database)?,
+        budgets: budget::Tracker::new(&config),
         config: Arc::new(config),
         tools: Tools::default(),
         paths,
@@ -274,6 +284,7 @@ pub async fn run(paths: Paths) -> Result<()> {
                     engine.observe_all().await?;
                     engine.tick()?;
                     engine.refresh_usage();
+                    engine.refresh_budgets(now).await?;
                     engine.pull_forward(Utc::now())?;
                     engine.dispatch().await?;
                 }
@@ -420,6 +431,7 @@ struct Engine {
     usage_tx: mpsc::Sender<Result<usage::Snapshot, String>>,
     /// Early runs already queued: (task, window, reset of that window).
     pulled: HashSet<(String, String, DateTime<Utc>)>,
+    budgets: budget::Tracker,
 }
 
 impl Engine {
@@ -447,6 +459,9 @@ impl Engine {
         run.updated_at = Utc::now();
         self.store.save_event(run, reason, event)?;
         if !run.status.holds_slot() {
+            if run.prompt_submitted || run.segment > 0 {
+                self.budgets.invalidate(&run.task_id);
+            }
             // A run that gave up its slot cannot keep shared resources.
             self.store.release_inactive_locks()?;
         }
@@ -735,6 +750,7 @@ impl Engine {
         match config::load(&self.paths.config) {
             Ok(next) => {
                 let now = Utc::now();
+                self.budgets = budget::Tracker::new(&next);
                 let previous_config = std::mem::replace(&mut self.config, Arc::new(next));
                 let was_invalid = self.config_error.take().is_some();
                 self.validate_overrides()?;
@@ -965,6 +981,12 @@ impl Engine {
                 ),
                 "occurrence skipped while dispatch is suspended",
                 RunEvent::State,
+            ))
+        } else if let Some(budget::Block::Exceeded(reason)) = self.budgets.block(task, now) {
+            Some((
+                reason,
+                "automatic occurrence skipped at task budget",
+                RunEvent::BudgetExceeded,
             ))
         } else if !rescheduled && let Some(early) = self.covering_early_run(task, due)? {
             Some((
@@ -1241,7 +1263,7 @@ impl Engine {
             let Some(due) = self.next_due.get(&task.id).copied().flatten() else {
                 continue;
             };
-            if due <= now || due > horizon {
+            if due <= now || due > horizon || self.budgets.block(task, now).is_some() {
                 continue;
             }
             let (main, advisor) = policy.providers(task);
@@ -1387,6 +1409,19 @@ impl Engine {
             }
             let task = match self.admission(&run, &config, &resources, Utc::now())? {
                 Admission::Start(task) => task,
+                Admission::Budget(budget::Block::Checking) => continue,
+                Admission::Budget(budget::Block::Exceeded(reason)) => {
+                    run.status = RunStatus::Skipped;
+                    run.released = true;
+                    run.finished_at = Some(Utc::now());
+                    run.summary = Some(reason);
+                    self.persist_event(
+                        &mut run,
+                        "queued run skipped at task budget",
+                        RunEvent::BudgetExceeded,
+                    )?;
+                    continue;
+                }
                 Admission::Ineligible => {
                     run.status = RunStatus::Cancelled;
                     run.released = true;
@@ -1512,6 +1547,11 @@ impl Engine {
         if let Some(blocker) = self.store.blocking(&run.task_id, Some(&run.id))? {
             return Ok(Admission::Locked(blocker.id));
         }
+        if !run.manual
+            && let Some(block) = self.budgets.block(task, now)
+        {
+            return Ok(Admission::Budget(block));
+        }
         if let Some((name, limit)) = resources.full(task) {
             return Ok(Admission::Full(name, limit));
         }
@@ -1558,6 +1598,7 @@ impl Engine {
     ) -> Result<()> {
         let task = &config.tasks[&run.task_id];
         let memory = self.store.task_memory(task)?;
+        let hold = self.store.task_hold(task)?;
         let pulled =
             check.is_none() && !run.manual && !run.rescheduled && self.store.was_pulled(&run.id)?;
         let overlay = self.prepare_files(&run, task.advisor_model.as_deref())?;
@@ -1574,37 +1615,38 @@ impl Engine {
                     let task = &config.tasks[&run.task_id];
                     let log = directory.join("setup.log");
                     let wt_output = directory.join("wt-switch.json");
-                    let key = directory.join("preflight.key");
+                    let mut checks = preflight::Checks::prepare(
+                        task,
+                        &id,
+                        RunTrigger::from_launch(&run, pulled, check.is_some()),
+                        check.as_ref(),
+                        &directory,
+                        memory.as_ref(),
+                    )?;
                     if !task.preflight.is_empty() {
                         // Checks may fetch the base themselves; keep them
                         // apart from every other fetch of this repository.
                         let _guard = worktree::repository_guard(&run.repo).await;
-                        if let Some(stop) = preflight::run(
-                            &task.preflight,
-                            &run.repo,
-                            &directory.join("preflight.log"),
-                            &key,
-                            preflight::COMMAND_TIMEOUT,
-                        )
-                        .await
-                        .wrap_err("preflight could not run")?
+                        if let Some(stop) = checks
+                            .run(
+                                &task.preflight,
+                                &run.repo,
+                                &directory.join("preflight.log"),
+                                preflight::COMMAND_TIMEOUT,
+                            )
+                            .await
+                            .wrap_err("preflight could not run")?
                         {
                             return Ok(Some(stop));
                         }
                     }
                     // A worktree check can overwrite the key. Only compare
                     // once every declared input is available.
-                    let compare = async |revision: Option<&str>| {
-                        // External state can change without a commit or preflight key change.
-                        if check.is_some() {
-                            return Ok(None);
-                        }
-                        compare_inputs(&sender, &id, task, &key, revision, &tools, &log).await
-                    };
                     if task.worktree_preflight.is_empty()
                         && task.sources.is_empty()
                         && !task.preflight.is_empty()
-                        && let Some(stop) = compare(None).await?
+                        && let Some(stop) =
+                            compare_inputs(&sender, &id, task, &checks, None, &tools, &log).await?
                     {
                         return Ok(Some(stop));
                     }
@@ -1617,7 +1659,9 @@ impl Engine {
                     let source_sha = (!task.sources.is_empty()).then_some(revision.as_str());
                     if source_sha.is_some()
                         && task.worktree_preflight.is_empty()
-                        && let Some(stop) = compare(source_sha).await?
+                        && let Some(stop) =
+                            compare_inputs(&sender, &id, task, &checks, source_sha, &tools, &log)
+                                .await?
                     {
                         return Ok(Some(stop));
                     }
@@ -1642,19 +1686,22 @@ impl Engine {
                     persist_worktree(&sender, &id, prepared.path.clone()).await?;
                     run.branch = prepared.branch;
                     if !task.worktree_preflight.is_empty() {
-                        if let Some(stop) = preflight::run(
-                            &task.worktree_preflight,
-                            &prepared.path,
-                            &directory.join("worktree-preflight.log"),
-                            &key,
-                            preflight::WORKTREE_COMMAND_TIMEOUT,
-                        )
-                        .await
-                        .wrap_err("worktree preflight could not run")?
+                        if let Some(stop) = checks
+                            .run(
+                                &task.worktree_preflight,
+                                &prepared.path,
+                                &directory.join("worktree-preflight.log"),
+                                preflight::WORKTREE_COMMAND_TIMEOUT,
+                            )
+                            .await
+                            .wrap_err("worktree preflight could not run")?
                         {
                             return Ok(Some(stop));
                         }
-                        if let Some(stop) = compare(source_sha).await? {
+                        if let Some(stop) =
+                            compare_inputs(&sender, &id, task, &checks, source_sha, &tools, &log)
+                                .await?
+                        {
                             return Ok(Some(stop));
                         }
                     }
@@ -1663,6 +1710,7 @@ impl Engine {
                         &run,
                         &prepared.path,
                         memory.as_ref(),
+                        hold.as_ref(),
                         check.as_ref(),
                         pulled,
                     );
@@ -1998,6 +2046,27 @@ impl Engine {
                 })();
                 let _ = ack.send(result.map_err(|error: eyre::Report| format!("{error:#}")));
             }
+            WorkerEvent::Inconclusive {
+                run_id,
+                reason,
+                ack,
+            } => {
+                let result = (|| {
+                    let mut run = self.record(&run_id)?;
+                    if run.status != RunStatus::Starting {
+                        bail!("run no longer permits startup");
+                    }
+                    // A non-null key makes this the latest keyed attempt.
+                    // No valid check key can match the empty string.
+                    run.preflight_key = Some(String::new());
+                    self.persist_event(
+                        &mut run,
+                        &format!("preflight inconclusive: {reason}"),
+                        RunEvent::PreflightInconclusive,
+                    )
+                })();
+                let _ = ack.send(result.map_err(|error: eyre::Report| format!("{error:#}")));
+            }
             WorkerEvent::Finished { run_id } => {
                 self.workers.remove(&run_id);
                 let mut run = self.record(&run_id)?;
@@ -2265,6 +2334,7 @@ impl Engine {
                                 next_run,
                                 memory,
                                 follow_up,
+                                hold,
                             }) => {
                                 run.status = match result.outcome {
                                     Outcome::Success => RunStatus::Success,
@@ -2286,7 +2356,8 @@ impl Engine {
                                         _ => RunEvent::AgentResult,
                                     };
                                     engine.persist_event(&mut run, "business result and native session committed before tab cleanup", event)?;
-                                    engine.apply_context(&run, next_run, memory, follow_up)
+                                    engine.apply_context(&run, next_run, memory, follow_up)?;
+                                    engine.apply_hold(&run, hold)
                                 })?;
                                 if run.status.is_success() {
                                     self.close_success(&mut run).await?;
@@ -2650,10 +2721,9 @@ impl Engine {
                     .collect::<Result<Vec<_>>>()?;
                 Ok(serde_json::to_value(runs)?)
             }
-            Command::Show { run_id } => {
-                let run = self.record(&run_id)?;
-                Ok(json!({"run":self.flagged(&run)?,"events":self.store.events(&run_id)?}))
-            }
+            Command::ShowPage(query) => self
+                .store
+                .show_page(&query, |run| Ok(serde_json::to_value(self.flagged(run)?)?)),
             Command::Reload => {
                 self.reload_checked()?;
                 Ok(json!({"reloaded":true}))
@@ -2928,6 +2998,8 @@ enum Admission<'a> {
     Ineligible,
     /// The run with this ID took the task lock meanwhile: skipped.
     Locked(String),
+    /// The latest charges are being read or have reached a task limit.
+    Budget(budget::Block),
     /// This resource of its task is at its limit: the run stays queued.
     Full(&'a str, usize),
     /// An early run while usage is low: skipped.
@@ -3103,30 +3175,39 @@ async fn persist_ready(
 }
 
 /// With both a key and sources, both must agree. A missing Git object
-/// invalidates the shortcut, not the run.
+/// invalidates the shortcut, not the run. Checks that could not tell are
+/// recorded as such and compared with nothing.
 async fn compare_inputs(
     sender: &mpsc::Sender<WorkerEvent>,
     id: &str,
     task: &Task,
-    path: &Path,
+    checks: &preflight::Checks<'_>,
     revision: Option<&str>,
     tools: &Tools,
     log: &Path,
 ) -> Result<Option<preflight::Stop>> {
-    let key = if task.preflight.is_empty() && task.worktree_preflight.is_empty() {
-        None
-    } else {
-        preflight::read_key(path)?
+    let (key, fingerprint) = match checks.seen(revision.is_some())? {
+        preflight::Seen::Nothing => return Ok(None),
+        preflight::Seen::Inconclusive(reason) => {
+            let (ack, response) = oneshot::channel();
+            sender
+                .send(WorkerEvent::Inconclusive {
+                    run_id: id.into(),
+                    reason,
+                    ack,
+                })
+                .await?;
+            response.await?.map_err(|error| eyre!(error))?;
+            return Ok(None);
+        }
+        preflight::Seen::Inputs { key, fingerprint } => (key, fingerprint),
     };
-    if key.is_none() && revision.is_none() {
-        return Ok(None);
-    }
     let (ack, response) = oneshot::channel();
     sender
         .send(WorkerEvent::Inputs {
             run_id: id.into(),
             key,
-            fingerprint: task.execution_fingerprint(),
+            fingerprint,
             base_sha: revision.map(str::to_owned),
             ack,
         })

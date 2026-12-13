@@ -3,11 +3,13 @@
 //! Run state, its audit event and scheduler cursors are stored durably.
 //! Unsupported schemas and corruption are errors, never empty history.
 
+mod budget;
 mod continuity;
 mod events;
 pub(crate) use events::{Baseline, RunEvent};
 pub mod history;
 pub(crate) mod insights;
+pub(crate) mod periodic;
 pub(crate) mod timeline;
 
 use std::collections::HashMap;
@@ -375,6 +377,14 @@ impl Store {
         conn.pragma_update(None, "synchronous", "FULL")
             .wrap_err("set synchronous")?;
         continuity::initialize(&conn)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS budget_alerts (
+                task_id TEXT NOT NULL,
+                period TEXT NOT NULL,
+                start TEXT NOT NULL,
+                PRIMARY KEY (task_id, period)
+            );",
+        )?;
         Ok(Store {
             conn,
             has_continuity: true,
@@ -531,14 +541,7 @@ impl Store {
             && !run.awaiting_stop
             && run.status.needs_recovery(run.finished_at.is_some())
         {
-            tx.execute(
-                "DELETE FROM task_memory WHERE task_id=?1 AND source_run=?2",
-                params![run.task_id, run.id],
-            )?;
-            tx.execute(
-                "DELETE FROM follow_ups WHERE task_id=?1 AND source_run=?2",
-                params![run.task_id, run.id],
-            )?;
+            continuity::withdraw(&tx, &run.task_id, &run.id)?;
         }
         tx.commit().wrap_err("commit save transaction")
     }

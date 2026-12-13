@@ -1,10 +1,12 @@
 //! What an occurrence is expected to cost, judged by its task's recent runs.
 
+use crate::model::RunRecord;
 use crate::paths::Paths;
-use crate::store::{Store, timeline::LaunchHistory};
+use crate::store::Store;
+use crate::store::timeline::{LaunchHistory, PendingCheck, Sampled};
 use chrono::{DateTime, TimeDelta, Utc};
 use eyre::Result;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 /// Scheduled occurrences sampled per task, newest first.
@@ -59,6 +61,18 @@ impl Estimate {
     }
 }
 
+/// Why `sample` gives no estimate. `unreadable` says that the history
+/// could not be read at all.
+pub(super) fn missing(sample: LaunchHistory, unreadable: bool) -> &'static str {
+    if unreadable {
+        "history_unreadable"
+    } else if sample.launched > 0 {
+        "no_finished_run"
+    } else {
+        "no_history"
+    }
+}
+
 /// A length of omp time, to the minute once it reaches one.
 pub(super) fn span(secs: f64) -> String {
     let secs = secs.round() as u64;
@@ -70,17 +84,36 @@ pub(super) fn span(secs: f64) -> String {
     humantime::format_duration(Duration::from_secs(shown)).to_string()
 }
 
-/// Estimates by task, read from the store at most once per [`MAX_AGE`].
+/// The samples of tasks with history, each beside what it says.
+type Samples = HashMap<String, (LaunchHistory, Option<Estimate>)>;
+
+fn samples(history: HashMap<String, LaunchHistory>) -> Samples {
+    history
+        .into_iter()
+        .map(|(task, history)| (task, (history, Estimate::new(history))))
+        .collect()
+}
+
+/// What the store says of the load ahead, read at most once per
+/// [`MAX_AGE`]: an estimate for each task, the checks that wait for their
+/// time and the runs the daemon tracks.
 #[derive(Default)]
 pub(super) struct Estimates {
-    /// The sample of each task with history, beside what it says.
-    by_task: HashMap<String, (LaunchHistory, Option<Estimate>)>,
+    /// By the scheduled occurrences of each task.
+    by_task: Samples,
+    /// By the extra checks of each task that has one pending.
+    checks: Samples,
+    /// Checks that have not expired, in the order dispatch takes them.
+    pub pending: Vec<PendingCheck>,
+    /// Runs that hold a slot, wait for one or keep their task locked, in
+    /// the order dispatch takes them.
+    pub tracked: Vec<RunRecord>,
     read_at: Option<DateTime<Utc>>,
 }
 
 impl Estimates {
-    /// Read the history of `tasks` again unless the last reading is recent.
-    /// A failed reading leaves no estimates rather than outdated ones.
+    /// Read the store for `tasks` again unless the last reading is recent.
+    /// A failed reading leaves nothing rather than what is outdated.
     pub fn refresh<'a>(
         &mut self,
         paths: &Paths,
@@ -90,25 +123,32 @@ impl Estimates {
         if self.read_at.is_some_and(|at| (now - at).abs() < MAX_AGE) {
             return Ok(());
         }
-        self.by_task.clear();
-        self.read_at = None;
+        *self = Self::default();
         // The schedule is useful before the daemon ever ran.
         if paths.database.try_exists()? {
-            let history = Store::open_readonly(&paths.database)?.launch_history(
-                tasks,
-                now - TimeDelta::days(WINDOW_DAYS),
-                SAMPLE,
-            )?;
-            self.by_task.extend(
-                history
-                    .into_iter()
-                    .map(|(task, history)| (task, (history, Estimate::new(history)))),
-            );
+            let store = Store::open_readonly(&paths.database)?;
+            let since = now - TimeDelta::days(WINDOW_DAYS);
+            let by_task = store.launch_history(Sampled::Occurrences, tasks, since, SAMPLE)?;
+            let pending = store.pending_checks(now)?;
+            let checked: BTreeSet<&str> = pending
+                .iter()
+                .map(|pending| pending.check.task_id.as_str())
+                .collect();
+            let checks = store.launch_history(Sampled::FollowUps, checked, since, SAMPLE)?;
+            let tracked = store.tracked()?;
+            *self = Self {
+                by_task: samples(by_task),
+                checks: samples(checks),
+                pending,
+                tracked,
+                read_at: None,
+            };
         }
         self.read_at = Some(now);
         Ok(())
     }
 
+    /// What the scheduled occurrences of `task` are expected to cost.
     pub fn get(&self, task: &str) -> Option<Estimate> {
         self.by_task.get(task)?.1
     }
@@ -117,6 +157,20 @@ impl Estimates {
     /// for a task without history.
     pub fn sample(&self, task: &str) -> LaunchHistory {
         self.by_task
+            .get(task)
+            .map(|(sample, _)| *sample)
+            .unwrap_or_default()
+    }
+
+    /// What an extra check of `task` is expected to cost. Only a task with
+    /// a pending check has its checks sampled.
+    pub fn check(&self, task: &str) -> Option<Estimate> {
+        self.checks.get(task)?.1
+    }
+
+    /// The checks behind that estimate, or behind its lack of one.
+    pub fn check_sample(&self, task: &str) -> LaunchHistory {
+        self.checks
             .get(task)
             .map(|(sample, _)| *sample)
             .unwrap_or_default()

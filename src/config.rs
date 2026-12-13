@@ -81,7 +81,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use crate::model::{CommandError, ErrorCode, Reschedule, Settings, Task};
+use crate::model::{Budget, CommandError, ErrorCode, Reschedule, Settings, Task};
 use crate::usage::{Pull, UsagePolicy, WindowPolicy};
 use explain::{IncludedSnippet, PromptPartKind, Scope, Trace};
 
@@ -245,6 +245,8 @@ struct RawDefaults {
     pull: Option<bool>,
     resources: Option<Vec<String>>,
     sources: Option<Vec<String>>,
+    inputs: Option<Vec<String>>,
+    budget: Option<Budget>,
     auto_clear_merged_pr: Option<bool>,
 }
 
@@ -274,6 +276,8 @@ struct RawTask {
     pull: Option<bool>,
     resources: Option<Vec<String>>,
     sources: Option<Vec<String>>,
+    inputs: Option<Vec<String>>,
+    budget: Option<Budget>,
     auto_clear_merged_pr: Option<bool>,
 }
 
@@ -634,6 +638,12 @@ fn check_defaults(defaults: &RawDefaults, limits: &BTreeMap<String, usize>) -> R
     }
     if let Some(sources) = &defaults.sources {
         check_sources(sources).wrap_err("defaults")?;
+    }
+    if let Some(inputs) = &defaults.inputs {
+        resolve_inputs(inputs).wrap_err("defaults")?;
+    }
+    if let Some(budget) = defaults.budget {
+        validate_budget(budget).wrap_err("defaults")?;
     }
     Ok(())
 }
@@ -1059,6 +1069,15 @@ fn build_task(
         check_sources(own).wrap_err_with(|| format!("task '{id}'"))?;
     }
     let sources = pick!(sources).cloned().unwrap_or_default();
+    let inputs = pick!(inputs)
+        .map(|paths| resolve_inputs(paths))
+        .transpose()
+        .wrap_err_with(|| format!("task '{id}'"))?
+        .unwrap_or_default();
+    let budget = pick!(budget).copied();
+    if let Some(own) = raw.budget {
+        validate_budget(own).wrap_err_with(|| format!("task '{id}'"))?;
+    }
     let reschedule = if pick!(reschedule).copied().unwrap_or(false) {
         let bound = |field: &str, value: Option<&RawDuration>| {
             value
@@ -1123,6 +1142,8 @@ fn build_task(
         pull: pick!(pull).copied().unwrap_or(true),
         resources,
         sources,
+        inputs,
+        budget,
         auto_clear_merged_pr: pick!(auto_clear_merged_pr).copied().unwrap_or(false),
     })
 }
@@ -1137,6 +1158,41 @@ fn check_nonempty(field: &str, value: &str) -> Result<String> {
     } else {
         Ok(value.to_string())
     }
+}
+
+fn resolve_inputs(paths: &[String]) -> Result<Vec<PathBuf>> {
+    let mut resolved = Vec::with_capacity(paths.len());
+    for value in paths {
+        if value.trim() != value
+            || value.contains('\0')
+            || !(value.starts_with('/') || value.starts_with("~/"))
+        {
+            return Err(eyre!(
+                "inputs: expected an absolute or ~/ file path, got {value:?}"
+            ));
+        }
+        let path = crate::paths::absolute(Path::new(value))?;
+        if resolved.contains(&path) {
+            return Err(eyre!("inputs: duplicate path {value:?}"));
+        }
+        resolved.push(path);
+    }
+    Ok(resolved)
+}
+
+fn validate_budget(budget: Budget) -> Result<()> {
+    if budget.daily_usd.is_none() && budget.weekly_usd.is_none() {
+        return Err(eyre!("budget requires daily_usd or weekly_usd"));
+    }
+    for (field, amount) in [
+        ("daily_usd", budget.daily_usd),
+        ("weekly_usd", budget.weekly_usd),
+    ] {
+        if amount.is_some_and(|usd| !usd.is_finite() || usd <= 0.0) {
+            return Err(eyre!("budget.{field} must be a positive finite USD amount"));
+        }
+    }
+    Ok(())
 }
 
 fn check_timezone(value: &str) -> Result<String> {
@@ -1930,6 +1986,46 @@ dtstart = "2025-01-01T08:00:04"
         assert_eq!(t.rrule, "FREQ=DAILY");
         assert_eq!(t.dtstart, "2025-01-01T08:00:04");
         assert_eq!(t.id, "a");
+    }
+
+    #[test]
+    fn input_and_budget_defaults_are_inherited_or_replaced_as_a_unit() {
+        let dir = dir();
+        let path = base_file(dir.path());
+        let config = std::fs::read_to_string(&path).unwrap().replace(
+            "[defaults]",
+            "[defaults]\ninputs = ['~/checks/scan']\nbudget = { weekly_usd = 10 }",
+        );
+        std::fs::write(&path, &config).unwrap();
+        let loaded = load(&path).unwrap();
+        let task = &loaded.tasks["a"];
+        assert!(task.inputs[0].is_absolute() && task.inputs[0].ends_with("checks/scan"));
+        assert_eq!(task.budget.unwrap().weekly_usd, Some(10.0));
+        std::fs::write(
+            &path,
+            format!("{config}\ninputs = []\nbudget = {{ daily_usd = 0.5 }}"),
+        )
+        .unwrap();
+        let loaded = load(&path).unwrap();
+        assert!(loaded.tasks["a"].inputs.is_empty());
+        assert_eq!(
+            loaded.tasks["a"].budget,
+            Some(Budget {
+                daily_usd: Some(0.5),
+                weekly_usd: None
+            })
+        );
+        for bad in [
+            "inputs = ['local.sh']",
+            "inputs = ['/a', '/a']",
+            "budget = {}",
+            "budget = {daily_usd = 0}",
+            "budget = {weekly_usd = nan}",
+            "budget = {daily_usd = inf}",
+        ] {
+            std::fs::write(&path, format!("{config}\n{bad}")).unwrap();
+            assert!(load(&path).is_err(), "{bad}");
+        }
     }
 
     #[test]

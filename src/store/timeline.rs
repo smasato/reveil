@@ -1,75 +1,275 @@
-//! Run history behind the Schedule timeline's load estimate.
+//! Run history and pending checks behind the Schedule timeline's load
+//! estimate.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use eyre::{Context, Result};
-use rusqlite::params;
+use rusqlite::{Statement, params};
 
 use super::events::{FOLLOW_UP_KIND, KIND, PULLED_KIND};
-use super::{AGENT_STARTED, Store, encode_time};
+use super::{AGENT_STARTED, Store, decode_json, decode_time, encode_time};
+use crate::model::{FollowUp, NativeSession};
 
-/// How a task's recent scheduled occurrences turned out.
+/// How a task's recent runs of one kind turned out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LaunchHistory {
-    /// Settled occurrences of the schedule, whether or not omp started.
+    /// Settled runs of the sample, whether or not omp started.
     pub occurrences: u32,
     /// Runs that started omp. A run pulled forward counts only here: it does
     /// the work of the occurrence that is then recorded as skipped.
     pub launched: u32,
     /// Launched runs whose current segment has ended.
     pub timed: u32,
-    /// Total length of those segments.
+    /// Total time those runs held an execution slot, over all their
+    /// segments.
     pub busy: TimeDelta,
+}
+
+/// The runs a history samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sampled {
+    /// Occurrences of the schedule, those an override moved among them.
+    Occurrences,
+    /// Extra checks that a run asked for.
+    FollowUps,
+}
+
+/// A check that waits for its time, beside the task definition it was
+/// saved for: the daemon drops the check once the task's differs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingCheck {
+    pub check: FollowUp,
+    pub fingerprint: String,
+}
+
+/// The newest settled runs of one task that `sampled` covers. Each row is
+/// the run's ID, whether omp started, whether usage pulled it forward, the
+/// bounds and the number of its current segment, whether it ended with a
+/// result, and its conversation.
+fn sample_sql(sampled: Sampled) -> String {
+    let check = match sampled {
+        Sampled::Occurrences => "NOT EXISTS",
+        Sampled::FollowUps => "EXISTS",
+    };
+    format!(
+        "SELECT id, {AGENT_STARTED}, \
+         EXISTS (SELECT 1 FROM events WHERE run_id = runs.id \
+          AND {KIND} = '{PULLED_KIND}'), \
+         started_at, finished_at, segment, \
+         status IN ('success', 'no_changes', 'failed', 'timed_out'), native_session \
+         FROM runs WHERE task_id = ?1 AND manual = 0 AND created_at >= ?2 \
+         AND status NOT IN ('queued', 'starting', 'working', 'missed') \
+         AND {check} (SELECT 1 FROM events WHERE run_id = runs.id \
+          AND {KIND} = '{FOLLOW_UP_KIND}') \
+         ORDER BY created_at DESC, rowid DESC LIMIT ?3"
+    )
+}
+
+/// The snapshots of one run, oldest first: when each was saved, its status,
+/// the segment it belongs to, that segment's bounds, and whether the run
+/// was being stopped.
+const SEGMENTS: &str = "SELECT at, json_extract(data, '$.status'), \
+     json_extract(data, '$.run.segment'), json_extract(data, '$.run.started_at'), \
+     json_extract(data, '$.run.finished_at'), json_extract(data, '$.run.awaiting_stop') \
+     FROM events WHERE run_id = ?1 ORDER BY id";
+
+/// A timestamp of a snapshot's run, in microseconds since the Unix epoch.
+fn instant(text: Option<&str>) -> Result<Option<i64>> {
+    text.map(|text| {
+        text.parse::<DateTime<Utc>>()
+            .map(|at| at.timestamp_micros())
+            .wrap_err_with(|| format!("stored event timestamp {text:?} is not a time"))
+    })
+    .transpose()
+}
+
+/// Microseconds the run held an execution slot, over all its segments. A
+/// segment holds its slot from its start until the first snapshot that is
+/// neither starting nor working: omp reported, was stopped, or began to
+/// wait for a person. `None` when the snapshots time no segment.
+fn slot_time(segments: &mut Statement<'_>, run_id: &str) -> Result<Option<i64>> {
+    let mut rows = segments.query([run_id])?;
+    let (mut total, mut current, mut measured) = (None::<i64>, None::<i64>, false);
+    while let Some(row) = rows.next()? {
+        // A note records no state.
+        let Some(status) = row.get_ref(1)?.as_str_or_null()? else {
+            continue;
+        };
+        let segment: Option<i64> = row.get(2)?;
+        if segment < current {
+            continue;
+        }
+        if segment > current {
+            (current, measured) = (segment, false);
+        }
+        let holds = matches!(status, "starting" | "working")
+            || row.get::<_, Option<bool>>(5)?.unwrap_or(false);
+        if measured || holds {
+            continue;
+        }
+        // A snapshot from before the segment took its slot has no start.
+        let Some(started) = instant(row.get_ref(3)?.as_str_or_null()?)? else {
+            continue;
+        };
+        let ended = match instant(row.get_ref(4)?.as_str_or_null()?)? {
+            Some(finished) => finished,
+            None => row.get(0)?,
+        };
+        if ended >= started {
+            total = Some(total.unwrap_or(0) + ended - started);
+        }
+        measured = true;
+    }
+    Ok(total)
+}
+
+/// What the rows of `runs`, a statement of [`sample_sql`], add up to for
+/// one task.
+fn sample(
+    runs: &mut Statement<'_>,
+    segments: &mut Statement<'_>,
+    task_id: &str,
+    since: i64,
+    limit: usize,
+) -> Result<LaunchHistory> {
+    let mut rows = runs.query(params![task_id, since, limit as i64])?;
+    let mut history = LaunchHistory::default();
+    let mut busy = 0;
+    while let Some(row) = rows.next()? {
+        if !row.get::<_, bool>(2)? {
+            history.occurrences += 1;
+        }
+        if !row.get::<_, bool>(1)? {
+            continue;
+        }
+        history.launched += 1;
+        let (Some(started), Some(finished)) =
+            (row.get::<_, Option<i64>>(3)?, row.get::<_, Option<i64>>(4)?)
+        else {
+            continue;
+        };
+        if finished < started {
+            continue;
+        }
+        let last: i64 = finished - started;
+        // A run that ended with a result in its first segment held its slot
+        // for all of it. Any other may have run in several segments, or
+        // waited for a person inside one: its snapshots tell.
+        let reported: bool = row.get(6)?;
+        busy += if reported && row.get::<_, i64>(5)? == 0 {
+            last
+        } else {
+            slot_time(segments, row.get_ref(0)?.as_str()?)?.unwrap_or(last)
+        };
+        history.timed += 1;
+    }
+    history.busy = TimeDelta::microseconds(busy);
+    Ok(history)
 }
 
 impl Store {
     /// For each of `task_ids` with history, how its latest `limit` settled
-    /// scheduled runs since `since` turned out. Manual runs and follow-ups
-    /// say nothing about the schedule, a missed record stands for an interval
-    /// the scheduler did not observe rather than for one occurrence, and a
-    /// resumed run is timed by its last segment only.
+    /// runs of `sampled` since `since` turned out. Manual runs say nothing
+    /// about the schedule, and a missed record stands for an interval the
+    /// scheduler did not observe rather than for one occurrence. A run is
+    /// timed over every segment in which it held a slot, and not while it
+    /// waited for a person.
     pub(crate) fn launch_history<'a>(
         &self,
+        sampled: Sampled,
         task_ids: impl IntoIterator<Item = &'a str>,
         since: DateTime<Utc>,
         limit: usize,
     ) -> Result<HashMap<String, LaunchHistory>> {
-        let mut stmt = self
+        let mut runs = self
             .conn
-            .prepare(&format!(
-                "SELECT COUNT(*) - COALESCE(SUM(pulled), 0), COALESCE(SUM(launched), 0), \
-                 COUNT(duration), COALESCE(SUM(duration), 0) FROM ( \
-                 SELECT {AGENT_STARTED} AS launched, \
-                 EXISTS (SELECT 1 FROM events WHERE run_id = runs.id \
-                  AND {KIND} = '{PULLED_KIND}') AS pulled, \
-                 CASE WHEN {AGENT_STARTED} AND finished_at >= started_at \
-                 THEN finished_at - started_at END AS duration \
-                 FROM runs WHERE task_id = ?1 AND manual = 0 AND created_at >= ?2 \
-                 AND status NOT IN ('queued', 'starting', 'working', 'missed') \
-                 AND NOT EXISTS (SELECT 1 FROM events WHERE run_id = runs.id \
-                  AND {KIND} = '{FOLLOW_UP_KIND}') \
-                 ORDER BY created_at DESC, rowid DESC LIMIT ?3)"
-            ))
+            .prepare(&sample_sql(sampled))
             .wrap_err("prepare launch history query")?;
+        let mut segments = self
+            .conn
+            .prepare(SEGMENTS)
+            .wrap_err("prepare run segments query")?;
         let since = encode_time(since);
         let mut history = HashMap::new();
         for task_id in task_ids {
-            let entry = stmt
-                .query_row(params![task_id, since, limit as i64], |row| {
-                    Ok(LaunchHistory {
-                        occurrences: row.get(0)?,
-                        launched: row.get(1)?,
-                        timed: row.get(2)?,
-                        busy: TimeDelta::microseconds(row.get(3)?),
-                    })
-                })
+            let entry = sample(&mut runs, &mut segments, task_id, since, limit)
                 .wrap_err_with(|| format!("read launch history for {task_id}"))?;
             if entry != LaunchHistory::default() {
                 history.insert(task_id.to_owned(), entry);
             }
         }
         Ok(history)
+    }
+
+    /// The conversations of the runs that started omp among `task_id`'s
+    /// latest `limit` settled runs of `sampled` since `since`, newest first:
+    /// the transcript omp saved, or `None` for a run without one.
+    pub(crate) fn launch_transcripts(
+        &self,
+        sampled: Sampled,
+        task_id: &str,
+        since: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<Option<PathBuf>>> {
+        let mut runs = self
+            .conn
+            .prepare_cached(&sample_sql(sampled))
+            .wrap_err("prepare launch transcripts query")?;
+        let mut rows = runs.query(params![task_id, encode_time(since), limit as i64])?;
+        let mut transcripts = Vec::new();
+        while let Some(row) = rows.next()? {
+            if !row.get::<_, bool>(1)? {
+                continue;
+            }
+            let session = row
+                .get_ref(7)?
+                .as_str_or_null()?
+                .map(|raw| decode_json::<NativeSession>(raw, "native_session"))
+                .transpose()?;
+            transcripts.push(
+                session
+                    .filter(|session| session.agent == "omp" && session.kind == "path")
+                    .map(|session| PathBuf::from(session.value)),
+            );
+        }
+        Ok(transcripts)
+    }
+
+    /// The checks that wait for their time and have not expired at `now`,
+    /// in the order dispatch takes them.
+    pub(crate) fn pending_checks(&self, now: DateTime<Utc>) -> Result<Vec<PendingCheck>> {
+        // A history older than the checks holds none.
+        if !self.has_continuity {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT task_id, key, fingerprint, source_run, due_at, expires_at, attempt, \
+                 reason, reference FROM follow_ups WHERE expires_at > ?1 \
+                 ORDER BY due_at, task_id, key",
+            )
+            .wrap_err("prepare pending checks query")?;
+        let mut rows = stmt.query([encode_time(now)])?;
+        let mut checks = Vec::new();
+        while let Some(row) = rows.next()? {
+            checks.push(PendingCheck {
+                check: FollowUp {
+                    task_id: row.get(0)?,
+                    key: row.get(1)?,
+                    source_run: row.get(3)?,
+                    due_at: decode_time(row.get(4)?)?,
+                    expires_at: decode_time(row.get(5)?)?,
+                    attempt: row.get(6)?,
+                    reason: row.get(7)?,
+                    reference: row.get(8)?,
+                },
+                fingerprint: row.get(2)?,
+            });
+        }
+        Ok(checks)
     }
 }
 
@@ -132,7 +332,7 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::{launched, run};
     use super::*;
-    use crate::model::{FOLLOW_UP_LIFETIME, FollowUp, RunStatus};
+    use crate::model::{FOLLOW_UP_LIFETIME, RunStatus};
     use crate::store::RunEvent;
 
     fn base() -> DateTime<Utc> {
@@ -147,9 +347,10 @@ mod tests {
         Store::open(&dir.path().join("state.sqlite3")).unwrap()
     }
 
+    /// How the scheduled occurrences of `task` turned out.
     fn history(store: &Store, task: &str, since: DateTime<Utc>, limit: usize) -> LaunchHistory {
         store
-            .launch_history([task], since, limit)
+            .launch_history(Sampled::Occurrences, [task], since, limit)
             .unwrap()
             .remove(task)
             .unwrap_or_default()
@@ -197,7 +398,12 @@ mod tests {
             }
         );
         let all = store
-            .launch_history(["job", "elsewhere", "unknown"], base(), 50)
+            .launch_history(
+                Sampled::Occurrences,
+                ["job", "elsewhere", "unknown"],
+                base(),
+                50,
+            )
             .unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!(all["elsewhere"].busy, TimeDelta::seconds(30));
@@ -277,6 +483,153 @@ mod tests {
             history(&store, "job", check.due_at, 2),
             LaunchHistory::default()
         );
+        // The check is sampled apart from them.
+        let checks = store
+            .launch_history(Sampled::FollowUps, ["job"], base(), 50)
+            .unwrap();
+        assert_eq!(
+            checks["job"],
+            LaunchHistory {
+                occurrences: 1,
+                launched: 1,
+                timed: 1,
+                busy: TimeDelta::seconds(3600),
+            }
+        );
+    }
+
+    #[test]
+    fn a_run_is_timed_over_every_segment_and_not_while_it_waits_for_a_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        // Worked ten minutes, asked a person, and went on for five more an
+        // hour later, once it was answered.
+        let mut answered = run("answered", "job", minute(0), RunStatus::Working);
+        answered.prompt_submitted = true;
+        answered.released = false;
+        answered.started_at = Some(minute(0));
+        answered.first_started_at = answered.started_at;
+        store.save(&answered, "working").unwrap();
+        answered.status = RunStatus::Attention;
+        answered.updated_at = minute(10);
+        store
+            .save_event(&answered, "asked", RunEvent::HumanWait)
+            .unwrap();
+        answered.segment = 1;
+        answered.status = RunStatus::Working;
+        answered.started_at = Some(minute(70));
+        answered.updated_at = minute(70);
+        store.save(&answered, "answered").unwrap();
+        answered.status = RunStatus::Success;
+        answered.released = true;
+        answered.finished_at = Some(minute(75));
+        answered.updated_at = minute(75);
+        store.save(&answered, "finished").unwrap();
+        // Worked two minutes, asked, and its tab was closed a day later: the
+        // end of its only segment says nothing of the slot it gave up.
+        let mut closed = run("closed", "job", minute(1), RunStatus::Working);
+        closed.prompt_submitted = true;
+        closed.released = false;
+        closed.started_at = Some(minute(1));
+        closed.first_started_at = closed.started_at;
+        store.save(&closed, "working").unwrap();
+        closed.status = RunStatus::Attention;
+        closed.updated_at = minute(3);
+        store
+            .save_event(&closed, "asked", RunEvent::HumanWait)
+            .unwrap();
+        closed.status = RunStatus::Interrupted;
+        closed.finished_at = Some(minute(1443));
+        closed.updated_at = minute(1443);
+        store.save(&closed, "tab closed").unwrap();
+
+        assert_eq!(
+            history(&store, "job", base(), 50),
+            LaunchHistory {
+                occurrences: 2,
+                launched: 2,
+                timed: 2,
+                busy: TimeDelta::seconds(15 * 60 + 2 * 60),
+            }
+        );
+    }
+
+    #[test]
+    fn transcripts_are_those_of_the_sampled_runs_that_started_omp() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let session = |kind: &str, value: &str| {
+            Some(NativeSession {
+                source: "reveil:omp".into(),
+                agent: "omp".into(),
+                kind: kind.into(),
+                value: value.into(),
+            })
+        };
+        let mut saved = launched("saved", "job", minute(0), 60);
+        saved.native_session = session("path", "/sessions/saved.jsonl");
+        store.save(&saved, "finished").unwrap();
+        // omp named this conversation without saving it as a file.
+        let mut unsaved = launched("unsaved", "job", minute(1), 60);
+        unsaved.native_session = session("id", "abc");
+        store.save(&unsaved, "finished").unwrap();
+        let idle = run("idle", "job", minute(2), RunStatus::NoChanges);
+        store.save(&idle, "preflight").unwrap();
+
+        assert_eq!(
+            store
+                .launch_transcripts(Sampled::Occurrences, "job", base(), 50)
+                .unwrap(),
+            [None, Some(PathBuf::from("/sessions/saved.jsonl"))]
+        );
+        assert!(
+            store
+                .launch_transcripts(Sampled::FollowUps, "job", base(), 50)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn pending_checks_come_in_dispatch_order_until_they_expire() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let config = crate::config::parse(
+            "[defaults]\nrepo = \"/tmp\"\nbase_branch = \"main\"\ntimezone = \"UTC\"\n\
+             [tasks.job]\nenabled = true\nfollow_up = true\nprompt = \"Check\"\n\
+             dtstart = \"2026-01-01T00:00:00\"\nrrule = \"FREQ=DAILY\"\n",
+        )
+        .unwrap();
+        let task = &config.tasks["job"];
+        let source = launched("source", "job", minute(0), 60);
+        store.save(&source, "finished").unwrap();
+        let check = |key: &str, due: i64, expires: i64| FollowUp {
+            task_id: "job".into(),
+            key: key.into(),
+            reason: "Check CI".into(),
+            reference: None,
+            due_at: minute(due),
+            expires_at: minute(expires),
+            source_run: "source".into(),
+            attempt: 1,
+        };
+        for saved in [
+            check("later", 90, 500),
+            check("sooner", 30, 500),
+            check("stale", 20, 60),
+        ] {
+            assert!(store.put_follow_up(task, &saved, minute(1)).unwrap());
+        }
+
+        // A check is past its life at the instant it expires.
+        let pending = store.pending_checks(minute(60)).unwrap();
+        let keys: Vec<_> = pending
+            .iter()
+            .map(|pending| pending.check.key.as_str())
+            .collect();
+        assert_eq!(keys, ["sooner", "later"]);
+        assert_eq!(pending[0].check, check("sooner", 30, 500));
+        assert_eq!(pending[0].fingerprint, task.execution_fingerprint());
     }
 
     #[test]

@@ -2,15 +2,19 @@
 
 mod buckets;
 mod estimate;
+mod forecast;
+mod scenario;
 
 use super::{EMPTY, Filters, local_time, model_label, relative, short_time, time_cell};
 use crate::cli::{plural, task_data};
 use crate::model::{CommandError, ErrorCode, Override};
+use crate::store::timeline::LaunchHistory;
 use crate::{config::Config, paths::Paths, schedule};
 use buckets::Buckets;
 use chrono::{DateTime, Local, SecondsFormat, TimeDelta, Utc};
-use estimate::{Estimate, Estimates, SAMPLE, WINDOW_DAYS, span};
-use eyre::Result;
+use estimate::{Estimate, Estimates, SAMPLE, WINDOW_DAYS, missing, span};
+use eyre::{Context, Result};
+use scenario::{Check, Scenario};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
@@ -497,10 +501,12 @@ impl Upcoming {
         (tally.known > 0 && capacity > 0.0).then(|| tally.load / capacity)
     }
 
-    /// What the load of the listed rows rests on: the sample behind each
-    /// task's estimate, or what the task lacks to have one. `history` is
-    /// how the reading of that sample went.
-    fn basis(&self, history: Result<()>) -> Value {
+    /// What the load of the listed rows and of `checks`, the pending checks
+    /// of the window, rests on: for each task the sample behind its
+    /// estimate, or what the task lacks to have one, the same for its
+    /// checks under `follow_ups`, and the limited resources its runs hold.
+    /// `history` is how the reading of those samples went.
+    fn basis(&self, history: Result<()>, config: &Config, checks: &[Check<'_>]) -> Value {
         let mut basis = json!({
             "sample_limit": SAMPLE,
             "history_days": WINDOW_DAYS,
@@ -510,36 +516,37 @@ impl Upcoming {
         if let Err(error) = history {
             basis["error"] = format!("{error:#}").into();
         }
-        let mut counts = BTreeMap::<&str, usize>::new();
+        // The occurrences of each task, then the checks that wait for it.
+        let mut counts = BTreeMap::<&str, [usize; 2]>::new();
         for row in &self.rows {
-            *counts.entry(row.task.as_str()).or_default() += 1;
+            counts.entry(row.task.as_str()).or_default()[0] += 1;
+        }
+        for check in checks {
+            counts
+                .entry(check.pending.check.task_id.as_str())
+                .or_default()[1] += 1;
         }
         basis["tasks"] = counts
             .into_iter()
-            .map(|(task, count)| {
-                let sample = self.estimates.sample(task);
-                let estimate = self.estimates.get(task);
-                let mut entry = json!({
-                    "count": count,
-                    "sampled": sample.occurrences,
-                    "launched": sample.launched,
-                    "finished": sample.timed,
-                    "launch_rate": estimate.map(|estimate| estimate.rate),
-                    // A task that never started omp has no run to average.
-                    "run_secs": estimate
-                        .filter(|estimate| estimate.launched > 0)
-                        .map(|estimate| estimate.run_secs),
-                    "expected_secs": estimate.map(|estimate| count as f64 * estimate.load_secs()),
-                });
-                if estimate.is_none() {
-                    entry["missing"] = if unreadable {
-                        "history_unreadable"
-                    } else if sample.launched > 0 {
-                        "no_finished_run"
-                    } else {
-                        "no_history"
-                    }
-                    .into();
+            .map(|(task, [count, checks])| {
+                let estimates = &self.estimates;
+                let mut entry = sampled(
+                    count,
+                    estimates.sample(task),
+                    estimates.get(task),
+                    unreadable,
+                );
+                if checks > 0 {
+                    entry["follow_ups"] = sampled(
+                        checks,
+                        estimates.check_sample(task),
+                        estimates.check(task),
+                        unreadable,
+                    );
+                }
+                let held = config.tasks.get(task).map(|task| &task.resources);
+                if let Some(held) = held.filter(|held| !held.is_empty()) {
+                    entry["resources"] = json!(held);
                 }
                 (task, entry)
             })
@@ -925,7 +932,34 @@ impl Upcoming {
     }
 }
 
-/// Why `reveil schedule` cannot do what its arguments ask.
+/// What `count` runs of a task rest on: the `sample` behind their
+/// `estimate`, or what the task lacks to have one.
+fn sampled(
+    count: usize,
+    sample: LaunchHistory,
+    estimate: Option<Estimate>,
+    unreadable: bool,
+) -> Value {
+    let mut entry = json!({
+        "count": count,
+        "sampled": sample.occurrences,
+        "launched": sample.launched,
+        "finished": sample.timed,
+        "launch_rate": estimate.map(|estimate| estimate.rate),
+        // A task that never started omp has no run to average.
+        "run_secs": estimate
+            .filter(|estimate| estimate.launched > 0)
+            .map(|estimate| estimate.run_secs),
+        "expected_secs": estimate.map(|estimate| count as f64 * estimate.load_secs()),
+    });
+    if estimate.is_none() {
+        entry["missing"] = missing(sample, unreadable).into();
+    }
+    entry
+}
+
+/// Why `reveil schedule` or `reveil simulate` cannot do what its arguments
+/// ask.
 fn invalid(message: String) -> eyre::Report {
     CommandError::new(ErrorCode::InvalidArguments, message).into()
 }
@@ -955,7 +989,10 @@ fn local(at: DateTime<Utc>) -> String {
 /// through `next` ahead, each with who set its time. With `group_by`
 /// (`hour` or `day`) they are counted in every local clock hour or calendar
 /// day of that window instead. `estimate_load` adds what each task's recent
-/// runs say its occurrences will cost, and which tasks have no such runs.
+/// runs say its occurrences will cost, and which tasks have no such runs;
+/// the pending checks of the window, apart from the occurrences; and a
+/// `forecast` that holds all of it, with the runs in flight, against the
+/// execution slots and the limited resources.
 /// It reads the config and the store: no daemon is asked, and none is needed.
 pub(in crate::cli) fn schedule_json(
     paths: &Paths,
@@ -1015,14 +1052,18 @@ fn timeline(
             .retain(|row| failed.iter().all(|(task, _)| *task != row.task));
     }
     let (total, tallies) = upcoming.tally(upcoming.rows.iter());
+    // The load is asked for together with what it meets.
+    let scenario = estimate_load.then(|| Scenario::new(&upcoming, config, overrides, now, until));
     let mut value = json!({"now": now, "until": until});
     value["total"] = total.json(json!({}), estimate_load);
     value["errors"] = failed
         .iter()
         .map(|(task, error)| json!({"task": task, "error": error}))
         .collect();
-    if let Some(history) = history {
-        value["load"] = upcoming.basis(history);
+    if let (Some(history), Some(scenario)) = (history, &scenario) {
+        value["load"] = upcoming.basis(history, config, &scenario.checks);
+        value["follow_ups"] = scenario.follow_ups();
+        value["forecast"] = scenario.json();
     }
     let Some(unit) = group_by else {
         value["occurrences"] = upcoming
@@ -1055,18 +1096,58 @@ fn timeline(
                 };
                 entry["slot_use"] = share.into();
             }
+            if let Some(scenario) = &scenario {
+                // `slot_use` weighs the runs due in the bucket as if they
+                // ended in it; the forecast follows them into the buckets
+                // they wait or go on in.
+                let due = |check: &&Check<'_>| check.bucket == index;
+                entry["follow_ups"] = scenario.checks.iter().filter(due).count().into();
+                entry["forecast"] = scenario.bucket(index, upcoming.buckets.secs());
+            }
             entry
         })
         .collect();
     Ok(value)
 }
 
+/// `reveil simulate` as data: the window after now through `next` ahead
+/// under the current configuration and under the one at `against`, a main
+/// config file that is loaded with the task files and snippets beside it.
+/// `before` and `after` name the two files; the other keys are those of
+/// [`scenario::compare`]. Both sides are read at the same instant and
+/// weighed by the same run history, so they differ only by what the
+/// configurations do. Like `reveil schedule` it asks no daemon.
+pub(crate) fn simulate(
+    paths: &Paths,
+    against: &std::path::Path,
+    next: &str,
+) -> eyre::Result<serde_json::Value> {
+    let ahead = ahead(next)?;
+    let against = crate::paths::absolute(against)?;
+    if !against.is_file() {
+        return Err(invalid(format!(
+            "--against {} is not a config file",
+            against.display()
+        )));
+    }
+    let current = crate::cli::task_config(paths)?;
+    let candidate = crate::config::load(&against)
+        .wrap_err_with(|| format!("invalid config {}", against.display()))
+        .map_err(crate::cli::config_error)?;
+    let saved = crate::cli::saved_overrides(&crate::cli::task_store(paths));
+    let now = Utc::now();
+    let mut value = scenario::compare(paths, [&current, &candidate], &saved, now, now + ahead);
+    value["before"] = paths.config.display().to_string().into();
+    value["after"] = against.display().to_string().into();
+    Ok(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::RunStatus;
-    use crate::store::Store;
+    use crate::model::{FOLLOW_UP_LIFETIME, FollowUp, NativeSession, RunStatus};
     use crate::store::timeline::testing::{launched, run};
+    use crate::store::{RunEvent, Store};
     use std::path::Path;
     use tern_sdk::wire::{Change, Select};
 
@@ -1097,6 +1178,44 @@ mod tests {
             ));
         }
         crate::config::parse(&text).unwrap()
+    }
+
+    /// Enabled UTC tasks given as `(id, dtstart, rrule, further settings)`,
+    /// on two slots and one `browser`.
+    fn limited(tasks: &[(&str, &str, &str, &str)]) -> Config {
+        let mut text = String::from(
+            "[settings]\nmax_concurrent = 2\n[settings.resource_limits]\nbrowser = 1\n\
+             [defaults]\nrepo = \"/tmp\"\nbase_branch = \"main\"\ntimezone = \"UTC\"\n",
+        );
+        for (id, dtstart, rrule, further) in tasks {
+            text.push_str(&format!(
+                "[tasks.{id}]\nenabled = true\nprompt = \"Check\"\n\
+                 dtstart = \"{dtstart}\"\nrrule = \"{rrule}\"\n{further}"
+            ));
+        }
+        crate::config::parse(&text).unwrap()
+    }
+
+    /// The conversation of a run whose one reply cost `dollars`, saved in
+    /// `dir`.
+    fn transcript(dir: &Path, name: &str, dollars: f64) -> NativeSession {
+        let path = dir.join(format!("{name}.jsonl"));
+        let reply = json!({
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "provider": "anthropic",
+                "model": "main",
+                "usage": {"input": 100, "output": 0, "cost": {"total": dollars}},
+            },
+        });
+        std::fs::write(&path, format!("{reply}\n")).unwrap();
+        NativeSession {
+            source: "reveil:omp".into(),
+            agent: "omp".into(),
+            kind: "path".into(),
+            value: path.to_string_lossy().into_owned(),
+        }
     }
 
     fn replacement(
@@ -2054,5 +2173,530 @@ rrule = "FREQ=HOURLY"
         // A store without runs leaves the load unknown; it is no error.
         assert_eq!(value["load"].get("error"), None);
         assert_eq!(value["load"]["tasks"]["job"]["missing"], "no_history");
+    }
+
+    #[test]
+    fn a_forecast_holds_the_load_against_the_slots_and_the_resources_it_needs() {
+        let config = limited(&[
+            (
+                "long",
+                "2026-01-01T02:30:00",
+                "FREQ=DAILY",
+                "resources = [\"browser\"]\n",
+            ),
+            (
+                "short",
+                "2026-01-01T02:40:00",
+                "FREQ=DAILY",
+                "resources = [\"browser\"]\n",
+            ),
+            (
+                "free",
+                "2026-01-01T02:45:00",
+                "FREQ=DAILY",
+                "follow_up = true\n",
+            ),
+        ]);
+        let now = at("2026-01-01T00:00:00Z");
+        let ago = |hours| now - TimeDelta::hours(hours);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let mut store = Store::open(&paths.database).unwrap();
+        // Every occurrence starts omp: for an hour, ten and twenty minutes.
+        for (id, task, secs) in [
+            ("l1", "long", 3600),
+            ("s1", "short", 600),
+            ("f1", "free", 1200),
+        ] {
+            let run = launched(id, task, ago(30), secs);
+            store.save(&run, "finished").unwrap();
+        }
+        // A check that free once ran took five minutes; another one waits.
+        let check = |key: &str, due_at: DateTime<Utc>| FollowUp {
+            task_id: "free".into(),
+            key: key.into(),
+            reason: "Check CI".into(),
+            reference: None,
+            due_at,
+            expires_at: due_at + FOLLOW_UP_LIFETIME,
+            source_run: "f1".into(),
+            attempt: 1,
+        };
+        let past = check("old", ago(20));
+        let due = run("c1", "free", past.due_at, RunStatus::Queued);
+        store
+            .save_event(
+                &due,
+                "check due",
+                RunEvent::FollowUpQueued { follow_up: &past },
+            )
+            .unwrap();
+        let done = launched("c1", "free", past.due_at, 300);
+        store.save(&done, "finished").unwrap();
+        let pending = check("ci", now + TimeDelta::hours(5));
+        assert!(
+            store
+                .put_follow_up(&config.tasks["free"], &pending, now)
+                .unwrap()
+        );
+        drop(store);
+        let none = BTreeMap::new();
+
+        let value = day_ahead(&paths, &config, &none, now, Some("hour"), true);
+        // A check is no occurrence: the schedule keeps its own totals.
+        assert_eq!(value["total"]["count"], 3);
+        assert_eq!(value["total"]["expected_secs"], 5400.0);
+        let checks = &value["follow_ups"];
+        assert_eq!(checks["count"], 1);
+        assert_eq!(checks["unestimated"], 0);
+        assert_eq!(checks["expected_launches"], 1.0);
+        assert_eq!(checks["expected_secs"], 300.0);
+        assert_eq!(checks["pending"][0]["key"], "ci");
+        assert_eq!(checks["pending"][0]["due_at"], "2026-01-01T05:00:00Z");
+        assert_eq!(checks["pending"][0].get("ready_at"), None);
+        let load = &value["load"]["tasks"];
+        assert_eq!(
+            load["free"]["follow_ups"],
+            json!({
+                "count": 1,
+                "sampled": 1,
+                "launched": 1,
+                "finished": 1,
+                "launch_rate": 1.0,
+                "run_secs": 300.0,
+                "expected_secs": 300.0,
+            })
+        );
+        assert_eq!(load["long"]["resources"], json!(["browser"]));
+        assert_eq!(load["free"].get("resources"), None);
+
+        // long holds the browser from 02:30 to 03:30, so short, due at
+        // 02:40, waits for it; free takes the second slot meanwhile, and the
+        // check runs at 05:00.
+        let forecast = &value["forecast"];
+        assert_eq!(
+            forecast["slots"],
+            json!({
+                "limit": 2,
+                "busy_secs": 5700.0,
+                "use": 5700.0 / (2.0 * 86400.0),
+                "peak": 2.0,
+                "peak_at": "2026-01-01T02:45:00Z",
+                "full_secs": 1200.0,
+                "waiting_secs": 0.0,
+            })
+        );
+        assert_eq!(
+            forecast["resources"]["browser"],
+            json!({
+                "limit": 1,
+                "busy_secs": 4200.0,
+                "use": 4200.0 / 86400.0,
+                "peak": 1.0,
+                "peak_at": "2026-01-01T02:30:00Z",
+                "full_secs": 4200.0,
+                "waiting_secs": 3000.0,
+            })
+        );
+        assert_eq!(
+            forecast["waits"],
+            json!({
+                "expected_runs": 1.0,
+                "expected_secs": 3000.0,
+                "longest": [{
+                    "task": "short",
+                    "due": "2026-01-01T02:40:00Z",
+                    "kind": "regular",
+                    "wait_secs": 3000.0,
+                    "for": "browser",
+                }],
+            })
+        );
+        assert_eq!(forecast["skipped"], 0.0);
+        assert_eq!(
+            forecast["beyond"],
+            json!({"busy_secs": 0.0, "waiting_runs": 0.0})
+        );
+        for empty in ["running", "queued", "locked"] {
+            assert_eq!(forecast[empty], json!([]), "{empty}");
+        }
+        assert_eq!(
+            forecast["unknown"],
+            json!({"occurrences": 0, "follow_ups": 0, "running": 0, "queued": 0})
+        );
+        // Nobody knows which runs will ask for another check.
+        assert_eq!(forecast["not_projected"], json!(["follow_up_requests"]));
+
+        // No run is due in the hour that holds 03:35, yet those that wait
+        // or go on spill into it.
+        let after = hour_of(&value, "2026-01-01T03:35:00Z");
+        assert_eq!(after["count"], 0);
+        assert_eq!(after["follow_ups"], 0);
+        assert_eq!(after["expected_secs"], 0.0);
+        assert_eq!(after["slot_use"], 0.0);
+        let spilled = &after["forecast"];
+        assert!(spilled["slots"]["busy_secs"].as_f64().unwrap() >= 600.0);
+        assert!(spilled["slots"]["use"].as_f64().unwrap() > 0.0);
+        assert_eq!(spilled["resources"]["browser"]["peak"], 1.0);
+        // Every second the slots are held lies in one hour or another.
+        let hours = value["buckets"].as_array().unwrap();
+        let held: f64 = hours
+            .iter()
+            .map(|hour| hour["forecast"]["slots"]["busy_secs"].as_f64().unwrap())
+            .sum();
+        assert_eq!(held, 5700.0);
+        let waited: f64 = hours
+            .iter()
+            .map(|hour| hour["forecast"]["waiting_secs"].as_f64().unwrap())
+            .sum();
+        assert_eq!(waited, 3000.0);
+        // The check is counted in its hour, apart from the occurrences.
+        let checked = hour_of(&value, "2026-01-01T05:00:00Z");
+        assert_eq!(checked["count"], 0);
+        assert_eq!(checked["follow_ups"], 1);
+
+        // A manual override holds the task's checks back until its own run.
+        let held = BTreeMap::from([replacement(
+            &config,
+            "free",
+            now + TimeDelta::hours(8),
+            None,
+            None,
+        )]);
+        let value = day_ahead(&paths, &config, &held, now, None, true);
+        assert_eq!(
+            value["follow_ups"]["pending"][0]["ready_at"],
+            "2026-01-01T08:00:00Z"
+        );
+        // And the daemon drops the checks of a task whose definition changed.
+        let edited = limited(&[(
+            "free",
+            "2026-01-01T02:45:00",
+            "FREQ=DAILY",
+            "follow_up = true\nmodel = \"provider/other\"\n",
+        )]);
+        let value = day_ahead(&paths, &edited, &none, now, None, true);
+        assert_eq!(value["follow_ups"]["count"], 0);
+        assert_eq!(value["follow_ups"]["expected_secs"], 0.0);
+        assert_eq!(value["follow_ups"]["pending"], json!([]));
+    }
+
+    #[test]
+    fn a_forecast_starts_from_the_runs_in_flight() {
+        let config = limited(&[
+            (
+                "long",
+                "2026-01-01T02:30:00",
+                "FREQ=DAILY",
+                "resources = [\"browser\"]\n",
+            ),
+            (
+                "short",
+                "2026-01-01T02:40:00",
+                "FREQ=DAILY",
+                "resources = [\"browser\"]\n",
+            ),
+            ("new", "2026-01-01T12:00:00", "FREQ=DAILY", ""),
+        ]);
+        let now = at("2026-01-01T00:00:00Z");
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let mut store = Store::open(&paths.database).unwrap();
+        for (id, task, secs) in [("l1", "long", 3600), ("s1", "short", 600)] {
+            let run = launched(id, task, now - TimeDelta::hours(30), secs);
+            store.save(&run, "finished").unwrap();
+        }
+        // Twenty minutes into a run that takes an hour on average, and five
+        // into the first run of a task nothing is known of.
+        for (id, task, minutes) in [("w1", "long", 20), ("n1", "new", 5)] {
+            let mut working = launched(id, task, now - TimeDelta::minutes(minutes), 0);
+            working.status = RunStatus::Working;
+            working.finished_at = None;
+            working.released = false;
+            store.save(&working, "working").unwrap();
+        }
+        let mut waiting = run(
+            "q1",
+            "short",
+            now - TimeDelta::minutes(1),
+            RunStatus::Queued,
+        );
+        waiting.released = false;
+        store.save(&waiting, "queued").unwrap();
+        // A person has yet to look at this one: it keeps its task locked.
+        let mut asked = run(
+            "a1",
+            "short",
+            now - TimeDelta::hours(2),
+            RunStatus::Attention,
+        );
+        asked.manual = true;
+        asked.released = false;
+        store.save(&asked, "asked").unwrap();
+        drop(store);
+
+        let value = day_ahead(&paths, &config, &BTreeMap::new(), now, None, true);
+        let forecast = &value["forecast"];
+        assert_eq!(
+            forecast["running"],
+            json!([
+                {"run": "w1", "task": "long", "remaining_secs": 2400.0},
+                {"run": "n1", "task": "new", "remaining_secs": null},
+            ])
+        );
+        assert_eq!(forecast["queued"], json!([{"run": "q1", "task": "short"}]));
+        assert_eq!(
+            forecast["locked"],
+            json!([{"run": "a1", "task": "short", "status": "attention"}])
+        );
+        // What has no estimate holds nothing in the forecast, and is counted.
+        assert_eq!(
+            forecast["unknown"],
+            json!({"occurrences": 1, "follow_ups": 0, "running": 1, "queued": 0})
+        );
+        assert_eq!(forecast["not_projected"], json!(["task_lock"]));
+        // The queued run waits 40 minutes for the browser that the working
+        // one holds; then the day goes as scheduled.
+        assert_eq!(forecast["slots"]["busy_secs"], 7200.0);
+        assert_eq!(forecast["slots"]["peak_at"], "2026-01-01T00:00:00Z");
+        assert_eq!(forecast["resources"]["browser"]["waiting_secs"], 5400.0);
+        assert_eq!(forecast["waits"]["expected_runs"], 2.0);
+        let longest = forecast["waits"]["longest"].as_array().unwrap();
+        assert_eq!(longest.len(), 2);
+        assert_eq!(longest[0]["kind"], "regular");
+        assert_eq!(
+            longest[1],
+            json!({
+                "task": "short",
+                "due": "2025-12-31T23:59:00Z",
+                "kind": "queued",
+                "run": "q1",
+                "wait_secs": 2400.0,
+                "for": "browser",
+            })
+        );
+    }
+
+    #[test]
+    fn a_comparison_weighs_two_configurations_by_the_same_history() {
+        let now = at("2026-01-01T00:00:00Z");
+        let until = now + TimeDelta::hours(24);
+        let ago = |hours| now - TimeDelta::hours(hours);
+        let current = config(&[
+            ("keep", "2026-01-01T00:05:00", "FREQ=HOURLY;INTERVAL=12"),
+            ("gone", "2026-01-01T06:00:00", "FREQ=DAILY"),
+        ]);
+        let candidate = config(&[
+            ("keep", "2026-01-01T00:05:00", "FREQ=HOURLY;INTERVAL=6"),
+            ("fresh", "2026-01-01T09:00:00", "FREQ=DAILY"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let mut store = Store::open(&paths.database).unwrap();
+        // Half of keep's occurrences start omp, for half an hour and half a
+        // dollar; every one of gone's does, for ten minutes and two dollars.
+        let mut k1 = launched("k1", "keep", ago(30), 1800);
+        k1.native_session = Some(transcript(dir.path(), "k1", 0.5));
+        store.save(&k1, "finished").unwrap();
+        let k2 = run("k2", "keep", ago(31), RunStatus::NoChanges);
+        store.save(&k2, "preflight").unwrap();
+        let mut g1 = launched("g1", "gone", ago(30), 600);
+        g1.native_session = Some(transcript(dir.path(), "g1", 2.0));
+        store.save(&g1, "finished").unwrap();
+        drop(store);
+
+        let value = scenario::compare(&paths, [&current, &candidate], &[], now, until);
+        assert_eq!(value["now"], "2026-01-01T00:00:00Z");
+        assert_eq!(value["until"], "2026-01-02T00:00:00Z");
+        let (before, after) = (&value["current"], &value["candidate"]);
+        assert_eq!(before["occurrences"], 3);
+        assert_eq!(before["unestimated"], 0);
+        assert_eq!(before["expected_launches"], 2.0);
+        assert_eq!(before["expected_secs"], 2400.0);
+        assert_eq!(before["expected_usd"], 2.5);
+        assert_eq!(before["forecast"]["slots"]["busy_secs"], 2400.0);
+        // The candidate runs keep twice as often, drops gone and adds a
+        // task that never ran: its load is a floor, and says so.
+        assert_eq!(after["occurrences"], 5);
+        assert_eq!(after["unestimated"], 1);
+        assert_eq!(after["expected_launches"], 2.0);
+        assert_eq!(after["expected_usd"], 1.0);
+        assert_eq!(after["unpriced_launches"], 0.0);
+        assert_eq!(after["forecast"]["unknown"]["occurrences"], 1);
+        assert_eq!(after["errors"], json!([]));
+        assert_eq!(
+            value["delta"],
+            json!({
+                "occurrences": 2,
+                "follow_ups": 0,
+                "expected_launches": 0.0,
+                "expected_secs": 1200.0,
+                "expected_usd": -1.5,
+                "slot_busy_secs": 1200.0,
+                "slot_peak": -0.5,
+                "delayed_runs": 0.0,
+                "waiting_secs": 0.0,
+                "skipped": 0.0,
+            })
+        );
+
+        let tasks = &value["tasks"];
+        assert_eq!(
+            tasks["keep"],
+            json!({
+                "change": "changed",
+                "changed": ["schedule"],
+                "launch_rate": 0.5,
+                "run_secs": 1800.0,
+                "usd_per_launch": 0.5,
+                "launched_runs": 1,
+                "priced_runs": 1,
+                "unpriced_requests": 0,
+                "current": {
+                    "occurrences": 2,
+                    "follow_ups": 0,
+                    "expected_launches": 1.0,
+                    "expected_secs": 1800.0,
+                    "expected_usd": 0.5,
+                },
+                "candidate": {
+                    "occurrences": 4,
+                    "follow_ups": 0,
+                    "expected_launches": 2.0,
+                    "expected_secs": 3600.0,
+                    "expected_usd": 1.0,
+                },
+            })
+        );
+        assert_eq!(tasks["gone"]["change"], "removed");
+        assert_eq!(tasks["gone"]["current"]["expected_usd"], 2.0);
+        assert_eq!(tasks["gone"]["candidate"], Value::Null);
+        // Nothing is known of a task that never ran: no side invents its
+        // load or its price.
+        assert_eq!(tasks["fresh"]["change"], "added");
+        assert_eq!(tasks["fresh"]["missing"], "no_history");
+        assert_eq!(tasks["fresh"]["usd_per_launch"], Value::Null);
+        assert_eq!(tasks["fresh"]["current"], Value::Null);
+        assert_eq!(
+            tasks["fresh"]["candidate"],
+            json!({
+                "occurrences": 1,
+                "follow_ups": 0,
+                "expected_launches": null,
+                "expected_secs": null,
+                "expected_usd": null,
+            })
+        );
+        assert_eq!(
+            value["unknown"],
+            json!({
+                "no_estimate": ["fresh"],
+                "no_price": [],
+                "unpriced_requests": 0,
+                "changed_definition": [],
+                "changed_schedule": ["keep"],
+            })
+        );
+        assert_eq!(value["basis"].get("error"), None);
+
+        // Without a readable history nothing is weighed, and that is said.
+        let other = tempfile::tempdir().unwrap();
+        let unreadable = self::paths(other.path());
+        std::fs::write(&unreadable.database, "not a database").unwrap();
+        let blind = scenario::compare(&unreadable, [&current, &candidate], &[], now, until);
+        assert!(blind["basis"]["error"].is_string());
+        assert_eq!(blind["current"]["occurrences"], 3);
+        assert_eq!(blind["current"]["expected_launches"], Value::Null);
+        assert_eq!(blind["current"]["expected_usd"], Value::Null);
+        assert_eq!(blind["delta"]["occurrences"], 2);
+        assert_eq!(blind["delta"]["expected_usd"], Value::Null);
+        assert_eq!(blind["tasks"]["keep"]["missing"], "history_unreadable");
+    }
+
+    #[test]
+    fn a_comparison_holds_the_expected_cost_against_a_budget() {
+        // A Thursday: the 36 hours after it touch two days of one ISO week.
+        let now = at("2026-01-01T00:00:00Z");
+        let until = now + TimeDelta::hours(36);
+        let every_six_hours = |further| {
+            limited(&[(
+                "job",
+                "2026-01-01T00:05:00",
+                "FREQ=HOURLY;INTERVAL=6",
+                further,
+            )])
+        };
+        let plain = every_six_hours("");
+        let capped = every_six_hours("budget = { daily_usd = 1.5, weekly_usd = 2.5 }\n");
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let mut store = Store::open(&paths.database).unwrap();
+        // Every occurrence starts omp, for a dollar.
+        let mut j1 = launched("j1", "job", now - TimeDelta::hours(30), 600);
+        j1.native_session = Some(transcript(dir.path(), "j1", 1.0));
+        store.save(&j1, "finished").unwrap();
+        drop(store);
+
+        let value = scenario::compare(&paths, [&plain, &capped], &[], now, until);
+        let job = &value["tasks"]["job"];
+        assert_eq!(job["changed"], json!(["budget"]));
+        assert_eq!(job["current"]["occurrences"], 6);
+        assert_eq!(job["current"]["expected_usd"], 6.0);
+        assert_eq!(job["current"].get("budget_usd"), None);
+        // Two days at 1.5 allow more than the one week at 2.5 does.
+        assert_eq!(job["candidate"]["budget_usd"], 2.5);
+        assert_eq!(job["candidate"]["over_budget"], true);
+        // The forecast does not stop the task at its budget, and says so.
+        assert_eq!(value["candidate"]["expected_usd"], 6.0);
+        assert_eq!(value["delta"]["expected_usd"], 0.0);
+        let unmodeled = |side: &str| value[side]["forecast"]["not_projected"].clone();
+        assert_eq!(unmodeled("current"), json!([]));
+        assert_eq!(unmodeled("candidate"), json!(["budget"]));
+    }
+
+    #[test]
+    fn a_simulation_refuses_a_window_or_a_candidate_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let candidate = dir.path().join("candidate.toml");
+        // The window is refused before either configuration is read.
+        let error = simulate(&paths, &candidate, "soon").unwrap_err();
+        assert!(refused(&error), "{error:#}");
+        // And the candidate before the current one: no file is at its path.
+        let error = simulate(&paths, &candidate, "7d").unwrap_err();
+        assert!(refused(&error), "{error:#}");
+        assert!(format!("{error:#}").contains("is not a config file"));
+    }
+
+    #[test]
+    fn a_simulation_reads_both_configurations_at_the_same_instant() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let text = |rrule: &str| {
+            format!(
+                "[defaults]\nrepo = \"/tmp\"\nbase_branch = \"main\"\ntimezone = \"UTC\"\n\
+                 [tasks.job]\nenabled = true\nprompt = \"Check\"\n\
+                 dtstart = \"2020-01-01T00:00:00\"\nrrule = \"{rrule}\"\n"
+            )
+        };
+        std::fs::write(&paths.config, text("FREQ=DAILY")).unwrap();
+        let candidate = dir.path().join("candidate.toml");
+        std::fs::write(&candidate, text("FREQ=HOURLY;INTERVAL=12")).unwrap();
+
+        let value = simulate(&paths, &candidate, "7d").unwrap();
+        assert_eq!(value["before"], paths.config.display().to_string());
+        assert_eq!(value["after"], candidate.display().to_string());
+        // Seven days hold seven daily runs and fourteen twelve-hourly ones,
+        // whenever the window starts.
+        assert_eq!(value["current"]["occurrences"], 7);
+        assert_eq!(value["candidate"]["occurrences"], 14);
+        assert_eq!(value["delta"]["occurrences"], 7);
+        assert_eq!(value["tasks"]["job"]["change"], "changed");
+        assert_eq!(value["tasks"]["job"]["changed"], json!(["schedule"]));
+        // No store yet: the load is unknown on both sides, and that is no
+        // error.
+        assert_eq!(value["basis"].get("error"), None);
+        assert_eq!(value["unknown"]["no_estimate"], json!(["job"]));
+        assert_eq!(value["delta"]["expected_usd"], Value::Null);
     }
 }

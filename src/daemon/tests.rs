@@ -1,7 +1,9 @@
 use super::*;
 use std::collections::BTreeMap;
 
+mod budgets;
 mod continuity;
+mod preflight;
 
 fn fixed_time() -> DateTime<Utc> {
     "2026-10-01T23:00:04Z".parse().unwrap()
@@ -35,6 +37,8 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         preflight: Vec::new(),
         worktree_preflight: Vec::new(),
         sources: Vec::new(),
+        inputs: Vec::new(),
+        budget: None,
         reschedule: None,
         follow_up: false,
         usage_defer: true,
@@ -66,6 +70,7 @@ fn engine_for(paths: Paths, config: Config) -> Engine {
     let root = paths.config.parent().unwrap().to_path_buf();
     let mut engine = Engine {
         store: Store::open(&paths.database).unwrap(),
+        budgets: budget::Tracker::new(&config),
         paths,
         config: Arc::new(config),
         tools: Tools {
@@ -2933,9 +2938,10 @@ async fn closing_a_pr_requires_action_once_until_it_reopens_or_merges() {
     );
     assert_eq!(candidate_flags(&mut engine, &run).await, [false; 3]);
     let show = engine
-        .command(Command::Show {
+        .command(Command::ShowPage(crate::store::history::ShowQuery {
             run_id: run.id.clone(),
-        })
+            ..Default::default()
+        }))
         .await
         .unwrap();
     assert_eq!(show["run"]["pr_closed_unmerged"], true);
@@ -2948,6 +2954,26 @@ async fn closing_a_pr_requires_action_once_until_it_reopens_or_merges() {
         .await
         .unwrap();
     assert_eq!(page["runs"][0], show["run"]);
+    // Cut down to fields, a run keeps what only the daemon judges of it.
+    let cut = engine
+        .command(Command::HistoryPage(crate::store::history::HistoryQuery {
+            reason: Some("pr_closed".into()),
+            fields: Some(vec![
+                "id".into(),
+                "pr_closed_unmerged".into(),
+                "auto_clear_candidate".into(),
+            ]),
+            limit: 1,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        cut["runs"],
+        json!([{"id": run.id, "pr_closed_unmerged": true, "auto_clear_candidate": false}])
+    );
+    assert_eq!(show["events"], json!(engine.store.events(&run.id).unwrap()));
+    assert_eq!(show["next_cursor"], Value::Null);
     let state = engine
         .command(Command::RunState {
             run_id: run.id.clone(),
@@ -3470,9 +3496,10 @@ async fn candidate_flags(engine: &mut Engine, run: &RunRecord) -> [Value; 3] {
         .await
         .unwrap();
     let show = engine
-        .command(Command::Show {
+        .command(Command::ShowPage(crate::store::history::ShowQuery {
             run_id: run.id.clone(),
-        })
+            ..Default::default()
+        }))
         .await
         .unwrap();
     assert_eq!(show["run"]["task_id"], run.task_id.as_str());

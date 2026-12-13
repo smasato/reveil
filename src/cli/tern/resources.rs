@@ -154,6 +154,7 @@ fn wait_label(wait: &Value) -> (String, Tone) {
         "task_lock" => ("Task lock", Tone::Warning),
         "task" => ("Task unavailable", Tone::Error),
         "usage" => ("Usage low", Tone::Warning),
+        "budget" => ("Task budget", Tone::Warning),
         // A newer daemon may know more kinds.
         other => return (status_label(other), Tone::Neutral),
     };
@@ -229,10 +230,32 @@ fn queue(runs: &[Value], queue: &[&Value]) -> ui::Card<()> {
         )
 }
 
-/// Add the use of the execution slots and the limited resources, and the
-/// queue with what each run waits for, to `page`. Nothing is added for a
-/// daemon that reports neither, or when no resource has a limit and no run
-/// is queued.
+fn budget_row(task: &str, account: &Value) -> TableRow {
+    let (state, tone) = match text(account, "state") {
+        "exceeded" => ("Paused", Tone::Warning),
+        "available" => ("Available", Tone::Success),
+        _ => ("Checking", Tone::Pending),
+    };
+    let amount = |period: &str| {
+        let Some(limit) = account["limits"][period].as_f64() else {
+            return EMPTY.to_owned();
+        };
+        match account["spent"][period].as_f64() {
+            Some(spent) => format!("${spent:.4} / ${limit}"),
+            None => format!("{EMPTY} / ${limit}"),
+        }
+    };
+    let partial = account["spent"]["incomplete"] == true;
+    TableRow::new(task)
+        .cell("task", task)
+        .cell("state", TextCell::new(state).dot(tone))
+        .cell("daily", amount("daily_usd"))
+        .cell("weekly", amount("weekly_usd"))
+        .cell("timezone", text(account, "timezone"))
+        .cell("note", if partial { "Known costs only" } else { "" })
+}
+
+/// Show the configured limits even if no run is currently queued.
 pub(super) fn panel(page: ui::Col<()>, status: &Value) -> ui::Col<()> {
     // A daemon started before resources were reported, or none at all.
     let Some(resources) = status["resources"].as_array() else {
@@ -250,6 +273,28 @@ pub(super) fn panel(page: ui::Col<()>, status: &Value) -> ui::Col<()> {
     }
     if !queued.is_empty() {
         page = page.child(queue(runs, &queued));
+    }
+    if let Some(budgets) = status["budgets"].as_object().filter(|map| !map.is_empty()) {
+        let rows = budgets
+            .iter()
+            .map(|(id, account)| budget_row(id, account))
+            .collect::<Vec<_>>();
+        page = page.child(
+            ui::card()
+                .key("task-budgets")
+                .head("Task budgets")
+                .collapsible(true)
+                .child(
+                    ui::table()
+                        .col(Column::new("task", "Task").priority(6.).grow(1.))
+                        .col(Column::new("state", "Automatic runs").priority(5.))
+                        .col(Column::new("daily", "Daily").priority(4.))
+                        .col(Column::new("weekly", "Weekly").priority(3.))
+                        .col(Column::new("timezone", "Timezone").priority(1.))
+                        .col(Column::new("note", "Note").priority(2.))
+                        .rows(rows),
+                ),
+        );
     }
     page
 }
@@ -287,6 +332,21 @@ mod tests {
             })),
             empty
         );
+    }
+
+    #[test]
+    fn an_idle_task_still_shows_why_automatic_runs_are_paused() {
+        let text = plain(&json!({
+            "resources": [], "runs": [],
+            "budgets": {"report": {"state": "exceeded", "timezone": "Asia/Tokyo",
+                "limits": {"daily_usd": 5.0}, "spent": {"daily_usd": 5.25, "incomplete": true}}}
+        }));
+        let task = line(&text, "report");
+        assert!(
+            task.contains("Paused") && task.contains("$5.2500 / $5"),
+            "{text}"
+        );
+        assert!(task.contains("Known costs only"), "{text}");
     }
 
     #[test]

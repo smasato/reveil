@@ -145,7 +145,7 @@ fn method(command: &Command) -> &'static str {
         Command::Interrupt { .. } => "interrupt",
         Command::Clear { .. } => "clear",
         Command::History { .. } | Command::HistoryPage(_) => "history",
-        Command::Show { .. } => "show",
+        Command::ShowPage(_) => "show",
         Command::Reload => "reload",
         Command::Stop => "stop",
         Command::ResumeDispatch => "daemon resume",

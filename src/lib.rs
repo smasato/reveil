@@ -1,5 +1,6 @@
 pub mod cli;
 pub mod config;
+mod costs;
 pub mod daemon;
 pub mod doctor;
 pub mod ipc;

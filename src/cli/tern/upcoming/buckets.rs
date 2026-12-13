@@ -113,6 +113,51 @@ impl Buckets {
         }
     }
 
+    /// The instants that part the range's time among its buckets: `now`,
+    /// where each bucket after the first begins, and `until`. An hour
+    /// begins on the clock hour. A day begins with the first instant of its
+    /// date or of a later one, wherever a clock change puts that, so a date
+    /// the clock skips holds no time. Without a grid the range is one span.
+    pub fn edges<Tz: TimeZone>(
+        &self,
+        now: DateTime<Utc>,
+        until: DateTime<Utc>,
+        tz: &Tz,
+    ) -> Vec<DateTime<Utc>> {
+        let mut edges = Vec::with_capacity(self.list.len() + 1);
+        edges.push(now);
+        for index in 1..self.list.len() {
+            let last = edges[index - 1];
+            let edge = match self.grid {
+                Grid::None => until,
+                Grid::Hours(first) => first + TimeDelta::seconds(index as i64 * HOUR),
+                Grid::Days(today) => {
+                    let date = today + TimeDelta::days(index as i64);
+                    let reached = |at: DateTime<Utc>| at.with_timezone(tz).date_naive() >= date;
+                    if reached(last) {
+                        last
+                    } else {
+                        // Clock changes fall on whole seconds: halve the
+                        // span between one before the date and one in it.
+                        let (mut before, mut from) = (last.timestamp(), until.timestamp());
+                        while from - before > 1 {
+                            let middle = before + (from - before) / 2;
+                            if DateTime::from_timestamp(middle, 0).is_some_and(reached) {
+                                from = middle;
+                            } else {
+                                before = middle;
+                            }
+                        }
+                        DateTime::from_timestamp(from, 0).unwrap_or(until)
+                    }
+                }
+            };
+            edges.push(edge.clamp(last, until));
+        }
+        edges.push(until);
+        edges
+    }
+
     /// Seconds in a whole bucket. The first and last buckets of a range are
     /// cut by its ends, and a day with a clock change still counts 24 hours.
     pub fn secs(&self) -> i64 {
@@ -248,6 +293,53 @@ mod tests {
         // One second after the 29th's last second is already the 31st.
         assert_eq!(buckets.index(at("2011-12-30T09:59:59Z"), &Apia), 0);
         assert_eq!(buckets.index(at("2011-12-30T10:00:00Z"), &Apia), 2);
+    }
+
+    #[test]
+    fn edges_part_a_range_where_one_bucket_ends_and_the_next_begins() {
+        // 20:17:30 in Tokyo: the first and the last hour are cut.
+        let now = at("2026-12-13T11:17:30.25Z");
+        let until = now + TimeDelta::hours(2);
+        let hours = Buckets::hourly(now, until, &Tokyo);
+        assert_eq!(
+            hours.edges(now, until, &Tokyo),
+            [
+                now,
+                at("2026-12-13T12:00:00Z"),
+                at("2026-12-13T13:00:00Z"),
+                until
+            ]
+        );
+
+        // New York falls back on 2026-11-01: that local day lasts 25 hours.
+        let now = at("2026-10-31T12:00:00Z");
+        let until = now + TimeDelta::days(2);
+        let days = Buckets::daily(now, until, &New_York);
+        assert_eq!(
+            days.edges(now, until, &New_York),
+            [
+                now,
+                at("2026-11-01T04:00:00Z"),
+                at("2026-11-02T05:00:00Z"),
+                until
+            ]
+        );
+
+        // Samoa skipped 2011-12-30: the bucket of that date holds no time.
+        let now = at("2011-12-29T22:00:00Z");
+        let until = now + TimeDelta::days(2);
+        let skipped = Buckets::daily(now, until, &Apia);
+        assert_eq!(
+            skipped.edges(now, until, &Apia),
+            [
+                now,
+                at("2011-12-30T10:00:00Z"),
+                at("2011-12-30T10:00:00Z"),
+                at("2011-12-31T10:00:00Z"),
+                until
+            ]
+        );
+        assert_eq!(Buckets::default().edges(now, until, &Apia), [now, until]);
     }
 
     #[test]

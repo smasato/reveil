@@ -11,10 +11,10 @@
 
 mod ledger;
 mod metrics;
-mod usage;
 
 use super::{EMPTY, Filters};
 use crate::cli::plural;
+use crate::costs::{Role, Spend};
 use crate::model::{CommandError, ErrorCode};
 use crate::paths::Paths;
 use crate::store::{
@@ -32,7 +32,6 @@ use tern_sdk::View;
 use tern_sdk::ui::{
     self, Column, SelectOption, Sort, StatItem, TableRow, TextAlign, TextCell, Tone,
 };
-use usage::{Role, Spend};
 
 /// The periods offered, in days.
 const PERIODS: [u32; 3] = [7, 14, 30];
@@ -732,6 +731,7 @@ impl Insights {
                 OutcomeReason::UsageDeferred => "Deferred for usage",
                 OutcomeReason::EarlyCovered => "Covered by an early run",
                 OutcomeReason::TaskLocked => "Skipped because the task was locked",
+                OutcomeReason::BudgetExceeded => "Task budget reached",
                 OutcomeReason::AgentNoChanges => "Agent reported no changes",
                 OutcomeReason::UnclassifiedNoChanges => "Unclassified no changes",
             };
@@ -1098,8 +1098,8 @@ fn dollars(amount: Option<f64>, bound: bool) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::usage::fixtures::{reply, side_request};
     use super::*;
+    use crate::costs::fixtures::{reply, side_request};
     use crate::model::{FollowUp, NativeSession, RunRecord, RunStatus};
     use crate::store::RunEvent;
     use std::path::{Path, PathBuf};

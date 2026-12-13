@@ -52,6 +52,12 @@ pub struct Task {
     /// Repository-relative globs whose committed inputs matter for this task.
     #[serde(default)]
     pub sources: Vec<String>,
+    /// Local files that invalidate a reused check, not the task's saved context.
+    #[serde(default)]
+    pub inputs: Vec<PathBuf>,
+    /// Stop automatic launches at either calendar limit. Manual runs still count.
+    #[serde(default)]
+    pub budget: Option<Budget>,
     /// Present when the agent may choose when the task runs next.
     #[serde(default)]
     pub reschedule: Option<Reschedule>,
@@ -75,6 +81,14 @@ pub struct Task {
     /// verifies that the pull request was merged.
     #[serde(default)]
     pub auto_clear_merged_pr: bool,
+}
+
+/// USD per local calendar day and ISO week, in the task's timezone.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Budget {
+    pub daily_usd: Option<f64>,
+    pub weekly_usd: Option<f64>,
 }
 
 fn usage_defer_default() -> bool {
@@ -106,6 +120,20 @@ pub struct Memory {
 pub struct TaskMemory {
     #[serde(flatten)]
     pub memory: Memory,
+    pub source_run: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// A pull request a run left open on purpose for a later run of its task, as
+/// that run reported it: a lead to re-check, never the pull request's current
+/// state and never an approval.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskHold {
+    /// URL of the pull request.
+    pub pr: String,
+    /// Full ID of the commit at the pull request's head when it was held.
+    pub head: String,
+    pub reason: String,
     pub source_run: String,
     pub updated_at: DateTime<Utc>,
 }
@@ -372,8 +400,9 @@ pub struct RunRecord {
     /// Started by an override instead of the regular schedule.
     #[serde(default)]
     pub rescheduled: bool,
-    /// The unmodified key from the preflight checks. The `inputs` event
-    /// also identifies the task definition and any checked Git revision.
+    /// A nonempty check key, or an empty marker for an inconclusive check.
+    /// `None` means the run did not contribute a key. The `inputs` event
+    /// identifies the task definition, local inputs and checked Git revision.
     #[serde(default)]
     pub preflight_key: Option<String>,
 }
@@ -546,9 +575,8 @@ pub enum Command {
         task_id: Option<String>,
         limit: usize,
     },
-    Show {
-        run_id: String,
-    },
+    /// A run and its events in pages that each fit one reply.
+    ShowPage(crate::store::history::ShowQuery),
     Reload,
     Stop,
     /// Resume automatic dispatch suspended after repeated startup failures.

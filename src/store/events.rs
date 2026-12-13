@@ -26,6 +26,7 @@ pub(crate) enum RunEvent<'a> {
         fingerprint: &'a str,
     },
     TaskLocked,
+    BudgetExceeded,
     MergeWait,
     HumanWait,
     PromptSubmissionIntent,
@@ -40,6 +41,7 @@ pub(crate) enum RunEvent<'a> {
         base_sha: Option<&'a str>,
     },
     PreflightFailed,
+    PreflightInconclusive,
     PreflightEmpty,
     PreflightUnchanged,
     SourcesUnchanged,
@@ -89,12 +91,13 @@ impl RunEvent<'_> {
 
 /// Every `kind` an event carries: the [`RunEvent`] variants, and `note` for
 /// what [`Store::note`] appends.
-pub(super) const KINDS: [&str; 20] = [
+pub(super) const KINDS: [&str; 22] = [
     "state",
     PULLED_KIND,
     FOLLOW_UP_KIND,
     "launch",
     "task_locked",
+    "budget_exceeded",
     "merge_wait",
     "human_wait",
     "prompt_submission_intent",
@@ -102,6 +105,7 @@ pub(super) const KINDS: [&str; 20] = [
     "early_covered",
     "inputs",
     "preflight_failed",
+    "preflight_inconclusive",
     "preflight_empty",
     "preflight_unchanged",
     "sources_unchanged",
@@ -294,6 +298,7 @@ mod tests {
                 fingerprint: "fingerprint",
             },
             RunEvent::TaskLocked,
+            RunEvent::BudgetExceeded,
             RunEvent::MergeWait,
             RunEvent::HumanWait,
             RunEvent::State,
@@ -312,6 +317,7 @@ mod tests {
                 base_sha: None,
             },
             RunEvent::PreflightFailed,
+            RunEvent::PreflightInconclusive,
             RunEvent::PreflightEmpty,
             RunEvent::PreflightUnchanged,
             RunEvent::SourcesUnchanged,
@@ -329,6 +335,7 @@ mod tests {
                 | RunEvent::FollowUpQueued { .. }
                 | RunEvent::Launch { .. }
                 | RunEvent::TaskLocked
+                | RunEvent::BudgetExceeded
                 | RunEvent::MergeWait
                 | RunEvent::HumanWait
                 | RunEvent::PromptSubmissionIntent
@@ -336,6 +343,7 @@ mod tests {
                 | RunEvent::EarlyCovered { .. }
                 | RunEvent::Inputs { .. }
                 | RunEvent::PreflightFailed
+                | RunEvent::PreflightInconclusive
                 | RunEvent::PreflightEmpty
                 | RunEvent::PreflightUnchanged
                 | RunEvent::SourcesUnchanged

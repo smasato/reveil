@@ -45,11 +45,36 @@ fn check_delay<'de, D: Deserializer<'de>>(deserializer: D) -> Result<TimeDelta, 
     Ok(delay)
 }
 
+/// What a report says about the pull request its task holds for later runs.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum HoldRequest {
+    /// Leave this pull request, at this head, to a later run.
+    Hold {
+        pr: String,
+        head: String,
+        reason: String,
+    },
+    /// The pull request with this URL is no longer held.
+    Resolve(String),
+}
+
+/// The keys of both forms of `hold`. Which form a report uses shows only
+/// once every key is known to be allowed.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HoldField {
+    pr: Option<String>,
+    head: Option<String>,
+    reason: Option<String>,
+    resolved: Option<String>,
+}
+
 pub(super) struct Report {
     pub(super) result: RunResult,
     pub(super) next_run: Option<Result<NextRun, String>>,
     pub(super) memory: Option<Result<Memory, String>>,
     pub(super) follow_up: Option<Result<FollowUpRequest, String>>,
+    pub(super) hold: Option<Result<HoldRequest, String>>,
 }
 
 /// An invalid optional field cannot discard the business result or another field.
@@ -71,6 +96,7 @@ pub(super) fn read_result(path: &Path) -> Result<Report> {
     let next_run = fields.remove("next_run");
     let memory = fields.remove("memory");
     let follow_up = fields.remove("follow_up");
+    let hold = fields.remove("hold");
 
     let result: RunResult = serde_json::from_value(value)?;
     if result.summary.trim().is_empty() {
@@ -95,6 +121,7 @@ pub(super) fn read_result(path: &Path) -> Result<Report> {
         next_run: optional(next_run),
         memory: optional(memory).map(|field| field.and_then(validate_memory)),
         follow_up: optional(follow_up).map(|field| field.and_then(validate_follow_up)),
+        hold: optional(hold).map(|field| field.and_then(validate_hold)),
     })
 }
 
@@ -162,10 +189,7 @@ fn validate_follow_up(request: FollowUpRequest) -> Result<FollowUpRequest, Strin
             "follow_up.key must be a simple ID of 1–{MAX_KEY_BYTES} ASCII bytes"
         ));
     }
-    if request.reason.trim().is_empty()
-        || request.reason.chars().count() > MAX_REASON_CHARS
-        || request.reason.chars().any(unsafe_text_char)
-    {
+    if !one_line(&request.reason) {
         return Err(format!(
             "follow_up.reason must be one nonblank line of at most {MAX_REASON_CHARS} characters"
         ));
@@ -182,8 +206,74 @@ fn validate_follow_up(request: FollowUpRequest) -> Result<FollowUpRequest, Strin
     Ok(request)
 }
 
+fn validate_hold(field: HoldField) -> Result<HoldRequest, String> {
+    let request = match field {
+        HoldField {
+            pr: Some(pr),
+            head: Some(mut head),
+            reason: Some(reason),
+            resolved: None,
+        } => {
+            // An abbreviated ID can come to name another commit later.
+            if !matches!(head.len(), 40 | 64) || !head.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err(
+                    "hold.head must be a full commit ID of 40 or 64 hexadecimal digits".into(),
+                );
+            }
+            // Git prints IDs in lowercase; keep the one spelling to compare with.
+            head.make_ascii_lowercase();
+            if !one_line(&reason) {
+                return Err(format!(
+                    "hold.reason must be one nonblank line of at most {MAX_REASON_CHARS} characters"
+                ));
+            }
+            HoldRequest::Hold { pr, head, reason }
+        }
+        HoldField {
+            pr: None,
+            head: None,
+            reason: None,
+            resolved: Some(pr),
+        } => HoldRequest::Resolve(pr),
+        _ => return Err("hold must contain either pr, head and reason, or only resolved".into()),
+    };
+    let (HoldRequest::Hold { pr, .. } | HoldRequest::Resolve(pr)) = &request;
+    if !pull_request_url(pr) {
+        return Err(format!(
+            "hold must name the pull request by its absolute HTTP(S) URL of at most \
+             {MAX_REF_BYTES} bytes, without query or fragment and ending in its number"
+        ));
+    }
+    Ok(request)
+}
+
+/// A reason is shown on one line, also to the next run.
+fn one_line(text: &str) -> bool {
+    !text.trim().is_empty()
+        && text.chars().count() <= MAX_REASON_CHARS
+        && !text.chars().any(unsafe_text_char)
+}
+
 fn unsafe_text_char(ch: char) -> bool {
     ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')
+}
+
+/// One spelling per pull request, so that a later report can name the same
+/// one: no query or fragment, and its number last.
+fn pull_request_url(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let Some((_, path)) = rest.split_once('/') else {
+        return false;
+    };
+    let number = path.rsplit_once('/').map_or(path, |(_, last)| last);
+    url.len() <= MAX_REF_BYTES
+        && absolute_http_url(url)
+        && !rest.contains(['?', '#'])
+        && !number.is_empty()
+        && number.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// A URL to revisit must provide a host, not just an HTTP(S) scheme.
@@ -296,16 +386,67 @@ mod tests {
     #[test]
     fn null_optional_fields_do_not_relax_business_validation() {
         let report = parse(json!({
-            "outcome": "failed", "summary": "Tool exited", "next_run": null, "memory": null, "follow_up": null
+            "outcome": "failed", "summary": "Tool exited", "next_run": null, "memory": null,
+            "follow_up": null, "hold": null
         }))
         .unwrap();
         assert!(report.next_run.is_none() && report.memory.is_none() && report.follow_up.is_none());
+        assert!(report.hold.is_none());
         assert!(
             parse(json!({
                 "outcome": "success", "summary": "Done", "memory": null, "unexpected": true
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn an_invalid_hold_costs_neither_the_result_nor_another_field() {
+        let url = "https://github.com/OWNER/REPO/pull/123";
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let check = |hold: Value| {
+            let report = parse(json!({
+                "outcome": "success", "summary": "Left for the release",
+                "memory": {"decision": "Wait for the release"}, "hold": hold
+            }))
+            .unwrap();
+            assert!(matches!(report.result.outcome, Outcome::Success));
+            assert!(matches!(report.memory, Some(Ok(_))));
+            report.hold.unwrap()
+        };
+        assert_eq!(
+            check(json!({"pr": url, "head": sha.to_uppercase(), "reason": "Release PR #456"})),
+            Ok(HoldRequest::Hold {
+                pr: url.into(),
+                head: sha.into(),
+                reason: "Release PR #456".into(),
+            })
+        );
+        assert_eq!(
+            check(json!({"resolved": url, "pr": null})),
+            Ok(HoldRequest::Resolve(url.into()))
+        );
+        for hold in [
+            json!({"pr": url, "head": &sha[..39], "reason": "Wait"}),
+            json!({"pr": url, "head": sha.replace('0', "g"), "reason": "Wait"}),
+            json!({"pr": url, "head": sha, "reason": "Wait\nthen merge"}),
+            json!({"pr": url, "head": sha, "reason": "x".repeat(MAX_REASON_CHARS + 1)}),
+            json!({"pr": url, "head": sha}),
+            json!({"pr": url, "head": sha, "reason": "Wait", "resolved": url}),
+            json!({"pr": url, "head": sha, "reason": "Wait", "approved": true}),
+            json!({}),
+            json!("held"),
+            json!({"resolved": true}),
+            json!({"resolved": format!("{url}/files")}),
+            json!({"resolved": format!("{url}?diff=split")}),
+            json!({"resolved": format!("{url}#discussion")}),
+            json!({"resolved": "https://123"}),
+            json!({"resolved": "https://example.test?next=/pull/123"}),
+            json!({"resolved": "https://user@github.com/OWNER/REPO/pull/123"}),
+            json!({"resolved": "github.com/OWNER/REPO/pull/123"}),
+        ] {
+            assert!(check(hold.clone()).is_err(), "{hold}");
+        }
     }
 
     #[test]

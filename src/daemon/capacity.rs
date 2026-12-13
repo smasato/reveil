@@ -9,7 +9,7 @@ use serde::Serialize;
 #[derive(Clone, Serialize)]
 struct Wait<'a> {
     /// `config`, `paused`, `tern`, `global`, `resource`, `task_lock`,
-    /// `task` or `usage`.
+    /// `task`, `budget` or `usage`.
     kind: &'static str,
     reason: String,
     /// The resource without room, for `resource`.
@@ -242,6 +242,13 @@ impl Engine {
                             ..Wait::new("resource", reason)
                         });
                     }
+                    Admission::Budget(block) => {
+                        let reason = match block {
+                            budget::Block::Checking => "checking task budget".to_owned(),
+                            budget::Block::Exceeded(why) => format!("{why}; skipped at dispatch"),
+                        };
+                        waits.push(Wait::new("budget", reason));
+                    }
                     Admission::Dropped(block) => waits.push(Wait::new(
                         "usage",
                         format!(
@@ -295,6 +302,7 @@ impl Engine {
             "backend_uncertain": self.backend_uncertain,
             "dispatch_suspended": self.dispatch_suspended,
             "usage": self.usage_status(),
+            "budgets": self.budgets.status(config, now),
             "overrides": self.store.overrides()?,
             "resources": resources,
             "runs": runs,

@@ -10,6 +10,7 @@
 mod completion;
 mod explain;
 mod history;
+mod periodic;
 mod preview;
 mod reports;
 mod tern;
@@ -130,6 +131,10 @@ enum Commands {
     Attention(AttentionCmd),
     /// Report outcomes and cost by task and model over recent days.
     Insights(InsightsCmd),
+    /// Summarize outcomes, work requiring attention and costs as Markdown or JSON.
+    Report(ReportCmd),
+    /// Compare launch volume, resource contention and costs under two configurations.
+    Simulate(SimulateCmd),
     /// Preview scheduled occurrences (not guaranteed dispatch times).
     Schedule(ScheduleCmd),
     /// Diagnose configuration, service, daemon tools and Tern without starting a run.
@@ -224,7 +229,8 @@ struct TaskCmd {
 enum TaskSub {
     /// List configured tasks with their next scheduled run.
     List(ListCmd),
-    /// Inspect effective settings, prompt, memory, follow-ups and recent runs for a task.
+    /// Inspect effective settings, prompt, memory, held pull request, follow-ups and recent
+    /// runs for a task.
     Show(TaskShow),
     /// Add a disabled task; enable it separately with `task enable`.
     Add(Box<TaskAdd>),
@@ -242,6 +248,8 @@ enum TaskSub {
     Memory(TaskMemoryCmd),
     /// Inspect or cancel extra checks requested by a task's agent.
     FollowUp(TaskFollowUpCmd),
+    /// Inspect the pull request a task's earlier run left held for a later run.
+    Hold(TaskHoldCmd),
     /// Replace a task's next run once, or clear that replacement.
     ///
     /// reveil skips the regular occurrences until the given time, starts
@@ -279,6 +287,20 @@ enum TaskFollowUpSub {
     List(TaskRef),
     /// Cancel one pending follow-up without changing the regular schedule. Needs the running daemon.
     Cancel(FollowUpRef),
+}
+
+#[derive(Debug, Args)]
+#[usage(arg_required_else_help)]
+struct TaskHoldCmd {
+    #[usage(subcommand)]
+    command: Option<TaskHoldSub>,
+}
+
+#[derive(Debug, Subcommands)]
+enum TaskHoldSub {
+    /// Show the pull request held for a task, even when the daemon is stopped.
+    /// Only the report of a later run replaces or ends a hold.
+    Show(TaskRef),
 }
 
 #[derive(Debug, Args)]
@@ -454,6 +476,18 @@ struct ShowCmd {
     /// Return just the chronological array of events.
     #[usage(long)]
     events_only: bool,
+    /// With --events-only, most events to return: all, or 20 in a page.
+    #[usage(long)]
+    limit: Option<usize>,
+    /// With --events-only, return a page and its continuation cursor.
+    #[usage(long)]
+    page: bool,
+    /// With --events-only, continue a previous page.
+    #[usage(long)]
+    cursor: Option<String>,
+    /// With --events-only, comma-separated event fields to return.
+    #[usage(long)]
+    fields: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -484,6 +518,29 @@ struct InsightsCmd {
     /// Also report the preceding period of equal length.
     #[usage(long, choices("previous"))]
     compare: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct ReportCmd {
+    /// Daily uses first results; weekly uses scheduled occurrences.
+    #[usage(choices("daily", "weekly"))]
+    period: String,
+    /// Inclusive RFC 3339 start. Defaults to one day or week before --until. Maximum span: 31 days.
+    #[usage(long)]
+    since: Option<String>,
+    /// Exclusive RFC 3339 end. Defaults to now.
+    #[usage(long)]
+    until: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct SimulateCmd {
+    /// Candidate config.toml with its own tasks/ and snippets/ directories.
+    #[usage(long, value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath)]
+    against: PathBuf,
+    /// Length of the forecast window.
+    #[usage(long, default = "7d")]
+    next: String,
 }
 
 #[derive(Debug, Args)]
@@ -783,6 +840,20 @@ async fn execute(cli: Cli) -> Result<()> {
                 cmd.group_by.as_deref(),
                 cmd.compare.is_some(),
             )?,
+        ),
+        Some(Commands::Report(cmd)) => {
+            let value = periodic::build(
+                &paths,
+                &cmd.period,
+                cmd.since.as_deref(),
+                cmd.until.as_deref(),
+            )
+            .await?;
+            emit(json, &value, || out!("{}", periodic::markdown(&value)))
+        }
+        Some(Commands::Simulate(cmd)) => report(
+            json,
+            tern::upcoming::simulate(&paths, &cmd.against, &cmd.next)?,
         ),
         Some(Commands::Schedule(cmd)) => report(
             json,
@@ -1098,12 +1169,17 @@ async fn task_command(command: TaskCmd, paths: &Paths, json: bool) -> Result<()>
                 print_value(&value["task"]);
                 outln!("next run: {}", field(&value["next_run"], "label"));
                 if let Some(error) = value["task_state_error"].as_str() {
-                    outln!("Task memory and follow-ups unavailable: {error}");
+                    outln!("Task memory, held pull request and follow-ups unavailable: {error}");
                 } else {
                     if let Some(error) = value["memory_error"].as_str() {
                         outln!("Task memory unavailable: {error}");
                     } else {
                         print_task_memory(&value["memory"]);
+                    }
+                    if let Some(error) = value["hold_error"].as_str() {
+                        outln!("Held pull request unavailable: {error}");
+                    } else {
+                        print_task_hold(&value["hold"]);
                     }
                     if let Some(error) = value["follow_ups_error"].as_str() {
                         outln!("Follow-ups unavailable: {error}");
@@ -1206,6 +1282,7 @@ async fn task_command(command: TaskCmd, paths: &Paths, json: bool) -> Result<()>
         Some(TaskSub::Disable(TaskRef { task })) => set_enabled(&task, false, paths, json).await,
         Some(TaskSub::Memory(memory)) => task_memory_command(memory, paths, json).await,
         Some(TaskSub::FollowUp(follow_up)) => task_follow_up_command(follow_up, paths, json).await,
+        Some(TaskSub::Hold(hold)) => task_hold_command(hold, paths, json),
         Some(TaskSub::Reschedule(reschedule)) => task_reschedule(reschedule, paths, json).await,
     }
 }
@@ -1265,6 +1342,17 @@ async fn task_follow_up_command(command: TaskFollowUpCmd, paths: &Paths, json: b
     }
 }
 
+/// Read-only by design: a hold follows what runs report, never a command.
+fn task_hold_command(command: TaskHoldCmd, paths: &Paths, json: bool) -> Result<()> {
+    match command.command {
+        None => Ok(()),
+        Some(TaskHoldSub::Show(TaskRef { task })) => {
+            let hold = serde_json::to_value(read_task_state(paths, &task, Store::task_hold)?)?;
+            emit(json, &hold, || print_task_hold(&hold))
+        }
+    }
+}
+
 fn read_task_state<T: Default>(
     paths: &Paths,
     id: &str,
@@ -1296,6 +1384,19 @@ fn print_task_memory(memory: &Value) {
     }
     outln!("  Source run: {}", field(memory, "source_run"));
     outln!("  Updated: {}", local_time(&field(memory, "updated_at")));
+}
+
+fn print_task_hold(hold: &Value) {
+    outln!("Held pull request:");
+    if hold.is_null() {
+        outln!("  No pull request held.");
+        return;
+    }
+    outln!("  PR: {}", field(hold, "pr"));
+    outln!("  Head: {}", field(hold, "head"));
+    outln!("  Reason: {}", field(hold, "reason"));
+    outln!("  Source run: {}", field(hold, "source_run"));
+    outln!("  Updated: {}", local_time(&field(hold, "updated_at")));
 }
 
 fn print_follow_ups(follow_ups: &Value) {
@@ -1716,26 +1817,17 @@ async fn history_data(
 }
 
 async fn show(command: ShowCmd, paths: &Paths, json: bool) -> Result<()> {
-    let mut value = load_run(&command.run, paths).await?;
     if command.events_only {
-        return report(json, value["events"].take());
+        return report(json, history::show::events(&command, paths).await?);
     }
+    let value = history::show::whole(&command, paths).await?;
     tern::emit(json, &value, tern::show)
 }
 
+/// A run with all of its events as `{"run", "events"}`, read in as many
+/// daemon replies as its size takes.
 async fn load_run(run_id: &str, paths: &Paths) -> Result<Value> {
-    let request = crate::model::Command::Show {
-        run_id: run_id.to_string(),
-    };
-    if let Some(result) = ipc::call_opt(paths, request).await? {
-        return Ok(result);
-    }
-    let store = offline_store(paths)?;
-    let run = store
-        .get(run_id)?
-        .ok_or_else(|| CommandError::run_not_found(run_id))?;
-    let events = store.events(run_id)?;
-    Ok(json!({"run": run, "events": events}))
+    history::show::run(run_id, paths).await
 }
 
 fn offline_store(paths: &Paths) -> Result<Store> {
@@ -2119,7 +2211,7 @@ fn truncate(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{FOLLOW_UP_LIFETIME, FollowUp, Memory, RunRecord, TaskMemory};
+    use crate::model::{FOLLOW_UP_LIFETIME, FollowUp, Memory, RunRecord, TaskHold, TaskMemory};
     use chrono::{DateTime, TimeDelta, Utc};
     use std::ffi::OsString;
 
@@ -2185,6 +2277,14 @@ dtstart = "2026-01-01T00:00:00"
                         },
                     )
                     .unwrap();
+                let hold = TaskHold {
+                    pr: "https://example.test/pull/7".into(),
+                    head: "0123456789abcdef0123456789abcdef01234567".into(),
+                    reason: "Release pending".into(),
+                    source_run: run_id.clone(),
+                    updated_at: at,
+                };
+                assert!(store.put_hold(id, &hold).unwrap());
             }
             assert!(
                 store
@@ -2229,6 +2329,20 @@ dtstart = "2026-01-01T00:00:00"
                 "source_run": "report-run",
                 "attempt": 1,
             }])
+        );
+        assert_eq!(
+            value["hold"],
+            json!({
+                "pr": "https://example.test/pull/7",
+                "head": "0123456789abcdef0123456789abcdef01234567",
+                "reason": "Release pending",
+                "source_run": "report-run",
+                "updated_at": at,
+            })
+        );
+        assert_eq!(
+            tern::detail::load(&paths, "other").await.unwrap()["hold"],
+            Value::Null
         );
         assert_eq!(value["next_run"]["rescheduled"], false);
         let text = tern::detail::view(&value, None).plain(180);

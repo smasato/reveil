@@ -116,9 +116,10 @@ pub(super) fn affected(paths: &Paths, snippet: &str) -> Result<Value> {
 ///   run differs, `null` on the side without the task;
 /// - `lost_overrides`: `{task, due_at, reason, because}` for each saved
 ///   next-run override that applies now and that the daemon would discard;
-/// - `lost_context`: `{task, memory, follow_up_keys}` for each task whose
-///   current handoff or pending checks would be discarded, or `null` if
-///   that state could not be read.
+/// - `lost_context`: `{task, memory, follow_up_keys, held_pr}` for each task
+///   whose current handoff, pending checks or held pull request would be
+///   discarded, or `null` if that state could not be read. `held_pr` is the
+///   pull request's URL, `null` when the task keeps or has no hold.
 ///
 /// Fields carry the names and values of the effective JSON, as in
 /// `config show --json`. Only the listed tasks can lose state in the change.
@@ -168,13 +169,16 @@ fn compare(paths: &Paths, before: &Config, after: &Config, mut report: Value) ->
                     .context_loss(old, new, now)
                     .inspect_err(|error| eprintln!("reveil: task context unavailable: {error:#}"))
                     .ok(),
-                Ok(None) => Some((false, Vec::new())),
+                Ok(None) => Some(Default::default()),
                 Err(_) => None, // The override read already reported the open error.
             };
             match loss {
-                Some((memory, keys)) if memory || !keys.is_empty() => {
-                    losses.push(json!({"task": id, "memory": memory, "follow_up_keys": keys}));
-                }
+                Some(loss) if !loss.is_empty() => losses.push(json!({
+                    "task": id,
+                    "memory": loss.memory,
+                    "follow_up_keys": loss.follow_up_keys,
+                    "held_pr": loss.held_pr,
+                })),
                 None => lost_context = None,
                 _ => {}
             }
@@ -225,7 +229,7 @@ fn next_run(task: Option<&Task>, saved: Option<&Override>, now: DateTime<Utc>) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{FollowUp, Memory, RunRecord, RunStatus, TaskMemory};
+    use crate::model::{FollowUp, Memory, RunRecord, RunStatus, TaskHold, TaskMemory};
     use crate::store::{RunEvent, Store};
     use chrono::TimeDelta;
     use std::collections::BTreeMap;
@@ -452,6 +456,14 @@ mod tests {
                     },
                 )
                 .unwrap();
+            let hold = TaskHold {
+                pr: format!("https://example.test/{id}/pull/1"),
+                head: "0123456789abcdef0123456789abcdef01234567".into(),
+                reason: "A private reason to wait".into(),
+                source_run: run.id.clone(),
+                updated_at: now,
+            };
+            assert!(store.put_hold(id, &hold).unwrap());
             let check = FollowUp {
                 task_id: id.clone(),
                 key: "ci".into(),
@@ -503,15 +515,25 @@ mod tests {
         let preview = set(&paths, "disabled", "enabled", "false").unwrap();
         assert_eq!(
             preview["lost_context"],
-            json!([{"task": "disabled", "memory": false, "follow_up_keys": ["after-ci", "ci"]}])
+            json!([{
+                "task": "disabled", "memory": false, "follow_up_keys": ["after-ci", "ci"],
+                "held_pr": null,
+            }])
         );
+        // An edited prompt forgets its decisions but not the pull request it left open.
         let preview = diff(&paths, &candidate.config).unwrap();
         assert_eq!(
             preview["lost_context"],
             json!([
-                {"task": "disabled", "memory": false, "follow_up_keys": ["after-ci", "ci"]},
-                {"task": "edited", "memory": true, "follow_up_keys": ["ci"]},
-                {"task": "removed", "memory": true, "follow_up_keys": ["ci"]},
+                {
+                    "task": "disabled", "memory": false, "follow_up_keys": ["after-ci", "ci"],
+                    "held_pr": null,
+                },
+                {"task": "edited", "memory": true, "follow_up_keys": ["ci"], "held_pr": null},
+                {
+                    "task": "removed", "memory": true, "follow_up_keys": ["ci"],
+                    "held_pr": "https://example.test/removed/pull/1",
+                },
             ])
         );
         assert!(!preview.to_string().contains("A private"));
@@ -531,6 +553,11 @@ mod tests {
             assert_eq!(
                 !store.follow_ups(task).unwrap().is_empty(),
                 id == "kept",
+                "{id}"
+            );
+            assert_eq!(
+                store.task_hold(task).unwrap().is_some(),
+                id != "removed",
                 "{id}"
             );
         }

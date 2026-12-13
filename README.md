@@ -171,18 +171,21 @@ reveil task list
 | `reveil task reschedule TASK --after 2h` | [次回だけ予定を変える](#次回実行の変更) |
 | `reveil task memory show TASK` | [次の実行への引き継ぎ](#引き継ぎと追加確認)を見る |
 | `reveil task memory clear TASK` | 実行履歴を残して引き継ぎを削除する |
+| `reveil task hold show TASK` | [保留中の PR](#保留中の-pr-を引き継ぐ) の URL、コミット、理由を見る |
 | `reveil task follow-up list TASK` | 予約済みの追加確認とそのキーを見る |
 | `reveil task follow-up cancel TASK KEY` | 指定したキーの追加確認だけを取り消す |
 | `reveil wait RUN_ID --timeout 30m` | 実行が完了するか、人の対応待ちになるまで待つ |
 | `reveil insights --days 7 --compare previous` | 直近 7 日間の実績と費用を前の 7 日間と比べる |
 | `reveil schedule --next 24h --group-by hour --estimate-load` | 今後 24 時間の予定と時間帯ごとの負荷を見る |
+| `reveil simulate --against ./candidate/config.toml --next 7d` | 設定を変えずに[起動数、混雑、費用を比較する](#設定変更の影響を見積もる) |
+| `reveil report daily` / `reveil report weekly` | [日次・週次レポート](#日次週次レポート)を Markdown または JSON で出す |
 | `reveil daemon status` | デーモンの稼働を確認する。停止中は終了コード 1 |
 | `reveil daemon stop` | デーモンを正常終了する。実行中の omp は止めない |
 | `reveil daemon resume` | 起動の連続失敗で停止した自動実行を再開する |
 
 </details>
 
-CLI はデーモンを暗黙に起動しません。停止中も設定の確認・編集、保存済みの履歴、`schedule`、`insights`、`task memory show`、`task follow-up list` を使えます。実行操作、`run --dry-run`、`status`、次回の変更、引き継ぎの削除、追加確認の取り消し、名前付きロックの操作にはデーモンが必要です。CLI の更新後は、新しい操作を使う前に[常駐版も更新](#常駐版の更新)してください。
+CLI はデーモンを暗黙に起動しません。停止中も設定の確認・編集、保存済みの履歴、`schedule`、`simulate`、`insights`、`report`、`task memory show`、`task hold show`、`task follow-up list` を使えます。実行操作、`run --dry-run`、`status`、次回の変更、引き継ぎの削除、追加確認の取り消し、名前付きロックの操作にはデーモンが必要です。`history` と `show` の取得方法が変わったため、CLI の更新時には[常駐版も更新](#常駐版の更新)してください。
 
 ## リファレンス
 
@@ -191,7 +194,7 @@ CLI はデーモンを暗黙に起動しません。停止中も設定の確認�
 | 日々の作業を確認する | [Tern のダッシュボード](#tern-のダッシュボード) · [対応待ち](#対応が必要な実行を調べる) · [履歴の絞り込み](#履歴を絞り込む) · [実績と予定の分析](#実績と予定を分析する) |
 | タスクを書く | [設定](#設定) · [設定項目](#設定項目) · [タスクファイルとスニペット](#タスクファイルとスニペット) · [検証と編集](#検証と編集) |
 | 実行時刻を決める | [スケジュール](#スケジュール) · [次回だけの変更](#次回実行の変更) · [引き継ぎと追加確認](#引き継ぎと追加確認) |
-| 実行回数や負荷を抑える | [起動前チェック](#起動前チェック) · [同時実行とロック](#同時実行とロック) · [使用量に合わせた先送りと先取り](#使用量に合わせた先送りと先取り) |
+| 実行回数や負荷を抑える | [起動前チェック](#起動前チェック) · [同時実行とロック](#同時実行とロック) · [タスクごとの費用予算](#タスクごとの費用予算) · [使用量に合わせた先送りと先取り](#使用量に合わせた先送りと先取り) |
 | 実行を追跡・復旧する | [Tern での実行](#tern-での実行) · [結果と復旧](#結果と復旧) · [マージ後の自動解除](#マージ後の自動解除) · [トラブルシューティング](#トラブルシューティング) |
 | CLI をスクリプトから使う | [テキストと JSON](#テキストと-json) · [条件付き操作](#実行前の確認と条件付き操作) · [エラーと保存結果](#json-のエラーと保存結果) |
 | 環境を整える | [シェル補完](#シェル補完) · [launchd による常駐](#launchd-による常駐) · [保存先と通知](#保存先と通知) · [開発](#開発) |
@@ -206,12 +209,12 @@ Tern では `task list`、`task show`、`status`、`history`、`show` を表や�
 | --- | --- |
 | `reveil --json config show` | `settings`、タスクキーを添字にした `tasks`。各タスクの `source` は定義元 |
 | `reveil --json task list` | タスクキーごとの設定。次回を変更したタスクには `next_run_override` が付く |
-| `reveil --json task show TASK` | `task.prompt`、`next_run.at`、`next_run.override`、`memory`、`follow_ups`、`history`。履歴の取得失敗時は `history_error` |
+| `reveil --json task show TASK` | `task.prompt`、`next_run.at`、`next_run.override`、`memory`、`hold`、`follow_ups`、`history`。履歴の取得失敗時は `history_error` |
 | `reveil --json task memory show TASK` | 引き継ぎの内容と `source_run`、`updated_at`。未保存なら `null` |
 | `reveil --json task follow-up list TASK` | `key`、`due_at`、`expires_at`、`attempt`、`reason`、`ref`、`source_run` などを含む配列。予約がなければ `[]` |
 | `reveil --json task show TASK --explain` | `task` はタスクキー。`fields.<設定名>.value` と `source`、順序付きの `prompt_parts`。時間の値は秒単位 |
 | `reveil --json doctor` | `checks` の各項目に `name`、`status`、`message`。必要に応じて `path`、`hint` |
-| `reveil --json status` | `runs`、`occupied_slots`、`max_concurrent`、`overrides`、`usage`、`config_error`、`dispatch_suspended`、`backend_uncertain` |
+| `reveil --json status` | `runs`、`occupied_slots`、`max_concurrent`、`resources`、`overrides`、`usage`、`budgets`、`config_error`、`dispatch_suspended`、`backend_uncertain` |
 | `reveil --json show RUN_ID` | `run.status`、`run.summary`、`run.artifacts`、`run.cleanup`、`run.rescheduled`、`events` |
 
 実行の理由を集計するには、表示文の `events[].reason` ではなく `events[].version` と `events[].kind` を使います。バージョン `1` では、たとえば `usage_pulled_forward` に先取りの判断に使った `window`、残量の百分率 `remaining`、リセット時刻 `resets_at` が付きます。次回の変更が使用量による先送りかどうかは `next_run.override.usage_deferred` で判別できます。
@@ -231,7 +234,22 @@ reveil --json task list --fields id,enabled,model,next_run
 
 `category` は `needs_reply`（返答や判断待ち）、`needs_recovery`（失敗などからの復旧待ち）、`pr_closed`（未マージで終了）、`unclassified`（返答待ちかマージ待ちか未確認）のいずれかです。`attention --all` は追跡中の `waiting_for_merge`（マージ待ち）と `released`（解除済み）も含めます。
 
-`show --events-only` は時系列のイベント配列だけを返します。`task list --summary` はタスクキーごとに `id`、`enabled`、`model`、`next_run`、`last_status`、`source` を返し、プロンプトを省きます。`--fields` で必要な項目だけを選べます。
+`task list --summary` はタスクキーごとに `id`、`enabled`、`model`、`next_run`、`last_status`、`source` を返し、プロンプトを省きます。`--fields` で必要な項目だけを選べます。
+
+### 実行のイベントを絞り込む
+
+`show RUN_ID` は実行と全イベントを返します。イベントの合計がデーモンの 1 応答の上限（4 MiB）を超えても、CLI が分けて読み込みます。実行のスナップショットが不要なら、`--events-only` に `--fields` を付けると取得量を減らせます。
+
+```sh
+reveil --json show RUN_ID --events-only --fields at,kind,reason,status
+reveil --json show RUN_ID --events-only --page --limit 50 --fields at,kind,reason
+reveil --json show RUN_ID --events-only --cursor CURSOR --limit 50 --fields at,kind,reason
+```
+
+- `--events-only` は古い順のイベント配列を返します。`--limit N` で先頭から N 件に絞れます。N は 1 以上です。
+- `--page` または `--cursor` を付けると `{"events": [...], "next_cursor": ...}` を返します。既定は 20 件です。`next_cursor` が `null` になるまで、同じ実行 ID に対して続きを取得できます。
+- `--fields` にはイベント直下の `version`、`kind`、`at`、`status`、`reason`、`run`、`window`、`remaining`、`resets_at`、`follow_up`、`fingerprint`、`due_at`、`source_run`、`base_sha`、`data` を指定できます。そのイベントにない項目は `null` です。
+- `show` で `--limit`、`--page`、`--cursor`、`--fields` を使うには `--events-only` が必要です。
 
 ### 履歴を絞り込む
 
@@ -246,6 +264,7 @@ reveil --json history --needs-action --agent-started
 - `--time-field` は絞り込みと降順の並べ替えに使う時刻です。既定は `created_at`。`finished_at` は直近の区間の終了時刻、`first_result_at` は最初に終了を記録したイベントの時刻で、再開しても変わりません。指定した時刻のない実行は除きます。
 - `--status` は列挙した状態のいずれか、`--reason` は指定した `kind` のイベントがある実行を選びます。たとえば `--reason pr_closed` は PR を再オープンした後も該当します。現在も対応が必要な実行には `--needs-action` を使います。`--agent-started` は omp を起動した実行だけを選びます。
 - 既定では条件に合う最新 20 件を配列で返します。`--limit N` で件数を変えられます。`--all` は `--limit` を無視して全件を取得します。
+- `--fields` を指定すると、必要な項目だけを取得します。実行の各項目に加え `first_result_at`、`auto_clear_candidate`、`pr_closed_unmerged` を指定できます。後者 2 項目はデーモン停止中は `null` です。列名が空または不明なら、該当する実行がなくても `invalid_arguments` です。
 
 大量の履歴を少しずつ取得する場合は、`--all` の代わりに `--page` を使います。次の例は最後のページです。
 
@@ -274,7 +293,42 @@ reveil --json schedule --next 7d --group-by hour --estimate-load
 
 `schedule` は有効なタスクの予定を `occurrences` に返します。`--next` は 1 秒〜366 日、既定は `24h` です。`kind` は `regular`（通常）、`manual`（手動変更）、`agent`（omp の指定）、`usage`（使用量による先送り）です。`--group-by hour` または `day` を付けると、一覧の代わりに端末の現地時刻で集計した `buckets` を返します。予定を計算できなかったタスクは集計から除き、`errors` に載せます。
 
-`--estimate-load` は過去 30 日間の各タスクの直近最大 50 件から、起動率と平均実行時間を使って負荷を見積もります。`expected_secs` は予想実行秒数の合計、`slot_use` は時間帯の実行枠に占める割合です。`unestimated` が 0 でなければ推定できた分だけの値で、全件が推定不能なら `null` です。根拠は `load.tasks` で確認できます。
+`--estimate-load` は過去 30 日間の各タスクの直近最大 50 件から、起動率と平均実行時間を求めます。再開した実行では各区間の稼働時間を合算し、人の対応待ちは含めません。根拠は `load.tasks`、通常の予定とは別に集計した予約済みの追加確認は `follow_ups.pending` にあります。
+
+予定が集中する時間と、実際に枠が埋まりそうな時間は区別してください。
+
+- `expected_secs` と `slot_use` は、その時間帯に予定した実行の全所要時間と、利用可能な枠に対する割合です。`unestimated` があれば推定できた分だけを集計し、全件が推定不能なら `null` です。
+- `buckets[].forecast.slots.use` は、実行中の作業、キュー、追加確認、時間帯をまたぐ作業を反映した枠の使用率です。たとえば 9:50 開始で 30 分かかる実行は、9 時台に 10 分、10 時台に 20 分を計上します。10 時台に新しい予定がなくても枠を使います。
+- `forecast.resources` はリソース別の稼働秒数、最大同時使用数、満杯の時間などを示します。`forecast.waits.longest` には待ち時間が長い順に最大 5 件、`forecast.beyond` には期間内に終わらない作業を載せます。
+
+起動率を使った予測であり、開始時刻の保証ではありません。推定から除いた件数は `forecast.unknown`、今後の使用量や人によるロック解除など予測に織り込めない条件は `forecast.not_projected` で確認します。
+
+### 設定変更の影響を見積もる
+
+```sh
+reveil --json simulate --against ./candidate/config.toml --next 7d
+```
+
+`simulate` は同じ時刻と履歴を使い、現在の設定 `current` と候補 `candidate` を比較します。候補の隣の `tasks/` と `snippets/` も読みます。ファイルや予約を変更せず、タスクも起動しません。`--next` は 1 秒〜366 日、既定は `7d` です。
+
+`delta` は候補から現在の値を引いた差です。`expected_launches`、`expected_usd`、`waiting_secs` で起動数、費用、待ち時間を比べられます。`tasks` にはタスク別の差分と推定の根拠、`unknown` には実績や単価が不足したタスクなどを返します。
+
+費用は直近の起動最大 20 件の実績を使います。`null` は不明、`unestimated` や `unpriced_launches` があれば合計は推定できた分だけです。`budget_usd` は期間にかかる暦日・週の予算額で、すでに使った分を引いた残額ではありません。`over_budget` は目安です。予算による停止を仮定して起動数や費用を切り下げることはありません。
+
+### 日次・週次レポート
+
+```sh
+reveil report daily
+reveil report weekly
+reveil --json report daily --since 2026-12-01T00:00:00+09:00 --until 2026-12-02T00:00:00+09:00
+reveil --json report weekly | jq '.cost.roles, .increased, .forecast.busiest'
+```
+
+既定は端末の現地時刻で書いた Markdown です。`--json` では UTC の時刻を返します。期間は RFC 3339 の `--since` 以上、`--until` 未満で、最長 31 日です。終了は既定で現在、開始は終了の 24 時間前または 7 日前です。
+
+- `daily` は最初の結果が出た時刻で 1 回だけ数えます。前の期間に結果を出し、今回の期間に再開して終了した実行は `resumed` に分けます。費用は期間内のリクエストだけを集計します。
+- `weekly` は予定時刻で実行を選び、各会話の費用全体を集計します。直前の同じ長さの期間との差、費用が増えたタスク、変更なしで終えた実行の費用、対応待ち時間、今後 7 日間の混雑を確認できます。
+- `attention` と `active` は過去の期間を指定しても現在の状態です。予測も現在から計算します。PR や CI の最新状態は外部に問い合わせません。`cost.partial` が `true` なら金額は判明した分の下限です。
 
 ### 実行前の確認と条件付き操作
 
@@ -356,6 +410,7 @@ Insights では過去 7・14・30 日を切り替えられます。`no_changes` 
 | 使用量が少ないため先送り | `usage_deferred` | `skipped` |
 | 先取り済みのため通常予定を見送り | `early_covered` | `skipped` |
 | 同じタスクがロック中のため見送り | `task_locked` | `skipped` |
+| タスクの費用が日次または週次の予算に到達 | `budget_exceeded` | `skipped` |
 
 Insights の **Task outcomes and waits** では、タスクごとに次の値を確認できます。
 
@@ -424,6 +479,8 @@ Schedule は RRULE と次回の変更から計算した予定です。変更時�
 | `preflight` | `[]` | worktree 作成前の[起動前チェック](#起動前チェック) |
 | `worktree_preflight` | `[]` | worktree 作成後の起動前チェック |
 | `sources` | `[]` | [変更を調べるファイル](#対象ファイルに変更があるときだけ実行する)の glob 配列。空なら判定しない |
+| `inputs` | `[]` | [再判定の対象にする外部ファイル](#外部ファイルの変更で再判定する)のパスの配列 |
+| `budget` | なし | [タスクごとの費用予算](#タスクごとの費用予算)。`daily_usd`、`weekly_usd` の一方または両方 |
 | `reschedule` | `false` | omp に[次回実行の変更](#次回実行の変更)を許可 |
 | `reschedule_min` / `reschedule_max` | `"15m"` / `"7d"` | omp が指定できる次回までの時間の下限と上限 |
 | `follow_up` | `false` | 通常の予定を変えずに omp が[追加確認を予約](#引き継ぎと追加確認)することを許可 |
@@ -489,13 +546,13 @@ reveil --json config affected --snippet read-only
 
 両コマンドとも `settings` と `tasks` に差分、`next_runs` に次回予定の変更、`lost_overrides` に取り消される保存済みの次回指定とその理由を返します。変更時刻を過ぎた指定も、設定の変更で破棄される場合は `lost_overrides` に残ります。
 
-`lost_context` には、引き継ぎや追加確認を失うタスクだけが並びます。たとえば次の結果では、`docs-review` を無効にすると `pr-123-ci` の予約は取り消されますが、引き継ぎは残ります。
+`lost_context` には、引き継ぎ、追加確認、保留中の PR の記録を失うタスクだけが並びます。たとえば次の結果では、`docs-review` を無効にすると `pr-123-ci` の予約は取り消されますが、引き継ぎは残ります。
 
 ```json
-{"lost_context": [{"task": "docs-review", "memory": false, "follow_up_keys": ["pr-123-ci"]}]}
+{"lost_context": [{"task": "docs-review", "memory": false, "follow_up_keys": ["pr-123-ci"], "held_pr": null}]}
 ```
 
-`memory` は引き継ぎを破棄するかどうかを示し、本文は表示しません。JSON の `lost_context` は破棄対象がなければ `[]`、保存状態を読み取れなければ `null` です。通常の出力では読み取り失敗を `unavailable` と表示します。
+`memory` は引き継ぎを破棄するかどうかを示し、本文は表示しません。`held_pr` はタスクの削除で記録を失う PR の URL です。PR 自体は閉じません。JSON の `lost_context` は破棄対象がなければ `[]`、保存状態を読み取れなければ `null` です。通常の出力では読み取り失敗を `unavailable` と表示します。
 
 `config affected` には拡張子を除いたスニペット名を指定します。無効なタスクも含め、参照しているタスクの定義元 `source` と、取り込み箇所 `parts`（`header`、`body`、`footer`）を確認できます。
 
@@ -606,6 +663,31 @@ omp は `success` / `no_changes` の[レポート](#レポートと片付け)に
 
 Tern のタスク詳細で **Task memory** を確認し、**Clear memory**、**Confirm** の順に選ぶと引き継ぎを削除できます。予約済みの追加確認、過去のレポート、指示全文、会話は消えません。認証情報や秘密は書かないでください。
 
+### 保留中の PR を引き継ぐ
+
+リリース待ちなどで後日同じ PR の作業を続ける場合、`success` または `no_changes` の `result.json` に `hold` を付けます。`summary` から URL やコミットを読み取る必要はありません。
+
+```json
+{
+  "outcome": "no_changes",
+  "summary": "リリース後に既存の PR を更新します。",
+  "artifacts": [],
+  "hold": {
+    "pr": "https://github.com/OWNER/REPO/pull/123",
+    "head": "0123456789abcdef0123456789abcdef01234567",
+    "reason": "リリース PR #456 のマージ待ち"
+  }
+}
+```
+
+`pr` は認証情報、クエリ、フラグメントを含まない PR の HTTP(S) URL で、最大 2048 バイトです。`head` は 40 桁または 64 桁の完全なコミット ID、`reason` は空でない 1 行、240 文字以内です。
+
+`reveil --json task hold show TASK` は記録に `source_run` と `updated_at` を加えて返します。記録がなければ `null` です。Tern のタスク詳細では **Held pull request** に表示します。
+
+タスクごとに 1 件を保存します。省略すれば前の記録を保持します。解決後は `"hold": {"resolved": "https://github.com/OWNER/REPO/pull/123"}` のように同じ URL を指定します。古い会話を再開しても、その後の実行が更新・解決した情報を上書きできません。
+
+プロンプトの変更やタスクの無効化では消えません。タスクを削除した場合や、記録した実行の成功が取り消された場合は破棄します。保留は作業の許可でもロックでもなく、次回の実行時刻も変えません。作業を続ける前に、PR が開いていること、対象リポジトリと HEAD が記録に合うことを確認してください。
+
 ### 追加確認を予約する
 
 レポート 1 件につき `follow_up` を 1 件指定できます。`reschedule = true` は不要です。
@@ -679,9 +761,22 @@ omp に依頼する前に、実行できる状態か、作業対象があるか�
 | --- | --- |
 | `0` | 次のチェックへ進む |
 | `10` | 作業対象なし。残りのチェックと omp を実行せず `no_changes`。通知なし |
+| `11` | 判定不能。残りのチェックを続け、すべて通ればキーや `sources` が同じでも omp を起動 |
 | その他・時間切れ | 残りのチェックと omp を実行せず `skipped`。失敗したコマンドと出力末尾を `summary` に残して通知 |
 
 チェックで終了しても同じタスクはブロックしません。作成済みの worktree は片付けます。定期実行、手動の `run`、追加確認でチェックしますが、`resume` やタブでの続行時には実行しません。
+
+外部 API から対象を取得できず、omp に判断を任せたい場合は `exit 11` を使います。後続のチェックが `10` やエラーを返した場合は、その結果で止まります。以前 `11` をエラーとして使っていたチェックは、停止させるなら `1` などに変更してください。
+
+両段階のチェックで次の環境変数を使えます。該当する情報がない変数は未設定です。
+
+| 環境変数 | 内容 |
+| --- | --- |
+| `REVEIL_RUN_ID` / `REVEIL_TASK_ID` | 今回の実行 ID とタスクキー |
+| `REVEIL_TRIGGER` | `regular`、`manual`、`rescheduled`、`pulled_forward`、`follow_up` のいずれか |
+| `REVEIL_FOLLOW_UP_KEY` / `REVEIL_FOLLOW_UP_REF` | 追加確認のキーと、指定があれば参照先 |
+| `REVEIL_MEMORY_PATH` | 引き継ぎがある場合に、起動時点の `task memory show` の内容を JSON で保存したファイル |
+| `REVEIL_PREFLIGHT_KEY` | チェックが比較用のキーを書き込むファイルのパス |
 
 ### 前回と同じ状態なら omp を起動しない
 
@@ -695,7 +790,22 @@ printf '%s\n' 'pino 10.4.0>10.4.1' > "$REVEIL_PREFLIGHT_KEY"
 
 実行内容は展開後のプロンプト、モデルと推論レベル、advisor、リポジトリと起点、両方の起動前チェック、`sources`、制限時間、omp に許可した次回変更の範囲、`follow_up` の設定から判定します。スニペットの内容を変えると再評価します。説明文や実行予定だけを変えても再評価しません。
 
-最後に書かれた内容を使い、空のキーと 64 KiB を超えるキーは無視します。手動の `run`、次回変更による実行、追加確認ではキーが同じでも再確認します。先取りした実行では通常どおり比較します。
+最後に書かれた内容を使います。空または空白だけならキーなしです。UTF-8 として読めないキーや、改行を含めて 64 KiB（65,536 バイト）を超えるキーは、`sources` だけで判断せず判定不能として扱います。比較時の判定不能は `history --reason preflight_inconclusive` で確認できます。次の比較でも、それ以前の判断は使いません。
+
+手動の `run`、次回変更による実行、追加確認ではキーが同じでも再確認します。先取りした実行では通常どおり比較します。
+
+### 外部ファイルの変更で再判定する
+
+チェックがリポジトリ外のスクリプトや設定ファイルを使う場合、`inputs` にそのパスを指定します。
+
+```toml
+preflight = ["$HOME/.config/reveil/bin/check-deps"]
+inputs = ["~/.config/reveil/bin/check-deps", "~/.config/reveil/deps.toml"]
+```
+
+`inputs` は絶対パスまたは `~/` で始まるパスの配列です。glob は展開しません。パスや内容が変わると、キーや `sources` が前回と同じでも再判定します。ファイルの作成・削除も変更です。読めないファイル、ディレクトリ、チェック中に変わった内容は判定不能として扱います。
+
+`inputs` だけでは起動を省きません。キーまたは `sources` と組み合わせてください。`inputs` の変更で引き継ぎ、追加確認、次回指定は失われません。
 
 ### 対象ファイルに変更があるときだけ実行する
 
@@ -713,6 +823,22 @@ sources = ["src/**/*.rs", "Cargo.toml", "README.md"]
 - キーも使う場合は、前回が `no_changes` でキーも一致する必要があります。`worktree_preflight` を指定すると、最後に書かれたキーを確認するため、worktree を作りチェックを終えてから判定します。起動を省いた場合は worktree を片付けます。
 - 手動の `run`、次回変更による実行、追加確認では、差分がなくても再確認します。チェック自体が終了コード 10 を返した場合は別です。
 - 新版の公開、Issue の追加、時間の経過は Git の差分に現れません。こうしたタスクには、外部の状態を反映した起動前チェックのキーを使ってください。
+
+## タスクごとの費用予算
+
+`[defaults]` または対象タスクに、米ドルで正の金額を指定します。日次・週次の片方だけでも構いません。タスクに書いた `budget` は既定の `budget` 全体を置き換えます。
+
+```toml
+budget = { daily_usd = 5, weekly_usd = 20 }
+```
+
+予算の判定では、リクエストごとの費用を 0.000000001 米ドル単位に四捨五入してから合算します。たとえば 0.10 米ドルのリクエスト 10 件で 1 米ドルの上限に達します。集計はタスクの `timezone` に従い、日次は午前 0 時、週次は月曜の午前 0 時にリセットします。
+
+どちらかの上限に達すると、その期間と上限ごとに 1 回通知します。両方が予算内になるまで、定期実行と次回指定は `skipped`、先取りは停止、追加確認は期限まで待機します。見送った定期実行は後でまとめて実行しません。
+
+予算は新しい自動起動を止める設定です。進行中の実行は中断しません。手動の `run` と `resume` は可能で、その費用も含めます。会話の記録から確認できた金額を使うため、実際の請求額の上限は保証しません。
+
+`reveil --json status` の `budgets.<タスクキー>` で `limits`、`spent`、`state` を確認できます。`checking` は集計待ち、`available` は予算内、`exceeded` は上限到達です。`spent.incomplete` が `true` の場合は単価不明や会話の欠落などがあり、金額は下限です。Tern では **Task budgets** に表示します。見送った実行は `reveil --json history --reason budget_exceeded` で調べられます。
 
 ## 使用量に合わせた先送りと先取り
 
@@ -819,7 +945,7 @@ omp が待機状態になっただけでは成功としません。reveil が指
 
 レポートは作業の完了時に書きます。途中の報告を残すと、omp が止まった時点で最終結果として扱われます。再開や人の返信後にも新しい報告が必要です。報告の欠落、必須項目の不備、JSON の構文エラー、1 MiB を超えるレポートは `unknown` になります。報告済みの対応待ちに advisor の返答だけが続いた場合は、未解決の `attention` を維持します。
 
-`success` / `no_changes` のときだけ、任意の [`next_run`](#omp-に次回を指定させる)、[`memory` と `follow_up`](#引き継ぎと追加確認) を使えます。いずれかの値が不正でも、その項目だけを無視し、結果とほかの有効な項目を保存します。採用しなかった理由は `reveil show RUN_ID` のイベントで確認できます。
+`success` / `no_changes` のときだけ、任意の [`next_run`](#omp-に次回を指定させる)、[`memory` と `follow_up`](#引き継ぎと追加確認)、[`hold`](#保留中の-pr-を引き継ぐ) を使えます。いずれかの値が不正でも、その項目だけを無視し、結果とほかの有効な項目を保存します。採用しなかった理由は `reveil show RUN_ID` のイベントで確認できます。
 
 `success` / `no_changes` では結果と会話参照を保存し、実行タブを閉じて `wt remove` で worktree を片付けます。
 
@@ -910,10 +1036,11 @@ reveil doctor --login-shell
 
 | 相対パス | 内容 |
 | --- | --- |
-| `state.sqlite3` | 実行状態、履歴、イベント、会話参照、タスクの引き継ぎ、追加確認の予約、スケジュールの進捗、次回の変更、名前付きロック |
+| `state.sqlite3` | 実行状態、履歴、イベント、会話参照、引き継ぎ、保留中の PR、追加確認の予約、予算の通知記録、スケジュールの進捗、次回の変更、名前付きロック |
 | `daemon.sock` | CLI とデーモン間の Unix ソケット |
 | `daemon.log` | LaunchAgent の標準出力と標準エラー |
 | `runs/RUN_ID/initial-prompt.txt` | 作業場所や報告方法を含む初回の指示全文 |
+| `runs/RUN_ID/memory.json` | 起動前チェックに渡す引き継ぎの写し。引き継ぎとチェックがある場合のみ作成 |
 | `runs/RUN_ID/*.log` | `preflight.log`、`setup.log`、`worktree-preflight.log`、`cleanup.log` |
 | `runs/RUN_ID/result.json` | 初回の結果レポート。`resume` 後は `segment-N/result.json` |
 | `runs/RUN_ID/sessions/` | omp が保存する実行の会話ファイル。SQLite には参照を保存 |
@@ -925,7 +1052,7 @@ reveil doctor --login-shell
 
 ### 通知
 
-対応待ち、失敗、中断、タイムアウト、結果不明、起動前チェックの失敗、自動実行の停止、Tern への接続待ちの開始、worktree の削除失敗を macOS に通知します。[自動解除を待っている PR](#マージ後の自動解除) が未マージのまま閉じたときも通知します。正常終了や作業対象なしでは通知しません。
+対応待ち、失敗、中断、タイムアウト、結果不明、起動前チェックの失敗、予算への到達、自動実行の停止、Tern への接続待ちの開始、worktree の削除失敗を macOS に通知します。[自動解除を待っている PR](#マージ後の自動解除) が未マージのまま閉じたときも通知します。正常終了や作業対象なしでは通知しません。
 
 デーモンは通知の送信を待たずに、次の予定や CLI からの要求を処理します。通知は `osascript` で順に 1 回ずつ送り、再送しません。送信待ちが 64 件あるときは、新しい通知を破棄してログに記録します。デーモンの終了時は送信を最長 2 秒待ちます。
 

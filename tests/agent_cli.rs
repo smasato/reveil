@@ -150,6 +150,42 @@ async fn stale_commands_do_not_mutate_a_later_segment_and_preview_never_enqueues
             .len(),
         1
     );
+    let shown = fixture.json(&["show", "r"], 0);
+    assert_eq!(shown["run"]["id"], "r");
+    assert_eq!(shown["events"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        fixture.json(
+            &[
+                "show",
+                "r",
+                "--events-only",
+                "--fields",
+                "reason,status",
+                "--page",
+                "--limit",
+                "1"
+            ],
+            0
+        ),
+        json!({"events": [{"reason": "test outcome", "status": "failed"}], "next_cursor": null})
+    );
+    for (args, code) in [
+        (&["show", "missing", "--events-only"][..], "run_not_found"),
+        (
+            &["show", "r", "--fields", "reason"][..],
+            "invalid_arguments",
+        ),
+        (
+            &["show", "r", "--events-only", "--fields", "summary"][..],
+            "invalid_arguments",
+        ),
+        (
+            &["history", "--status", "queued", "--fields", "id,nope"][..],
+            "invalid_arguments",
+        ),
+    ] {
+        assert_eq!(fixture.json(args, 1)["error"]["code"], code, "{args:?}");
+    }
     assert_eq!(
         fixture.json(
             &["clear", "r", "--if-status", "failed", "--if-segment", "1"],

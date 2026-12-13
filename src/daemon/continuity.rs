@@ -1,7 +1,8 @@
-//! A successful report can leave context or arrange a separate check. Neither
-//! modifies the recurrence cursor, a next-run override or a live conversation.
+//! A successful report can leave context, hold a pull request for a later run
+//! or arrange a separate check. None of these modifies the recurrence cursor,
+//! a next-run override or a live conversation.
 
-use super::report::FollowUpRequest;
+use super::report::{FollowUpRequest, HoldRequest};
 use super::*;
 
 const MAX_CHECKS: u32 = 3;
@@ -141,6 +142,76 @@ impl Engine {
             .note(&run.id, at, &format!("follow_up ignored: {why}"), json!({}))
     }
 
+    /// The pull request a task holds for its later runs changes only when a
+    /// successful report says so outright: an omitted field leaves it alone,
+    /// and a run cannot touch a hold recorded after it launched. Like
+    /// [`Self::apply_context`] this shares the business result's transaction.
+    /// A hold is a record for later runs: it locks, schedules and approves
+    /// nothing.
+    pub(super) fn apply_hold(
+        &mut self,
+        run: &RunRecord,
+        request: Option<Result<HoldRequest, String>>,
+    ) -> Result<()> {
+        let Some(request) = request else {
+            return Ok(());
+        };
+        let at = run.finished_at.expect("committed report has a timestamp");
+        let config = Arc::clone(&self.config);
+        let why = match (config.tasks.get(&run.task_id), request) {
+            _ if !run.status.is_success() => {
+                "only success and no_changes may update task state".to_owned()
+            }
+            (None, _) => "task is no longer configured".to_owned(),
+            (_, Err(why)) => why,
+            (Some(task), Ok(HoldRequest::Hold { pr, head, reason })) => {
+                let hold = TaskHold {
+                    pr,
+                    head,
+                    reason,
+                    source_run: run.id.clone(),
+                    updated_at: at,
+                };
+                if self.store.put_hold(&task.id, &hold)? {
+                    return self.store.note(
+                        &run.id,
+                        at,
+                        "held pull request recorded",
+                        json!({"hold": hold}),
+                    );
+                }
+                self.hold_refusal(task, None)?
+            }
+            (Some(task), Ok(HoldRequest::Resolve(pr))) => {
+                if self.store.resolve_hold(&task.id, &run.id, &pr)? {
+                    return self.store.note(
+                        &run.id,
+                        at,
+                        "held pull request resolved",
+                        json!({"hold_resolved": pr}),
+                    );
+                }
+                self.hold_refusal(task, Some(&pr))?
+            }
+        };
+        self.store
+            .note(&run.id, at, &format!("hold ignored: {why}"), json!({}))
+    }
+
+    /// Why the store kept the hold of `task` as it is. `resolved` is the pull
+    /// request a report called resolved, when that was the change.
+    fn hold_refusal(&self, task: &Task, resolved: Option<&str>) -> Result<String> {
+        Ok(match (self.store.task_hold(task)?, resolved) {
+            (None, None) => "a later run already withdrew or resolved the hold".to_owned(),
+            (None, Some(_)) => "the task holds no pull request".to_owned(),
+            (Some(held), Some(pr)) if held.pr != pr => format!("the task holds {}", held.pr),
+            (Some(held), _) => format!(
+                "run {} recorded the hold after this run launched",
+                held.source_run
+            ),
+        })
+    }
+
     /// Keep due checks in their durable store until they actually get a slot.
     /// Waiting on usage, a human or a previous run never changes the schedule.
     pub(super) fn ready_checks(&mut self, now: DateTime<Utc>) -> Result<Vec<FollowUp>> {
@@ -159,6 +230,7 @@ impl Engine {
             };
             if task.enabled
                 && task.follow_up
+                && self.budgets.block(task, now).is_none()
                 && self.manual_due(&task.id).is_none()
                 && (!task.usage_defer || self.usage_block(task, now).is_none())
                 && self.store.blocking(&task.id, None)?.is_none()

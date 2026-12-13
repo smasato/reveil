@@ -11,15 +11,28 @@
 //! A check may also write a key describing the state it saw to the file named
 //! by [`KEY_ENV`]. The daemon compares it with the last keyed `no_changes`
 //! decision only when the effective task and any declared sources match.
+//!
+//! A check that cannot tell exits with [`INCONCLUSIVE`]. The remaining checks
+//! still run, and unless one of them stops the run, omp starts whatever the
+//! key and the sources say. A key reveil cannot keep, and a task `inputs`
+//! file that is unreadable or changed while the checks ran, have the same
+//! effect.
+//!
+//! Both stages tell a check which run it decides for through the `REVEIL_*`
+//! variables below.
 
+use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use eyre::{Context, Result};
+use sha2::{Digest, Sha256};
+
+use crate::model::{FollowUp, RunTrigger, Task, TaskMemory};
 
 /// Upper bound for one `preflight` command; checks are meant to be quick probes.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
@@ -31,7 +44,25 @@ pub const WORKTREE_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 /// Environment variable naming the file a check may write its key to.
 pub const KEY_ENV: &str = "REVEIL_PREFLIGHT_KEY";
 
-/// Longest key kept; a longer one is ignored, so the run always starts omp.
+/// Environment variables naming the run a check decides for and its task.
+const RUN_ID_ENV: &str = "REVEIL_RUN_ID";
+const TASK_ID_ENV: &str = "REVEIL_TASK_ID";
+
+/// Environment variable telling what queued the run: `regular`, `manual`,
+/// `rescheduled`, `pulled_forward` or `follow_up`.
+const TRIGGER_ENV: &str = "REVEIL_TRIGGER";
+
+/// Environment variables with the key and the reference URL of the check a
+/// follow-up run was started for. Unset in every other run; the reference
+/// also when the request named none.
+const FOLLOW_UP_KEY_ENV: &str = "REVEIL_FOLLOW_UP_KEY";
+const FOLLOW_UP_REF_ENV: &str = "REVEIL_FOLLOW_UP_REF";
+
+/// Environment variable naming a file with the task's memory as JSON; unset
+/// when the task has none.
+const MEMORY_PATH_ENV: &str = "REVEIL_MEMORY_PATH";
+
+/// Longest key kept; a longer one cannot be compared, so the run starts omp.
 const MAX_KEY_BYTES: u64 = 64 * 1024;
 
 /// Output kept in the failure summary; the full output stays in the log.
@@ -39,6 +70,10 @@ const OUTPUT_TAIL_CHARS: usize = 300;
 
 /// Exit status a check uses to report that the task has nothing to do.
 pub const NOTHING_TO_DO: i32 = 10;
+
+/// Exit status a check uses to report that it could not tell whether the
+/// task has work: omp decides, and no earlier decision is reused.
+pub const INCONCLUSIVE: i32 = 11;
 
 /// Why preflight stopped the run before omp started.
 #[derive(Debug, PartialEq, Eq)]
@@ -54,90 +89,347 @@ pub enum Stop {
     SourcesUnchanged(String),
 }
 
-/// Run `commands` in `cwd`, appending each command line, its output and
-/// status to `log`. Each command sees [`KEY_ENV`] set to `key`. Returns
-/// `None` when all succeed, or why the first check that did not succeed
-/// stopped the run. Errors mean the checks could not be run at all.
-pub async fn run(
-    commands: &[String],
-    cwd: &Path,
-    log: &Path,
-    key: &Path,
-    timeout: Duration,
-) -> Result<Option<Stop>> {
-    for command in commands {
-        let mut sink = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(log)
-            .wrap_err_with(|| format!("open {}", log.display()))?;
-        writeln!(sink, "$ {command}")?;
-        let start = sink.seek(SeekFrom::End(0))?;
-        // Output goes to the log file rather than pipes, so background
-        // processes that inherit it cannot stall the daemon.
-        let mut child = tokio::process::Command::new("/bin/sh")
+/// What a run's finished checks leave to compare with an earlier run.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Seen {
+    /// Nothing to compare: the run is a follow-up, or its task declares no
+    /// sources and its checks wrote no key.
+    Nothing,
+    /// The key the checks left, if any, and what identifies the task
+    /// definition together with the contents of its `inputs`.
+    Inputs {
+        key: Option<String>,
+        fingerprint: String,
+    },
+    /// Why omp must decide. No earlier decision applies to this run, and no
+    /// later run may reuse one through it.
+    Inconclusive(String),
+}
+
+/// One run's checks. Both stages share the key file, the environment that
+/// tells a check which run it decides for, and whatever keeps their verdict
+/// from being compared with an earlier run.
+pub(crate) struct Checks<'a> {
+    task: &'a Task,
+    run_id: &'a str,
+    trigger: RunTrigger,
+    follow_up: Option<&'a FollowUp>,
+    key: PathBuf,
+    /// The task's memory as a private JSON file, when it has any.
+    memory: Option<PathBuf>,
+    /// A check exited with [`INCONCLUSIVE`].
+    inconclusive: bool,
+    /// What [`fingerprint`] said when the first check started, for a
+    /// compared run of a task with `inputs`. An edit while the checks ran
+    /// means their key may describe either version.
+    before: Option<Result<String, String>>,
+}
+
+impl<'a> Checks<'a> {
+    /// Set up the checks of run `run_id` in its private directory `dir`.
+    /// `follow_up` is the check a follow-up run was started for, `memory`
+    /// what the task remembers from earlier runs.
+    pub(crate) fn prepare(
+        task: &'a Task,
+        run_id: &'a str,
+        trigger: RunTrigger,
+        follow_up: Option<&'a FollowUp>,
+        dir: &Path,
+        memory: Option<&TaskMemory>,
+    ) -> Result<Self> {
+        let checked = !task.preflight.is_empty() || !task.worktree_preflight.is_empty();
+        let memory = match memory {
+            Some(memory) if checked => {
+                let path = dir.join("memory.json");
+                let json = serde_json::to_vec(memory).wrap_err("encode task memory")?;
+                OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&path)
+                    .and_then(|mut file| file.write_all(&json))
+                    .wrap_err_with(|| format!("write {}", path.display()))?;
+                Some(path)
+            }
+            _ => None,
+        };
+        Ok(Self {
+            task,
+            run_id,
+            trigger,
+            follow_up,
+            key: dir.join("preflight.key"),
+            memory,
+            inconclusive: false,
+            before: None,
+        })
+    }
+
+    /// Run `commands` in `cwd`, appending each command line, its output and
+    /// status to `log`. Returns `None` when no check stops the run, or why
+    /// the first one that did stopped it. A check that exits with
+    /// [`INCONCLUSIVE`] does not stop the run; [`Checks::seen`] reports it
+    /// once every stage has run. Errors mean the checks could not be run at
+    /// all.
+    pub(crate) async fn run(
+        &mut self,
+        commands: &[String],
+        cwd: &Path,
+        log: &Path,
+        timeout: Duration,
+    ) -> Result<Option<Stop>> {
+        // Not earlier: a run may wait long for its turn in the repository.
+        if self.before.is_none() && self.follow_up.is_none() && !self.task.inputs.is_empty() {
+            self.before = Some(fingerprint(self.task));
+        }
+        for command in commands {
+            let mut sink = OpenOptions::new()
+                .append(true)
+                .create(true)
+                .mode(0o600)
+                .open(log)
+                .wrap_err_with(|| format!("open {}", log.display()))?;
+            writeln!(sink, "$ {command}")?;
+            let start = sink.seek(SeekFrom::End(0))?;
+            // Output goes to the log file rather than pipes, so background
+            // processes that inherit it cannot stall the daemon.
+            let mut child = self
+                .shell(command, cwd)
+                .stdin(Stdio::null())
+                .stdout(sink.try_clone()?)
+                .stderr(sink.try_clone()?)
+                .kill_on_drop(true)
+                .spawn()
+                .wrap_err_with(|| format!("execute preflight `{command}`"))?;
+            let failure = match tokio::time::timeout(timeout, child.wait()).await {
+                Ok(status) => {
+                    let status =
+                        status.wrap_err_with(|| format!("wait for preflight `{command}`"))?;
+                    writeln!(sink, "[{status}]")?;
+                    match status.code() {
+                        Some(NOTHING_TO_DO) => {
+                            let tail = output_tail(log, start)?;
+                            return Ok(Some(Stop::NothingToDo(if tail.is_empty() {
+                                format!("preflight `{command}` reported nothing to do")
+                            } else {
+                                tail
+                            })));
+                        }
+                        // A later check may still fail or find nothing to do.
+                        Some(INCONCLUSIVE) => {
+                            self.inconclusive = true;
+                            None
+                        }
+                        _ => (!status.success()).then(|| format!("exited with {status}")),
+                    }
+                }
+                Err(_) => {
+                    let _ = child.kill().await;
+                    writeln!(sink, "[timed out after {}s]", timeout.as_secs())?;
+                    Some(format!("timed out after {}s", timeout.as_secs()))
+                }
+            };
+            if let Some(reason) = failure {
+                let tail = output_tail(log, start)?;
+                let mut summary = format!("preflight `{command}` {reason}");
+                if !tail.is_empty() {
+                    summary.push_str(": ");
+                    summary.push_str(&tail);
+                }
+                return Ok(Some(Stop::Failed(summary)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `command` for `/bin/sh` in `cwd`, told which run it decides for.
+    fn shell(&self, command: &str, cwd: &Path) -> tokio::process::Command {
+        let mut shell = tokio::process::Command::new("/bin/sh");
+        shell
             .arg("-c")
             .arg(command)
             .current_dir(cwd)
-            .env(KEY_ENV, key)
-            .stdin(Stdio::null())
-            .stdout(sink.try_clone()?)
-            .stderr(sink.try_clone()?)
-            .kill_on_drop(true)
-            .spawn()
-            .wrap_err_with(|| format!("execute preflight `{command}`"))?;
-        let failure = match tokio::time::timeout(timeout, child.wait()).await {
-            Ok(status) => {
-                let status = status.wrap_err_with(|| format!("wait for preflight `{command}`"))?;
-                writeln!(sink, "[{status}]")?;
-                if status.code() == Some(NOTHING_TO_DO) {
-                    let tail = output_tail(log, start)?;
-                    return Ok(Some(Stop::NothingToDo(if tail.is_empty() {
-                        format!("preflight `{command}` reported nothing to do")
-                    } else {
-                        tail
-                    })));
+            .env(KEY_ENV, &self.key)
+            .env(RUN_ID_ENV, self.run_id)
+            .env(TASK_ID_ENV, &self.task.id)
+            .env(TRIGGER_ENV, trigger_name(self.trigger));
+        // The daemon may itself have been started by a check or from a run.
+        // What does not apply to this run is unset, never inherited.
+        for (name, value) in [
+            (
+                FOLLOW_UP_KEY_ENV,
+                self.follow_up.map(|check| OsStr::new(&check.key)),
+            ),
+            (
+                FOLLOW_UP_REF_ENV,
+                self.follow_up
+                    .and_then(|check| check.reference.as_deref())
+                    .map(OsStr::new),
+            ),
+            (MEMORY_PATH_ENV, self.memory.as_deref().map(Path::as_os_str)),
+        ] {
+            match value {
+                Some(value) => shell.env(name, value),
+                None => shell.env_remove(name),
+            };
+        }
+        shell
+    }
+
+    /// What the checks leave to compare, once every stage has run. `sources`
+    /// tells whether the caller also compares the task's committed sources.
+    pub(crate) fn seen(&self, sources: bool) -> Result<Seen> {
+        // External state can change without a commit or preflight key change.
+        if self.follow_up.is_some() {
+            return Ok(Seen::Nothing);
+        }
+        if self.inconclusive {
+            return Ok(Seen::Inconclusive(format!(
+                "a check exited with status {INCONCLUSIVE}"
+            )));
+        }
+        // A task without checks has nothing that writes a key, so a missing
+        // key is no doubt: its sources alone decide.
+        let key = if self.task.preflight.is_empty() && self.task.worktree_preflight.is_empty() {
+            None
+        } else {
+            match read_key(&self.key)? {
+                Key::Absent => None,
+                Key::Written(key) => Some(key),
+                Key::Unusable(why) => {
+                    return Ok(Seen::Inconclusive(format!("the key is {why}")));
                 }
-                (!status.success()).then(|| format!("exited with {status}"))
-            }
-            Err(_) => {
-                let _ = child.kill().await;
-                writeln!(sink, "[timed out after {}s]", timeout.as_secs())?;
-                Some(format!("timed out after {}s", timeout.as_secs()))
             }
         };
-        if let Some(reason) = failure {
-            let tail = output_tail(log, start)?;
-            let mut summary = format!("preflight `{command}` {reason}");
-            if !tail.is_empty() {
-                summary.push_str(": ");
-                summary.push_str(&tail);
-            }
-            return Ok(Some(Stop::Failed(summary)));
+        if key.is_none() && !sources {
+            return Ok(Seen::Nothing);
         }
+        let fingerprint = match fingerprint(self.task) {
+            Ok(fingerprint) => fingerprint,
+            Err(unreadable) => {
+                return Ok(Seen::Inconclusive(format!("task input {unreadable}")));
+            }
+        };
+        if self
+            .before
+            .as_ref()
+            .is_some_and(|before| before.as_ref() != Ok(&fingerprint))
+        {
+            return Ok(Seen::Inconclusive(
+                "a task input changed while the checks ran".into(),
+            ));
+        }
+        Ok(Seen::Inputs { key, fingerprint })
     }
-    Ok(None)
 }
 
-/// The key checks wrote to `path`, trimmed; `None` when no check wrote one,
-/// it is empty or longer than 64 KiB.
-pub fn read_key(path: &Path) -> Result<Option<String>> {
+/// The value of [`TRIGGER_ENV`] for each way a run is queued.
+fn trigger_name(trigger: RunTrigger) -> &'static str {
+    match trigger {
+        RunTrigger::Regular => "regular",
+        RunTrigger::Manual => "manual",
+        RunTrigger::Rescheduled => "rescheduled",
+        RunTrigger::PulledForward => "pulled_forward",
+        RunTrigger::FollowUp => "follow_up",
+    }
+}
+
+/// What identifies a reusable decision: the task definition and, for a task
+/// with `inputs`, the contents of those files. `Err` describes a file whose
+/// contents could not be read, so nothing is known about them.
+///
+/// The definition's own fingerprint also keys task memory and follow-ups.
+/// The contents never enter it: an edited input ends the reuse of a
+/// decision, not what the task remembers.
+fn fingerprint(task: &Task) -> Result<String, String> {
+    use std::fmt::Write as _;
+    let definition = task.execution_fingerprint();
+    // Decisions recorded before `inputs` existed stay comparable.
+    if task.inputs.is_empty() {
+        return Ok(definition);
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"reveil-inputs-v1");
+    hash.update(definition.as_bytes());
+    let mut buffer = [0u8; 8192];
+    for path in &task.inputs {
+        let name = path.as_os_str().as_encoded_bytes();
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name);
+        match contents(path, &mut buffer) {
+            Ok(Some(digest)) => {
+                hash.update(b"\x01");
+                hash.update(digest);
+            }
+            // A missing file is a state like any other, not a doubt.
+            Ok(None) => hash.update(b"\x00"),
+            Err(error) => return Err(format!("{} could not be read: {error}", path.display())),
+        }
+    }
+    let mut fingerprint = String::with_capacity(64);
+    for byte in hash.finalize() {
+        write!(fingerprint, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    Ok(fingerprint)
+}
+
+/// SHA-256 of the regular file at `path`; `None` when nothing is there.
+fn contents(path: &Path, buffer: &mut [u8]) -> std::io::Result<Option<[u8; 32]>> {
+    // Look before opening: a FIFO would block and a device may never end.
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err(std::io::Error::other("not a regular file")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let mut file = std::fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    loop {
+        match file.read(buffer) {
+            Ok(0) => return Ok(Some(hash.finalize().into())),
+            Ok(count) => hash.update(&buffer[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// What the checks left in the key file.
+#[derive(Debug, PartialEq, Eq)]
+enum Key {
+    /// No check wrote a key, or only whitespace.
+    Absent,
+    /// The key, trimmed.
+    Written(String),
+    /// Why the key cannot be kept verbatim, and so equals no other.
+    Unusable(&'static str),
+}
+
+/// The key the checks wrote to `path`.
+fn read_key(path: &Path) -> Result<Key> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Key::Absent),
         Err(error) => return Err(error).wrap_err_with(|| format!("open {}", path.display())),
     };
-    let mut raw = String::new();
+    // Bytes, not text: the limit may fall inside a multibyte character.
+    let mut raw = Vec::new();
     file.take(MAX_KEY_BYTES + 1)
-        .read_to_string(&mut raw)
+        .read_to_end(&mut raw)
         .wrap_err_with(|| format!("read {}", path.display()))?;
     if raw.len() as u64 > MAX_KEY_BYTES {
-        tracing::warn!(path = %path.display(), "preflight key longer than 64 KiB ignored");
-        return Ok(None);
+        return Ok(Key::Unusable("longer than 64 KiB"));
     }
-    let key = raw.trim();
-    Ok((!key.is_empty()).then(|| key.to_string()))
+    let Ok(text) = std::str::from_utf8(&raw) else {
+        return Ok(Key::Unusable("not UTF-8"));
+    };
+    let key = text.trim();
+    Ok(if key.is_empty() {
+        Key::Absent
+    } else {
+        Key::Written(key.to_owned())
+    })
 }
 
 /// Last characters of the output a command appended to `log` after `start`,
@@ -167,9 +459,38 @@ fn output_tail(log: &Path, start: u64) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Memory;
+
+    /// A task whose repository is `dir`. Built from JSON, so a new optional
+    /// task setting needs no change here.
+    fn task(dir: &Path) -> Task {
+        serde_json::from_value(serde_json::json!({
+            "id": "review",
+            "description": "Review temporary repository",
+            "enabled": true,
+            "prompt": "Inspect only the temporary repository.",
+            "repo": dir,
+            "base_remote": "origin",
+            "base_branch": "main",
+            "timezone": "UTC",
+            "timeout_secs": 60,
+            "model": null,
+            "thinking": null,
+            "rrule": "FREQ=DAILY",
+            "dtstart": "2026-10-01T08:00:04",
+        }))
+        .unwrap()
+    }
+
+    /// The checks of a regular run of `task` whose private directory is `dir`.
+    fn regular<'a>(task: &'a Task, dir: &Path) -> Checks<'a> {
+        Checks::prepare(task, "run-1", RunTrigger::Regular, None, dir, None).unwrap()
+    }
 
     async fn check(commands: &[String], dir: &Path, log: &Path) -> Option<Stop> {
-        run(commands, dir, log, &dir.join("key"), COMMAND_TIMEOUT)
+        let task = task(dir);
+        regular(&task, dir)
+            .run(commands, dir, log, COMMAND_TIMEOUT)
             .await
             .unwrap()
     }
@@ -225,15 +546,17 @@ mod tests {
     async fn a_hanging_check_times_out() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("preflight.log");
-        let Some(Stop::Failed(failure)) = run(
-            &["sleep 5".to_string()],
-            dir.path(),
-            &log,
-            &dir.path().join("key"),
-            Duration::from_millis(100),
-        )
-        .await
-        .unwrap() else {
+        let task = task(dir.path());
+        let Some(Stop::Failed(failure)) = regular(&task, dir.path())
+            .run(
+                &["sleep 5".to_string()],
+                dir.path(),
+                &log,
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap()
+        else {
             panic!("a hanging check must skip the run");
         };
         assert!(failure.contains("timed out"), "{failure}");
@@ -243,13 +566,289 @@ mod tests {
     async fn the_key_a_check_writes_is_read_back_trimmed() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("preflight.log");
-        let key = dir.path().join("key");
-        assert_eq!(read_key(&key).unwrap(), None, "no check wrote a key");
-        let commands = vec![format!("printf 'pino 10.4.0>10.4.1~\\n' > \"${KEY_ENV}\"")];
-        assert!(check(&commands, dir.path(), &log).await.is_none());
+        let mut task = task(dir.path());
+        task.preflight = vec![format!("printf 'pino 10.4.0>10.4.1~\\n' > \"${KEY_ENV}\"")];
+        let mut checks = regular(&task, dir.path());
         assert_eq!(
-            read_key(&key).unwrap().as_deref(),
-            Some("pino 10.4.0>10.4.1~")
+            checks.seen(false).unwrap(),
+            Seen::Nothing,
+            "no check wrote a key"
+        );
+        assert_eq!(
+            checks
+                .run(&task.preflight, dir.path(), &log, COMMAND_TIMEOUT)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            checks.seen(false).unwrap(),
+            Seen::Inputs {
+                key: Some("pino 10.4.0>10.4.1~".into()),
+                fingerprint: task.execution_fingerprint(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn an_inconclusive_check_lets_the_rest_run_and_still_stop_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("preflight.log");
+        let marker = dir.path().join("ran");
+        let mut task = task(dir.path());
+        task.preflight = vec![
+            format!("echo same > \"${KEY_ENV}\"; exit 11"),
+            format!("touch {}", marker.display()),
+        ];
+        let mut checks = regular(&task, dir.path());
+        assert_eq!(
+            checks
+                .run(&task.preflight, dir.path(), &log, COMMAND_TIMEOUT)
+                .await
+                .unwrap(),
+            None,
+            "an inconclusive check alone does not stop the run"
+        );
+        assert!(
+            marker.exists(),
+            "checks after an inconclusive one still run"
+        );
+        for sources in [false, true] {
+            assert!(
+                matches!(checks.seen(sources).unwrap(), Seen::Inconclusive(_)),
+                "neither a key nor unchanged sources may hide the doubt"
+            );
+        }
+
+        let after = |last: &str| vec!["exit 11".to_string(), last.to_string()];
+        assert_eq!(
+            check(&after("echo 'no candidates'; exit 10"), dir.path(), &log).await,
+            Some(Stop::NothingToDo("no candidates".into()))
+        );
+        let Some(Stop::Failed(failure)) = check(&after("exit 3"), dir.path(), &log).await else {
+            panic!("a failure after an inconclusive check still skips the run");
+        };
+        assert!(failure.contains("exit status: 3"), "{failure}");
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_kept_is_inconclusive_even_with_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut task = task(dir.path());
+        task.preflight = vec!["true".into()];
+        let checks = regular(&task, dir.path());
+        let limit = MAX_KEY_BYTES as usize;
+        let seen = |key: &[u8], sources: bool| {
+            std::fs::write(dir.path().join("preflight.key"), key).unwrap();
+            checks.seen(sources).unwrap()
+        };
+        let exact = "k".repeat(limit);
+        assert_eq!(
+            seen(exact.as_bytes(), true),
+            Seen::Inputs {
+                key: Some(exact),
+                fingerprint: task.execution_fingerprint(),
+            },
+            "a key of exactly 64 KiB is kept"
+        );
+        // One byte too long, a character cut in two by the limit, and bytes
+        // that are no text at all.
+        let mut split = vec![b'k'; limit];
+        split.extend_from_slice("é".as_bytes());
+        for key in [vec![b'k'; limit + 1], split, b"\xff\xfe".to_vec()] {
+            for sources in [false, true] {
+                assert!(
+                    matches!(seen(key.as_slice(), sources), Seen::Inconclusive(_)),
+                    "{} bytes, sources: {sources}",
+                    key.len()
+                );
+            }
+        }
+        // Nothing writes a key for a task without checks, so nothing about
+        // it is in doubt: its sources alone decide.
+        let mut unchecked = task.clone();
+        unchecked.preflight.clear();
+        assert_eq!(
+            regular(&unchecked, dir.path()).seen(true).unwrap(),
+            Seen::Inputs {
+                key: None,
+                fingerprint: unchecked.execution_fingerprint(),
+            }
+        );
+        assert_eq!(
+            seen(b" \n".as_slice(), false),
+            Seen::Nothing,
+            "an empty key is no key"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_check_is_told_which_run_it_decides_for() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("preflight.log");
+        let private = dir.path().join("run");
+        std::fs::create_dir(&private).unwrap();
+        let mut task = task(dir.path());
+        task.preflight = vec![
+            "printf '%s|' \"$REVEIL_RUN_ID\" \"$REVEIL_TASK_ID\" \"$REVEIL_TRIGGER\" \
+             \"$REVEIL_FOLLOW_UP_KEY\" \"$REVEIL_FOLLOW_UP_REF\" > told; \
+             cp \"$REVEIL_MEMORY_PATH\" memory"
+                .into(),
+        ];
+        let at = chrono::DateTime::UNIX_EPOCH;
+        let follow_up = FollowUp {
+            task_id: task.id.clone(),
+            key: "pr-123-ci".into(),
+            reason: "Check for fresh CI results".into(),
+            reference: Some("https://example.test/pull/123".into()),
+            due_at: at,
+            expires_at: at + crate::model::FOLLOW_UP_LIFETIME,
+            source_run: "source".into(),
+            attempt: 1,
+        };
+        let memory = TaskMemory {
+            memory: Memory {
+                decision: "Keep v2".into(),
+                ..Memory::default()
+            },
+            source_run: "source".into(),
+            updated_at: at,
+        };
+        let mut checks = Checks::prepare(
+            &task,
+            "run-7",
+            RunTrigger::FollowUp,
+            Some(&follow_up),
+            &private,
+            Some(&memory),
+        )
+        .unwrap();
+        assert_eq!(
+            checks
+                .run(&task.preflight, dir.path(), &log, COMMAND_TIMEOUT)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("told")).unwrap(),
+            "run-7|review|follow_up|pr-123-ci|https://example.test/pull/123|"
+        );
+        let copied: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("memory")).unwrap()).unwrap();
+        assert_eq!(copied["decision"], "Keep v2");
+        assert_eq!(copied["source_run"], "source");
+        let mode = std::fs::metadata(private.join("memory.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "task memory is private");
+
+        // A regular run of a task without memory: whatever the daemon
+        // inherited under these names must not reach its checks.
+        let plain = regular(&task, &private);
+        let shell = plain.shell("true", dir.path());
+        let mut unset: Vec<_> = shell
+            .as_std()
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_str().unwrap())
+            .collect();
+        unset.sort_unstable();
+        assert_eq!(
+            unset,
+            [
+                "REVEIL_FOLLOW_UP_KEY",
+                "REVEIL_FOLLOW_UP_REF",
+                "REVEIL_MEMORY_PATH"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_contents_of_task_inputs_decide_what_a_decision_is_reused_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("check.sh");
+        let mut task = task(dir.path());
+        assert_eq!(
+            fingerprint(&task),
+            Ok(task.execution_fingerprint()),
+            "decisions recorded for a task without inputs stay comparable"
+        );
+        task.inputs = vec![script.clone()];
+        let missing = fingerprint(&task).unwrap();
+        assert_ne!(missing, task.execution_fingerprint());
+        assert_eq!(
+            fingerprint(&task).unwrap(),
+            missing,
+            "a missing input is a state, not a doubt"
+        );
+        std::fs::write(&script, "echo v1\n").unwrap();
+        let first = fingerprint(&task).unwrap();
+        assert_ne!(first, missing, "an input that appears is a change");
+        std::fs::write(&script, "echo v1\n").unwrap();
+        assert_eq!(
+            fingerprint(&task).unwrap(),
+            first,
+            "contents, not timestamps"
+        );
+        std::fs::write(&script, "echo v2\n").unwrap();
+        assert_ne!(fingerprint(&task).unwrap(), first);
+
+        // A directory has no contents to compare: sources alone must not
+        // let the run be skipped.
+        std::fs::remove_file(&script).unwrap();
+        std::fs::create_dir(&script).unwrap();
+        assert!(fingerprint(&task).is_err());
+        assert!(matches!(
+            regular(&task, dir.path()).seen(true).unwrap(),
+            Seen::Inconclusive(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_input_edited_while_the_checks_ran_is_inconclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("preflight.log");
+        let script = dir.path().join("check.sh");
+        std::fs::write(&script, "echo v1\n").unwrap();
+        let mut task = task(dir.path());
+        task.inputs = vec![script.clone()];
+        task.preflight = vec![format!("echo same > \"${KEY_ENV}\"")];
+        let edit = vec![format!(
+            "echo same > \"${KEY_ENV}\"; echo 'echo v2' > '{}'",
+            script.display()
+        )];
+
+        let mut checks = regular(&task, dir.path());
+        assert_eq!(
+            checks
+                .run(&edit, dir.path(), &log, COMMAND_TIMEOUT)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            matches!(checks.seen(false).unwrap(), Seen::Inconclusive(_)),
+            "the key may come from either version of the input"
+        );
+
+        let mut checks = regular(&task, dir.path());
+        assert_eq!(
+            checks
+                .run(&task.preflight, dir.path(), &log, COMMAND_TIMEOUT)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            checks.seen(false).unwrap(),
+            Seen::Inputs {
+                key: Some("same".into()),
+                fingerprint: fingerprint(&task).unwrap(),
+            },
+            "the settled input is compared again"
         );
     }
 }

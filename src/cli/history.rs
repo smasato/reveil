@@ -1,8 +1,11 @@
 //! History beyond the newest runs: filters, projection and paging.
 //!
 //! The daemon, or the store when no daemon runs, selects and orders the runs
-//! a page at a time. What only the CLI knows is applied here: whether a run
-//! needs action, as Tern judges it, and which fields the caller wants.
+//! a page at a time and cuts each down to the fields the caller wants. What
+//! only the CLI knows is applied here: whether a run needs action, as Tern
+//! judges it.
+
+pub(super) mod show;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use eyre::{Result, bail};
@@ -14,10 +17,29 @@ use crate::ipc;
 use crate::model::{Command, CommandError, ErrorCode, RunStatus};
 use crate::paths::Paths;
 use crate::store::Store;
-use crate::store::history::{HistoryQuery, TimeField};
+use crate::store::history::{HistoryQuery, TimeField, check_run_fields};
+
+/// What Tern reads of a run to tell whether it needs action.
+const JUDGED_BY: [&str; 7] = [
+    "status",
+    "released",
+    "awaiting_stop",
+    "finished_at",
+    "artifacts",
+    "auto_clear_candidate",
+    "pr_closed_unmerged",
+];
 
 fn invalid(message: impl Into<String>) -> eyre::Report {
     CommandError::new(ErrorCode::InvalidArguments, message).into()
+}
+
+/// The names a `--fields` value lists.
+fn names(fields: &str) -> Vec<String> {
+    fields
+        .split(',')
+        .map(|name| name.trim().to_owned())
+        .collect()
 }
 
 /// `raw` as an instant: an RFC 3339 time, or how long before `now`.
@@ -42,34 +64,6 @@ fn instant(flag: &str, raw: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>> {
 fn named<T: DeserializeOwned>(flag: &str, name: &str) -> Result<T> {
     serde_json::from_value(Value::String(name.to_owned()))
         .map_err(|error| invalid(format!("{flag}: {error}")))
-}
-
-/// Whether `--fields` names `field`.
-fn asks_for(command: &HistoryCmd, field: &str) -> bool {
-    command
-        .fields
-        .as_deref()
-        .is_some_and(|fields| fields.split(',').any(|name| name.trim() == field))
-}
-
-/// Spell out the daemon's judgements where `run` lacks them, so that they
-/// can be asked for by name: both are unknown without a daemon, and a
-/// daemon that judged the run names a closed pull request only if it saw one.
-fn judgements(run: &mut Value, candidate: bool, closed: bool) {
-    let Some(run) = run.as_object_mut() else {
-        return;
-    };
-    if closed {
-        let unseen = if run.contains_key("auto_clear_candidate") {
-            Value::Bool(false)
-        } else {
-            Value::Null
-        };
-        run.entry("pr_closed_unmerged").or_insert(unseen);
-    }
-    if candidate {
-        run.entry("auto_clear_candidate").or_insert(Value::Null);
-    }
 }
 
 /// The store query `command` asks for; `now` anchors its durations.
@@ -97,6 +91,18 @@ fn plan(command: &HistoryCmd, now: DateTime<Utc>) -> Result<HistoryQuery> {
         Some(name) => named::<TimeField>("--time-field", name.trim())?,
         None => TimeField::default(),
     };
+    let fields = match &command.fields {
+        Some(fields) => {
+            let mut fields = names(fields);
+            check_run_fields(&fields)?;
+            // Tern judges a run by these whether or not the caller wants them.
+            if command.needs_action {
+                fields.extend(JUDGED_BY.map(String::from));
+            }
+            Some(fields)
+        }
+        None => None,
+    };
     Ok(HistoryQuery {
         task_id: command.task.clone(),
         time_field,
@@ -108,7 +114,7 @@ fn plan(command: &HistoryCmd, now: DateTime<Utc>) -> Result<HistoryQuery> {
         // Tern alone says which runs need action. The store only leaves out
         // those that cannot: a run that needs action holds its task's lock.
         unreleased: command.needs_action,
-        first_result: asks_for(command, "first_result_at"),
+        fields,
         limit: command.limit,
         cursor: command.cursor.clone(),
     })
@@ -121,14 +127,15 @@ enum Source {
     Store(Store),
 }
 
-/// The next page of `query`. Only the first read may find the daemon absent
+/// The next page of one query: `request` asks the daemon for it and `stored`
+/// reads it from the store. Only the first read may find the daemon absent
 /// and turn to the store; a daemon that fails or stops later is an error.
 async fn read_page(
     paths: &Paths,
-    query: &HistoryQuery,
     source: &mut Option<Source>,
+    request: impl Fn() -> Command,
+    stored: impl FnOnce(&Store) -> Result<Value>,
 ) -> Result<Value> {
-    let request = || Command::HistoryPage(query.clone());
     if source.is_none() {
         match ipc::call_opt(paths, request()).await? {
             Some(page) => {
@@ -139,9 +146,7 @@ async fn read_page(
         }
     }
     match source {
-        Some(Source::Store(store)) => {
-            store.history_page(query, |run| Ok(serde_json::to_value(run)?))
-        }
+        Some(Source::Store(store)) => stored(store),
         _ => ipc::call(paths, request()).await,
     }
 }
@@ -160,8 +165,8 @@ pub(super) async fn query(command: &HistoryCmd, paths: &Paths) -> Result<Value> 
         return Err(invalid("a page takes a --limit of at least 1"));
     }
     let mut query = plan(command, Utc::now())?;
-    let candidate = asks_for(command, "auto_clear_candidate");
-    let closed = asks_for(command, "pr_closed_unmerged");
+    // Read with what Tern judges a run by, a run is cut down once more.
+    let asked = command.fields.as_deref().filter(|_| command.needs_action);
     let wanted = if command.all {
         usize::MAX
     } else {
@@ -171,7 +176,13 @@ pub(super) async fn query(command: &HistoryCmd, paths: &Paths) -> Result<Value> 
     let mut source = None;
     while runs.len() < wanted {
         query.limit = wanted - runs.len();
-        let mut page = read_page(paths, &query, &mut source).await?;
+        let mut page = read_page(
+            paths,
+            &mut source,
+            || Command::HistoryPage(query.clone()),
+            |store| store.history_page(&query, |run| Ok(serde_json::to_value(run)?)),
+        )
+        .await?;
         let Some(Value::Array(rows)) = page.get_mut("runs").map(Value::take) else {
             bail!("history page without runs");
         };
@@ -179,10 +190,7 @@ pub(super) async fn query(command: &HistoryCmd, paths: &Paths) -> Result<Value> 
             if command.needs_action && !tern::needs_action(&run) {
                 continue;
             }
-            if let Some(fields) = &command.fields {
-                if candidate || closed {
-                    judgements(&mut run, candidate, closed);
-                }
+            if let Some(fields) = asked {
                 select_fields(&mut run, fields)?;
             }
             runs.push(run);
@@ -213,7 +221,7 @@ mod tests {
 
     const PR: &str = "https://github.com/acme/app/pull/12";
 
-    fn minute(minute: i64) -> DateTime<Utc> {
+    pub(super) fn minute(minute: i64) -> DateTime<Utc> {
         "2026-10-11T00:00:00Z".parse::<DateTime<Utc>>().unwrap() + TimeDelta::minutes(minute)
     }
 
@@ -237,7 +245,7 @@ mod tests {
     }
 
     /// A state directory no daemon serves.
-    fn paths(dir: &Path) -> Paths {
+    pub(super) fn paths(dir: &Path) -> Paths {
         Paths {
             config: dir.join("config.toml"),
             state_dir: dir.to_owned(),
@@ -247,8 +255,8 @@ mod tests {
         }
     }
 
-    /// Such a directory whose store holds `runs`.
-    fn state(dir: &Path, runs: &[RunRecord]) -> Paths {
+    /// Such a directory whose store holds `runs`, recorded in that order.
+    pub(super) fn state(dir: &Path, runs: &[RunRecord]) -> Paths {
         let paths = paths(dir);
         let mut store = Store::open(&paths.database).unwrap();
         for run in runs {
@@ -272,7 +280,7 @@ mod tests {
             .collect()
     }
 
-    fn is_invalid(error: &eyre::Report) -> bool {
+    pub(super) fn is_invalid(error: &eyre::Report) -> bool {
         matches!(
             error.downcast_ref::<CommandError>(),
             Some(CommandError {
@@ -357,24 +365,42 @@ mod tests {
                 "pr_closed_unmerged": null,
             }])
         );
+
+        // Tern judges a run by more than it is cut down to, and none of
+        // that is returned unasked.
+        command.fields = Some("id".into());
+        assert_eq!(
+            query(&command, &paths).await.unwrap(),
+            json!([{"id": "unclassified"}])
+        );
     }
 
-    #[test]
-    fn a_daemon_that_judged_a_run_names_a_closed_pull_request_only_if_it_saw_one() {
-        let spelled_out = |mut run: Value| {
-            judgements(&mut run, true, true);
-            run
+    #[tokio::test]
+    async fn a_field_no_run_has_is_refused_even_when_no_run_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = state(
+            dir.path(),
+            &[run("done", "job", minute(0), RunStatus::Success)],
+        );
+        let nothing = |fields: &str| HistoryCmd {
+            status: Some("failed".into()),
+            fields: Some(fields.into()),
+            ..command()
+        };
+        assert_eq!(query(&nothing("id"), &paths).await.unwrap(), json!([]));
+        for fields in ["id,prompt", "", "id,"] {
+            let error = query(&nothing(fields), &paths).await.unwrap_err();
+            assert!(is_invalid(&error), "{fields:?}: {error:#}");
+        }
+        // Each field once, however it is spaced and repeated.
+        let done = HistoryCmd {
+            fields: Some(" status ,id,status".into()),
+            ..command()
         };
         assert_eq!(
-            spelled_out(json!({"auto_clear_candidate": true})),
-            json!({"auto_clear_candidate": true, "pr_closed_unmerged": false})
+            query(&done, &paths).await.unwrap(),
+            json!([{"status": "success", "id": "done"}])
         );
-        let closed = json!({"auto_clear_candidate": false, "pr_closed_unmerged": true});
-        assert_eq!(spelled_out(closed.clone()), closed);
-        // Asked for one of the two, a run gains only that one.
-        let mut unjudged = json!({});
-        judgements(&mut unjudged, false, true);
-        assert_eq!(unjudged, json!({"pr_closed_unmerged": null}));
     }
 
     #[tokio::test]
@@ -428,6 +454,15 @@ mod tests {
             },
             HistoryCmd {
                 status: Some("failed,done".into()),
+                ..command()
+            },
+            HistoryCmd {
+                fields: Some("id,summery".into()),
+                ..command()
+            },
+            HistoryCmd {
+                needs_action: true,
+                fields: Some(String::new()),
                 ..command()
             },
         ] {

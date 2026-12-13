@@ -6,7 +6,7 @@ use std::path::Path;
 use chrono::{DateTime, TimeDelta, Utc};
 
 use super::ledger::Reading;
-use super::usage::{Role, Spend};
+use crate::costs::{Role, Spend};
 use crate::model::RunStatus;
 use crate::store::insights::{OutcomeReason, ReviewBlock, RunFacts, WaitKind};
 
@@ -371,8 +371,8 @@ impl Report {
 
 #[cfg(test)]
 mod tests {
-    use super::super::usage::Line;
     use super::*;
+    use crate::costs::Line;
     use crate::store::insights::Wait;
     use std::collections::HashMap;
     use std::path::PathBuf;

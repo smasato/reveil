@@ -51,6 +51,7 @@ fn task_snapshot(paths: &Paths, id: &str) -> Result<Value> {
         },
         "history": [],
         "memory": null,
+        "hold": null,
         "follow_ups": [],
     });
     match store {
@@ -58,6 +59,10 @@ fn task_snapshot(paths: &Paths, id: &str) -> Result<Value> {
             match store.task_memory(task) {
                 Ok(memory) => value["memory"] = serde_json::to_value(memory)?,
                 Err(error) => value["memory_error"] = format!("{error:#}").into(),
+            }
+            match store.task_hold(task) {
+                Ok(hold) => value["hold"] = serde_json::to_value(hold)?,
+                Err(error) => value["hold_error"] = format!("{error:#}").into(),
             }
             match store.follow_ups(task) {
                 Ok(follow_ups) => value["follow_ups"] = serde_json::to_value(follow_ups)?,
@@ -419,6 +424,24 @@ fn memory_card(value: &Value, online: Option<bool>) -> ui::Card<()> {
     card
 }
 
+fn hold_card(value: &Value) -> Option<ui::Card<()>> {
+    let card = ui::card().key("hold").head("Held pull request");
+    if let Some(error) = value["hold_error"].as_str() {
+        return Some(card.child(ui::text(format!("Hold unavailable: {error}")).tone(Tone::Error)));
+    }
+    let hold = &value["hold"];
+    hold.is_object().then(|| {
+        card.child(
+            ui::kv()
+                .item("PR", field(hold, "pr"))
+                .item("Head", field(hold, "head"))
+                .item("Reason", field(hold, "reason"))
+                .item("Source run", field(hold, "source_run"))
+                .item("Updated", super::run_field(hold, "updated_at")),
+        )
+    })
+}
+
 fn follow_ups_card(value: &Value) -> ui::Card<()> {
     let card = ui::card().head("Pending follow-ups");
     if let Some(error) = value["follow_ups_error"].as_str() {
@@ -457,8 +480,17 @@ fn settings(task: &Value) -> ui::Kv<()> {
         .item("Usage defer", switch("usage_defer"))
         .item("Pull forward", switch("pull"));
     for (key, label) in [
+        ("daily_usd", "Daily budget"),
+        ("weekly_usd", "Weekly budget"),
+    ] {
+        if let Some(limit) = task["budget"][key].as_f64() {
+            settings = settings.item(label, format!("${limit}"));
+        }
+    }
+    for (key, label) in [
         ("preflight", "Preflight"),
         ("sources", "Sources"),
+        ("inputs", "Inputs"),
         ("worktree_preflight", "Worktree preflight"),
     ] {
         for command in items(&task[key]).iter().filter_map(Value::as_str) {
@@ -552,10 +584,14 @@ fn render(
         );
     let page = if let Some(error) = value["task_state_error"].as_str() {
         page.child(
-            ui::text(format!("Task memory and follow-ups unavailable: {error}")).tone(Tone::Error),
+            ui::text(format!(
+                "Task memory, held pull request and follow-ups unavailable: {error}"
+            ))
+            .tone(Tone::Error),
         )
     } else {
         page.child(memory_card(value, form.map(|(_, online)| online)))
+            .children(hold_card(value))
             .child(follow_ups_card(value))
     };
     View::new().main(
@@ -828,6 +864,31 @@ mod tests {
         assert_eq!(form.hour, Some(7));
         let text = page(ui::col(), &value, None, None, &form, true).plain(240);
         assert!(!text.contains("Pick a time in the future."));
+    }
+
+    #[test]
+    fn a_hold_is_visible_even_without_task_memory_or_a_running_daemon() {
+        let value = json!({
+            "task": {"id": "review", "budget": {"daily_usd": 1.5}, "inputs": ["/opt/check"]},
+            "hold": {
+                "pr": "https://example.test/repo/pull/10",
+                "head": "ab".repeat(20),
+                "reason": "Waiting for release",
+                "source_run": "source",
+                "updated_at": "2026-12-11T12:00:00Z"
+            }
+        });
+        let text = view(&value, None).plain(240);
+        assert!(
+            text.contains("https://example.test/repo/pull/10")
+                && text.contains("Waiting for release"),
+            "{text}"
+        );
+        assert!(
+            text.contains("/opt/check") && text.contains("$1.5"),
+            "{text}"
+        );
+        assert!(!text.contains("Clear memory"));
     }
 
     #[test]

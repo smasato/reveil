@@ -13,10 +13,11 @@
 //! subagents, in the same format.
 
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// The advisor's transcript among those beside a session's own.
@@ -121,9 +122,18 @@ pub(super) struct Stamp {
 }
 
 #[derive(Deserialize)]
-struct Kind {
+struct Kind<'a> {
     #[serde(rename = "type")]
-    kind: Option<String>,
+    kind: Option<&'a str>,
+    timestamp: Option<serde_json::Value>,
+}
+
+fn timestamp(time: &serde_json::Value) -> Option<DateTime<Utc>> {
+    if let Some(milliseconds) = time.as_i64() {
+        DateTime::from_timestamp_millis(milliseconds)
+    } else {
+        time.as_str()?.parse().ok()
+    }
 }
 
 #[derive(Deserialize)]
@@ -136,6 +146,7 @@ struct Envelope {
 #[derive(Deserialize)]
 struct Call {
     role: Option<String>,
+    timestamp: Option<serde_json::Value>,
     provider: Option<String>,
     model: Option<String>,
     usage: Option<Tokens>,
@@ -195,22 +206,32 @@ pub(super) fn files(transcript: &Path) -> io::Result<Option<Vec<Stamp>>> {
         return Ok(None);
     };
     let mut files = vec![own];
-    match std::fs::read_dir(transcript.with_extension("")) {
-        Ok(beside) => {
-            for entry in beside {
-                let path = entry?.path();
-                if path
-                    .extension()
-                    .is_some_and(|extension| extension == "jsonl")
-                    && let Some(file) = stamp(&path)?
-                {
-                    files.push(file);
-                }
+    let root = transcript.with_extension("");
+    let mut dirs = vec![root.clone()];
+    while let Some(dir) = dirs.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_file()
+                && path.extension().is_some_and(|s| s == "jsonl")
+                && let Some(mut file) = stamp(&path)?
+            {
+                file.name = path
+                    .strip_prefix(&root)
+                    .expect("entry under root")
+                    .to_string_lossy()
+                    .into_owned();
+                files.push(file);
             }
         }
-        // The session has neither advisor nor subagents.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
     }
     files[1..].sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
     Ok(Some(files))
@@ -219,72 +240,133 @@ pub(super) fn files(transcript: &Path) -> io::Result<Option<Vec<Stamp>>> {
 /// What the session saved at `transcript` spent, read from the `files` that
 /// [`files`] found for it.
 pub(super) fn read(transcript: &Path, files: &[Stamp]) -> io::Result<Vec<Line>> {
-    let beside = transcript.with_extension("");
-    let mut spent = BTreeMap::new();
-    for (index, file) in files.iter().enumerate() {
-        let (path, role) = match index {
-            0 => (transcript.to_path_buf(), Role::Main),
-            _ if file.name == ADVISOR => (beside.join(&file.name), Role::Advisor),
-            _ => (beside.join(&file.name), Role::Subagent),
+    aggregate(transcript, files, None)
+}
+
+pub(crate) fn total_spend(transcript: &Path) -> io::Result<Option<Vec<Line>>> {
+    files(transcript)?
+        .map(|files| read(transcript, &files))
+        .transpose()
+}
+
+/// Only count requests made inside the window, even if the run was resumed.
+/// A request without a usable time cannot be attributed to a particular period.
+pub(crate) fn session_spend(
+    transcript: &Path,
+    since: DateTime<Utc>,
+    until: DateTime<Utc>,
+) -> io::Result<Option<Vec<Line>>> {
+    files(transcript)?
+        .map(|files| aggregate(transcript, &files, Some(since..until)))
+        .transpose()
+}
+
+fn aggregate(
+    transcript: &Path,
+    files: &[Stamp],
+    window: Option<std::ops::Range<DateTime<Utc>>>,
+) -> io::Result<Vec<Line>> {
+    let mut spent = BTreeMap::<(Role, String), Spend>::new();
+    visit(transcript, files, |at, role, provider, model, mut spend| {
+        if let Some(window) = &window {
+            match at {
+                Some(at) if !window.contains(&at) => return,
+                None if spend.cost > 0.0 => {
+                    spend.cost = 0.0;
+                    spend.unpriced = 1;
+                }
+                _ => {}
+            }
+        }
+        let model = match (provider, model) {
+            (Some(provider), Some(model)) => format!("{provider}/{model}"),
+            (provider, model) => provider.or(model).unwrap_or_else(|| "unknown".into()),
         };
-        scan(&std::fs::read(path)?, role, &mut spent)?;
-    }
+        *spent.entry((role, model)).or_default() += spend;
+    })?;
     Ok(spent
         .into_iter()
         .map(|((role, model), spend)| Line { role, model, spend })
         .collect())
 }
 
-/// Add the requests recorded in `text`, a transcript of `role`, to `spent`.
-fn scan(
-    text: &[u8],
-    role: Role,
-    spent: &mut BTreeMap<(Role, String), Spend>,
-) -> serde_json::Result<()> {
-    for line in text.split_inclusive(|&byte| byte == b'\n') {
-        // Most of a transcript is tool output, which records no request.
-        if !line.windows(USAGE.len()).any(|window| window == USAGE) {
-            continue;
-        }
-        let (role, call) = match request(line, role) {
-            Ok(Some(request)) => request,
-            Ok(None) => continue,
-            // omp is still writing the last line.
-            Err(_) if !line.ends_with(b"\n") => continue,
-            Err(error) => return Err(error),
+/// Read one JSONL record at a time; tool results can dwarf the actual usage.
+pub(crate) fn visit(
+    transcript: &Path,
+    files: &[Stamp],
+    mut record: impl FnMut(Option<DateTime<Utc>>, Role, Option<String>, Option<String>, Spend),
+) -> io::Result<()> {
+    let beside = transcript.with_extension("");
+    let mut line = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        let (path, role) = match index {
+            0 => (transcript.to_path_buf(), Role::Main),
+            _ if Path::new(&file.name)
+                .file_name()
+                .is_some_and(|name| name == ADVISOR) =>
+            {
+                (beside.join(&file.name), Role::Advisor)
+            }
+            _ => (beside.join(&file.name), Role::Subagent),
         };
-        let Some(usage) = call.usage else { continue };
-        let model = match (call.provider, call.model) {
-            (Some(provider), Some(model)) => format!("{provider}/{model}"),
-            (provider, model) => provider.or(model).unwrap_or_else(|| "unknown".into()),
-        };
-        let spend = spent.entry((role, model)).or_default();
-        spend.requests += 1;
-        match usage.cost.as_ref().and_then(|cost| cost.total) {
-            Some(total) if total > 0.0 => spend.cost += total,
-            _ => spend.unpriced += u64::from(usage.used()),
+        let mut reader = BufReader::new(std::fs::File::open(path)?);
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line)? == 0 {
+                break;
+            }
+            if !line.windows(USAGE.len()).any(|window| window == USAGE) {
+                continue;
+            }
+            let (at, role, call) = match request(&line, role) {
+                Ok(Some(request)) => request,
+                Ok(None) => continue,
+                Err(_) if !line.ends_with(b"\n") => break,
+                Err(error) => return Err(error.into()),
+            };
+            let Some(usage) = call.usage else { continue };
+            let cost = usage
+                .cost
+                .as_ref()
+                .and_then(|cost| cost.total)
+                .unwrap_or_default()
+                .max(0.0);
+            record(
+                at,
+                role,
+                call.provider,
+                call.model,
+                Spend {
+                    requests: 1,
+                    cost,
+                    unpriced: u64::from(cost == 0.0 && usage.used()),
+                },
+            );
         }
     }
     Ok(())
 }
 
-/// The request `line` records and the role it counts for, when `line` is an
-/// entry of a transcript of `role` that records one.
-fn request(line: &[u8], role: Role) -> serde_json::Result<Option<(Role, Call)>> {
-    let Kind { kind } = serde_json::from_slice(line)?;
-    Ok(match kind.as_deref() {
+type TimedCall = (Option<DateTime<Utc>>, Role, Call);
+
+fn request(line: &[u8], role: Role) -> serde_json::Result<Option<TimedCall>> {
+    let kind: Kind<'_> = serde_json::from_slice(line)?;
+    let at = kind.timestamp.as_ref().and_then(timestamp);
+    Ok(match kind.kind {
         Some("message") => serde_json::from_slice::<Envelope>(line)?
             .message
             .filter(|message| message.role.as_deref() == Some("assistant"))
-            .map(|message| (role, message)),
+            .map(|message| {
+                let at = at.or_else(|| message.timestamp.as_ref().and_then(timestamp));
+                (at, role, message)
+            }),
         Some("model_usage") => {
-            // Subagents and the advisor pay for their own side requests.
             let role = if role == Role::Main {
                 Role::Utility
             } else {
                 role
             };
-            Some((role, serde_json::from_slice(line)?))
+            Some((at, role, serde_json::from_slice(line)?))
         }
         _ => None,
     })
@@ -450,6 +532,39 @@ mod tests {
                 line(Role::Main, "anthropic/main", 0.0, 1, 0),
                 line(Role::Main, "openai/new", 0.0, 3, 2),
             ]
+        );
+    }
+
+    #[test]
+    fn cost_window_is_half_open_including_nested_sessions_and_unknown_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let since = "2026-12-13T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let until = since + chrono::TimeDelta::days(1);
+        let timed = |at: DateTime<Utc>, cost| {
+            let mut entry: serde_json::Value =
+                serde_json::from_str(&reply("a/b", 10, cost)).unwrap();
+            entry["timestamp"] = json!(at);
+            format!("{entry}\n")
+        };
+        let transcript = session(
+            dir.path(),
+            &(timed(since, 1.0) + &timed(until, 2.0) + &reply("a/b", 10, 1.5)),
+        );
+        let nested = transcript.with_extension("").join("worker");
+        std::fs::create_dir_all(&nested).unwrap();
+        let mut child: serde_json::Value = serde_json::from_str(&reply("a/b", 10, 3.0)).unwrap();
+        child["message"]["timestamp"] = json!(since.timestamp_millis());
+        std::fs::write(nested.join("child.jsonl"), format!("{child}\n")).unwrap();
+        assert_eq!(
+            session_spend(&transcript, since, until).unwrap().unwrap(),
+            [
+                line(Role::Main, "a/b", 1.0, 2, 1),
+                line(Role::Subagent, "a/b", 3.0, 1, 0),
+            ]
+        );
+        assert_eq!(
+            total_spend(&transcript).unwrap().unwrap()[0].spend.cost,
+            4.5
         );
     }
 

@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use eyre::{Context, Result, eyre};
 use serde::{Deserialize, Serialize, Serializer};
 
-use super::usage::{self, Line, Stamp};
+use crate::costs::{self, Line, Stamp};
 
 /// Format of the saved file. A file of another format is read as none.
 const VERSION: u32 = 1;
@@ -171,7 +171,7 @@ fn pass(sessions: &Mutex<Sessions>, wanted: &[Want], cache: &Path) {
 fn refresh(sessions: &Mutex<Sessions>, wanted: &[Want], cache: &Path, keep_since: Option<u64>) {
     let mut stale = false;
     for want in wanted {
-        let files = usage::files(&want.transcript).ok().flatten();
+        let files = costs::files(&want.transcript).ok().flatten();
         let current = match lock(sessions).0.get_mut(&want.transcript) {
             Some(session) if files.as_ref() == Some(&session.files) => {
                 let settled = session.settled();
@@ -187,7 +187,7 @@ fn refresh(sessions: &Mutex<Sessions>, wanted: &[Want], cache: &Path, keep_since
         // Read without the lock: the dashboard must never wait for a file.
         let lines = files
             .as_deref()
-            .and_then(|files| usage::read(&want.transcript, files).ok());
+            .and_then(|files| costs::read(&want.transcript, files).ok());
         let session = Session {
             files: files.unwrap_or_default(),
             lines,
@@ -252,8 +252,8 @@ fn save(cache: &Path, text: &[u8]) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::usage::fixtures::reply;
     use super::*;
+    use crate::costs::fixtures::reply;
     use serde_json::json;
 
     fn want(transcript: &Path, live: bool) -> Want {

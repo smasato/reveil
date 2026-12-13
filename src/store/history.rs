@@ -1,25 +1,43 @@
 //! Filtered run history, read in pages that each fit one daemon reply.
 
+mod show;
+
 use chrono::{DateTime, Utc};
 use eyre::{Context, Result};
 use rusqlite::params;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+
+pub use show::ShowQuery;
+pub(crate) use show::check_event_fields;
 
 use super::events::{KIND, KINDS};
 use super::{
-    AGENT_STARTED, RUN_COLUMNS, Store, decode_opt_time, encode_opt_time, json_string, run_from_row,
-    run_projection,
+    AGENT_STARTED, RUN_COLUMNS, Store, decode_json, decode_opt_time, decode_status,
+    encode_opt_time, json_string, run_from_row, run_projection,
 };
-use crate::model::{CommandError, ErrorCode, RunRecord, RunStatus};
+use crate::model::{CommandError, ErrorCode, NativeSession, RunRecord, RunStatus, TernTarget};
 
-/// Most runs in one page.
+/// Most runs, or events of one run, in one page.
 const PAGE_ROWS: usize = 2_000;
 
-/// Most bytes of serialized runs in one page, which keeps the daemon's reply
-/// well below the 4 MiB its clients accept. Only a run that is larger by
-/// itself exceeds it, alone in its page.
+/// Most bytes of serialized runs or events in one page, which keeps the
+/// daemon's reply well below the 4 MiB its clients accept. Only a run or an
+/// event that is larger by itself exceeds it, alone in its page.
 const PAGE_BYTES: usize = 3 * 1024 * 1024;
+
+/// When a run's first result was recorded. No run holds it; its events do.
+const FIRST_RESULT_AT: &str = "first_result_at";
+
+/// Whether the daemon releases the run once its pull request is merged.
+const CANDIDATE: &str = "auto_clear_candidate";
+
+/// Whether that pull request was closed without merging.
+const CLOSED: &str = "pr_closed_unmerged";
+
+/// What only a daemon judges of a run.
+const JUDGED: [&str; 2] = [CANDIDATE, CLOSED];
 
 /// When the first event that shows the run finished was saved. A resume
 /// clears `finished_at` and the next result replaces it; this stays.
@@ -43,7 +61,7 @@ impl TimeField {
         match self {
             Self::CreatedAt => "created_at",
             Self::FinishedAt => "finished_at",
-            Self::FirstResultAt => "first_result_at",
+            Self::FirstResultAt => FIRST_RESULT_AT,
         }
     }
 
@@ -79,8 +97,12 @@ pub struct HistoryQuery {
     pub agent_started: bool,
     /// Only runs that still hold their task's lock.
     pub unreleased: bool,
-    /// Add `first_result_at` to every run. Ordering by it adds it as well.
-    pub first_result: bool,
+    /// Only these fields of every run, in this order: any field a run has,
+    /// `first_result_at`, and the `auto_clear_candidate` and
+    /// `pr_closed_unmerged` a daemon judges. `None` returns the entire run,
+    /// including `first_result_at` when ordering by that timestamp.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<String>>,
     /// Most runs in the page; the page may hold fewer and still continue.
     pub limit: usize,
     /// `next_cursor` of the page this one continues.
@@ -119,6 +141,90 @@ fn filter(conditions: &[(bool, &str)]) -> String {
     }
 }
 
+/// The fields `names` cuts every run down to, each once and in that order.
+/// Naming none, or one that no run has, is refused whether or not any run
+/// matches.
+fn run_fields(names: &[String]) -> Result<Vec<&'static str>> {
+    let mut fields = Vec::with_capacity(names.len());
+    for name in names {
+        let known = RUN_COLUMNS
+            .iter()
+            .copied()
+            .chain([FIRST_RESULT_AT])
+            .chain(JUDGED)
+            .find(|known| *known == name.as_str());
+        let Some(field) = known else {
+            return Err(invalid(format!(
+                "unknown field '{name}'; a run has {}, {FIRST_RESULT_AT}, {}",
+                RUN_COLUMNS.join(", "),
+                JUDGED.join(", ")
+            )));
+        };
+        if !fields.contains(&field) {
+            fields.push(field);
+        }
+    }
+    if fields.is_empty() {
+        return Err(invalid("fields names at least one field of a run".into()));
+    }
+    Ok(fields)
+}
+
+/// Refuse `names` unless a run can be cut down to them.
+pub(crate) fn check_run_fields(names: &[String]) -> Result<()> {
+    run_fields(names).map(drop)
+}
+
+/// A column holding a `T` as JSON, or nothing, as the run's field reads.
+fn stored_json<T: DeserializeOwned + Serialize>(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+    column: &str,
+) -> Result<Value> {
+    let stored = row
+        .get_ref(index)?
+        .as_str_or_null()?
+        .map(|raw| decode_json::<T>(raw, column))
+        .transpose()?;
+    Ok(json!(stored))
+}
+
+/// Column `index` of `row`, which holds `column` of `runs`, as the
+/// `RunRecord` field of that name serializes.
+fn column_json(row: &rusqlite::Row<'_>, index: usize, column: &str) -> Result<Value> {
+    Ok(match column {
+        "scheduled_at" | "created_at" | "updated_at" | "started_at" | "first_started_at"
+        | "finished_at" | "deadline" => json!(decode_opt_time(row.get(index)?)?),
+        "status" => json!(decode_status(row.get_ref(index)?.as_str()?)?),
+        "timeout_secs" => json!(row.get::<_, i64>(index)? as u64),
+        "segment" => json!(row.get::<_, i64>(index)? as u32),
+        "released" | "prompt_submitted" | "saw_activity" | "tab_closed" | "awaiting_stop"
+        | "manual" | "interrupt_sent" | "rescheduled" => json!(row.get::<_, bool>(index)?),
+        "target" => stored_json::<TernTarget>(row, index, column)?,
+        "native_session" => stored_json::<NativeSession>(row, index, column)?,
+        "artifacts" => stored_json::<Vec<String>>(row, index, column)?,
+        _ => json!(row.get::<_, Option<String>>(index)?),
+    })
+}
+
+/// `run`, rendered whole, cut down to `fields`. What a daemon judges is
+/// spelled out where the run lacks it, so that it can be asked for by name:
+/// both are unknown without a daemon, and a daemon that judged the run names
+/// a closed pull request only if it saw one.
+fn cut(mut run: Value, fields: &[&'static str]) -> Value {
+    let judged = run.get(CANDIDATE).is_some();
+    let mut kept = Map::with_capacity(fields.len());
+    for &name in fields {
+        let value = match run.get_mut(name) {
+            Some(value) => value.take(),
+            None if judged && name == CLOSED => Value::Bool(false),
+            None => Value::Null,
+        };
+        kept.insert(name.to_owned(), value);
+    }
+    Value::Object(kept)
+}
+
 /// The length of `value` as compact JSON, without building the text.
 fn json_len(value: &Value) -> Result<usize> {
     struct Length(usize);
@@ -139,8 +245,10 @@ fn json_len(value: &Value) -> Result<usize> {
 impl Store {
     /// One page of the runs matching `query` as `{"runs", "next_cursor"}`:
     /// newest first by its time field and, within one instant, latest
-    /// recorded first. `to_value` renders each run. `next_cursor` is null
-    /// after the last matching run; runs recorded later never shift a page.
+    /// recorded first. `to_value` renders a whole run; a run cut down to
+    /// fields is read whole only for what a daemon judges of it.
+    /// `next_cursor` is null after the last matching run; runs recorded
+    /// later never shift a page.
     pub fn history_page(
         &self,
         query: &HistoryQuery,
@@ -157,6 +265,7 @@ impl Store {
                 KINDS.join(", ")
             )));
         }
+        let fields = query.fields.as_deref().map(run_fields).transpose()?;
         let field = query.time_field;
         let first = field == TimeField::FirstResultAt;
         let cursor = query
@@ -228,30 +337,78 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()
             .wrap_err("read history page")?;
 
+        // A daemon judges a run as a whole, so its judgement takes all of
+        // the run. Any other field is read by itself.
+        let judged = fields
+            .as_ref()
+            .is_some_and(|fields| fields.iter().any(|name| JUDGED.contains(name)));
+        let direct = fields.as_deref().filter(|_| !judged);
+        let wants_first = match &fields {
+            Some(fields) => fields.contains(&FIRST_RESULT_AT),
+            None => first,
+        };
+        let mut selected: Vec<&str> = match direct {
+            Some(fields) => fields
+                .iter()
+                .copied()
+                .filter(|name| *name != FIRST_RESULT_AT)
+                .collect(),
+            None => vec![run_projection()],
+        };
+        // The first result follows what is read of the run itself.
+        let after_run = match direct {
+            Some(_) => selected.len(),
+            None => RUN_COLUMNS.len(),
+        };
         // Ordering by the first result already yields it as the key.
-        let lookup = query.first_result && !first;
+        selected.push(if wants_first && !first {
+            FIRST_RESULT
+        } else {
+            "NULL"
+        });
         let mut read = self
             .conn
             .prepare(&format!(
-                "SELECT {}, {} FROM runs WHERE rowid = ?1",
-                run_projection(),
-                if lookup { FIRST_RESULT } else { "NULL" }
+                "SELECT {} FROM runs WHERE rowid = ?1",
+                selected.join(", ")
             ))
             .wrap_err("prepare history run query")?;
+        let render = |row: &rusqlite::Row<'_>, at: i64| -> Result<Value> {
+            let mut first_result = if wants_first {
+                let raw = if first { Some(at) } else { row.get(after_run)? };
+                json!(decode_opt_time(raw)?)
+            } else {
+                Value::Null
+            };
+            if let Some(fields) = direct {
+                let mut run = Map::with_capacity(fields.len());
+                let mut column = 0;
+                for &name in fields {
+                    let value = if name == FIRST_RESULT_AT {
+                        first_result.take()
+                    } else {
+                        column += 1;
+                        column_json(row, column - 1, name)?
+                    };
+                    run.insert(name.to_owned(), value);
+                }
+                return Ok(Value::Object(run));
+            }
+            let mut run = to_value(&run_from_row(row)?)?;
+            if wants_first {
+                run[FIRST_RESULT_AT] = first_result;
+            }
+            Ok(match &fields {
+                Some(fields) => cut(run, fields),
+                None => run,
+            })
+        };
         let mut runs = Vec::new();
         let mut bytes = 0;
         for &(position, at) in keys.iter().take(limit) {
-            let (run, looked_up) = read
-                .query_row([position], |row| {
-                    let first_result: Option<i64> = row.get(RUN_COLUMNS.len())?;
-                    Ok((run_from_row(row)?, first_result))
-                })
-                .wrap_err("read history run")?;
-            let mut value = to_value(&run)?;
-            if query.first_result || first {
-                let first_result = decode_opt_time(if first { Some(at) } else { looked_up })?;
-                value["first_result_at"] = json!(first_result);
-            }
+            let value = read
+                .query_row([position], |row| Ok(render(row, at)))
+                .wrap_err("read history run")??;
             let size = json_len(&value)?;
             if !runs.is_empty() && bytes + size > PAGE_BYTES {
                 break;
@@ -297,6 +454,19 @@ mod tests {
     /// A run as a store read without a daemon renders it.
     fn stored(run: &RunRecord) -> Result<Value> {
         Ok(serde_json::to_value(run)?)
+    }
+
+    /// `query()`, with every run cut down to `names`.
+    fn cut_to(names: &[&str]) -> HistoryQuery {
+        HistoryQuery {
+            fields: Some(names.iter().map(|name| (*name).to_owned()).collect()),
+            ..query()
+        }
+    }
+
+    /// Fails a read that asks for the whole of a run.
+    fn unread(_: &RunRecord) -> Result<Value> {
+        Err(eyre::eyre!("the whole run was read"))
     }
 
     fn read(store: &Store, query: &HistoryQuery) -> Value {
@@ -402,6 +572,143 @@ mod tests {
             pages(&store, query()),
             [vec!["huge"], vec!["c", "b"], vec!["a"]]
         );
+        // Cut down to a small field, the same runs fit one page.
+        assert_eq!(
+            pages(&store, cut_to(&["id"])),
+            [vec!["huge", "c", "b", "a"]]
+        );
+    }
+
+    #[test]
+    fn a_run_cut_down_to_fields_reads_each_as_the_whole_run_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        // The one sets nothing that a run may lack, the other everything.
+        let bare = run("bare", "job", minute(0), RunStatus::Queued);
+        store.save(&bare, "queued").unwrap();
+        let mut full = launched("full", "job", minute(1), 60);
+        full.updated_at = minute(3);
+        full.branch = "omp/1-job".into();
+        full.worktree = Some("/worktrees/full".into());
+        full.cleanup = Some("removed".into());
+        full.target = Some(TernTarget {
+            window: "window".into(),
+            session: "reveil".into(),
+            launch_id: "launch".into(),
+            launch_dir: "/launches/full".into(),
+        });
+        full.native_session = Some(NativeSession {
+            source: "omp".into(),
+            agent: "agent".into(),
+            kind: "session".into(),
+            value: "s-1".into(),
+        });
+        full.deadline = Some(minute(9));
+        full.summary = Some("done".into());
+        full.artifacts = vec!["https://example.test/pull/1".into()];
+        full.released = false;
+        full.saw_activity = true;
+        full.tab_closed = true;
+        full.segment = 2;
+        full.report_stamp = Some("stamp".into());
+        full.awaiting_stop = true;
+        full.interrupt_sent = true;
+        full.manual = true;
+        full.rescheduled = true;
+        full.preflight_key = Some("key".into());
+        store.save(&full, "finished").unwrap();
+
+        // What a run itself holds is read without reading the whole run.
+        let every = store.history_page(&cut_to(RUN_COLUMNS), unread).unwrap();
+        assert_eq!(every["runs"], json!([full, bare]));
+        let some = store
+            .history_page(&cut_to(&["status", "id", "status", "summary"]), unread)
+            .unwrap();
+        assert_eq!(
+            some["runs"],
+            json!([
+                {"status": "success", "id": "full", "summary": "done"},
+                {"status": "queued", "id": "bare", "summary": null},
+            ])
+        );
+
+        // The first result is a field like any other: there when named, and
+        // only then, in whatever order the runs come.
+        let named = store
+            .history_page(&cut_to(&["id", "first_result_at"]), unread)
+            .unwrap();
+        assert_eq!(
+            named["runs"],
+            json!([
+                {"id": "full", "first_result_at": minute(3)},
+                {"id": "bare", "first_result_at": null},
+            ])
+        );
+        let by_first = |names: &[&str]| HistoryQuery {
+            time_field: TimeField::FirstResultAt,
+            ..cut_to(names)
+        };
+        assert_eq!(
+            store
+                .history_page(&by_first(&["first_result_at"]), unread)
+                .unwrap()["runs"],
+            json!([{"first_result_at": minute(3)}])
+        );
+        assert_eq!(
+            store.history_page(&by_first(&["id"]), unread).unwrap()["runs"],
+            json!([{"id": "full"}])
+        );
+    }
+
+    #[test]
+    fn what_a_daemon_judges_is_spelled_out_for_a_run_cut_down_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let asking = run("asking", "job", minute(0), RunStatus::Attention);
+        store.save(&asking, "asked").unwrap();
+        let both = cut_to(&["id", "pr_closed_unmerged", "auto_clear_candidate"]);
+        // The run as a daemon that judged it so replies with it.
+        let judged = |flags: Value| {
+            let page = store
+                .history_page(&both, |run| {
+                    let mut value = serde_json::to_value(run)?;
+                    for (name, flag) in flags.as_object().unwrap() {
+                        value[name.as_str()] = flag.clone();
+                    }
+                    Ok(value)
+                })
+                .unwrap();
+            page["runs"][0].clone()
+        };
+        // Without a daemon nobody knows either.
+        assert_eq!(
+            judged(json!({})),
+            json!({"id": "asking", "pr_closed_unmerged": null, "auto_clear_candidate": null})
+        );
+        // A daemon names a closed pull request only if it saw one.
+        assert_eq!(
+            judged(json!({"auto_clear_candidate": true})),
+            json!({"id": "asking", "pr_closed_unmerged": false, "auto_clear_candidate": true})
+        );
+        assert_eq!(
+            judged(json!({"auto_clear_candidate": false, "pr_closed_unmerged": true})),
+            json!({"id": "asking", "pr_closed_unmerged": true, "auto_clear_candidate": false})
+        );
+        // Asked for one of the two, a run gains only that one.
+        assert_eq!(
+            read(&store, &cut_to(&["pr_closed_unmerged"]))["runs"],
+            json!([{"pr_closed_unmerged": null}])
+        );
+    }
+
+    #[test]
+    fn a_field_no_run_has_is_refused_even_when_no_run_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        assert_eq!(read(&store, &cut_to(&["id"]))["runs"], json!([]));
+        for names in [&["id", "prompt"][..], &[""], &["id", " status"], &[]] {
+            assert!(rejected(&store, &cut_to(names)), "{names:?}");
+        }
     }
 
     #[test]
@@ -466,7 +773,7 @@ mod tests {
         let listed = read(
             &store,
             &HistoryQuery {
-                first_result: true,
+                fields: Some(vec![FIRST_RESULT_AT.into()]),
                 ..query()
             },
         );
@@ -623,5 +930,10 @@ mod tests {
                 if query.limit == 5 && query.statuses == [RunStatus::Failed]
         ));
         assert!(request(r#""label":"nightly""#).is_err());
+        // A daemon that knows no fields still answers for whole runs.
+        let whole = serde_json::to_value(Command::HistoryPage(query())).unwrap();
+        assert!(whole.get("fields").is_none());
+        let cut = serde_json::to_value(Command::HistoryPage(cut_to(&["id"]))).unwrap();
+        assert_eq!(cut["fields"], json!(["id"]));
     }
 }
