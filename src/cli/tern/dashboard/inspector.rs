@@ -1,8 +1,8 @@
 //! A selection preview. Never fetch the run's event stream to draw a row.
 use super::{Dashboard, Paths, Tab, View, button, detail, field, items, resources};
 use crate::cli::tern::{
-    attention::Category, calendar_time, layout, local_time, model_label, relative, run_tone,
-    status_label, timestamp,
+    attention::{Category, pull_request_links},
+    calendar_time, layout, local_time, model_label, relative, run_tone, status_label, timestamp,
 };
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -207,10 +207,35 @@ impl Dashboard {
             )
             .child(actions)
             .child(ui::text(run_id).tone(Tone::Muted));
-        if let Some(category) = Category::of(run) {
+        let category = Category::of(run);
+        if let Some(category) = category {
             pane = pane
                 .child(ui::badge(category.label()).tone(category.tone()))
                 .child(ui::text(category.hint()));
+        }
+        let mut constraints = resources::run_constraints(&self.status, run)
+            .iter()
+            .filter(|constraint| {
+                !matches!(constraint, resources::Constraint::Run(c) if Some(*c) == category)
+            })
+            .peekable();
+        if constraints.peek().is_some() {
+            pane =
+                pane.child(layout::toolbar().children(constraints.map(|c| ui::badge(c.label()))));
+        }
+        for reason in items(&run["waiting"])
+            .iter()
+            .filter_map(|wait| wait["reason"].as_str().filter(|s| !s.is_empty()))
+        {
+            pane = pane.child(ui::text(reason).tone(Tone::Muted));
+        }
+        let links = pull_request_links(run);
+        if !links.is_empty() {
+            pane = pane.child(
+                layout::toolbar()
+                    .child(ui::icon(Icon::Link))
+                    .child(ui::text(links)),
+            );
         }
         if let Some(summary) = run["summary"].as_str().filter(|s| !s.is_empty()) {
             pane = pane.child(ui::text(summary).lines(8u32));

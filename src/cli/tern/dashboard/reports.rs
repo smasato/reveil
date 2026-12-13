@@ -6,7 +6,6 @@ use std::{
     thread,
 };
 
-use chrono::Local;
 use serde_json::Value;
 use tern_sdk::{
     Event, Input, View,
@@ -15,7 +14,7 @@ use tern_sdk::{
 use tokio::runtime::Handle;
 
 use self::{comparison::Compare, periodic::Period};
-use super::super::{layout, timestamp};
+use super::super::{format_duration, format_usd, layout, local_time_tz, timestamp};
 use crate::paths::Paths;
 
 type Outcome<T> = Result<T, String>;
@@ -142,9 +141,14 @@ pub(super) struct Reports {
     weekly: Cache<Period>,
     compare: Compare,
     markdown: bool,
+    pending_copy: Option<String>,
 }
 
 impl Reports {
+    pub(super) fn take_clipboard(&mut self) -> Option<String> {
+        self.pending_copy.take()
+    }
+
     pub(super) fn analytics(&self) -> bool {
         self.pane == Pane::Analytics
     }
@@ -206,16 +210,28 @@ impl Reports {
             self.select(*pane, paths);
             return true;
         }
-        if self.pane == Pane::Compare {
-            return self.compare.handle(paths, input, event);
+        let cache = match self.pane {
+            Pane::Daily => &self.daily,
+            Pane::Weekly => &self.weekly,
+            Pane::Compare => return self.compare.handle(paths, input, event),
+            Pane::Analytics => return false,
+        };
+        let Some(Event::Action(action)) = event else {
+            return false;
+        };
+        if action.act != "click" {
+            return false;
         }
-        if matches!(self.pane, Pane::Daily | Pane::Weekly)
-            && matches!(event, Some(Event::Action(a)) if a.act == "click" && a.id == MARKDOWN)
-        {
-            self.markdown = !self.markdown;
-            return true;
+        match action.id.as_str() {
+            MARKDOWN => self.markdown = !self.markdown,
+            id if id.ends_with(".report-copy-markdown") => {
+                if let Some(Ok(snapshot)) = &cache.ready {
+                    self.pending_copy = Some(snapshot.markdown().to_owned());
+                }
+            }
+            _ => return false,
         }
-        false
+        true
     }
 
     pub(super) fn refresh(&mut self, paths: &Paths) {
@@ -285,7 +301,7 @@ fn task_button(id: &str) -> ui::Button<()> {
 fn run_button(id: &str) -> ui::Button<()> {
     ui::button(id)
         .key(format!("jump-run-{id}"))
-        .icon(Icon::Play)
+        .icon(Icon::Activity)
         .on_click(())
 }
 
@@ -304,14 +320,7 @@ fn link(text: &str) -> ui::TextNode<()> {
 const UNKNOWN: &str = "Unknown";
 
 fn time(value: &Value) -> String {
-    timestamp(value).map_or_else(
-        || UNKNOWN.into(),
-        |at| {
-            at.with_timezone(&Local)
-                .format("%Y-%m-%d %H:%M:%S %:z")
-                .to_string()
-        },
-    )
+    timestamp(value).map_or_else(|| UNKNOWN.into(), local_time_tz)
 }
 
 fn window(value: &Value, since: &str, until: &str) -> String {
@@ -323,24 +332,11 @@ fn count(value: &Value) -> u64 {
 }
 
 fn dollars(value: f64) -> String {
-    let sign = if value < 0.0 { "-" } else { "" };
-    let amount = value.abs();
-    if amount > 0.0 && amount < 0.01 {
-        format!("{sign}${amount:.4}")
-    } else {
-        format!("{sign}${amount:.2}")
-    }
+    format_usd(value)
 }
 
 fn duration(secs: f64) -> String {
-    let secs = secs.round() as u64;
-    let (days, hours, minutes) = (secs / 86_400, secs % 86_400 / 3_600, secs % 3_600 / 60);
-    match (days, hours, minutes) {
-        (1.., _, _) => format!("{days}d {hours}h"),
-        (_, 1.., _) => format!("{hours}h {minutes}m"),
-        (_, _, 1..) => format!("{minutes}m {}s", secs % 60),
-        _ => format!("{secs}s"),
-    }
+    format_duration(secs.round() as u64)
 }
 
 fn duration_value(value: &Value) -> String {
@@ -384,6 +380,12 @@ fn labeled_ids(label: &str, ids: &Value) -> Option<String> {
 mod tests {
     use super::*;
     use tern_sdk::{Key, wire::Select};
+
+    #[test]
+    fn report_run_links_do_not_use_the_start_action_icon() {
+        let button: tern_sdk::Node<()> = run_button("build-1").into();
+        assert_eq!(button.props()["icon"], "activity");
+    }
 
     #[test]
     fn a_report_shortcut_does_not_interrupt_candidate_path_editing() {

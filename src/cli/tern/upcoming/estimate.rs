@@ -1,5 +1,6 @@
 //! What an occurrence is expected to cost, judged by its task's recent runs.
 
+use crate::cli::tern::format_duration;
 use crate::model::RunRecord;
 use crate::paths::Paths;
 use crate::store::Store;
@@ -7,7 +8,6 @@ use crate::store::timeline::{LaunchHistory, PendingCheck, Sampled};
 use chrono::{DateTime, TimeDelta, Utc};
 use eyre::Result;
 use std::collections::{BTreeSet, HashMap};
-use std::time::Duration;
 
 /// Scheduled occurrences sampled per task, newest first.
 pub(super) const SAMPLE: usize = 50;
@@ -81,7 +81,7 @@ pub(super) fn span(secs: f64) -> String {
     } else {
         (secs + 30) / 60 * 60
     };
-    humantime::format_duration(Duration::from_secs(shown)).to_string()
+    format_duration(shown)
 }
 
 /// The samples of tasks with history, each beside what it says.
@@ -247,7 +247,8 @@ mod tests {
         assert_eq!(span(90.0), "2m");
         assert_eq!(span(3570.0), "1h");
         assert_eq!(span(11_820.0), "3h 17m");
-        assert_eq!(span(93_600.0), "1day 2h");
+        assert_eq!(span(93_600.0), "1d 2h");
+        assert_eq!(span(93_720.0), "1d 2h");
     }
 
     #[test]

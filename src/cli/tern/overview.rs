@@ -265,7 +265,7 @@ impl Overview {
         f: &Filters,
         now: DateTime<Utc>,
     ) -> ui::Card<()> {
-        let mut card = group.card();
+        let mut card = group.card().meta(runs.len().to_string());
         if group == Group::Attention {
             card = card.end(
                 ui::button("View in Runs")
@@ -439,6 +439,7 @@ impl Overview {
             page = page.child(
                 layout::card("Task schedule constraints", Icon::Gauge)
                     .key("overview-schedule-constraints")
+                    .meta(constraint_rows.len().to_string())
                     .child(
                         ui::table()
                             .key("overview-tasks")
@@ -457,7 +458,11 @@ impl Overview {
         if self.config_error.is_none() && !focused && (!searching || !plans.is_empty()) {
             let card = layout::card("Upcoming", Icon::Clock)
                 .key("overview-upcoming")
-                .meta("Local time")
+                .meta(if plans.is_empty() {
+                    "Local time".to_owned()
+                } else {
+                    format!("{} · Local time", plans.len())
+                })
                 .end(
                     ui::button("View in Schedule")
                         .key("all-schedule")
@@ -498,7 +503,61 @@ impl Overview {
 mod tests {
     use super::*;
     use serde_json::json;
-    use tern_sdk::View;
+    use tern_sdk::{Key, View};
+
+    #[test]
+    fn section_headers_count_the_rows_shown() {
+        let now = "2026-12-13T12:00:00Z".parse().unwrap();
+        let config = crate::config::parse(
+            r#"
+[defaults]
+repo = "/tmp"
+base_branch = "main"
+timezone = "UTC"
+
+[tasks.show_plan]
+enabled = true
+prompt = "Check"
+dtstart = "2026-12-13T13:00:00"
+rrule = "FREQ=DAILY;COUNT=1"
+"#,
+        )
+        .unwrap();
+        let overview = Overview {
+            schedule: Upcoming::new(&config, &BTreeMap::new(), now),
+            ..Overview::default()
+        };
+        let status = json!({
+            "runs": [
+                {"id": "reply", "task_id": "show_reply", "status": "attention"},
+                {"id": "running", "task_id": "show_running", "status": "working"},
+                {"id": "hidden", "task_id": "other", "status": "queued"},
+                {"id": "merge", "task_id": "show_merge", "status": "attention", "auto_clear_candidate": true}
+            ],
+            "budgets": {"show_budget": {"state": "exceeded"}}
+        });
+        let mut filters = Filters::default();
+        filters.key(&Key {
+            text: Some("show".into()),
+            ..Key::named("paste")
+        });
+        let page = ui::Node::from(overview.view(ui::col(), &status, &filters, now));
+
+        for (key, meta) in [
+            ("overview-attention", "1"),
+            ("overview-active", "1"),
+            ("overview-merging", "1"),
+            ("overview-schedule-constraints", "1"),
+            ("overview-upcoming", "1 · Local time"),
+        ] {
+            let card = page
+                .child_nodes()
+                .iter()
+                .find(|node| node.props().get("key").and_then(Value::as_str) == Some(key))
+                .unwrap_or_else(|| panic!("missing section {key}"));
+            assert_eq!(card.props()["meta"], meta, "{key}");
+        }
+    }
 
     #[test]
     fn idle_budget_and_deferral_states_can_be_filtered_and_selected_by_task() {

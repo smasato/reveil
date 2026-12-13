@@ -1,14 +1,14 @@
 //! Dashboard snapshot of the scenario, referring to rows and saved records
 //! from the same reload.
 
-use super::super::forecast::{BucketUse, Delay};
+use super::super::forecast::{BucketUse, Delay, PoolUse};
 use super::super::{EMPTY, Upcoming, layout, span};
 use super::{Limitation, Projection, Scenario, Source, share};
-use crate::model::RunStatus;
+use crate::model::{RunRecord, RunStatus};
 use chrono::{DateTime, Local, Utc};
 use tern_sdk::ui::{
-    self, ChartKind, Column, Icon, Point, SelectOption, StatItem, TableRow, TextAlign, TextCell,
-    Tone,
+    self, ChartKind, ChartMark, Column, Icon, Point, SelectOption, StatItem, TableRow, TextAlign,
+    TextCell, Tone,
 };
 
 struct CheckTiming {
@@ -172,40 +172,52 @@ impl Forecast {
             )
     }
 
-    fn capacity_chart(&self, upcoming: &Upcoming, selected: Option<usize>) -> ui::Chart<()> {
-        let points = upcoming
-            .buckets
-            .list
-            .iter()
-            .enumerate()
-            .filter_map(|(index, bucket)| {
-                let occupied = self.occupancy(index)?;
-                let (from, to) = self.bounds(Some(index));
-                Some(Point {
-                    value: occupied * 100.0,
-                    label: Some(bucket.label.clone()),
-                    title: Some(format!(
-                        "{} – {} · {} occupied",
-                        clock(from),
-                        clock(to),
-                        percent(occupied)
-                    )),
-                    tone: if occupied >= 1.0 {
-                        Some(Tone::Warning)
-                    } else {
-                        (selected == Some(index)).then_some(Tone::Info)
-                    },
-                    ..Point::default()
-                })
-            })
-            .collect::<Vec<_>>();
-        ui::chart(ChartKind::Bars)
+    fn capacity_chart(&self, upcoming: &Upcoming) -> (ui::Chart<()>, f64) {
+        let mut points = Vec::new();
+        let mut labels = Vec::new();
+        let mut peak = 0.0_f64;
+        for (index, bucket) in upcoming.buckets.list.iter().enumerate() {
+            let Some(occupied) = self.occupancy(index) else {
+                continue;
+            };
+            peak = peak.max(occupied);
+            let (from, to) = self.bounds(Some(index));
+            let short_label = bucket
+                .label
+                .split_whitespace()
+                .last()
+                .unwrap_or(&bucket.label)
+                .to_owned();
+            labels.push(short_label);
+            points.push(Point {
+                value: occupied * 100.0,
+                label: Some(bucket.label.clone()),
+                title: Some(format!(
+                    "{} – {} · {} occupied",
+                    clock(from),
+                    clock(to),
+                    percent(occupied)
+                )),
+                tone: (occupied >= 1.0).then_some(Tone::Warning),
+                ..Point::default()
+            });
+        }
+        let chart = ui::chart(ChartKind::Area)
             .key("slot-occupancy")
             .aria("Expected execution slot occupancy by time bucket")
+            .size("lg")
+            .unit("%")
+            .labels(labels)
             .min(0.0)
-            .max(100.0)
+            .max((peak * 100.0).max(100.0))
+            .marks(vec![ChartMark {
+                value: 100.0,
+                tone: Some(Tone::Warning),
+                title: Some("Slot limit".into()),
+            }])
             .series(points)
-            .summary("Average slot occupancy, including work carried over from earlier buckets.")
+            .summary("Average slot occupancy, including work carried over from earlier buckets.");
+        (chart, peak)
     }
 
     fn pool_table(&self, bucket: Option<usize>) -> ui::Table<()> {
@@ -217,15 +229,7 @@ impl Forecast {
             .iter()
             .enumerate()
             .map(|(index, pool)| {
-                let used = bucket.map_or(
-                    BucketUse {
-                        busy: pool.busy,
-                        peak: pool.peak,
-                        full: pool.full,
-                        waiting: pool.waiting,
-                    },
-                    |index| pool.buckets[index],
-                );
+                let used = pool_use(pool, bucket);
                 let mut wait = TextCell::new(duration(used.waiting));
                 if used.waiting > 0.0 {
                     wait = wait.dot(Tone::Warning);
@@ -313,9 +317,9 @@ impl Forecast {
             .child(self.caveats())
     }
 
-    fn pools(&self, title: &str, selected: Option<usize>) -> ui::Card<()> {
+    fn pools(&self, selected: Option<usize>) -> ui::Card<()> {
         let (from, to) = self.bounds(selected);
-        layout::card(title, Icon::Gauge)
+        layout::card("Execution slots & resources", Icon::Gauge)
             .key("resources")
             .child(note(format!(
                 "{} – {} · Local time",
@@ -344,19 +348,29 @@ impl Forecast {
             StatItem::new("Peak slots in use", number(slots.peak)).sub("Expected at once"),
             StatItem::new("At slot limit", duration(slots.full)).sub("Elapsed time in range"),
         ];
-        let chart = layout::card("Slot occupancy by time", Icon::Chart).key("occupancy");
-        let chart = if slots.busy > 0.0 {
-            chart.child(self.capacity_chart(upcoming, selected))
+        let card = layout::card("Slot occupancy by time", Icon::Chart).key("occupancy");
+        let (card, peak) = if slots.busy > 0.0 {
+            let (chart, peak) = self.capacity_chart(upcoming);
+            (card.child(chart), peak)
         } else {
-            chart.child(layout::empty(
-                "No projected slot use",
-                Icon::Chart,
-                "Try a longer range. Work without a duration estimate is not included.",
-            ))
+            (
+                card.child(layout::empty(
+                    "No projected slot use",
+                    Icon::Chart,
+                    "Try a longer range. Work without a duration estimate is not included.",
+                )),
+                0.0,
+            )
         };
+        let card = card.meta(format!(
+            "Peak {} · {} – {}",
+            percent(peak),
+            from.with_timezone(&Local).format("%m/%d %H:%M"),
+            to.with_timezone(&Local).format("%m/%d %H:%M"),
+        ));
         self.overview(upcoming, page, stats)
-            .child(chart)
-            .child(self.pools("Execution slots & resources", selected))
+            .child(card)
+            .child(self.pools(selected))
     }
 
     pub(in crate::cli::tern::upcoming) fn waits(
@@ -374,10 +388,70 @@ impl Forecast {
             StatItem::new("Work beyond range", duration(model.beyond)).sub("Expected slot time"),
         ];
         self.overview(upcoming, page, stats)
-            .child(self.pools("Waits by resource", selected))
+            .child(self.waits_by_resource(selected))
             .child(self.longest_waits(upcoming))
             .child(self.tracked(upcoming))
             .child(self.follow_ups(upcoming, selected))
+    }
+
+    fn waits_by_resource(&self, selected: Option<usize>) -> ui::Card<()> {
+        let card = layout::card("Waits by resource", Icon::Gauge).key("wait-resources");
+        let pools = &self.projection.pools;
+        let rows: Vec<_> = pools
+            .iter()
+            .enumerate()
+            .filter_map(|(index, pool)| {
+                let used = pool_use(pool, selected);
+                let status = if used.waiting > 0.0 {
+                    TextCell::new("Delayed").dot(Tone::Warning)
+                } else if used.full > 0.0 {
+                    TextCell::new("At limit").dot(Tone::Info)
+                } else {
+                    return None;
+                };
+                Some(
+                    TableRow::new(index.to_string())
+                        .cell("pool", self.pool_name(index))
+                        .cell("capacity", pool.limit.to_string())
+                        .cell("peak", number(used.peak))
+                        .cell("full", duration(used.full))
+                        .cell("wait", duration(used.waiting))
+                        .cell("status", status),
+                )
+            })
+            .collect();
+        if rows.is_empty() {
+            return card.child(layout::empty(
+                "No projected resource contention",
+                Icon::Check,
+                "All execution slots and resource pools stay within their limits in this range.",
+            ));
+        }
+        let others = pools.len() - rows.len();
+        let (from, to) = self.bounds(selected);
+        let card = card
+            .child(note(format!("{} – {} · Local time", clock(from), clock(to))))
+            .child(
+                ui::table()
+                    .key("resource-waits")
+                    .col(Column::new("pool", "Resource").priority(6.).grow(1.))
+                    .col(numeric("capacity", "Limit", 2.))
+                    .col(numeric("peak", "Peak in use", 1.))
+                    .col(numeric("full", "At limit", 4.))
+                    .col(numeric("wait", "Expected wait", 5.))
+                    .col(Column::new("status", "Status").priority(3.))
+                    .rows(rows),
+            )
+            .child(note(
+                "At limit measures elapsed time. Expected wait adds up the time runs spend blocked here.",
+            ));
+        match others {
+            0 => card,
+            1 => card.child(note("1 other pool has no projected waits.")),
+            _ => card.child(note(format!(
+                "{others} other pools have no projected waits."
+            ))),
+        }
     }
 
     fn longest_waits(&self, upcoming: &Upcoming) -> ui::Card<()> {
@@ -459,8 +533,9 @@ impl Forecast {
     }
 
     fn tracked(&self, upcoming: &Upcoming) -> ui::Card<()> {
-        let mut section = layout::card("Runs at refresh", Icon::Activity).key("tracked-runs");
-        if self.running.is_empty() && self.queued.is_empty() && self.locked.is_empty() {
+        let section = layout::card("Runs at refresh", Icon::Activity).key("tracked-runs");
+        let count = self.running.len() + self.queued.len() + self.locked.len();
+        if count == 0 {
             return section.child(layout::empty(
                 "No runs in flight",
                 Icon::Activity,
@@ -468,26 +543,21 @@ impl Forecast {
             ));
         }
         let tracked = &upcoming.estimates.tracked;
+        let mut rows = Vec::with_capacity(count);
         for &(index, remaining) in &self.running {
             let run = &tracked[index];
-            let state = if run.awaiting_stop {
-                "Stopping"
+            let (state, tone) = if run.awaiting_stop {
+                ("Stopping", Tone::Warning)
             } else if run.status == RunStatus::Starting {
-                "Starting"
+                ("Starting", Tone::Info)
             } else {
-                "Running"
+                ("Running", Tone::Info)
             };
             let remains = remaining.map_or_else(
                 || "remaining time unknown".to_owned(),
                 |secs| format!("{} estimated remaining", duration(secs)),
             );
-            section = section.child(tracked_row(
-                &run.id,
-                &run.task_id,
-                Icon::Play,
-                state,
-                remains,
-            ));
+            rows.push(tracked_run_row(run, state, tone, remains));
         }
         for &(index, known) in &self.queued {
             let run = &tracked[index];
@@ -496,25 +566,26 @@ impl Forecast {
             } else {
                 format!("due {} · not estimated", clock(run.scheduled_at))
             };
-            section = section.child(tracked_row(
-                &run.id,
-                &run.task_id,
-                Icon::Clock,
-                "Queued",
-                timing,
-            ));
+            rows.push(tracked_run_row(run, "Queued", Tone::Pending, timing));
         }
         for &index in &self.locked {
-            let run = &tracked[index];
-            section = section.child(tracked_row(
-                &run.id,
-                &run.task_id,
-                Icon::Lock,
+            rows.push(tracked_run_row(
+                &tracked[index],
                 "Holds task lock",
+                Tone::Warning,
                 "lock not modeled",
             ));
         }
-        section
+        section.child(
+            ui::table()
+                .key("queue-runs")
+                .selectable(true)
+                .col(Column::new("task", "Task").priority(4.).grow(1.))
+                .col(Column::new("state", "State").priority(3.))
+                .col(Column::new("timing", "Forecast note").priority(2.).grow(1.))
+                .col(Column::new("id", "Run ID").priority(1.).mono(true))
+                .rows(rows),
+        )
     }
 
     fn follow_ups(&self, upcoming: &Upcoming, bucket: Option<usize>) -> ui::Card<()> {
@@ -574,6 +645,18 @@ impl Forecast {
             section = section.child(layout::empty(title, Icon::ListChecks, hint));
         }
         section
+    }
+}
+
+fn pool_use(pool: &PoolUse, bucket: Option<usize>) -> BucketUse {
+    match bucket {
+        Some(index) => pool.buckets[index],
+        None => BucketUse {
+            busy: pool.busy,
+            peak: pool.peak,
+            full: pool.full,
+            waiting: pool.waiting,
+        },
     }
 }
 
@@ -639,16 +722,200 @@ fn run_link(id: &str, task: &str, icon: Icon) -> ui::Button<()> {
         .on_click(())
 }
 
-fn tracked_row(
-    id: &str,
-    task: &str,
-    icon: Icon,
+fn tracked_run_row(
+    run: &RunRecord,
     state: &str,
-    timing: impl Into<String>,
-) -> ui::Row<()> {
-    layout::toolbar()
-        .key(format!("tracked-{id}"))
-        .child(run_link(id, task, icon))
-        .child(ui::text(state))
-        .child(note(timing))
+    tone: Tone,
+    timing: impl Into<ui::Cell>,
+) -> TableRow {
+    let id = &run.id;
+    let short_id = id
+        .char_indices()
+        .rev()
+        .nth(7)
+        .filter(|&(start, _)| start > 0)
+        .map_or_else(
+            || TextCell::new(id),
+            |(start, _)| TextCell::new(format!("…{}", &id[start..])),
+        )
+        .title(id);
+    TableRow::new(id)
+        .cell("task", &run.task_id)
+        .cell("state", TextCell::new(state).dot(tone))
+        .cell("timing", timing)
+        .cell("id", short_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::tern::upcoming::{buckets::Buckets, estimate::Estimate};
+    use crate::store::timeline::testing::run;
+    use chrono::TimeDelta;
+    use serde_json::json;
+    use tern_sdk::ui::Node;
+
+    fn window() -> (DateTime<Utc>, DateTime<Utc>) {
+        let now: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
+        (now, now + TimeDelta::hours(2))
+    }
+
+    fn fixture() -> (Upcoming, Forecast) {
+        let (now, until) = window();
+        let config = crate::config::parse(
+            r#"
+[settings]
+max_concurrent = 4
+
+[settings.resource_limits]
+browser = 1
+cpu = 1
+idle = 1
+
+[defaults]
+repo = "/tmp"
+base_branch = "main"
+timezone = "UTC"
+
+[tasks.first]
+enabled = true
+prompt = "Check"
+dtstart = "2026-01-01T00:03:00"
+rrule = "FREQ=DAILY;COUNT=1"
+resources = ["browser", "cpu"]
+
+[tasks.second]
+enabled = true
+prompt = "Check"
+dtstart = "2026-01-01T00:04:00"
+rrule = "FREQ=DAILY;COUNT=1"
+resources = ["browser"]
+
+[tasks.background]
+enabled = true
+prompt = "Check"
+dtstart = "2026-01-01T01:01:00"
+rrule = "FREQ=DAILY;COUNT=1"
+"#,
+        )
+        .unwrap();
+        let overrides = Default::default();
+        let mut upcoming = Upcoming::default();
+        assert!(
+            upcoming
+                .list(
+                    &config,
+                    &overrides,
+                    now,
+                    Some((until, Buckets::hourly(now, until, &Utc))),
+                )
+                .is_empty()
+        );
+        for row in &mut upcoming.rows {
+            row.estimate = Some(Estimate {
+                occurrences: 1,
+                launched: 1,
+                rate: 1.0,
+                run_secs: 300.0,
+            });
+        }
+        let mut queued = run("queued-12345678", "second", now, RunStatus::Queued);
+        queued.released = false;
+        upcoming.estimates.tracked = vec![queued];
+        let forecast = Scenario::new(&upcoming, &config, &overrides, now, until).dashboard();
+        (upcoming, forecast)
+    }
+
+    fn child<'a>(parent: &'a Node<()>, key: &str) -> &'a Node<()> {
+        parent
+            .child_nodes()
+            .iter()
+            .find(|node| node.props().get("key").and_then(serde_json::Value::as_str) == Some(key))
+            .unwrap()
+    }
+
+    #[test]
+    fn capacity_explains_low_occupancy_on_a_percent_scale() {
+        let (upcoming, forecast) = fixture();
+        let page = Node::from(forecast.capacity(&upcoming, ui::col()));
+        let card = child(&page, "occupancy");
+        let chart = child(card, "slot-occupancy").props();
+        assert_eq!(chart["kind"], "area");
+        assert_eq!(chart["unit"], "%");
+        assert_eq!(chart["labels"], json!(["00:00", "01:00"]));
+        assert_eq!(chart["marks"][0]["value"], 100.0);
+
+        let (from, to) = window();
+        assert_eq!(
+            card.props()["meta"],
+            format!(
+                "Peak 4% · {} – {}",
+                from.with_timezone(&Local).format("%m/%d %H:%M"),
+                to.with_timezone(&Local).format("%m/%d %H:%M"),
+            )
+        );
+    }
+
+    #[test]
+    fn waits_show_only_delays_and_saturated_pools_for_the_selected_range() {
+        let (mut upcoming, forecast) = fixture();
+        let page = Node::from(forecast.waits(&upcoming, ui::col()));
+        let card = child(&page, "wait-resources");
+        let rows = child(card, "resource-waits").props()["rows"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["cells"]["pool"], "browser");
+        assert_eq!(rows[0]["cells"]["wait"], "4m");
+        assert_eq!(rows[0]["cells"]["status"]["text"], "Delayed");
+        assert_eq!(rows[1]["cells"]["pool"], "cpu");
+        assert_eq!(rows[1]["cells"]["status"]["text"], "At limit");
+        assert!(card.child_nodes().iter().any(|node| {
+            node.props().get("text").and_then(serde_json::Value::as_str)
+                == Some("2 other pools have no projected waits.")
+        }));
+
+        upcoming
+            .forecast_bucket
+            .clone_from(&upcoming.buckets.list[1].id);
+        let page = Node::from(forecast.waits(&upcoming, ui::col()));
+        let card = child(&page, "wait-resources");
+        assert!(card.child_nodes().iter().any(|node| {
+            node.kind() == "empty"
+                && node
+                    .props()
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("No projected resource contention")
+        }));
+        assert!(!card.child_nodes().iter().any(|node| node.kind() == "table"));
+    }
+
+    #[test]
+    fn waits_tabulates_tracked_runs_with_their_full_selection_ids() {
+        let (upcoming, forecast) = fixture();
+        let page = Node::from(forecast.waits(&upcoming, ui::col()));
+        let table = child(child(&page, "tracked-runs"), "queue-runs");
+        assert_eq!(table.kind(), "table");
+        assert_eq!(table.props()["selectable"], true);
+        let columns: Vec<_> = table.props()["cols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|column| column["head"].as_str().unwrap())
+            .collect();
+        assert_eq!(columns, ["Task", "State", "Forecast note", "Run ID"]);
+
+        let row = &table.props()["rows"][0];
+        assert_eq!(row["id"], "queued-12345678");
+        assert_eq!(row["cells"]["task"], "second");
+        assert_eq!(
+            row["cells"]["state"],
+            json!({"text": "Queued", "dot": "pending"}),
+        );
+        assert_eq!(
+            row["cells"]["id"],
+            json!({"text": "…12345678", "title": "queued-12345678"}),
+        );
+    }
 }

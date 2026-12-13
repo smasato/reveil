@@ -2,7 +2,7 @@ use super::super::{
     Filters,
     attention::{ActionFilter, Category},
     insights::{PERIOD_HISTORY, REASON_HISTORY_PREFIX, reason_label},
-    layout, lists,
+    layout, lists, local_time_tz,
 };
 use super::{Dashboard, Tab};
 use crate::{
@@ -11,7 +11,7 @@ use crate::{
     paths::Paths,
     store::{history::HistoryQuery, insights::OutcomeReason},
 };
-use chrono::{DateTime, NaiveDate, NaiveTime, TimeDelta, Utc};
+use chrono::{DateTime, Local, NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
 use eyre::{Result, eyre};
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
@@ -106,9 +106,9 @@ impl Bounds {
 
     fn label(self) -> String {
         format!(
-            "{} to {} UTC",
-            self.since.format("%Y-%m-%d %H:%M:%S"),
-            self.until.format("%Y-%m-%d %H:%M:%S")
+            "{} to {}",
+            local_time_tz(self.since),
+            local_time_tz(self.until)
         )
     }
 }
@@ -140,12 +140,20 @@ impl Period {
         let next = through
             .succ_opt()
             .ok_or_else(|| eyre!("Pick an earlier end date"))?;
+        let midnight = |date: NaiveDate| {
+            let at = date.and_time(NaiveTime::MIN);
+            // Use the first occurrence of a repeated midnight, or UTC if it's skipped.
+            Local
+                .from_local_datetime(&at)
+                .earliest()
+                .map_or_else(|| at.and_utc(), |local| local.with_timezone(&Utc))
+        };
         Ok(Self::Dates {
             from,
             through,
             bounds: Bounds {
-                since: from.and_time(NaiveTime::MIN).and_utc(),
-                until: next.and_time(NaiveTime::MIN).and_utc(),
+                since: midnight(from),
+                until: midnight(next),
             },
         })
     }
@@ -163,10 +171,8 @@ impl Period {
         match self {
             Self::All => "All recorded runs".into(),
             Self::Relative(_, bounds) => bounds.label(),
-            Self::Dates { from, through, .. } if from == through => {
-                format!("Recorded on {from} UTC")
-            }
-            Self::Dates { from, through, .. } => format!("Recorded {from} through {through} UTC"),
+            Self::Dates { from, through, .. } if from == through => format!("Recorded on {from}"),
+            Self::Dates { from, through, .. } => format!("Recorded {from} through {through}"),
             Self::Insights(days, bounds) => format!("Insights · {days} days · {}", bounds.label()),
         }
     }
@@ -503,8 +509,8 @@ impl Dashboard {
                             .key(DATES)
                             .range(true)
                             .value(value)
-                            .today(now.date_naive().to_string())
-                            .aria("History date range (UTC)"),
+                            .today(now.with_timezone(&Local).date_naive().to_string())
+                            .aria("History date range (local time)"),
                     );
                     if self.history_ui.date_start.is_some() {
                         scope =
@@ -550,7 +556,7 @@ impl Dashboard {
             }
             scope = scope.child(ui::text(label).tone(Tone::Muted));
         }
-        let page = lists::history(page.child(scope), self.runs(), self.filter(), now);
+        let page = lists::history(page, scope, self.runs(), self.filter(), now);
         if listing.has_more() {
             page.child(
                 ui::row().child(
@@ -665,7 +671,10 @@ impl Dashboard {
                     Some("dates") if matches!(criteria.period, Period::Dates { .. }) => {
                         return Ok(true);
                     }
-                    Some("dates") => Period::dates(now.date_naive(), now.date_naive())?,
+                    Some("dates") => {
+                        let today = now.with_timezone(&Local).date_naive();
+                        Period::dates(today, today)?
+                    }
                     Some(key) => {
                         let Some(preset) = PRESETS.into_iter().find(|preset| preset.key == key)
                         else {
@@ -778,7 +787,7 @@ mod tests {
     use serde_json::json;
     use std::path::Path;
     use tern_sdk::{
-        Key,
+        Key, View,
         wire::{Action, Change},
     };
 
@@ -868,20 +877,7 @@ mod tests {
             (PERIOD, json!("24h"), vec!["closed", "recent"]),
             (AGENT, json!("started"), vec!["recent"]),
             (REASON, json!("preflight_unchanged"), vec!["closed"]),
-            (
-                DATES,
-                json!([(now - TimeDelta::days(3)).date_naive()]),
-                vec![],
-            ),
         ] {
-            if key == DATES {
-                app.history_event(&paths, &change(PERIOD, json!("dates")))
-                    .await
-                    .unwrap();
-                app.history_event(&paths, &change(DATES, json!(["2000-01-01", "2000-01-01"])))
-                    .await
-                    .unwrap();
-            }
             assert!(
                 app.history_event(&paths, &change(key, value))
                     .await
@@ -889,7 +885,6 @@ mod tests {
             );
             assert_eq!(sorted_ids(&app), expected, "{key} narrows the store query");
             assert!(app.history_scope_active() && app.has_active_filters());
-            assert_eq!(app.history_ui.date_start.is_some(), key == DATES);
 
             // Rows added after filtering prove Esc reads the store again.
             let extra = format!("extra-{key}");
@@ -905,13 +900,50 @@ mod tests {
             );
             assert!(!app.history_scope_active(), "{key} is reset by Esc");
             assert!(app.history_ui.main.criteria.is_default());
-            assert!(app.history_ui.date_start.is_none());
-            let refreshed = sorted_ids(&app);
-            assert!(refreshed.contains(&extra.as_str()), "{key}: refetched");
+            assert!(
+                sorted_ids(&app).contains(&extra.as_str()),
+                "{key}: refetched"
+            );
             for id in everything {
-                assert!(refreshed.contains(&id), "{key}: {id} is back");
+                assert!(sorted_ids(&app).contains(&id), "{key}: {id} is back");
             }
         }
+
+        // A half-picked custom range is scope too.
+        app.history_event(&paths, &change(PERIOD, json!("dates")))
+            .await
+            .unwrap();
+        let today = now.with_timezone(&Local).date_naive().to_string();
+        app.history_event(&paths, &change(DATES, json!([today])))
+            .await
+            .unwrap();
+        assert!(app.history_ui.date_start.is_some());
+        assert!(app.handle(&paths, escape()).await.unwrap());
+        assert!(app.history_ui.date_start.is_none() && !app.history_scope_active());
+        assert!(matches!(app.history_ui.main.criteria.period, Period::All));
+    }
+
+    #[test]
+    fn history_shows_loaded_stats_before_both_filter_bars() {
+        let app = Dashboard {
+            tab: Tab::History,
+            history: json!([{"id": "queued", "task_id": "nightly-backup", "status": "queued"}]),
+            ..Dashboard::default()
+        };
+        let view = View::new().main(app.history_view(ui::col(), at(13)));
+        let wire = view.regions()[0].unwrap().to_json();
+        let children = wire["c"].as_array().unwrap();
+        let position = |predicate: fn(&Value) -> bool| children.iter().position(predicate).unwrap();
+        let stats = position(|child| child["k"] == "stats");
+        let search = position(|child| child["c"][0]["k"] == "input");
+        let scope = position(|child| child["c"][0]["p"]["label"] == "Period");
+        let results = position(|child| child["k"] == "table");
+
+        assert!(stats < search && search < scope && scope < results);
+        assert!(
+            view.plain(240)
+                .contains("Loaded: 1 (Search & stats cover loaded runs)")
+        );
     }
 
     #[tokio::test]
@@ -968,18 +1000,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths(dir.path());
         let mut store = Store::open(&paths.database).unwrap();
-        let last = at(2) - TimeDelta::microseconds(1);
+        let midnight = |day| {
+            Local
+                .with_ymd_and_hms(2026, 12, day, 0, 0, 0)
+                .earliest()
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let first = midnight(1);
+        let next = midnight(2);
+        let last = next - TimeDelta::microseconds(1);
         let mut resumed = run("resumed", "job", last, RunStatus::Failed);
         resumed.segment = 1;
         resumed.released = false;
-        let mut pending = run("pending", "job", at(1), RunStatus::Failed);
+        let mut pending = run("pending", "job", first, RunStatus::Failed);
         pending.released = false;
         for record in [
             pending,
             run("released", "job", last, RunStatus::Failed),
             resumed,
             run("no-changes", "job", last, RunStatus::NoChanges),
-            run("next-day", "job", at(2), RunStatus::Failed),
+            run("next-day", "job", next, RunStatus::Failed),
         ] {
             store.save(&record, "recorded").unwrap();
         }
@@ -998,6 +1039,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ids(&app), ["no-changes"]);
+        assert_eq!(
+            app.history_ui.main.criteria.period.label(),
+            "Recorded on 2026-12-01"
+        );
         app.history_event(&paths, &change("status", json!("failed")))
             .await
             .unwrap();
@@ -1010,6 +1055,51 @@ mod tests {
             .unwrap();
         assert_eq!(ids(&app), ["pending"]);
         assert_eq!(app.selected(), "pending");
+    }
+
+    #[test]
+    fn history_date_ranges_and_bounds_use_the_local_clock() {
+        let now = at(13);
+        let from = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let through = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        let period = Period::dates(through, from).unwrap();
+        assert_eq!(period.label(), "Recorded 2026-12-01 through 2026-12-12");
+        let bounds = period.bounds().unwrap();
+        let since = bounds.since.with_timezone(&Local);
+        let until = bounds.until.with_timezone(&Local);
+        assert_eq!(since.naive_local(), from.and_time(NaiveTime::MIN));
+        assert_eq!(
+            until.naive_local(),
+            through.succ_opt().unwrap().and_time(NaiveTime::MIN)
+        );
+        assert_eq!(
+            bounds.label(),
+            format!(
+                "{} to {}",
+                since.format("%Y-%m-%d %H:%M:%S %:z"),
+                until.format("%Y-%m-%d %H:%M:%S %:z")
+            )
+        );
+
+        let mut app = Dashboard {
+            tab: Tab::History,
+            ..Dashboard::default()
+        };
+        app.history_ui.main.criteria.period = period;
+        let view = View::new().main(app.history_view(ui::col(), now));
+        let wire = view.regions()[0].unwrap().to_json();
+        let scope = wire["c"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["p"]["key"] == "history-scope")
+            .unwrap();
+        let date = &scope["c"][1]["p"];
+        assert_eq!(date["aria"], "History date range (local time)");
+        assert_eq!(
+            date["today"],
+            now.with_timezone(&Local).date_naive().to_string()
+        );
     }
 
     #[tokio::test]

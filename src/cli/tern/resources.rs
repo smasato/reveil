@@ -1,7 +1,8 @@
 //! Task constraints, budget accounts and queue capacity reported by the daemon.
 
 use super::{
-    EMPTY, attention::Category, calendar_time, items, local_time, relative, status_label, timestamp,
+    EMPTY, attention::Category, calendar_time, format_usd, items, local_time, relative,
+    status_label, timestamp,
 };
 use chrono::{DateTime, Datelike, Days, TimeZone, Utc};
 use chrono_tz::{GapInfo, Tz};
@@ -545,16 +546,31 @@ struct BudgetPeriod {
     reset: Option<DateTime<Tz>>,
 }
 
+/// Round a bound outward at the precision used to display it.
+fn round_budget_bound(amount: f64, round: impl FnOnce(f64) -> f64) -> f64 {
+    let scale = if amount > 0.0 && amount < 1.0 {
+        10_000.0
+    } else {
+        100.0
+    };
+    let scaled = amount * scale;
+    if scaled.is_finite() {
+        round(scaled) / scale
+    } else {
+        amount
+    }
+}
+
 impl BudgetPeriod {
     fn cost(&self) -> String {
         match self.spent {
             Some(spent) => {
                 let (marker, spend) = if self.partial {
-                    ("≥", (spent * 10_000.).floor() / 10_000.)
+                    ("≥", round_budget_bound(spent, f64::floor))
                 } else {
                     ("", spent)
                 };
-                format!("{marker}${spend:.4} / ${}", self.limit)
+                format!("{marker}{} / ${}", format_usd(spend), self.limit)
             }
             None => format!("{EMPTY} / ${}", self.limit),
         }
@@ -566,15 +582,9 @@ impl BudgetPeriod {
             |spent| {
                 let remaining = (self.limit - spent).max(0.);
                 if self.partial && remaining > 0. {
-                    let scaled = remaining * 10_000.;
-                    let upper = if scaled.is_finite() {
-                        scaled.ceil() / 10_000.
-                    } else {
-                        remaining
-                    };
-                    format!("≤${upper:.4}")
+                    format!("≤{}", format_usd(round_budget_bound(remaining, f64::ceil)))
                 } else {
-                    format!("${remaining:.4}")
+                    format_usd(remaining)
                 }
             },
         )
@@ -894,7 +904,7 @@ mod tests {
         }));
         let task = line(&text, "report");
         assert!(
-            task.contains("Budget reached") && task.contains("≥$5.2500 / $5"),
+            task.contains("Budget reached") && task.contains("≥$5.25 / $5"),
             "{text}"
         );
         assert!(task.contains("Known costs only"), "{text}");
@@ -921,21 +931,38 @@ mod tests {
             text.contains("Waiting for merge") && !text.contains("Needs recovery"),
             "{text}"
         );
+        assert!(text.contains("Daily spend / limit: ≥$6.00 / $5"), "{text}");
         assert!(
-            text.contains("Daily spend / limit: ≥$6.0000 / $5"),
+            text.contains("Weekly spend / limit: ≥$20.00 / $30"),
             "{text}"
         );
         assert!(
-            text.contains("Weekly spend / limit: ≥$20.0000 / $30"),
-            "{text}"
-        );
-        assert!(
-            text.contains("≤$10.0000 remaining") && !text.contains("$100"),
+            text.contains("≤$10.00 remaining") && !text.contains("$100"),
             "{text}"
         );
         assert!(text.contains("Run now bypasses the budget"), "{text}");
         assert!(task_state(&status, "unknown").is_none());
         assert!(task_state(&Value::Null, "build").is_none());
+    }
+
+    #[test]
+    fn sub_dollar_spend_and_headroom_keep_four_decimals() {
+        let mut budget = BudgetPeriod {
+            name: "Daily",
+            limit: 0.9,
+            spent: Some(0.25006),
+            partial: true,
+            reset: None,
+        };
+        assert_eq!(budget.cost(), "≥$0.2500 / $0.9");
+        assert_eq!(budget.remaining(), "≤$0.6500");
+
+        budget.partial = false;
+        assert_eq!(budget.cost(), "$0.2501 / $0.9");
+        assert_eq!(budget.remaining(), "$0.6499");
+
+        budget.spent = Some(0.0);
+        assert_eq!(budget.cost(), "$0.00 / $0.9");
     }
 
     #[test]
@@ -952,7 +979,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            !text.contains("$6.0000") && !text.contains("$20.0000"),
+            !text.contains("$6.00") && !text.contains("$20.00"),
             "{text}"
         );
         assert!(

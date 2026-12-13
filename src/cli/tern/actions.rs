@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tern_sdk::{Node, ui};
 
-const OFFLINE: &str = "Start the daemon to use this action.";
+pub(super) const OFFLINE: &str = "Start the daemon to use this action.";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -33,9 +33,9 @@ impl Kind {
             Self::Run => "Run now",
             Self::Enable => "Enable",
             Self::Disable => "Disable",
-            Self::Delay(30) => "In 30m",
-            Self::Delay(60) => "In 1h",
-            Self::Delay(_) => "In 1d",
+            Self::Delay(30) => "Delay 30m",
+            Self::Delay(60) => "Delay 1h",
+            Self::Delay(_) => "Delay 1d",
             Self::At(_) => "Set next run",
             Self::Restore => "Restore schedule",
             Self::Resume => "Resume",
@@ -45,8 +45,28 @@ impl Kind {
         }
     }
 
-    fn key(self) -> String {
-        self.label().replace(' ', "-")
+    fn key(self) -> &'static str {
+        match self {
+            Self::Run => "Run-now",
+            Self::Delay(30) => "Delay-30m",
+            Self::Delay(60) => "Delay-1h",
+            Self::Delay(_) => "Delay-1d",
+            Self::At(_) => "Set-next-run",
+            Self::Restore => "Restore-schedule",
+            Self::Cancel => "Cancel-run",
+            Self::Unblock => "Unblock-task",
+            _ => self.label(),
+        }
+    }
+
+    fn shortcut(self) -> Option<&'static str> {
+        match self {
+            Self::Run | Self::Resume => Some("r"),
+            Self::Enable | Self::Disable => Some("e"),
+            Self::Cancel | Self::Interrupt => Some("x"),
+            Self::Unblock => Some("u"),
+            _ => None,
+        }
     }
 
     fn icon(self) -> ui::Icon {
@@ -96,11 +116,11 @@ enum Operation {
 fn task_kinds(task: &Value, rescheduled: bool) -> &'static [Kind] {
     use Kind::*;
     if task["enabled"] != true {
-        &[Run, Enable]
+        &[Enable, Run]
     } else if rescheduled {
-        &[Run, Disable, Delay(30), Delay(60), Delay(1440), Restore]
+        &[Run, Delay(30), Delay(60), Delay(1440), Restore, Disable]
     } else {
-        &[Run, Disable, Delay(30), Delay(60), Delay(1440)]
+        &[Run, Delay(30), Delay(60), Delay(1440), Disable]
     }
 }
 
@@ -148,43 +168,73 @@ pub(super) fn commands(run: &Value, online: bool) -> Vec<&'static str> {
         .collect()
 }
 
-fn buttons(kinds: &[Kind], online: bool, menu_open: bool) -> Node<()> {
-    let row = ui::row().gap("sm").wrap(true);
-    let Some((&primary, others)) = kinds.split_first() else {
-        return row.into();
+pub(super) fn run_shortcut_hints(run: &Value, online: bool) -> Vec<(&'static str, &'static str)> {
+    run_kinds(run)
+        .iter()
+        .filter(|kind| kind.available(online))
+        .filter_map(|kind| Some((kind.shortcut()?, kind.label())))
+        .collect()
+}
+
+pub(super) fn run_shortcut_key(run: &Value, key: &str, online: bool) -> Option<&'static str> {
+    run_kinds(run)
+        .iter()
+        .find(|kind| kind.available(online) && kind.shortcut() == Some(key))
+        .map(|kind| kind.key())
+}
+
+fn button(kind: Kind, variant: ui::ButtonVariant, online: bool) -> ui::Button<()> {
+    let button = ui::button(kind.label())
+        .key(kind.key())
+        .icon(kind.icon())
+        .variant(variant);
+    let button = match kind.shortcut() {
+        Some(key) => button.keys([key]),
+        None => button,
     };
-    let button = ui::button(primary.label())
-        .key(primary.key())
-        .icon(primary.icon())
-        .variant(if primary.dangerous() {
-            "danger"
-        } else {
-            "primary"
-        });
-    let row = row.child(if primary.available(online) {
+    if kind.available(online) {
         button.on_click(())
     } else {
         button.disabled(OFFLINE)
-    });
-    if others.is_empty() {
-        return row.into();
     }
-    let items = others
-        .iter()
-        .map(|&kind| {
-            let item = ui::MenuItem::new(kind.key(), kind.label()).icon(kind.icon());
-            let item = if kind.dangerous() {
-                item.danger(true)
-            } else {
-                item
-            };
-            if kind.available(online) {
-                item.into()
-            } else {
-                item.disabled(OFFLINE).into()
-            }
-        })
-        .collect::<Vec<ui::MenuEntry>>();
+}
+
+pub(super) fn task_buttons(
+    task: &Value,
+    rescheduled: bool,
+    online: bool,
+    menu_open: bool,
+) -> Node<()> {
+    use ui::ButtonVariant::{Default, Primary};
+
+    let kinds = task_kinds(task, rescheduled);
+    let (&primary, others) = kinds
+        .split_first()
+        .expect("every task has a primary action");
+    let row = ui::row()
+        .gap("sm")
+        .wrap(true)
+        .child(button(primary, Primary, online));
+    if primary == Kind::Enable {
+        return row.child(button(Kind::Run, Default, online)).into();
+    }
+
+    let mut items = Vec::with_capacity(others.len() + 2);
+    items.push(ui::MenuEntry::header("Reschedule"));
+    for &kind in others {
+        let mut item = ui::MenuItem::new(kind.key(), kind.label()).icon(kind.icon());
+        if kind.dangerous() {
+            items.push(ui::MenuEntry::Separator);
+            item = item.danger(true);
+        }
+        if let Some(key) = kind.shortcut() {
+            item = item.keys([key]);
+        }
+        if !kind.available(online) {
+            item = item.disabled(OFFLINE);
+        }
+        items.push(item.into());
+    }
     row.child(
         ui::menu()
             .key("more-actions")
@@ -196,29 +246,49 @@ fn buttons(kinds: &[Kind], online: bool, menu_open: bool) -> Node<()> {
     .into()
 }
 
-pub(super) fn task_buttons(
-    task: &Value,
-    rescheduled: bool,
-    online: bool,
-    menu_open: bool,
-) -> Node<()> {
-    buttons(task_kinds(task, rescheduled), online, menu_open)
-}
-pub(super) fn run_buttons(run: &Value, online: bool, menu_open: bool) -> Node<()> {
-    buttons(run_kinds(run), online, menu_open)
+pub(super) fn run_buttons(run: &Value, online: bool, _menu_open: bool) -> Node<()> {
+    use ui::ButtonVariant::{Danger, Default, Primary};
+
+    let mut row = ui::row().gap("sm").wrap(true);
+    for (index, &kind) in run_kinds(run).iter().enumerate() {
+        let variant = if kind.dangerous() {
+            Danger
+        } else if index == 0 {
+            Primary
+        } else {
+            Default
+        };
+        row = row.child(button(kind, variant, online));
+    }
+    row.into()
 }
 
 impl Action {
     /// Replacing `task`'s next run by one at `at`, allowed wherever a fixed
     /// delay is. The instant comes from a form, so no list can hold it.
     pub(super) fn at(task: &Value, at: DateTime<Utc>, online: bool) -> Option<Self> {
-        let kind = Kind::At(at);
-        let delayable = task_kinds(task, false)
-            .iter()
-            .any(|kind| matches!(kind, Kind::Delay(_)));
-        if !delayable || !kind.available(online) {
+        if !online || task["enabled"] != true {
             return None;
         }
+        Self::task_control(task, Kind::At(at))
+    }
+
+    pub(super) fn delay(task: &Value, minutes: i64, online: bool) -> Option<Self> {
+        let kind = Kind::Delay(minutes);
+        if !online || !task_kinds(task, false).contains(&kind) {
+            return None;
+        }
+        Self::task_control(task, kind)
+    }
+
+    pub(super) fn restore(task: &Value, rescheduled: bool, online: bool) -> Option<Self> {
+        if !online || !task_kinds(task, rescheduled).contains(&Kind::Restore) {
+            return None;
+        }
+        Self::task_control(task, Kind::Restore)
+    }
+
+    fn task_control(task: &Value, kind: Kind) -> Option<Self> {
         Some(Self(Operation::Control {
             kind,
             id: task["id"].as_str()?.into(),
@@ -252,27 +322,25 @@ impl Action {
         rescheduled: bool,
         online: bool,
     ) -> Option<Self> {
-        let (target, kinds) = if let Some(run) = run {
-            (run, run_kinds(run))
-        } else {
-            let task = task?;
-            (task, task_kinds(task, rescheduled))
-        };
-        let kind = kinds
-            .iter()
-            .copied()
-            .find(|kind| kind.available(online) && key.split('-').eq(kind.label().split(' ')))?;
-        Some(Self(Operation::Control {
-            kind,
-            id: target["id"].as_str()?.into(),
-            expected: match run {
-                Some(run) => Some(RunGuard(
+        let available = |kind: &Kind| kind.available(online) && kind.key() == key;
+        if let Some(run) = run {
+            let kind = run_kinds(run).iter().copied().find(available)?;
+            Some(Self(Operation::Control {
+                kind,
+                id: run["id"].as_str()?.into(),
+                expected: Some(RunGuard(
                     Some(RunStatus::deserialize(&run["status"]).ok()?),
                     Some(u32::deserialize(&run["segment"]).ok()?),
                 )),
-                None => None,
-            },
-        }))
+            }))
+        } else {
+            let task = task?;
+            let kind = task_kinds(task, rescheduled)
+                .iter()
+                .copied()
+                .find(available)?;
+            Self::task_control(task, kind)
+        }
     }
 
     pub(super) fn label(&self) -> &'static str {
@@ -356,7 +424,7 @@ impl Action {
             }
             Kind::Delay(minutes) => format!(
                 "Run {id} in {}? Earlier scheduled occurrences will be skipped.",
-                humantime::format_duration(std::time::Duration::from_secs(minutes as u64 * 60))
+                super::format_duration(minutes as u64 * 60)
             ),
             Kind::At(at) => {
                 let when = format!(
@@ -547,10 +615,121 @@ mod tests {
     }
 
     #[test]
+    fn a_disabled_task_offers_enable_first_and_manual_run_alongside_it() {
+        let task = json!({"id": "job", "enabled": false});
+        let row = task_buttons(&task, false, false, false);
+        let [enable, run] = row.child_nodes() else {
+            panic!("both actions must be visible without opening a menu");
+        };
+        assert_eq!(enable.kind(), "button");
+        assert_eq!(enable.props()["text"], "Enable");
+        assert_eq!(enable.props()["variant"], "primary");
+        assert_eq!(enable.props()["keys"], json!(["e"]));
+        assert!(!enable.props().contains_key("disabled"));
+        assert_eq!(run.kind(), "button");
+        assert_eq!(run.props()["text"], "Run now");
+        assert_eq!(run.props()["variant"], "default");
+        assert_eq!(run.props()["keys"], json!(["r"]));
+        assert_eq!(run.props()["disabled"], OFFLINE);
+        let online = task_buttons(&task, false, true, false);
+        assert!(!online.child_nodes()[1].props().contains_key("disabled"));
+    }
+
+    #[test]
+    fn task_menu_separates_disable_from_rescheduling() {
+        let task = json!({"id": "job", "enabled": true});
+        let row = task_buttons(&task, true, true, true);
+        let [run, menu] = row.child_nodes() else {
+            panic!("an enabled task has one primary action and a menu");
+        };
+        assert_eq!(run.props()["text"], "Run now");
+        assert_eq!(run.props()["variant"], "primary");
+        assert_eq!(menu.kind(), "menu");
+        assert_eq!(menu.props()["text"], "More actions");
+        let entries = menu.props()["items"].as_array().unwrap();
+        let [
+            header,
+            delay_30,
+            delay_60,
+            delay_day,
+            restore,
+            separator,
+            disable,
+        ] = entries.as_slice()
+        else {
+            panic!("expected a reschedule group followed by a separated Disable item");
+        };
+        assert_eq!(header["header"], "Reschedule");
+        assert_eq!(separator, "-");
+        assert_eq!(disable["label"], "Disable");
+        assert_eq!(disable["danger"], true);
+        assert_eq!(disable["keys"], json!(["e"]));
+        for (entry, label) in [
+            (delay_30, "Delay 30m"),
+            (delay_60, "Delay 1h"),
+            (delay_day, "Delay 1d"),
+            (restore, "Restore schedule"),
+        ] {
+            assert_eq!(entry["label"], label);
+            assert!(
+                Action::from_event(entry["id"].as_str().unwrap(), Some(&task), None, true, true)
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn run_shortcuts_only_target_actions_available_for_the_current_run() {
+        let queued = json!({"status": "queued"});
+        let working = json!({"status": "working"});
+        let failed = json!({
+            "status": "failed", "finished_at": "2026-01-01T00:00:00Z",
+            "worktree": "/tmp/run", "native_session": {"value": "session"}
+        });
+        for (run, hints, keys) in [
+            (
+                &queued,
+                vec![("x", "Cancel run")],
+                [None, Some("Cancel-run"), None],
+            ),
+            (
+                &working,
+                vec![("x", "Interrupt")],
+                [None, Some("Interrupt"), None],
+            ),
+            (
+                &failed,
+                vec![("r", "Resume"), ("u", "Unblock task")],
+                [Some("Resume"), None, Some("Unblock-task")],
+            ),
+        ] {
+            assert_eq!(run_shortcut_hints(run, true), hints);
+            assert!(run_shortcut_hints(run, false).is_empty());
+            for (key, action) in ["r", "x", "u"].into_iter().zip(keys) {
+                assert_eq!(run_shortcut_key(run, key, true), action);
+                assert_eq!(run_shortcut_key(run, key, false), None);
+            }
+            let row = run_buttons(run, true, false);
+            assert_eq!(row.child_nodes().len(), hints.len());
+            for (button, (key, label)) in row.child_nodes().iter().zip(hints) {
+                assert_eq!(button.kind(), "button");
+                assert_eq!(button.props()["text"], label);
+                assert_eq!(button.props()["keys"], json!([key]));
+            }
+        }
+    }
+
+    #[test]
     fn offline_task_actions_only_allow_configuration_changes() {
         let enabled = json!({"id": "job", "enabled": true});
         let disabled = json!({"id": "job", "enabled": false});
-        for key in ["Run-now", "In-30m", "In-1h", "In-1d", "Restore-schedule"] {
+        for key in [
+            "Run-now",
+            "Delay-30m",
+            "Delay-1h",
+            "Delay-1d",
+            "Restore-schedule",
+        ] {
             assert!(
                 Action::from_event(key, Some(&enabled), None, true, true).is_some(),
                 "{key}"

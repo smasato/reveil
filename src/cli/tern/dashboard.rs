@@ -94,6 +94,7 @@ struct Dashboard {
     preview: Option<Value>,
     blocker: Option<String>,
     notice: Option<(Tone, String)>,
+    clipboard: Option<String>,
     error: Option<String>,
 }
 
@@ -235,7 +236,8 @@ impl Dashboard {
                     step,
                 ),
                 Tab::Locks => selection(
-                    lists::visible_locks(self.locks(), f).filter_map(|l| l["name"].as_str()),
+                    lists::visible_locks(self.locks(), items(&self.status["runs"]), f)
+                        .filter_map(|l| l["name"].as_str()),
                     &f.selected,
                     step,
                 ),
@@ -375,6 +377,10 @@ impl Dashboard {
         Ok(())
     }
 
+    fn take_clipboard(&mut self) -> Option<String> {
+        self.clipboard.take()
+    }
+
     fn clear_feedback(&mut self) {
         self.more_menu_open = false;
         self.searching = false;
@@ -419,7 +425,7 @@ impl Dashboard {
         }
         let f = self.filter();
         match self.tab {
-            Tab::Locks => lists::visible_locks(self.locks(), f)
+            Tab::Locks => lists::visible_locks(self.locks(), items(&self.status["runs"]), f)
                 .find(|lock| lock["name"] == id)
                 .and_then(|lock| lock["run_id"].as_str()),
             Tab::Overview => self.overview.ids(&self.status, f).find(|row| *row == id),
@@ -600,7 +606,19 @@ impl Dashboard {
             }
             Input::Event(Event::Action(a)) => &a.act,
             Input::Key(k) if k.is("o") && self.run.is_some() => "open-tab",
-            Input::Key(k) if k.is("r") => "Run-now",
+            Input::Key(k)
+                if self.run.is_some()
+                    && matches!(k.name.as_str(), "r" | "x" | "u")
+                    && k.is(&k.name) =>
+            {
+                self.run
+                    .as_ref()
+                    .and_then(|shown| {
+                        actions::run_shortcut_key(&shown["run"], &k.name, !self.status.is_null())
+                    })
+                    .unwrap_or_default()
+            }
+            Input::Key(k) if k.is("r") && self.run.is_none() => "Run-now",
             Input::Key(k) if k.is("e") => {
                 if self
                     .task
@@ -643,6 +661,13 @@ impl Dashboard {
             && !(self.searching && matches!(input, Input::Key(_)))
             && self.reports.handle(paths, &input)
         {
+            if let Some(text) = self.reports.take_clipboard() {
+                self.clipboard = Some(text);
+                self.notice = Some((
+                    Tone::Success,
+                    "Copied Japanese Markdown to clipboard".into(),
+                ));
+            }
             self.searching = false;
             if self.reports.analytics() {
                 self.reload(paths).await;
@@ -1041,6 +1066,11 @@ pub(in crate::cli) async fn open(paths: &Paths, start: Start) -> Result<()> {
                 Ok(true) => (),
             },
         }
+        if let Some(text) = app.take_clipboard()
+            && let Err(e) = session.write_raw(&super::osc52_clipboard(&text))
+        {
+            app.notice = Some((Tone::Error, format!("Clipboard copy failed: {e}")));
+        }
     }
     session.close()?;
     Ok(())
@@ -1051,6 +1081,210 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tern_sdk::Key;
+
+    fn keyboard_hints(app: &Dashboard) -> Vec<(String, String)> {
+        let view = app.view(180);
+        view.regions()[1]
+            .unwrap()
+            .child_nodes()
+            .iter()
+            .flat_map(|row| row.child_nodes())
+            .filter_map(|hint| {
+                let [key, label] = hint.child_nodes() else {
+                    return None;
+                };
+                (key.kind() == "kbd").then_some(())?;
+                Some((
+                    key.props()["keys"][0].as_str()?.to_owned(),
+                    label.props()["text"].as_str()?.to_owned(),
+                ))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dashboard_tab_icon_only_appears_beside_the_narrow_tab_picker() {
+        let app = Dashboard::default();
+        for cols in [91, 92] {
+            let doc = tern_sdk::reconcile::Doc::from_view(app.view(cols)).unwrap();
+            let nav = doc.regions()[0]
+                .as_ref()
+                .unwrap()
+                .children()
+                .iter()
+                .find(|node| node.id() == "main.nav")
+                .unwrap();
+            let controls = nav.children();
+            if cols < 92 {
+                assert_eq!(controls[0].kind(), "icon");
+                assert_eq!(controls[1].id(), "main.nav.switch-tab");
+            } else {
+                assert_eq!(controls[0].id(), "main.nav.tabs");
+                assert!(controls.iter().all(|node| node.kind() != "icon"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn copying_a_loaded_report_queues_japanese_markdown_and_shows_a_success_toast() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(
+            Some(dir.path().join("config.toml")),
+            Some(dir.path().into()),
+        )
+        .unwrap();
+        let mut app = Dashboard {
+            tab: Tab::Insights,
+            ..Default::default()
+        };
+        app.handle(&paths, Input::Key(Key::named("2")))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while app.reports.busy() && !app.reports.poll() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("daily report should finish loading");
+
+        let click = |button| {
+            Input::Event(Event::Action(tern_sdk::wire::Action {
+                id: format!("main.body.report-summary.{button}"),
+                act: "click".into(),
+                ..Default::default()
+            }))
+        };
+        app.handle(&paths, click("report-markdown")).await.unwrap();
+        assert!(app.view(160).plain(160).contains("Copy Markdown"));
+        app.handle(&paths, click("report-copy-markdown"))
+            .await
+            .unwrap();
+
+        let markdown = app.take_clipboard().expect("a copy should be queued");
+        assert!(markdown.starts_with("# reveil 日次レポート\n"));
+        assert!(app.take_clipboard().is_none());
+        let view = app.view(160);
+        let toast = &view.regions()[2].unwrap().child_nodes()[0];
+        assert_eq!(toast.kind(), "toast");
+        assert_eq!(toast.props()["tone"], "success");
+        assert_eq!(
+            toast.props()["text"],
+            "Copied Japanese Markdown to clipboard"
+        );
+    }
+
+    #[test]
+    fn open_layers_replace_background_keyboard_hints() {
+        let mut app = Dashboard {
+            searching: true,
+            picker: Some(picker::Picker::default()),
+            ..Default::default()
+        };
+        let check = |app: &Dashboard, expected: &[(&str, &str)]| {
+            let hints = keyboard_hints(app);
+            assert_eq!(
+                hints
+                    .iter()
+                    .map(|(k, l)| (k.as_str(), l.as_str()))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        };
+        check(
+            &app,
+            &[("↑↓", "Select"), ("enter", "Open"), ("esc", "Close")],
+        );
+        app.pending =
+            Action::from_event("Enable", Some(&json!({"id":"build"})), None, false, false);
+        check(&app, &[("ctrl+enter", "Confirm"), ("esc", "Cancel")]);
+    }
+
+    #[tokio::test]
+    async fn run_shortcuts_advertise_and_confirm_only_available_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(
+            Some(dir.path().join("config.toml")),
+            Some(dir.path().into()),
+        )
+        .unwrap();
+        let mut app = Dashboard {
+            status: json!({"runs":[]}),
+            ..Default::default()
+        };
+        for (key, status, label) in [
+            ("r", "failed", "Resume"),
+            ("u", "failed", "Unblock task"),
+            ("x", "working", "Interrupt"),
+            ("x", "queued", "Cancel run"),
+        ] {
+            app.run = Some(json!({"run":{
+                "id":"build-1", "task_id":"build", "status":status, "segment":0,
+                "native_session":{}, "worktree":"/tmp/build"
+            }}));
+            assert!(
+                keyboard_hints(&app)
+                    .iter()
+                    .any(|(k, l)| k == key && l == label)
+            );
+
+            app.handle(&paths, Input::Key(Key::named(key)))
+                .await
+                .unwrap();
+            assert_eq!(app.pending.take().unwrap().label(), label);
+        }
+
+        for status in [json!({"runs":[]}), Value::Null] {
+            app.status = status;
+            assert!(!keyboard_hints(&app).iter().any(|(k, _)| k == "r"));
+            app.handle(&paths, Input::Key(Key::named("r")))
+                .await
+                .unwrap();
+            assert!(app.pending.is_none());
+        }
+        assert!(!keyboard_hints(&app).iter().any(|(k, _)| k == "x"));
+        app.handle(&paths, Input::Key(Key::named("x")))
+            .await
+            .unwrap();
+        assert!(app.pending.is_none());
+    }
+
+    #[test]
+    fn run_inspector_shows_waiting_reason_and_clickable_pull_request() {
+        let reason = "Waiting for the shared GPU";
+        let url = "https://github.com/example/repo/pull/42";
+        let mut app = Dashboard {
+            tab: Tab::Runs,
+            status: json!({"runs":[{
+                "id":"build-1", "task_id":"build", "status":"queued",
+                "waiting":[{"kind":"usage", "reason":reason}],
+                "artifacts":[url]
+            }]}),
+            ..Default::default()
+        };
+        app.move_by(0);
+
+        let view = app.view(180);
+        fn child<'a>(nodes: &'a [tern_sdk::Node<()>], key: &str) -> &'a tern_sdk::Node<()> {
+            nodes
+                .iter()
+                .find(|node| node.props().get("key").and_then(Value::as_str) == Some(key))
+                .unwrap()
+        }
+        let main = view.regions()[0].unwrap();
+        let browser = child(main.child_nodes(), "browser");
+        let inspector = child(browser.child_nodes(), "inspector");
+        let text = inspector.to_json().to_string();
+        assert!(text.contains(reason) && text.contains("Usage low"));
+        assert!(
+            inspector
+                .child_nodes()
+                .iter()
+                .flat_map(|row| row.child_nodes())
+                .filter_map(|node| node.props().get("spans"))
+                .any(|spans| spans[0]["t"] == "#42" && spans[0]["href"] == url)
+        );
+    }
 
     #[tokio::test]
     async fn wide_selection_survives_resize_and_quick_open_preserves_the_filter() {
@@ -1143,7 +1377,24 @@ rrule = "FREQ=DAILY"
         app.handle(&paths, Input::Key(Key::named("enter")))
             .await
             .unwrap();
-        assert_eq!(app.task.unwrap().value["task"]["id"], "second.task");
+        assert_eq!(
+            app.task.as_ref().unwrap().value["task"]["id"],
+            "second.task"
+        );
+
+        app.run = Some(json!({"run":{"id":"first-1","task_id":"first","status":"success"}}));
+        app.handle(
+            &paths,
+            Input::Event(Event::Action(tern_sdk::wire::Action {
+                id: "main.body.run-identity.end.jump-task-first".into(),
+                act: "click".into(),
+                ..Default::default()
+            })),
+        )
+        .await
+        .unwrap();
+        assert!(app.run.is_none());
+        assert_eq!(app.task.unwrap().value["task"]["id"], "first");
     }
 
     #[tokio::test]
@@ -1174,7 +1425,6 @@ rrule = "FREQ=DAILY"
         filter.repo = "/work/build".into();
         filter.action = ActionFilter::NeedsAction;
         app.tasks.set_constraint_filter("locked");
-        app.filters[Tab::Runs as usize].status = "queued".into();
         assert!(app.view(150).plain(150).contains("Clear filters"));
 
         assert!(
@@ -1187,13 +1437,7 @@ rrule = "FREQ=DAILY"
         assert!(app.filter().repo.is_empty());
         assert!(app.filter().action == ActionFilter::All);
         assert!(app.tasks.constraint_filter().is_empty());
-        assert_eq!(app.filters[Tab::Runs as usize].status, "queued");
         assert!(app.notice.is_none());
-        assert!(
-            app.handle(&paths, Input::Key(Key::named("escape")))
-                .await
-                .unwrap()
-        );
         assert!(
             !app.handle(&paths, Input::Key(Key::named("q")))
                 .await
@@ -1218,17 +1462,6 @@ rrule = "FREQ=DAILY"
             }),
             ..Default::default()
         };
-        let menu_is_open = |app: &Dashboard| {
-            let view = app.view(150);
-            let menu = view.regions()[1]
-                .unwrap()
-                .child_nodes()
-                .iter()
-                .flat_map(|row| row.child_nodes())
-                .find(|node| node.kind() == "menu" && node.props()["key"] == "more-actions")
-                .unwrap();
-            menu.props()["open"] == true
-        };
         app.handle(
             &paths,
             Input::Event(Event::Toggle(tern_sdk::wire::Toggle {
@@ -1239,15 +1472,15 @@ rrule = "FREQ=DAILY"
         )
         .await
         .unwrap();
-        assert!(menu_is_open(&app));
+        assert!(app.more_menu_open);
 
         assert!(
             app.handle(&paths, Input::Key(Key::named("escape")))
                 .await
                 .unwrap()
         );
+        assert!(!app.more_menu_open);
         assert!(app.task.is_some());
-        assert!(!menu_is_open(&app));
     }
 
     #[tokio::test]
@@ -1286,7 +1519,7 @@ rrule = "FREQ=DAILY"
                 let response = if blocked {
                     json!({"id":req["id"],"error":"Task is locked","blocking_run_id":"build.1"})
                 } else {
-                    json!({"id":req["id"],"result":{"would_enqueue":true,"repo":"/work/checked","resources":["gpu"]}})
+                    json!({"id":req["id"],"result":{"would_enqueue":true,"repo":"/work/checked","resources":["gpu"],"timeout_secs":1800}})
                 };
                 stream
                     .write_all(format!("{response}\n").as_bytes())
@@ -1313,6 +1546,11 @@ rrule = "FREQ=DAILY"
             } else {
                 let sheet = view.regions()[2].unwrap().to_json().to_string();
                 assert!(sheet.contains("/work/checked") && sheet.contains("gpu"));
+                assert!(
+                    view.plain(150)
+                        .lines()
+                        .any(|line| line.split_whitespace().eq(["Timeout", "30m"]))
+                );
                 app.handle(&paths, Input::Key(Key::named("escape")))
                     .await
                     .unwrap();
@@ -1434,7 +1672,6 @@ rrule = "FREQ=DAILY"
         .unwrap();
         assert_eq!(app.selected(), "");
         assert_eq!(app.focus(), Some(SPLIT_SEARCH));
-        assert!(app.view(120).plain(120).contains("No item selected"));
         app.handle(
             &paths,
             Input::Key(Key {

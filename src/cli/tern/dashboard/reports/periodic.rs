@@ -25,6 +25,12 @@ pub(super) struct Snapshot {
     markdown: String,
 }
 
+impl Snapshot {
+    pub(super) fn markdown(&self) -> &str {
+        &self.markdown
+    }
+}
+
 impl Request for Period {
     type Snapshot = Snapshot;
 
@@ -84,7 +90,7 @@ impl Period {
         let (label, icon) = if markdown {
             ("Back to report", Icon::X)
         } else {
-            ("Japanese Markdown", Icon::ListChecks)
+            ("Markdown (JA)", Icon::ListChecks)
         };
         let report = &snapshot.value;
         let page = page.child(
@@ -95,6 +101,12 @@ impl Period {
                         .icon(icon)
                         .on_click(()),
                 )
+                .children(markdown.then(|| {
+                    ui::button("Copy Markdown")
+                        .key("report-copy-markdown")
+                        .icon(Icon::Clipboard)
+                        .on_click(())
+                }))
                 .child(
                     muted(format!(
                         "Window: {} (end excluded)",
@@ -105,14 +117,10 @@ impl Period {
         );
         if markdown {
             return page.child(
-                layout::card("Japanese Markdown", Icon::ListChecks)
+                layout::card("Markdown (JA)", Icon::ListChecks)
                     .key("markdown")
                     .meta(basis)
-                    .child(
-                        ui::code(snapshot.markdown.as_str())
-                            .lang("markdown")
-                            .wrap(true),
-                    ),
+                    .child(ui::code(snapshot.markdown()).lang("markdown").wrap(true)),
             );
         }
         let overall = &report["overall"];
@@ -617,9 +625,58 @@ fn forecast(value: &Value) -> ui::Card<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{MARKDOWN, Pane, Reports};
     use super::*;
     use serde_json::json;
-    use tern_sdk::View;
+    use tern_sdk::{Event, Input, View, wire::Action};
+
+    #[test]
+    fn copy_markdown_queues_the_active_reports_unmodified_markdown_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(
+            Some(dir.path().join("config.toml")),
+            Some(dir.path().into()),
+        )
+        .unwrap();
+        let report = |markdown: &str| Cache {
+            ready: Some(Ok(Snapshot {
+                value: Value::Null,
+                markdown: markdown.into(),
+            })),
+            ..Cache::default()
+        };
+        let daily = "# 日次レポート\n\n- 結果";
+        let weekly = "# 週次レポート\n\n- 結果";
+        let mut reports = Reports {
+            daily: report(daily),
+            weekly: report(weekly),
+            ..Reports::default()
+        };
+        let click = |id: &str| {
+            Input::Event(Event::Action(Action {
+                id: id.into(),
+                act: "click".into(),
+                ..Action::default()
+            }))
+        };
+
+        for (pane, markdown) in [(Pane::Daily, daily), (Pane::Weekly, weekly)] {
+            reports.select(pane, &paths);
+            let text = reports.view(ui::col()).plain(200);
+            assert!(text.contains("Markdown (JA)"));
+            assert!(!text.contains("Copy Markdown"));
+
+            assert!(reports.handle(&paths, &click(MARKDOWN)));
+            let text = reports.view(ui::col()).plain(200);
+            assert!(text.contains("Back to report"));
+            assert!(text.contains("Copy Markdown"));
+
+            let copy = click("main.body.report-summary.report-copy-markdown");
+            assert!(reports.handle(&paths, &copy));
+            assert_eq!(reports.take_clipboard().as_deref(), Some(markdown));
+            assert_eq!(reports.take_clipboard(), None);
+        }
+    }
 
     #[test]
     fn resumed_results_and_artifacts_are_visible_without_counting_another_first_result() {

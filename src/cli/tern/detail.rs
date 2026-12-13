@@ -1,8 +1,11 @@
 //! Task detail, with sectioned controls for the dashboard and a full printout.
 
 use super::{
-    EMPTY, OMP_DEFAULT, actions::Action, field, items, layout, local_time, model_name, relative,
-    run_table, run_tone, status_label, timestamp, upcoming::Origin,
+    EMPTY, OMP_DEFAULT,
+    actions::{Action, OFFLINE},
+    field, format_duration, items, layout, local_time, model_name, relative, run_table, run_tone,
+    status_label, timestamp,
+    upcoming::Origin,
 };
 use crate::{
     cli::{
@@ -17,7 +20,6 @@ use chrono::{DateTime, Local, NaiveDate, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use eyre::{Context, Result};
 use serde_json::{Value, json};
-use std::time::Duration;
 use tern_sdk::ui::{self, Icon, SelectOption, Span, StatItem, Text, Tone};
 use tern_sdk::{Event, Node, View};
 
@@ -27,6 +29,12 @@ const HISTORY_LIMIT: usize = 10;
 pub(super) const CLEAR_MEMORY: &str = "Clear-memory";
 const SECTION: &str = "detail-section";
 const CANCEL_FOLLOW_UP: &str = "cancel-follow-up-";
+const DELAY_PRESETS: [(&str, &str, i64); 3] = [
+    ("Preset-delay-30", "+30m", 30),
+    ("Preset-delay-60", "+1h", 60),
+    ("Preset-delay-1440", "+1d", 1440),
+];
+const RESTORE_PRESET: &str = "Preset-restore";
 
 /// The task detail remains useful even when saved state or runs cannot be read.
 pub(crate) async fn load(paths: &Paths, id: &str) -> Result<Value> {
@@ -132,7 +140,7 @@ fn snapshot(paths: &Paths, task: &Task, task_value: Value, guarded: bool) -> Res
 }
 
 fn duration(secs: u64) -> String {
-    humantime::format_duration(Duration::from_secs(secs)).to_string()
+    format_duration(secs)
 }
 
 pub(super) fn task_time(task: &Value, at: DateTime<Utc>) -> Option<String> {
@@ -212,6 +220,31 @@ fn clock(key: &str, placeholder: &str, value: Option<u32>, count: u32) -> ui::Se
     }
 }
 
+fn schedule_presets(task: &Value, next: &Value, online: bool) -> ui::Row<()> {
+    let disabled = if task["enabled"] != true {
+        Some("Enable the task to reschedule it.")
+    } else if !online {
+        Some(OFFLINE)
+    } else {
+        None
+    };
+    let button = |key, label| {
+        let button = ui::button(label).key(key);
+        match disabled {
+            Some(reason) => button.disabled(reason),
+            None => button.on_click(()),
+        }
+    };
+    let mut row = layout::toolbar().key("schedule-presets");
+    for (key, label, _) in DELAY_PRESETS {
+        row = row.child(button(key, label));
+    }
+    if next["rescheduled"] == true {
+        row = row.child(button(RESTORE_PRESET, "Restore schedule"));
+    }
+    row
+}
+
 impl NextRun {
     pub(super) fn switch(&mut self, backwards: bool) {
         let count = Section::ALL.len();
@@ -277,7 +310,7 @@ impl NextRun {
         } else if online {
             button.on_click(())
         } else {
-            button.disabled("Start the daemon to use this action.")
+            button.disabled(OFFLINE)
         };
         let form = ui::field("Next run at")
             .key("next-run")
@@ -363,20 +396,25 @@ impl NextRun {
                     }
                 }
             }
-            Event::Action(click) if online && click.act == "click" => {
-                let Some(reservation) = click
-                    .id
-                    .rsplit('.')
-                    .next()
-                    .and_then(|key| key.strip_prefix(CANCEL_FOLLOW_UP))
-                else {
-                    return Step::Ignored;
+            Event::Action(click) if click.act == "click" => {
+                let key = click.id.rsplit('.').next().unwrap_or_default();
+                let task = &value["task"];
+                let action = if let Some((_, _, minutes)) = DELAY_PRESETS
+                    .into_iter()
+                    .find(|(preset, _, _)| *preset == key)
+                {
+                    Action::delay(task, minutes, online)
+                } else if key == RESTORE_PRESET {
+                    Action::restore(task, value["next_run"]["rescheduled"] == true, online)
+                } else if online && let Some(reservation) = key.strip_prefix(CANCEL_FOLLOW_UP) {
+                    items(&value["follow_ups"])
+                        .iter()
+                        .find(|check| check["reservation"].as_str() == Some(reservation))
+                        .and_then(|check| Action::cancel_follow_up(task, check))
+                } else {
+                    None
                 };
-                items(&value["follow_ups"])
-                    .iter()
-                    .find(|check| check["reservation"].as_str() == Some(reservation))
-                    .and_then(|check| Action::cancel_follow_up(&value["task"], check))
-                    .map_or(Step::Ignored, Step::Confirm)
+                action.map_or(Step::Ignored, Step::Confirm)
             }
             _ => Step::Ignored,
         }
@@ -922,12 +960,25 @@ fn render(
     let now = Utc::now();
 
     if let Some((form, _)) = controls {
-        page = page.child(identity(task, true)).child(layout::modes(
-            SECTION,
-            "Task sections",
-            form.section.tab().0,
-            Section::ALL.map(Section::tab),
-        ));
+        let follow_ups = items(&value["follow_ups"]).len();
+        let ctx_count =
+            usize::from(!value["memory"].is_null()) + usize::from(!value["hold"].is_null());
+        let labels = Section::ALL.map(|section| {
+            let (id, label) = section.tab();
+            let label: Text = match section {
+                Section::Runs if !runs.is_empty() => format!("{label} ({})", runs.len()).into(),
+                Section::Schedule if follow_ups > 0 => format!("{label} ({follow_ups})").into(),
+                Section::Schedule if next["rescheduled"] == true => "Schedule · Rescheduled".into(),
+                Section::Context if ctx_count > 0 => format!("{label} ({ctx_count})").into(),
+                _ => label.into(),
+            };
+            (id, label)
+        });
+        page =
+            page.child(identity(task, true))
+                .child(layout::toolbar().key("views").child(
+                    layout::segments(SECTION, form.section.tab().0, labels).aria("Task sections"),
+                ));
     }
     if shown(Section::Overview) {
         page = page
@@ -955,6 +1006,7 @@ fn render(
                             .then(|| source_run_button(&next["override"]))
                             .flatten(),
                     )
+                    .children(online.map(|online| schedule_presets(task, next, online)))
                     .children(controls.map(|(form, online)| form.form(task, next, online, now))),
             )
             .child(follow_ups_card(value, online));
@@ -1033,6 +1085,32 @@ mod tests {
             item: section.tab().0.into(),
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn task_section_tabs_show_counts_and_schedule_status_when_present() {
+        let form = NextRun::default();
+        let tabs = |value: &Value, expected: &str| {
+            let text = page(ui::col(), value, None, None, &form, true, None).plain(240);
+            assert!(text.lines().any(|line| line.trim() == expected), "{text}");
+        };
+        let mut value = json!({"task": {"id": "report"}, "history": [], "follow_ups": []});
+        tabs(&value, "[Overview]  Runs  Schedule  Context  Configuration");
+
+        value["next_run"] = json!({"rescheduled": true});
+        value["hold"] = json!({"reason": "Waiting for merge"});
+        tabs(
+            &value,
+            "[Overview]  Runs  Schedule · Rescheduled  Context (1)  Configuration",
+        );
+
+        value["history"] = json!([{"id": "r1"}, {"id": "r2"}]);
+        value["follow_ups"] = json!([{"key": "ci"}, {"key": "merge"}, {"key": "deploy"}]);
+        value["memory"] = json!({"summary": "Pending follow-ups"});
+        tabs(
+            &value,
+            "[Overview]  Runs (2)  Schedule (3)  Context (2)  Configuration",
+        );
     }
 
     #[test]
@@ -1279,6 +1357,74 @@ mod tests {
         assert_eq!(form.hour, Some(7));
         let text = page(ui::col(), &value, None, None, &form, true, None).plain(240);
         assert!(!text.contains("Pick a time in the future."));
+    }
+
+    #[test]
+    fn schedule_presets_are_visible_above_the_picker_and_ask_for_confirmation() {
+        let now = at("2030-04-06T00:00:00Z");
+        let mut value = json!({
+            "task": {"id": "report", "enabled": true},
+            "next_run": {"at": "2030-04-07T09:03:12Z", "rescheduled": true}
+        });
+        let mut form = NextRun::default();
+        let preset_click = |key: &str| click(format!("main.schedule.schedule-presets.{key}"));
+
+        assert!(matches!(
+            form.event(&preset_click("Preset-delay-30"), &value, true, now),
+            Step::Ignored
+        ));
+        assert!(matches!(
+            form.event(&pick_section(Section::Schedule), &value, true, now),
+            Step::Edited
+        ));
+        let text = page(ui::col(), &value, None, None, &form, true, None).plain(240);
+        let picker = text.find("Next run at").unwrap();
+        for label in ["+30m", "+1h", "+1d", "Restore schedule"] {
+            assert!(text.find(label).is_some_and(|position| position < picker));
+        }
+        for (key, label) in [
+            ("Preset-delay-30", "Reschedule in 30m"),
+            ("Preset-delay-60", "Reschedule in 1h"),
+            ("Preset-delay-1440", "Reschedule in 1d"),
+            ("Preset-restore", "Restore schedule"),
+        ] {
+            let event = preset_click(key);
+            let Step::Confirm(action) = form.event(&event, &value, true, now) else {
+                panic!("{key} must ask for confirmation");
+            };
+            assert_eq!(action.label(), label);
+        }
+
+        for (enabled, online, reason) in [
+            (true, false, OFFLINE),
+            (false, true, "Enable the task to reschedule it."),
+        ] {
+            value["task"]["enabled"] = json!(enabled);
+            let row: Node<()> = schedule_presets(&value["task"], &value["next_run"], online).into();
+            let keys: Vec<_> = row
+                .child_nodes()
+                .iter()
+                .map(|button| {
+                    assert_eq!(button.props()["disabled"], reason);
+                    button.props()["key"].as_str().unwrap().to_owned()
+                })
+                .collect();
+            for key in keys {
+                let event = preset_click(key.as_str());
+                assert!(matches!(
+                    form.event(&event, &value, online, now),
+                    Step::Ignored
+                ));
+            }
+        }
+        value["task"]["enabled"] = json!(true);
+        value["next_run"]["rescheduled"] = json!(false);
+        let text = page(ui::col(), &value, None, None, &form, true, None).plain(240);
+        assert!(!text.contains("Restore schedule"));
+        assert!(matches!(
+            form.event(&preset_click("Preset-restore"), &value, true, now),
+            Step::Ignored
+        ));
     }
 
     #[test]

@@ -12,7 +12,7 @@
 mod ledger;
 mod metrics;
 
-use super::{EMPTY, Filters, layout};
+use super::{EMPTY, Filters, format_duration, format_usd as money, layout};
 use crate::cli::plural;
 use crate::costs::{Role, Spend};
 use crate::model::{CommandError, ErrorCode};
@@ -28,7 +28,6 @@ use metrics::{NoChangeSpend, Report, Tally};
 use serde_json::{Map, Value, json};
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::time::Duration;
 use tern_sdk::View;
 use tern_sdk::ui::{
     self, Column, SelectOption, Sort, StatItem, TableRow, TextAlign, TextCell, Tone,
@@ -88,23 +87,6 @@ impl Default for Insights {
     }
 }
 
-/// Dollars to the cent, with the thousands grouped.
-fn money(dollars: f64) -> String {
-    if dollars > 0.0 && dollars < 0.005 {
-        return "<$0.01".into();
-    }
-    let text = format!("{dollars:.2}");
-    let (whole, cents) = text.split_at(text.len() - 3);
-    let mut money = String::from("$");
-    for (index, digit) in whole.char_indices() {
-        if index > 0 && (whole.len() - index).is_multiple_of(3) {
-            money.push(',');
-        }
-        money.push(digit);
-    }
-    money + cents
-}
-
 /// `text` as a lower bound, when part of what it counts is unknown.
 fn at_least(text: String, bound: bool) -> String {
     if bound { format!("≥ {text}") } else { text }
@@ -130,7 +112,7 @@ fn span(secs: f64) -> String {
     } else {
         (secs + 30) / 60 * 60
     };
-    humantime::format_duration(Duration::from_secs(shown)).to_string()
+    format_duration(shown)
 }
 
 fn whole(count: f64) -> String {
@@ -1238,6 +1220,7 @@ mod tests {
     use crate::model::{FollowUp, NativeSession, RunRecord, RunStatus};
     use crate::store::RunEvent;
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
     use tern_sdk::Key;
 
     fn at() -> DateTime<Utc> {
@@ -1412,7 +1395,7 @@ mod tests {
             "Main: $7.50 (75% of the cost · $4.00 prev)",
             "Advisor: $2.00 (20% of the cost)",
             "Subagents: $0.00 (0% of the cost)",
-            "Utility: $0.50 (5.0% of the cost)",
+            "Utility: $0.5000 (5.0% of the cost)",
             "prev is the 7 days before",
         ] {
             assert!(text.contains(figure), "{figure:?} is missing from:\n{text}");

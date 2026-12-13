@@ -132,9 +132,12 @@ impl Compare {
                     return true;
                 };
                 self.focused = false;
-                let changed = self.horizon != horizon;
-                self.horizon = horizon;
-                changed
+                if self.horizon != horizon {
+                    self.horizon = horizon;
+                    self.cache.invalidate();
+                    self.refresh(paths);
+                }
+                return true;
             }
             (Input::Key(key), _) if !self.focused && key.is("/") => {
                 self.focused = true;
@@ -245,7 +248,7 @@ impl Compare {
                 } else {
                     (
                         "Ready to compare",
-                        "Choose a horizon and select Run comparison.",
+                        "Select Run comparison, or change the horizon to start.",
                     )
                 };
                 page.child(summary().child(layout::empty(title, Icon::Diff, hint)))
@@ -257,9 +260,9 @@ impl Compare {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::tern::dashboard::reports::Work;
+    use crate::cli::tern::{dashboard::reports::Work, timestamp};
     use serde_json::json;
-    use std::sync::mpsc;
+    use std::{sync::mpsc, time::Duration};
     use tern_sdk::{
         View,
         reconcile::Doc,
@@ -270,14 +273,9 @@ mod tests {
         Paths::new(Some(dir.join("config.toml")), Some(dir.into())).unwrap()
     }
 
-    #[tokio::test]
-    async fn disabling_a_dotted_task_shows_both_its_schedule_and_effective_change() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = paths(dir.path());
-        let candidate = dir.path().join("candidate config.toml");
-        let config = |enabled| {
-            format!(
-                r#"
+    fn config(enabled: bool) -> String {
+        format!(
+            r#"
 [tasks."batch.daily"]
 repo = "/tmp"
 base_branch = "main"
@@ -287,8 +285,14 @@ prompt = "Check"
 dtstart = "2026-01-01T09:00:00"
 rrule = "FREQ=DAILY"
 "#
-            )
-        };
+        )
+    }
+
+    #[tokio::test]
+    async fn disabling_a_dotted_task_shows_both_its_schedule_and_effective_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let candidate = dir.path().join("candidate config.toml");
         std::fs::write(&paths.config, config(true)).unwrap();
         std::fs::write(&candidate, config(false)).unwrap();
         let snapshot = Comparison {
@@ -347,14 +351,18 @@ rrule = "FREQ=DAILY"
         assert!(!text.contains("stale"));
     }
 
-    #[test]
-    fn a_horizon_change_displays_no_numbers_from_the_previous_window() {
+    #[tokio::test]
+    async fn a_horizon_change_automatically_replaces_the_previous_window() {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths(dir.path());
+        let candidate = dir.path().join("candidate.toml");
+        std::fs::write(&paths.config, config(true)).unwrap();
+        std::fs::write(&candidate, config(false)).unwrap();
+        let candidate = candidate.into_os_string().into_string().unwrap();
         let mut compare = Compare::default();
         compare.path.edit(&Edit {
-            text: "candidate.toml".into(),
-            cursor: 14,
+            cursor: candidate.encode_utf16().count(),
+            text: candidate,
             ..Edit::default()
         });
         compare.cache.ready = Some(Ok(Snapshot {
@@ -386,7 +394,18 @@ rrule = "FREQ=DAILY"
                 .any(|field| field.id() == HORIZON && field.props()["value"] == "24h")
         }));
         let text = View::new().main(compare.view(ui::col())).plain(160);
-        assert!(text.contains("Ready to compare"));
+        assert!(text.contains("Comparing configurations…"));
         assert!(!text.contains("old window"));
+
+        let job = compare.cache.running.unwrap();
+        let snapshot = job
+            .response
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let simulation = snapshot.simulation.unwrap();
+        let now = timestamp(&simulation["now"]).unwrap();
+        let until = timestamp(&simulation["until"]).unwrap();
+        assert_eq!((until - now).num_hours(), 24);
     }
 }

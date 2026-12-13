@@ -130,10 +130,9 @@ fn table(interactive: bool) -> ui::Table<()> {
                 let col = Column::new(id, name)
                     .priority(priority)
                     .sortable(interactive);
-                match (id, interactive) {
-                    ("task" | "description", true) => col.grow(1.).truncate(ui::Truncate::End),
-                    ("constraint", true) => col.truncate(ui::Truncate::End),
-                    ("description", false) => col.grow(1.),
+                match id {
+                    "task" | "description" => col.grow(1.).truncate(ui::Truncate::End),
+                    "constraint" => col.truncate(ui::Truncate::End),
                     _ => col,
                 }
             })

@@ -1,8 +1,8 @@
 use super::{
     EMPTY, Filters,
     attention::{self, ActionFilter, Category, needs_action},
-    calendar_time, field, items, layout, relative, resources, run_tone, scalar_text, status_label,
-    time_cell, timestamp,
+    calendar_time, field, format_duration, items, layout, local_time, relative, resources,
+    run_tone, scalar_text, status_label, time_cell, timestamp,
 };
 use crate::model::RunStatus;
 use chrono::{DateTime, Utc};
@@ -143,13 +143,30 @@ pub(super) fn run_table<'a>(
         let duration = started
             .zip(end)
             .and_then(|(from, to)| (to - from).to_std().ok())
-            .map(|d| {
-                humantime::format_duration(std::time::Duration::from_secs(d.as_secs())).to_string()
-            })
+            .map(|d| format_duration(d.as_secs()))
             .unwrap_or_else(|| EMPTY.into());
         let id = text(run, "id");
         let date = |at: Option<DateTime<Utc>>| {
             at.map_or_else(|| TextCell::new(EMPTY), |t| time_cell(t, now))
+        };
+        let scheduled = timestamp(&run["scheduled_at"]);
+        let time = if started.is_some() || active {
+            date(started)
+        } else {
+            timestamp(&run["created_at"])
+                .map(|at| (at, "Created"))
+                .or(scheduled.map(|at| (at, "Scheduled")))
+                .map_or_else(
+                    || TextCell::new(EMPTY),
+                    |(at, source)| {
+                        TextCell::new(format!(
+                            "{} · {}",
+                            calendar_time(at, now),
+                            relative(at, now)
+                        ))
+                        .title(format!("{source}: {} (not started)", local_time(at)))
+                    },
+                )
         };
         TableRow::new(id)
             .menu("Open details")
@@ -162,10 +179,10 @@ pub(super) fn run_table<'a>(
             .cell("action", action_cell(run))
             .cell("pr", pr_cell(run))
             .cell("summary", summary_cell(run))
-            .cell("started", date(started))
+            .cell("started", time)
             .cell("duration", duration)
             .cell("branch", field(run, "branch"))
-            .cell("scheduled", date(timestamp(&run["scheduled_at"])))
+            .cell("scheduled", date(scheduled))
             .cell("deadline", date(timestamp(&run["deadline"])))
     });
     ui::table()
@@ -179,7 +196,13 @@ pub(super) fn run_table<'a>(
                 .grow(1.)
                 .truncate(ui::Truncate::End),
         )
-        .col(Column::new("started", "Started").priority(if active { 5. } else { 6. }))
+        .col(
+            Column::new("started", if active { "Started" } else { "Time" }).priority(if active {
+                5.
+            } else {
+                6.
+            }),
+        )
         .col(
             Column::new("duration", "Duration")
                 .priority(if active { 6.3 } else { 5.5 })
@@ -233,9 +256,10 @@ fn filtered_runs(
     summary: ui::Stats<()>,
     runs: &[Value],
     f: &Filters,
-    active: bool,
+    scope: Option<ui::Row<()>>,
     now: DateTime<Utc>,
 ) -> ui::Col<()> {
+    let active = scope.is_none();
     let visible = visible_runs(runs, f);
     let shown = visible.clone().count();
     let placeholder = if active {
@@ -261,6 +285,10 @@ fn filtered_runs(
         );
     let bar = f.bar(placeholder, shown, runs.len()).child(selectors);
     let page = layout::list(page, summary, bar);
+    let page = match scope {
+        Some(scope) => page.child(scope),
+        None => page,
+    };
     let empty = if active {
         "No tracked runs"
     } else {
@@ -326,6 +354,7 @@ fn attention_stat(runs: &[Value]) -> StatItem {
 
 pub(super) fn history(
     page: ui::Col<()>,
+    scope: ui::Row<()>,
     runs: &[Value],
     f: &Filters,
     now: DateTime<Utc>,
@@ -342,7 +371,7 @@ pub(super) fn history(
         }
     }
     let summary = ui::stats([
-        StatItem::new("Loaded", runs.len().to_string()),
+        StatItem::new("Loaded", runs.len().to_string()).sub("Search & stats cover loaded runs"),
         StatItem::new("Success", success.to_string()).tone(Tone::Success),
         StatItem::new("No changes", no_changes.to_string()),
         StatItem::new("Failed", failed.to_string())
@@ -354,7 +383,7 @@ pub(super) fn history(
             }),
         attention_stat(runs),
     ]);
-    filtered_runs(page, summary, runs, f, false, now)
+    filtered_runs(page, summary, runs, f, Some(scope), now)
 }
 
 pub(super) fn runs(
@@ -436,7 +465,7 @@ pub(super) fn runs(
                     StatItem::new("Dispatch", "Enabled").tone(Tone::Success)
                 },
             ]);
-            let page = filtered_runs(page, summary, runs, f, true, now);
+            let page = filtered_runs(page, summary, runs, f, None, now);
             resources::panel(page, value)
         }
         None => page.child(run_table(runs.iter(), "No tracked runs", true, now)),
@@ -461,22 +490,49 @@ pub(super) fn runs(
     )
 }
 
-pub(super) fn visible_locks<'a>(
+fn holder_tasks(runs: &[Value]) -> HashMap<&str, &str> {
+    runs.iter()
+        .filter_map(|run| {
+            let id = run["id"].as_str()?;
+            let task = text(run, "task_id");
+            (!task.is_empty()).then_some((id, task))
+        })
+        .collect()
+}
+
+fn matching_locks<'a>(
     locks: &'a [Value],
     f: &'a Filters,
-) -> impl Iterator<Item = &'a Value> {
-    locks.iter().filter(move |lock| {
+    task_for: impl Fn(&str) -> Option<&'a str> + 'a,
+) -> impl Iterator<Item = (&'a Value, &'a str, Option<&'a str>)> {
+    locks.iter().filter_map(move |lock| {
         let id = text(lock, "run_id");
-        (f.status.is_empty() || id == f.status) && f.matches([text(lock, "name"), id])
+        if !f.status.is_empty() && id != f.status {
+            return None;
+        }
+        let task = task_for(id);
+        f.matches([text(lock, "name"), id, task.unwrap_or_default()])
+            .then_some((lock, id, task))
     })
+}
+
+pub(super) fn visible_locks<'a>(
+    locks: &'a [Value],
+    runs: &'a [Value],
+    f: &'a Filters,
+) -> impl Iterator<Item = &'a Value> {
+    let tasks = holder_tasks(runs);
+    matching_locks(locks, f, move |id| tasks.get(id).copied()).map(|(lock, _, _)| lock)
 }
 
 pub(super) fn locks(
     page: ui::Col<()>,
     locks: &[Value],
+    runs: &[Value],
     f: &Filters,
     now: DateTime<Utc>,
 ) -> ui::Col<()> {
+    let tasks = holder_tasks(runs);
     let mut holders: BTreeSet<_> = locks.iter().map(|lock| text(lock, "run_id")).collect();
     let oldest = locks
         .iter()
@@ -495,20 +551,24 @@ pub(super) fn locks(
     }
     let ids = RunIds::new(holders.iter().copied());
     let options = std::iter::once(SelectOption::new("", "All"))
-        .chain(
-            holders
-                .into_iter()
-                .map(|id| SelectOption::new(id, ids.label(id))),
-        )
+        .chain(holders.into_iter().map(|id| {
+            let short_id = ids.label(id);
+            let label = match tasks.get(id) {
+                Some(task) => format!("{task} ({short_id})"),
+                None => short_id,
+            };
+            SelectOption::new(id, label)
+        }))
         .collect::<Vec<_>>();
-    let rows = visible_locks(locks, f)
-        .map(|lock| {
+    let rows = matching_locks(locks, f, |id| tasks.get(id).copied())
+        .map(|(lock, id, task)| {
             let at = timestamp(&lock["acquired_at"]);
             let name = text(lock, "name");
             TableRow::new(name)
                 .menu("Open details")
                 .cell("name", name)
-                .cell("run", ids.cell(text(lock, "run_id")))
+                .cell("task", task.unwrap_or(EMPTY))
+                .cell("run", ids.cell(id))
                 .cell(
                     "at",
                     at.map_or_else(|| TextCell::new(EMPTY), |t| time_cell(t, now)),
@@ -516,19 +576,22 @@ pub(super) fn locks(
         })
         .collect::<Vec<_>>();
     let shown = rows.len();
-    let bar = f.bar("Search locks, run IDs", shown, locks.len()).child(
-        ui::select()
-            .key("status")
-            .label("Holder")
-            .value(&f.status)
-            .options(options),
-    );
+    let bar = f
+        .bar("Search locks, tasks, run IDs", shown, locks.len())
+        .child(
+            ui::select()
+                .key("status")
+                .label("Holder")
+                .value(&f.status)
+                .options(options),
+        );
     let page = layout::list(page, stats, bar);
     let table = ui::table()
         .key("locks")
         .selectable(true)
         .selected(&f.selected)
-        .col(Column::new("name", "Lock").priority(3.).grow(1.))
+        .col(Column::new("name", "Lock").priority(4.).grow(1.))
+        .col(Column::new("task", "Task").priority(3.))
         .col(Column::new("run", "Run ID").priority(2.).mono(true))
         .col(Column::new("at", "Acquired").priority(1.))
         .rows(rows);
@@ -712,6 +775,36 @@ mod tests {
     }
 
     #[test]
+    fn history_shows_when_an_unstarted_run_was_created_or_scheduled() {
+        let scheduled = "2030-04-07T09:00:00Z";
+        let runs = json!([
+            {"id": "skipped", "status": "skipped", "created_at": REPORTED, "scheduled_at": scheduled},
+            {"id": "queued", "status": "queued", "scheduled_at": scheduled},
+        ]);
+        let now = "2030-04-07T09:10:00Z".parse().unwrap();
+        let table = run_table(items(&runs).iter(), "none", false, now);
+        let view = View::new().main(table);
+        let text = view.plain(400);
+        let rows = text.lines().map(cells).collect::<Vec<_>>();
+        let time = rows[0].iter().position(|cell| *cell == "Time").unwrap();
+        let wire = view.regions()[0].unwrap().to_json();
+        for (i, (at, source)) in [(REPORTED, "Created"), (scheduled, "Scheduled")]
+            .into_iter()
+            .enumerate()
+        {
+            let at = at.parse().unwrap();
+            assert_eq!(
+                rows[i + 1][time],
+                format!("{} · {}", calendar_time(at, now), relative(at, now))
+            );
+            assert_eq!(
+                wire["p"]["rows"][i]["cells"]["started"]["title"],
+                format!("{source}: {} (not started)", local_time(at))
+            );
+        }
+    }
+
+    #[test]
     fn history_keeps_duration_before_dropping_the_summary() {
         let view = View::new().main(run_table(std::iter::empty(), "none", false, Utc::now()));
         let json = view.regions()[0].unwrap().to_json();
@@ -768,6 +861,7 @@ mod tests {
         let text = View::new()
             .main(history(
                 ui::col(),
+                ui::row(),
                 items(&runs),
                 &Filters::default(),
                 Utc::now(),
@@ -775,6 +869,43 @@ mod tests {
             .plain(160);
         assert!(text.contains("Success: 1"));
         assert!(text.contains("No changes: 2"));
+    }
+
+    #[test]
+    fn locks_show_and_search_the_holders_task() {
+        let lock_values = json!([
+            {"name": "database", "run_id": "run-12345678"},
+            {"name": "filesystem", "run_id": "unlisted"},
+        ]);
+        let runs = json!([{"id": "run-12345678", "task_id": "nightly-backup"}]);
+        let locks_data = items(&lock_values);
+        let runs = items(&runs);
+        let mut filters = searching("NIGHTLY");
+
+        assert_eq!(
+            visible_locks(locks_data, runs, &filters)
+                .map(|lock| text(lock, "name"))
+                .collect::<Vec<_>>(),
+            ["database"],
+        );
+
+        filters.status = "run-12345678".into();
+        let now = REPORTED.parse().unwrap();
+        let view = View::new().main(locks(ui::col(), locks_data, runs, &filters, now));
+        let text = view.plain(200);
+        assert!(
+            text.lines()
+                .map(cells)
+                .any(|row| row == ["Lock", "Task", "Run ID", "Acquired"]),
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .map(cells)
+                .any(|row| row == ["database", "nightly-backup", "…12345678", EMPTY]),
+            "{text}"
+        );
+        assert!(text.contains("nightly-backup (…12345678)"), "{text}");
     }
 
     #[test]

@@ -25,10 +25,10 @@ pub(super) fn modes(
         .child(segments(key, active, choices).aria(label))
 }
 
-pub(super) fn segments<L: Into<ui::Text>>(
+pub(super) fn segments<I: Into<String>, L: Into<ui::Text>>(
     key: &str,
     active: &str,
-    choices: impl IntoIterator<Item = (&'static str, L)>,
+    choices: impl IntoIterator<Item = (I, L)>,
 ) -> ui::Tabs<()> {
     let mut tabs = ui::tabs().key(key).variant("segmented").active(active);
     for (id, label) in choices {

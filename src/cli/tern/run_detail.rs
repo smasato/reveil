@@ -1,11 +1,11 @@
 //! A run's outcome, recovery context and audit history.
 
 use super::{
-    EMPTY, attention::Category, field, items, layout, local_time, run_field, run_tone,
-    status_label, timestamp,
+    EMPTY, attention::Category, field, format_duration, items, layout, local_time, run_field,
+    run_tone, status_label, timestamp,
 };
 use crate::{
-    cli::history::show,
+    cli::{history::show, plural},
     model::{NativeSession, RunTrigger, TernTarget},
     paths::Paths,
     store::RunEvent,
@@ -14,8 +14,12 @@ use crate::{
 use eyre::{Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
-use std::borrow::Cow;
-use std::time::Duration;
+use std::{
+    borrow::Cow,
+    fs,
+    io::{Read, Seek, SeekFrom},
+    path::PathBuf,
+};
 use tern_sdk::ui::{self, Icon, Span, Text, Tone, TreeItem};
 use tern_sdk::{Event, View};
 
@@ -26,7 +30,10 @@ const OPEN_TAB: &str = "open-tab";
 const SECTION: &str = "run-section";
 const OLDER_EVENTS: &str = "run-history-older";
 const LATEST_EVENTS: &str = "run-history-latest";
+const LOG_SELECT: &str = "run-log-select";
 const HISTORY_PAGE: usize = 8;
+const LOG_PREVIEW_BYTES: u64 = 32 * 1024;
+const LOG_PREVIEW_LINES: usize = 200;
 
 const RUN_DETAILS: &[(&str, &str)] = &[
     ("scheduled_at", "Scheduled"),
@@ -118,9 +125,9 @@ fn facts<'a>(
                 }
             }
             Value::Bool(value) => Cow::Borrowed(if *value { "Yes" } else { "No" }),
-            Value::Number(value) if key == "timeout_secs" => Cow::Owned(
-                humantime::format_duration(Duration::from_secs(value.as_u64()?)).to_string(),
-            ),
+            Value::Number(value) if key == "timeout_secs" => {
+                Cow::Owned(format_duration(value.as_u64()?))
+            }
             Value::Number(value) => Cow::Owned(value.to_string()),
             _ => return None,
         };
@@ -230,7 +237,15 @@ fn identity(run: &Value, interactive: bool) -> ui::Card<()> {
     let released = (run["released"] == true).then(|| ui::badge("Released").tone(Tone::Neutral));
     let open_tab = (interactive && has_tab(run))
         .then(|| button("Open Tern tab", OPEN_TAB, Icon::Tern).keys(["o"]));
-    if released.is_none() && open_tab.is_none() {
+    let open_task = nonblank(&run["task_id"])
+        .filter(|_| interactive)
+        .map(|task| {
+            ui::button("Open task")
+                .key(format!("jump-task-{task}"))
+                .icon(Icon::ListChecks)
+                .on_click(())
+        });
+    if released.is_none() && open_tab.is_none() && open_task.is_none() {
         return card.end(status_badge);
     }
     let controls = if interactive {
@@ -242,7 +257,8 @@ fn identity(run: &Value, interactive: bool) -> ui::Card<()> {
         controls
             .child(status_badge)
             .children(released)
-            .children(open_tab),
+            .children(open_tab)
+            .children(open_task),
     )
 }
 
@@ -388,6 +404,51 @@ impl Section {
     }
 }
 
+struct RunLog {
+    name: String,
+    path: PathBuf,
+    bytes: u64,
+    preview: String,
+    truncated: bool,
+}
+
+impl RunLog {
+    fn read(entry: fs::DirEntry) -> Option<Self> {
+        let name = entry.file_name().into_string().ok()?;
+        if !name.ends_with(".log") || !entry.file_type().ok()?.is_file() {
+            return None;
+        }
+        let path = entry.path();
+        let mut file = fs::File::open(&path).ok()?;
+        let bytes = file.metadata().ok()?.len();
+        let offset = bytes.saturating_sub(LOG_PREVIEW_BYTES);
+        if offset > 0 {
+            file.seek(SeekFrom::Start(offset)).ok()?;
+        }
+        let limit = bytes - offset;
+        let mut tail = Vec::with_capacity(limit as usize);
+        file.take(limit).read_to_end(&mut tail).ok()?;
+
+        // A final newline terminates the last line; it doesn't add an empty one.
+        let start = tail
+            .strip_suffix(b"\n")
+            .unwrap_or(&tail)
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, byte)| **byte == b'\n')
+            .nth(LOG_PREVIEW_LINES - 1)
+            .map_or(0, |(index, _)| index + 1);
+        Some(Self {
+            name,
+            path,
+            bytes,
+            preview: String::from_utf8_lossy(&tail[start..]).into_owned(),
+            truncated: offset > 0 || start > 0,
+        })
+    }
+}
+
 /// An open run's latest state and an independent, explicitly paged audit view.
 #[derive(Default)]
 pub(super) struct Timeline {
@@ -396,6 +457,8 @@ pub(super) struct Timeline {
     origin: Option<Value>,
     update: Option<Value>,
     history: Option<History>,
+    logs: Vec<RunLog>,
+    selected_log: Option<String>,
 }
 
 impl Timeline {
@@ -414,6 +477,8 @@ impl Timeline {
     async fn select(&mut self, paths: &Paths, shown: &mut Value, section: Section) -> Result<()> {
         if section == Section::Events && self.history.is_none() {
             self.latest_events(paths, shown).await?;
+        } else if section == Section::Execution {
+            self.load_logs(paths, run_id(shown)?);
         }
         self.section = section;
         Ok(())
@@ -442,13 +507,17 @@ impl Timeline {
             cursor,
             origin,
             update,
+            selected_log: self.selected_log.take(),
             ..Self::default()
         };
+        self.load_logs(paths, id);
         Ok(Value::from_iter([("run", run)]))
     }
 
     pub(super) async fn refresh(&mut self, paths: &Paths, shown: &mut Value) -> Result<()> {
-        let snapshot = show::snapshot(paths, run_id(shown)?, self.cursor.as_deref()).await?;
+        let id = run_id(shown)?;
+        let snapshot = show::snapshot(paths, id, self.cursor.as_deref()).await?;
+        self.load_logs(paths, id);
         if snapshot.cursor.is_some() {
             self.cursor = snapshot.cursor;
         }
@@ -462,19 +531,41 @@ impl Timeline {
         Ok(())
     }
 
+    fn load_logs(&mut self, paths: &Paths, id: &str) {
+        let mut logs = fs::read_dir(paths.run_dir(id))
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok().and_then(RunLog::read))
+            .collect::<Vec<_>>();
+        logs.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        if !logs
+            .iter()
+            .any(|log| self.selected_log.as_deref() == Some(log.name.as_str()))
+        {
+            self.selected_log = logs.first().map(|log| log.name.clone());
+        }
+        self.logs = logs;
+    }
+
     pub(super) async fn event(
         &mut self,
         paths: &Paths,
         shown: &mut Value,
         event: &Event,
     ) -> Result<bool> {
-        if let Event::Select(tab) = event
-            && tab.id.rsplit('.').next() == Some(SECTION)
-            && let Some(section) = Section::ALL.into_iter().find(|s| s.tab().0 == tab.item)
-            && self.section != section
-        {
-            self.select(paths, shown, section).await?;
-            return Ok(true);
+        if let Event::Select(tab) = event {
+            let key = tab.id.rsplit('.').next();
+            if self.section == Section::Execution && key == Some(LOG_SELECT) {
+                self.selected_log = Some(tab.item.clone());
+                return Ok(true);
+            }
+            if key == Some(SECTION)
+                && let Some(section) = Section::ALL.into_iter().find(|s| s.tab().0 == tab.item)
+                && self.section != section
+            {
+                self.select(paths, shown, section).await?;
+                return Ok(true);
+            }
         }
 
         let Event::Action(action) = event else {
@@ -515,13 +606,48 @@ impl Timeline {
                 .children(artifact_card(run, true))
                 .child(self.details(run)),
             Section::Events => page.child(self.activity()),
-            Section::Execution => page.child(
-                layout::card("Execution details", Icon::Gear)
-                    .key("run-execution")
-                    .child(execution_details(run, ui::kv())),
-            ),
+            Section::Execution => page
+                .child(
+                    layout::card("Execution details", Icon::Gear)
+                        .key("run-execution")
+                        .meta("Local time")
+                        .child(execution_details(run, ui::kv())),
+                )
+                .child(self.log_card()),
         };
         layout::screen(header, page)
+    }
+
+    fn log_card(&self) -> ui::Card<()> {
+        let card = layout::card("Run logs", Icon::Terminal).key("run-logs");
+        let Some(log) = self
+            .logs
+            .iter()
+            .find(|log| self.selected_log.as_deref() == Some(log.name.as_str()))
+            .or_else(|| self.logs.first())
+        else {
+            return card.child(layout::empty(
+                "No log files for this run",
+                Icon::Terminal,
+                "Setup, preflight, and cleanup logs appear here when present.",
+            ));
+        };
+
+        let count = self.logs.len();
+        let choices = self
+            .logs
+            .iter()
+            .map(|log| (log.name.as_str(), format!("{} ({} B)", log.name, log.bytes)));
+        let suffix = if log.truncated { " (showing tail)" } else { "" };
+        let card = card
+            .meta(format!("{count} file{}", plural(count)))
+            .child(layout::segments(LOG_SELECT, &log.name, choices).aria("Run log files"))
+            .child(ui::text(format!("{}{suffix}", log.path.display())).tone(Tone::Muted));
+        if log.bytes == 0 {
+            card.child(ui::text("This log is empty.").tone(Tone::Muted))
+        } else {
+            card.child(ui::code(&log.preview).wrap(true))
+        }
     }
 
     fn details(&self, run: &Value) -> ui::Card<()> {
@@ -542,6 +668,7 @@ impl Timeline {
         }
         let mut details = layout::card("Run details", Icon::Info)
             .key("run-details")
+            .meta("Local time")
             .child(info);
         if let Some(update) = &self.update
             && self
@@ -692,6 +819,27 @@ mod tests {
     }
 
     #[test]
+    fn only_an_interactive_run_with_a_task_offers_to_open_it() {
+        let mut run = json!({"status": "working", "task_id": "report.daily", "target": target()});
+        let has_open_task = |run: &Value, interactive| {
+            let card: tern_sdk::Node<()> = identity(run, interactive).into();
+            card.child_nodes().iter().any(|slot| {
+                slot.props().get("key").and_then(Value::as_str) == Some("end")
+                    && slot.child_nodes().iter().any(|node| {
+                        node.kind() == "button"
+                            && node.props()["key"] == "jump-task-report.daily"
+                            && node.props()["text"] == "Open task"
+                    })
+            })
+        };
+        assert!(has_open_task(&run, true));
+        assert!(!has_open_task(&run, false));
+        run["task_id"] = json!("");
+        let card: tern_sdk::Node<()> = identity(&run, true).into();
+        assert!(!card.to_json().to_string().contains("jump-task-"));
+    }
+
+    #[test]
     fn only_a_true_release_flag_marks_a_run_released() {
         let id = "report-20300407T090312Z-77381a8cd65e4c63bb0a87463483caef";
         let mut value = json!({"run": {"id": id, "task_id": "report", "status": "timed_out"}});
@@ -827,6 +975,111 @@ mod tests {
         assert!(tab(&run).is_err());
         run["target"] = json!(null);
         assert!(tab(&run).is_err());
+    }
+
+    #[tokio::test]
+    async fn execution_shows_sorted_log_tails_and_preserves_the_selected_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(&dir);
+        let at = timestamp(&json!("2030-04-07T09:03:12Z")).unwrap();
+        let run = recorded("report.logs", "report", at, RunStatus::Success);
+        Store::open(&paths.database)
+            .unwrap()
+            .save(&run, "Done")
+            .unwrap();
+        let directory = paths.run_dir(&run.id);
+        fs::create_dir_all(directory.join("archive.log")).unwrap();
+        let setup = directory.join("setup.log");
+        let preflight = directory.join("preflight.log");
+        fs::write(
+            &setup,
+            format!(
+                "Start setup\n{}Setup complete\n",
+                "Setup in progress\n".repeat(2_000)
+            ),
+        )
+        .unwrap();
+        fs::write(&preflight, b"Preflight passed\n").unwrap();
+        fs::write(directory.join("notes.txt"), b"not a log").unwrap();
+
+        let mut timeline = Timeline::default();
+        let mut shown = timeline.open(&paths, &run.id).await.unwrap();
+        let execution = pick_section(Section::Execution);
+        assert!(
+            timeline
+                .event(&paths, &mut shown, &execution)
+                .await
+                .unwrap()
+        );
+
+        let text = timeline.page(ui::col(), &shown).plain(240);
+        let preflight_tab = text.find("[preflight.log (17 B)]").unwrap();
+        assert!(preflight_tab < text.find("setup.log (").unwrap());
+        assert!(text.contains("Preflight passed"));
+        assert!(!text.contains("archive.log") && !text.contains("notes.txt"));
+
+        let pick_log = |name: &str| {
+            Event::Select(tern_sdk::wire::Select {
+                id: format!("main.body.run-logs.{LOG_SELECT}"),
+                item: name.into(),
+                ..Default::default()
+            })
+        };
+        assert!(
+            timeline
+                .event(&paths, &mut shown, &pick_log("setup.log"))
+                .await
+                .unwrap()
+        );
+        let text = timeline.page(ui::col(), &shown).plain(240);
+        assert!(text.contains("Setup complete"));
+        assert!(text.contains("setup.log (showing tail)"));
+        assert!(!text.contains("Start setup") && !text.contains("Preflight passed"));
+        assert_eq!(
+            text.matches("Setup in progress").count(),
+            LOG_PREVIEW_LINES - 1
+        );
+
+        fs::write(&setup, b"Setup refreshed\n").unwrap();
+        timeline.refresh(&paths, &mut shown).await.unwrap();
+        let text = timeline.page(ui::col(), &shown).plain(240);
+        assert!(text.contains("Setup refreshed"));
+        assert!(!text.contains("showing tail"));
+
+        assert!(
+            timeline
+                .event(&paths, &mut shown, &pick_log("preflight.log"))
+                .await
+                .unwrap()
+        );
+        let text = timeline.page(ui::col(), &shown).plain(240);
+        assert!(text.contains("[preflight.log (17 B)]"));
+        assert!(text.contains("Preflight passed"));
+        assert!(!text.contains("Setup refreshed"));
+
+        fs::write(&preflight, b"").unwrap();
+        timeline.refresh(&paths, &mut shown).await.unwrap();
+        let text = timeline.page(ui::col(), &shown).plain(240);
+        assert!(text.contains("[preflight.log (0 B)]"));
+        assert!(text.contains("This log is empty."));
+
+        fs::remove_file(preflight).unwrap();
+        timeline.refresh(&paths, &mut shown).await.unwrap();
+        assert!(
+            timeline
+                .page(ui::col(), &shown)
+                .plain(240)
+                .contains("Setup refreshed")
+        );
+
+        fs::remove_file(setup).unwrap();
+        timeline.refresh(&paths, &mut shown).await.unwrap();
+        assert!(
+            timeline
+                .page(ui::col(), &shown)
+                .plain(240)
+                .contains("No log files for this run")
+        );
     }
 
     #[tokio::test]
@@ -997,12 +1250,14 @@ mod tests {
         timeline.switch(&paths, &mut shown, true).await.unwrap();
         let overview = timeline.page(ui::col(), &shown).plain(180);
         assert!(overview.contains("[Overview]"));
+        assert!(overview.contains("Local time"));
         assert!(overview.contains("Agent started"));
         assert!(!overview.contains("New events are available"));
 
         timeline.switch(&paths, &mut shown, true).await.unwrap();
         let execution = timeline.page(ui::col(), &shown).plain(180);
         assert!(execution.contains("[Execution]"));
+        assert!(execution.contains("Local time"));
         assert!(execution.contains("Execution segment"));
         assert!(!execution.contains("Run details"));
 

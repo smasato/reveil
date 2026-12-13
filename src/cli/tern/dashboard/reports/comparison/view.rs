@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use chrono::DateTime;
 use serde_json::Value;
 use tern_sdk::ui::{self, Column, Icon, TableRow, TextAlign, Tone};
 
@@ -12,7 +13,7 @@ use super::{
 };
 use crate::cli::{
     scalar_text,
-    tern::{items, layout, status_label},
+    tern::{items, layout, local_time_tz, status_label, timestamp},
 };
 
 pub(super) fn comparison(page: ui::Col<()>, snapshot: &Snapshot) -> ui::Col<()> {
@@ -474,7 +475,21 @@ fn next_runs(value: &Value) -> ui::Card<()> {
             Some("disabled") => "Disabled".into(),
             Some("never") => "No scheduled run".into(),
             Some("invalid schedule") => "Invalid schedule".into(),
-            Some(text) => text.into(),
+            Some(text) => {
+                let (label_at, suffix) = text
+                    .find(" (")
+                    .map_or((text, ""), |start| text.split_at(start));
+                let Some(at) = timestamp(&state["at"]).or_else(|| {
+                    DateTime::parse_from_rfc3339(label_at)
+                        .ok()
+                        .map(|at| at.to_utc())
+                }) else {
+                    return text.into();
+                };
+                let mut formatted = local_time_tz(at);
+                formatted.push_str(suffix);
+                formatted
+            }
             None if state.is_null() => "Not in config".into(),
             None => UNKNOWN.into(),
         }
@@ -643,6 +658,26 @@ mod tests {
         assert!(text.contains("+2"));
         assert!(text.contains("$5.00 (partial)"));
         assert!(!text.contains("+$2.00"));
+    }
+
+    #[test]
+    fn next_run_changes_use_local_times_and_keep_reschedule_reasons() {
+        let value = json!({
+            "next_runs": [{
+                "task": "nightly",
+                "before": {
+                    "at": "2026-12-18T08:00:00Z",
+                    "label": "2026-12-18T17:00:00+09:00 (rescheduled: review)"
+                },
+                "after": {"label": "2026-12-19T17:00:00+09:00"}
+            }]
+        });
+        let text = View::new().main(next_runs(&value)).plain(200);
+        let before = local_time_tz("2026-12-18T08:00:00Z".parse().unwrap());
+        let after = local_time_tz("2026-12-19T08:00:00Z".parse().unwrap());
+        assert!(text.contains(&format!("Current: {before} (rescheduled: review)")));
+        assert!(text.contains(&format!("Candidate: {after}")));
+        assert!(!text.contains("T17:00:00"));
     }
 
     #[test]

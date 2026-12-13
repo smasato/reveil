@@ -99,9 +99,8 @@ impl Dashboard {
         let label = TABS[self.tab as usize].1;
         let mut nav = layout::toolbar().key("nav");
         if self.browsing() && self.insight_task.is_none() {
-            nav = nav.child(ui::icon(self.tab.icon()).aria(label));
             if cols < 92 {
-                nav = nav.child(
+                nav = nav.child(ui::icon(self.tab.icon()).aria(label)).child(
                     ui::select()
                         .key("switch-tab")
                         .aria("Dashboard tab")
@@ -180,6 +179,17 @@ impl Dashboard {
                 .child(ui::kbd([key]))
                 .child(ui::text(label).tone(Tone::Muted))
         };
+        if self.pending.is_some() {
+            return row
+                .child(hint("ctrl+enter", "Confirm"))
+                .child(hint("esc", "Cancel"));
+        }
+        if self.picker.is_some() {
+            return row
+                .child(hint("↑↓", "Select"))
+                .child(hint("enter", "Open"))
+                .child(hint("esc", "Close"));
+        }
         let can_clear_filters =
             self.browsing() && self.insight_task.is_none() && self.has_active_filters();
         if self.searching {
@@ -198,6 +208,9 @@ impl Dashboard {
             row = row.child(hint("tab", "Section"));
             if run_detail::has_tab(&run["run"]) {
                 row = row.child(hint("o", "Open tab"));
+            }
+            for (key, label) in actions::run_shortcut_hints(&run["run"], !self.status.is_null()) {
+                row = row.child(hint(key, label));
             }
             row = row.child(hint("esc", "Back"));
         } else if let Some(task) = &self.task {
@@ -313,7 +326,9 @@ impl Dashboard {
                 Tab::Schedule => self.upcoming.view(list, f, now),
                 Tab::Runs if online => lists::runs(list, &self.status, Some(f), now),
                 Tab::History | Tab::Insights => self.history_view(list, now),
-                Tab::Locks if !self.locks.is_null() => lists::locks(list, self.locks(), f, now),
+                Tab::Locks if !self.locks.is_null() => {
+                    lists::locks(list, self.locks(), items(&self.status["runs"]), f, now)
+                }
                 _ => list.child(
                     layout::empty(
                         "Live data unavailable",
@@ -393,7 +408,13 @@ fn preview_details(preview: &Value) -> ui::Col<()> {
         .item("Repository", field(preview, "repo"))
         .item("Branch", field(preview, "base_branch"))
         .item("Model", model_name(preview["model"].as_str()))
-        .item("Timeout", format!("{} s", field(preview, "timeout_secs")))
+        .item(
+            "Timeout",
+            preview["timeout_secs"].as_u64().map_or_else(
+                || field(preview, "timeout_secs"),
+                crate::cli::tern::format_duration,
+            ),
+        )
         .item(
             "Checks",
             format!(

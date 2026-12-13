@@ -113,6 +113,91 @@ fn local_time(at: DateTime<Utc>) -> String {
         .to_string()
 }
 
+fn local_time_tz(at: DateTime<Utc>) -> String {
+    at.with_timezone(&Local)
+        .format("%Y-%m-%d %H:%M:%S %:z")
+        .to_string()
+}
+
+/// Unified human-readable duration (e.g. `45s`, `30m`, `15m 39s`, `2h`, `1d 2h`).
+fn format_duration(secs: u64) -> String {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let minutes = (secs % 3_600) / 60;
+    let rem = secs % 60;
+    if days > 0 {
+        if hours > 0 {
+            format!("{days}d {hours}h")
+        } else {
+            format!("{days}d")
+        }
+    } else if hours > 0 {
+        if minutes > 0 {
+            format!("{hours}h {minutes}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else if minutes > 0 {
+        if rem > 0 {
+            format!("{minutes}m {rem}s")
+        } else {
+            format!("{minutes}m")
+        }
+    } else {
+        format!("{rem}s")
+    }
+}
+
+/// Unified USD formatting: 2 decimals (with thousands separators) for `$1.00+` or `$0.00`,
+/// and 4 decimals for non-zero sub-dollar amounts.
+fn format_usd(amount: f64) -> String {
+    let sign = if amount < 0.0 { "-" } else { "" };
+    let abs = amount.abs();
+    if abs > 0.0 && abs < 1.0 {
+        return format!("{sign}${abs:.4}");
+    }
+    let text = format!("{abs:.2}");
+    let (whole, cents) = text.split_at(text.len() - 3);
+    let mut out = String::with_capacity(sign.len() + 1 + text.len() + whole.len() / 3);
+    out.push_str(sign);
+    out.push('$');
+    for (index, digit) in whole.char_indices() {
+        if index > 0 && (whole.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out.push_str(cents);
+    out
+}
+
+/// OSC 52 sequence copying UTF-8 text to the terminal clipboard.
+fn osc52_clipboard(text: &str) -> Vec<u8> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(8 + bytes.len().div_ceil(3) * 4);
+    out.extend_from_slice(b"\x1b]52;c;");
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize]);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize]);
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize]
+        } else {
+            b'='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(b2 & 0x3f) as usize]
+        } else {
+            b'='
+        });
+    }
+    out.push(0x07);
+    out
+}
+
 fn relative(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let delta = (at - now).num_seconds();
     let secs = delta.unsigned_abs();
@@ -211,5 +296,26 @@ mod tests {
         assert_eq!(calendar_time(at(15, 0, 0), now), "Today 00:00");
         assert_eq!(calendar_time(at(16, 0, 1), now), "Tomorrow 00:01");
         assert_eq!(calendar_time(at(17, 0, 0), now), "01/17 00:00");
+    }
+
+    #[test]
+    fn unified_duration_usd_and_osc52_helpers() {
+        assert_eq!(format_duration(0), "0s");
+        assert_eq!(format_duration(45), "45s");
+        assert_eq!(format_duration(1800), "30m");
+        assert_eq!(format_duration(939), "15m 39s");
+        assert_eq!(format_duration(7200), "2h");
+        assert_eq!(format_duration(93_720), "1d 2h");
+
+        assert_eq!(format_usd(0.0), "$0.00");
+        assert_eq!(format_usd(0.0425), "$0.0425");
+        assert_eq!(format_usd(0.9999), "$0.9999");
+        assert_eq!(format_usd(1.0), "$1.00");
+        assert_eq!(format_usd(12.42), "$12.42");
+        assert_eq!(format_usd(1234.5), "$1,234.50");
+        assert_eq!(format_usd(-3.2), "-$3.20");
+
+        assert_eq!(osc52_clipboard("hi!"), b"\x1b]52;c;aGkh\x07");
+        assert_eq!(osc52_clipboard("a"), b"\x1b]52;c;YQ==\x07");
     }
 }
