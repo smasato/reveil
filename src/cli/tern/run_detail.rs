@@ -498,14 +498,17 @@ impl Timeline {
         Ok(true)
     }
 
-    pub(super) fn page(&self, page: ui::Col<()>, shown: &Value) -> View {
+    pub(super) fn page(&self, header: ui::Col<()>, shown: &Value) -> View {
         let run = &shown["run"];
-        let page = page.child(identity(run, true)).child(layout::modes(
-            SECTION,
-            "Run sections",
-            self.section.tab().0,
-            Section::ALL.map(Section::tab),
-        ));
+        let page = ui::col()
+            .gap("md")
+            .child(identity(run, true))
+            .child(layout::modes(
+                SECTION,
+                "Run sections",
+                self.section.tab().0,
+                Section::ALL.map(Section::tab),
+            ));
         let page = match self.section {
             Section::Overview => page
                 .children(outcome(run, true))
@@ -518,7 +521,7 @@ impl Timeline {
                     .child(execution_details(run, ui::kv())),
             ),
         };
-        View::new().main(page)
+        layout::screen(header, page)
     }
 
     fn details(&self, run: &Value) -> ui::Card<()> {

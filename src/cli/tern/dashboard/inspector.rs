@@ -86,7 +86,7 @@ impl Dashboard {
                     .child(self.preview_pane(now).key("inspector")),
             )
         } else {
-            page.child(list.key("list"))
+            return layout::screen(page, list);
         };
         View::new().main(page)
     }

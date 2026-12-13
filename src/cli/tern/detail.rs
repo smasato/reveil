@@ -880,7 +880,7 @@ fn recent_runs(
 }
 
 pub(crate) fn view(value: &Value, selected: Option<&str>) -> View {
-    render(ui::col(), value, selected, None, None, None)
+    View::new().main(render(ui::col(), value, selected, None, None, None))
 }
 
 pub(super) fn page(
@@ -892,14 +892,15 @@ pub(super) fn page(
     online: bool,
     state: Option<Node<()>>,
 ) -> View {
-    render(
-        page,
+    let body = render(
+        ui::col().gap("md"),
         value,
         selected,
         occurrence,
         Some((next_run, online)),
         state,
-    )
+    );
+    layout::screen(page, body)
 }
 
 /// Without controls, print all sections without input or collapsible cards.
@@ -910,7 +911,7 @@ fn render(
     occurrence: Option<DateTime<Utc>>,
     controls: Option<(&NextRun, bool)>,
     state: Option<Node<()>>,
-) -> View {
+) -> ui::Col<()> {
     let shown = |section| controls.is_none_or(|(form, _)| form.section == section);
     let interactive = controls.is_some();
     let online = controls.map(|(_, online)| online);
@@ -988,7 +989,7 @@ fn render(
             )
             .child(prompt_card);
     }
-    View::new().main(page)
+    page
 }
 
 #[cfg(test)]

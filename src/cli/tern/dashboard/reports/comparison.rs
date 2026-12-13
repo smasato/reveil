@@ -18,9 +18,9 @@ use crate::{
     paths::Paths,
 };
 
-const PATH: &str = "main.report-compare.candidate.path";
-const HORIZON: &str = "main.report-compare.comparison-controls.horizon";
-const SUBMIT: &str = "main.report-compare.comparison-controls.compare-submit";
+const PATH: &str = "main.body.report-compare.candidate.path";
+const HORIZON: &str = "main.body.report-compare.comparison-controls.horizon";
+const SUBMIT: &str = "main.body.report-compare.comparison-controls.compare-submit";
 
 const HORIZONS: [(&str, &str); 4] = [
     ("24h", "Next 24 hours"),
@@ -367,13 +367,17 @@ rrule = "FREQ=DAILY"
             ..Change::default()
         });
         assert!(compare.handle(&paths, &Input::Event(event.clone()), Some(&event)));
-        let doc = Doc::from_view(View::new().main(compare.view(ui::col()))).unwrap();
+        let doc = Doc::from_view(layout::screen(ui::col(), compare.view(ui::col()))).unwrap();
         let form = doc.regions()[0]
             .as_ref()
             .unwrap()
             .children()
             .iter()
-            .find(|child| child.id() == "main.report-compare")
+            .find(|child| child.id() == "main.body")
+            .unwrap()
+            .children()
+            .iter()
+            .find(|child| child.id() == "main.body.report-compare")
             .unwrap();
         assert!(form.children().iter().any(|child| {
             child

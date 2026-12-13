@@ -688,13 +688,15 @@ impl Insights {
         self.rows(f).into_iter().map(|(task, _)| task)
     }
 
-    pub fn view(&self, page: ui::Col<()>, f: &Filters, _now: DateTime<Utc>) -> View {
+    pub fn view(&self, header: ui::Col<()>, f: &Filters, _now: DateTime<Utc>) -> View {
+        let page = ui::col().gap("md");
         let summary = layout::card("Summary", ui::Icon::Chart)
             .key("summary")
             .meta("All tasks");
         // Figures of a history that could not be read would all read as zero.
         let Some(read_at) = self.read_at else {
-            return View::new().main(
+            return layout::screen(
+                header,
                 page.child(self.scope(false))
                     .child(summary.child(layout::empty(
                         "Run history not loaded",
@@ -744,7 +746,7 @@ impl Insights {
         if let Some(costs) = self.costs() {
             page = page.child(costs);
         }
-        View::new().main(page)
+        layout::screen(header, page)
     }
 
     fn summarize(&mut self, now: DateTime<Utc>) {

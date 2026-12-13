@@ -133,7 +133,7 @@ const PANES: [(Pane, &str, &str, &str); 4] = [
 ];
 
 const REPORT_VIEWS: &str = "report-views";
-const MARKDOWN: &str = "main.report-summary.report-markdown";
+const MARKDOWN: &str = "main.body.report-summary.report-markdown";
 
 #[derive(Default)]
 pub(super) struct Reports {
@@ -158,14 +158,15 @@ impl Reports {
         )
     }
 
-    pub(super) fn view(&self, page: ui::Col<()>) -> View {
+    pub(super) fn view(&self, header: ui::Col<()>) -> View {
+        let page = ui::col().gap("md");
         let page = match self.pane {
             Pane::Analytics => page,
             Pane::Daily => Period::Daily.view(page, &self.daily, self.markdown),
             Pane::Weekly => Period::Weekly.view(page, &self.weekly, self.markdown),
             Pane::Compare => self.compare.view(page),
         };
-        View::new().main(page)
+        layout::screen(header, page)
     }
 
     fn select(&mut self, pane: Pane, paths: &Paths) {

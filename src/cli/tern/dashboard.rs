@@ -28,9 +28,8 @@ use tern_sdk::{
 
 const REFRESH: Duration = Duration::from_secs(5);
 const ANALYSIS_REFRESH: Duration = Duration::from_secs(60);
-const SEARCH: &str = "main.filters.search";
+const SEARCH: &str = "main.body.filters.search";
 const SPLIT_SEARCH: &str = "main.browser.list.filters.search";
-const LIST_SEARCH: &str = "main.list.filters.search";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Tab {
@@ -452,10 +451,8 @@ impl Dashboard {
         } else if self.searching {
             Some(if self.split(self.inspector.cols) {
                 SPLIT_SEARCH
-            } else if self.reports_open() {
-                SEARCH
             } else {
-                LIST_SEARCH
+                SEARCH
             })
         } else {
             None
@@ -878,7 +875,7 @@ impl Dashboard {
 }
 
 fn search_field(id: &str) -> bool {
-    matches!(id, SEARCH | LIST_SEARCH | SPLIT_SEARCH)
+    matches!(id, SEARCH | SPLIT_SEARCH)
 }
 
 fn feedback(tone: &Tone, message: &str) -> ui::Row<()> {
@@ -915,7 +912,14 @@ pub(in crate::cli) async fn open(paths: &Paths, start: Start) -> Result<()> {
     let surface = session.open(SurfaceOptions::screen().title("reveil").font(Font::Sans))?;
     if session.caps().has_feature(tern_sdk::wire::feature::STYLES) {
         // Tern's invisible column measurement row can widen the enclosing scroll pane.
-        session.stylesheet(surface, "layout", Some(".sf-table { overflow-x: clip; }"))?;
+        session.stylesheet(
+            surface,
+            "layout",
+            Some(
+                ".sf-table { overflow-x: clip; }
+                 [data-role='dashboard-body'] { height: 0; min-height: 0; overflow-y: auto; }",
+            ),
+        )?;
     }
     let (tab, history_filter) = match start {
         Start::Overview => (Tab::Overview, None),
@@ -1028,7 +1032,7 @@ rrule = "FREQ=DAILY"
             .unwrap();
         assert_eq!(app.focus(), Some(SPLIT_SEARCH));
         app.prepare_inspector(&paths, 72);
-        assert_eq!(app.focus(), Some(LIST_SEARCH));
+        assert_eq!(app.focus(), Some(SEARCH));
         app.handle(
             &paths,
             Input::Key(Key {
@@ -1245,7 +1249,7 @@ rrule = "FREQ=DAILY"
         .await
         .unwrap();
         assert_eq!(app.selected(), "");
-        assert_eq!(app.focus(), Some(LIST_SEARCH));
+        assert_eq!(app.focus(), Some(SEARCH));
         app.handle(
             &paths,
             Input::Key(Key {
@@ -1260,7 +1264,7 @@ rrule = "FREQ=DAILY"
             .await
             .unwrap();
         app.prepare_inspector(&paths, 119);
-        app.handle(&paths, select("main.list.upcoming"))
+        app.handle(&paths, select("main.body.upcoming"))
             .await
             .unwrap();
         assert_eq!(app.task.as_ref().unwrap().occurrence, Some(at));
@@ -1327,7 +1331,11 @@ rrule = "FREQ=DAILY"
             .unwrap()
             .children()
             .iter()
-            .find(|node| node.id() == "main.memory")
+            .find(|node| node.id() == "main.body")
+            .unwrap()
+            .children()
+            .iter()
+            .find(|node| node.id() == "main.body.memory")
             .unwrap()
             .children()
             .iter()

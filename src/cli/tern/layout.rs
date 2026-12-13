@@ -4,6 +4,11 @@ use tern_sdk::ui::{self, Icon};
 
 pub(super) const NEXT_RUN: &str = "Next run";
 
+pub(super) fn screen(header: ui::Col<()>, page: ui::Col<()>) -> ui::View {
+    let body = page.key("body").role("dashboard-body").grow(1.).shrink(1.);
+    ui::View::new().main(header.child(body))
+}
+
 pub(super) fn toolbar() -> ui::Row<()> {
     ui::row().gap("sm").wrap(true).align("center")
 }
