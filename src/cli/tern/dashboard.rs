@@ -1,8 +1,12 @@
 mod chrome;
 mod history;
 mod inspector;
+mod navigation;
 mod picker;
+mod preferences;
 mod reports;
+
+use preferences::Dialog;
 
 use super::{
     EMPTY, Filters,
@@ -78,9 +82,16 @@ struct Dashboard {
     status: Value,
     status_error: Option<String>,
     updated: Option<DateTime<Local>>,
+    refresh_failed: bool,
+    paused_at: Option<DateTime<Utc>>,
     last_analysis: Option<Instant>,
+    settings: preferences::Settings,
+    dialog: Option<Dialog>,
+    links: Vec<navigation::Link>,
+    loaded_filter: Option<Filters>,
     history: Value,
     history_filter: Option<(Option<String>, usize)>,
+    history_task: Option<String>,
     history_ui: history::HistoryUi,
     reports: reports::Reports,
     inspector: inspector::Inspector,
@@ -150,15 +161,25 @@ impl Dashboard {
         let filter = self.filter();
         !filter.text().is_empty()
             || !filter.status.is_empty()
+            || filter.statuses.is_active()
             || !filter.repo.is_empty()
             || filter.action != ActionFilter::All
             || (self.tab == Tab::Tasks && !self.tasks.constraint_filter().is_empty())
             || (self.tab == Tab::Schedule
-                && self.upcoming.calendar().is_some_and(|c| c.has_filters()))
-            || (self.tab == Tab::History && self.history_scope_active())
+                && (self.upcoming.has_bucket()
+                    || self.upcoming.calendar().is_some_and(|c| c.has_filters())))
+            || (self.tab == Tab::History && self.history_task.is_some())
+            || ((self.tab == Tab::History || self.insight_task.is_some())
+                && self.history_scope_active())
     }
 
     async fn clear_list_filters(&mut self, paths: &Paths) {
+        // Capacity and Waits share a bucket, not the list's search and filters.
+        if self.tab == Tab::Schedule && !self.upcoming.searchable() {
+            self.upcoming.clear_bucket();
+            self.clear_feedback();
+            return;
+        }
         let changed = self.has_active_filters();
         if changed
             && self.tab == Tab::Schedule
@@ -173,27 +194,29 @@ impl Dashboard {
             }
             return;
         }
+        let history = self.tab == Tab::History || self.insight_task.is_some();
+        let loaded = self.exit_loaded();
         let filter = self.filter_mut();
-        let mut reload_history = !filter.status.is_empty() || filter.action != ActionFilter::All;
+        let mut reload_history = filter.statuses.is_active()
+            || !filter.repo.is_empty()
+            || filter.action != ActionFilter::All;
         filter.clear();
         filter.status.clear();
+        filter.statuses = Default::default();
         filter.repo.clear();
         filter.action = ActionFilter::All;
         if self.tab == Tab::Tasks {
             self.tasks.set_constraint_filter("");
-        }
-        if self.tab == Tab::History {
-            reload_history |= self.clear_history_scope();
+        } else if self.tab == Tab::Schedule {
+            self.upcoming.clear_bucket();
+        } else if self.tab == Tab::History {
+            reload_history |= self.history_task.take().is_some();
         }
         self.clear_feedback();
-        if self.tab == Tab::History && reload_history {
-            self.error = self
-                .refresh_history(paths)
-                .await
-                .err()
-                .map(|e| format!("Refresh failed: {e:#}"));
-        }
-        if changed {
+        if history && (self.clear_history_scope() || reload_history) {
+            self.restart_history();
+            self.reload(paths).await;
+        } else if changed || loaded {
             self.move_by(0);
         }
     }
@@ -300,12 +323,13 @@ impl Dashboard {
                     if self.tab == Tab::Schedule {
                         self.upcoming.reload(paths, &config, &overrides, Utc::now());
                     } else {
-                        self.tasks
-                            .load(cli::task_rows(config.tasks, &overrides), paths)?;
+                        self.tasks.load(
+                            cli::task_rows(config.tasks, &overrides, |path| {
+                                path.display().to_string()
+                            }),
+                            paths,
+                        )?;
                         self.tasks.update_status(&self.status);
-                        if !self.tasks.rows.iter().any(|r| r.repo == self.filter().repo) {
-                            self.filter_mut().repo.clear();
-                        }
                     }
                 }
                 Tab::Runs => (), // The common header already loaded the tracked runs.
@@ -334,11 +358,15 @@ impl Dashboard {
     fn reading_older(&self) -> bool {
         self.browsing()
             && (self.tab == Tab::History || self.insight_task.is_some())
-            && self.history_reading_older()
+            && (self.loaded_filter.is_some() || self.history_reading_older())
     }
 
     async fn tick(&mut self, paths: &Paths) {
-        if self.pending.is_some() || self.picker.is_some() {
+        if self.paused_at.is_some()
+            || self.dialog.is_some()
+            || self.pending.is_some()
+            || self.picker.is_some()
+        {
             return;
         }
         // Retain the figures' own timestamp while the live status keeps moving.
@@ -367,11 +395,15 @@ impl Dashboard {
             .await
             .err()
             .map(|e| format!("Refresh failed: {e:#}"));
+        self.refresh_failed = self.error.is_some();
         if !self.searchable() {
             self.searching = false;
         }
-        if self.error.is_none() {
+        if !self.refresh_failed {
             self.updated = Some(Local::now());
+            if self.paused_at.is_some() {
+                self.paused_at = Some(Utc::now());
+            }
             if self.reports_open() || (self.browsing() && self.tab == Tab::Schedule) {
                 self.last_analysis = Some(Instant::now());
             }
@@ -527,7 +559,9 @@ impl Dashboard {
     }
 
     fn focus(&self) -> Option<&'static str> {
-        if self.pending.is_some() || self.picker.is_some() {
+        if let Some(dialog) = &self.dialog {
+            dialog.focus()
+        } else if self.pending.is_some() || self.picker.is_some() {
             None
         } else if self.reports_open() && !self.reports.analytics() {
             self.reports.focus()
@@ -599,6 +633,10 @@ impl Dashboard {
     }
 
     async fn navigate(&mut self, paths: &Paths, tab: Tab) {
+        self.exit_loaded();
+        while self.restore_link() {
+            self.exit_loaded();
+        }
         self.tab = tab;
         self.run = None;
         self.task = None;
@@ -616,6 +654,10 @@ impl Dashboard {
             Input::Msg(_, event) => Input::Event(event),
             other => other,
         };
+        if self.dialog.is_some() {
+            self.dialog_input(paths, &input).await?;
+            return Ok(true);
+        }
         match &input {
             Input::Event(Event::Toggle(t)) if t.id.ends_with(".more-actions") => {
                 self.more_menu_open = t.open.unwrap_or(false);
@@ -639,6 +681,14 @@ impl Dashboard {
                 a.id.rsplit('.').next().unwrap_or_default()
             }
             Input::Event(Event::Action(a)) => &a.act,
+            Input::Key(k) if k.is("ctrl+r") => "refresh",
+            Input::Key(k)
+                if self.focus().is_none()
+                    && (k.is("?") || k.typed() == Some("?") || k.is("shift+/")) =>
+            {
+                "help"
+            }
+            Input::Key(k) if self.focus().is_none() && k.is("p") => "pause",
             Input::Key(k) if k.is("o") && self.run.is_some() => "open-tab",
             Input::Key(k)
                 if self.run.is_some()
@@ -681,6 +731,59 @@ impl Dashboard {
                 self.pending = None;
                 self.preview = None;
             }
+            return Ok(true);
+        }
+        match control {
+            "help" => self.dialog = Some(Dialog::Help),
+            "saved-views" if self.can_save_view() => {
+                self.dialog = Some(Dialog::Views(Default::default()))
+            }
+            "display" if self.configurable() => self.open_display(),
+            "pause" => {
+                if self.paused_at.take().is_none() {
+                    self.paused_at = Some(Utc::now());
+                } else {
+                    self.tick(paths).await;
+                }
+                return Ok(true);
+            }
+            "refresh" => {
+                if self.reports_open() && !self.reports.analytics() {
+                    self.reports.refresh(paths);
+                }
+                if self.browsing() {
+                    self.loaded_filter = None;
+                }
+                self.reload(paths).await;
+                return Ok(true);
+            }
+            "clear-history-task" if self.browsing() && self.tab == Tab::History => {
+                self.history_task = None;
+                self.restart_history();
+                self.searching = false;
+                self.reload(paths).await;
+                return Ok(true);
+            }
+            "reset-filters" if self.browsing() => {
+                self.clear_list_filters(paths).await;
+                return Ok(true);
+            }
+            "filters-more" if self.browsing() => {
+                self.searching = false;
+                self.filter_mut().expanded = !self.filter().expanded;
+                return Ok(true);
+            }
+            _ => (),
+        }
+        if self.dialog.is_some() {
+            self.searching = false;
+            self.more_menu_open = false;
+            return Ok(true);
+        }
+        if (control.starts_with("summary-")
+            || matches!(control, "all-schedule" | "all-attention" | "task-history"))
+            && self.follow_link(paths, control).await
+        {
             return Ok(true);
         }
         if matches!(&input, Input::Key(k) if k.is("ctrl+k"))
@@ -740,6 +843,14 @@ impl Dashboard {
                 return Ok(true);
             }
             if self.browsing()
+                && self.tab == Tab::Runs
+                && lists::run_filter_event(self.filter_mut(), event)
+            {
+                self.searching = false;
+                self.move_by(0);
+                return Ok(true);
+            }
+            if self.browsing()
                 && matches!(self.tab, Tab::History | Tab::Insights)
                 && (!self.reports_open() || self.reports.analytics())
                 && self.history_event(paths, event).await?
@@ -791,14 +902,25 @@ impl Dashboard {
                 }
             }
         }
+        if self.browsing() && control.starts_with("clear-") {
+            match control {
+                "clear-status" => self.filter_mut().status.clear(),
+                "clear-repo" => self.filter_mut().repo.clear(),
+                "clear-action" => self.filter_mut().action = ActionFilter::All,
+                "clear-constraint" => self.tasks.set_constraint_filter(""),
+                "clear-bucket" => self.upcoming.clear_bucket(),
+                _ => return Ok(true),
+            }
+            self.searching = false;
+            self.move_by(0);
+            return Ok(true);
+        }
         let mut tab = None;
         let mut back = control == "back";
         let mut changed = false;
         match &input {
             Input::Key(k) if self.searching => {
-                if k.is("escape") && self.insight_task.is_none() {
-                    back = true;
-                } else if matches!(k.name.as_str(), "escape" | "enter" | "down") {
+                if matches!(k.name.as_str(), "escape" | "enter" | "down") {
                     self.searching = false;
                 } else {
                     self.filter_mut().key(k);
@@ -872,6 +994,7 @@ impl Dashboard {
                     Some(
                         "tasks"
                             | "overview-tasks"
+                            | "overview-upcoming-rows"
                             | "runs"
                             | "upcoming"
                             | "locks"
@@ -939,25 +1062,9 @@ impl Dashboard {
             }
             _ => match control {
                 "quit" => return Ok(false),
-                "refresh" => {
-                    if self.reports_open() && !self.reports.analytics() {
-                        self.reports.refresh(paths);
-                    }
-                    self.reload(paths).await;
-                }
                 "scheduler-health" => tab = Some(Tab::Runs),
                 "open-selected" => self.open_row(paths, None).await?,
                 "run-selected" => self.run_selected(paths, None).await?,
-                "all-attention" if self.browsing() && self.tab == Tab::Overview => {
-                    let runs = &mut self.filters[Tab::Runs as usize];
-                    runs.clear();
-                    runs.status.clear();
-                    runs.action = ActionFilter::NeedsAction;
-                    tab = Some(Tab::Runs);
-                }
-                "all-schedule" if self.browsing() && self.tab == Tab::Overview => {
-                    tab = Some(Tab::Schedule);
-                }
                 "open-tab" => {
                     if let Some(shown) = &self.run {
                         self.notice = Some(run_detail::open_tab(paths, &shown["run"]).await);
@@ -988,15 +1095,21 @@ impl Dashboard {
             self.navigate(paths, tab).await;
         } else if back {
             if self.run.take().is_none() && self.task.take().is_none() {
-                if self.insight_task.is_none() {
-                    self.clear_list_filters(paths).await;
+                if self.exit_loaded() {
+                    self.clear_feedback();
+                    self.move_by(0);
                     return Ok(true);
                 }
-                self.clear_insight_history();
+                if self.insight_task.is_some() {
+                    self.clear_insight_history();
+                } else if !self.restore_link() {
+                    self.filter_mut().expanded = false;
+                    return Ok(true);
+                }
             }
             self.clear_feedback();
-            if self.reading_older() {
-                self.refresh_status(paths).await;
+            if self.paused_at.is_some() || self.reading_older() {
+                self.move_by(0);
             } else {
                 self.reload(paths).await;
             }
@@ -1057,7 +1170,9 @@ pub(in crate::cli) async fn open(paths: &Paths, start: Start) -> Result<()> {
             "layout",
             Some(
                 ".sf-table { overflow-x: clip; }
-                 [data-role='dashboard-body'] { height: 0; min-height: 0; overflow-y: auto; }",
+                 [data-role='dashboard-body'] { height: 0; min-height: 0; overflow-y: auto; }
+                 [data-role='summary-link'] { cursor: pointer; border-radius: 5px; }
+                 [data-role='summary-link']:hover { background: color-mix(in srgb, currentColor 8%, transparent); }",
             ),
         )?;
     }
@@ -1074,8 +1189,10 @@ pub(in crate::cli) async fn open(paths: &Paths, start: Start) -> Result<()> {
     if styles {
         app.upcoming.enable_calendar();
     }
+    app.load_settings(paths);
     app.reload(paths).await;
     let mut refresh = Instant::now() + REFRESH;
+    let mut density = "";
     let mut focused = None;
     let mut anchor = None;
     let mut dimensions = None;
@@ -1102,6 +1219,16 @@ pub(in crate::cli) async fn open(paths: &Paths, start: Start) -> Result<()> {
             }
         }
         app.prepare_inspector(paths, cols);
+        app.prepare_screen(cols);
+        let css = if app.browsing() {
+            app.filter().display.css()
+        } else {
+            ""
+        };
+        if styles && density != css {
+            session.stylesheet(surface, "density", (!css.is_empty()).then_some(css))?;
+            density = css;
+        }
         session.render(surface, app.view(cols))?;
         let target = if app.tab == Tab::Schedule && app.browsing() {
             app.upcoming.calendar_mut().and_then(|calendar| {
@@ -1134,7 +1261,18 @@ pub(in crate::cli) async fn open(paths: &Paths, start: Start) -> Result<()> {
             }
             let remaining = refresh.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                app.tick(paths).await;
+                let previous = app.update_label().0;
+                let tick = app.tick(paths);
+                tokio::pin!(tick);
+                tokio::select! {
+                    biased;
+                    () = &mut tick => (),
+                    () = tokio::time::sleep(Duration::from_millis(150)) => {
+                        update_indicator(&mut session, surface, "Refreshing…".into())?;
+                        tick.await;
+                        update_indicator(&mut session, surface, previous)?;
+                    }
+                }
                 refresh = Instant::now() + REFRESH;
                 break None;
             }
@@ -1157,11 +1295,33 @@ pub(in crate::cli) async fn open(paths: &Paths, start: Start) -> Result<()> {
                     app.reload(paths).await;
                 }
             }
-            Some(input) => match app.handle(paths, input).await {
-                Ok(false) => break,
-                Err(e) => app.error = Some(format!("{e:#}")),
-                Ok(true) => (),
-            },
+            Some(input) => {
+                let manual = match &input {
+                    Input::Key(k) => {
+                        k.is("ctrl+r")
+                            || (app.paused_at.is_some() && k.is("p") && app.focus().is_none())
+                    }
+                    Input::Event(Event::Action(a)) | Input::Msg(_, Event::Action(a)) => {
+                        a.id == "main.nav.refresh"
+                            || (app.paused_at.is_some() && a.id == "main.nav.pause")
+                    }
+                    _ => false,
+                } && app.pending.is_none()
+                    && app.dialog.is_none()
+                    && app.picker.is_none();
+                if manual {
+                    update_indicator(&mut session, surface, "Refreshing…".into())?;
+                }
+                match app.handle(paths, input).await {
+                    Ok(false) => break,
+                    Err(e) => app.error = Some(format!("{e:#}")),
+                    Ok(true) => (),
+                }
+                if manual {
+                    update_indicator(&mut session, surface, app.update_label().0)?;
+                    refresh = Instant::now() + REFRESH;
+                }
+            }
         }
         if let Some(text) = app.take_clipboard()
             && let Err(e) = session.write_raw(&super::osc52_clipboard(&text))
@@ -1170,6 +1330,21 @@ pub(in crate::cli) async fn open(paths: &Paths, start: Start) -> Result<()> {
         }
     }
     session.close()?;
+    Ok(())
+}
+
+// Avoid building a second full calendar just to change one status segment.
+// Always restore the text before returning to the diff-based renderer.
+fn update_indicator(session: &mut Session, surface: tern_sdk::Surface, text: String) -> Result<()> {
+    use tern_sdk::wire::{Op, TextMode};
+    session.send(
+        surface,
+        vec![Op::Text {
+            id: "dock.health.updated".into(),
+            mode: TextMode::Replace,
+            text,
+        }],
+    )?;
     Ok(())
 }
 
@@ -1495,7 +1670,7 @@ rrule = "FREQ=DAILY"
     }
 
     #[tokio::test]
-    async fn escape_on_list_screen_clears_filters_and_does_not_quit() {
+    async fn escape_finishes_search_and_only_reset_clears_the_list() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(
             Some(dir.path().join("config.toml")),
@@ -1522,13 +1697,31 @@ rrule = "FREQ=DAILY"
         filter.repo = "/work/build".into();
         filter.action = ActionFilter::NeedsAction;
         app.tasks.set_constraint_filter("locked");
-        assert!(app.view(150).plain(150).contains("Clear filters"));
+        assert!(app.view(150).plain(150).contains("Reset"));
 
-        assert!(
-            app.handle(&paths, Input::Key(Key::named("escape")))
-                .await
-                .unwrap()
-        );
+        for _ in 0..2 {
+            assert!(
+                app.handle(&paths, Input::Key(Key::named("escape")))
+                    .await
+                    .unwrap()
+            );
+            assert!(!app.searching);
+            assert_eq!(app.filter().text(), "build");
+            assert_eq!(app.filter().status, "Enabled");
+            assert_eq!(app.filter().repo, "/work/build");
+            assert!(app.filter().action == ActionFilter::NeedsAction);
+            assert_eq!(app.tasks.constraint_filter(), "locked");
+        }
+        app.handle(
+            &paths,
+            Input::Event(Event::Action(tern_sdk::wire::Action {
+                id: "main.body.filters.reset-filters".into(),
+                act: "click".into(),
+                ..Default::default()
+            })),
+        )
+        .await
+        .unwrap();
         assert!(app.filter().text().is_empty());
         assert!(app.filter().status.is_empty());
         assert!(app.filter().repo.is_empty());
@@ -1540,6 +1733,313 @@ rrule = "FREQ=DAILY"
                 .await
                 .unwrap()
         );
+    }
+
+    fn click_control(key: &str) -> Input<()> {
+        Input::Event(Event::Action(tern_sdk::wire::Action {
+            id: format!("main.body.{key}"),
+            act: "click".into(),
+            ..Default::default()
+        }))
+    }
+
+    #[tokio::test]
+    async fn loaded_counts_keep_their_rows_and_back_restores_the_previous_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(
+            Some(dir.path().join("config.toml")),
+            Some(dir.path().into()),
+        )
+        .unwrap();
+        let mut app = Dashboard {
+            tab: Tab::History,
+            history: json!([
+                {"id":"original","status":"success","task_id":"build"},
+                {"id":"error","status":"failed","task_id":"lint"},
+                {"id":"slow","status":"timed_out","task_id":"tests"},
+                {"id":"miss","status":"missed","task_id":"deploy"}
+            ]),
+            ..Default::default()
+        };
+        app.filter_mut().set_text("build");
+        app.move_by(0);
+        assert_eq!(app.selected(), "original");
+        app.handle(&paths, click_control("summary-history-failures"))
+            .await
+            .unwrap();
+        app.tick(&paths).await;
+        let ids = lists::visible_runs(app.runs(), app.filter())
+            .map(|r| r["id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["error", "slow"]);
+        app.handle(&paths, Input::Key(Key::named("escape")))
+            .await
+            .unwrap();
+        assert_eq!(app.filter().text(), "build");
+        assert_eq!(app.selected(), "original");
+        assert!(!app.filter().statuses.is_active());
+        assert_eq!(app.runs().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn overview_links_borrow_the_target_without_overwriting_its_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(
+            Some(dir.path().join("config.toml")),
+            Some(dir.path().into()),
+        )
+        .unwrap();
+        std::fs::write(&paths.config, "").unwrap();
+        let mut app = Dashboard {
+            status: json!({"runs": [
+                {"id":"r1","task_id":"lint","status":"failed"},
+                {"id":"r2","task_id":"test","status":"working"}
+            ]}),
+            paused_at: Some(Utc::now()),
+            ..Default::default()
+        };
+        app.filters[Tab::Runs as usize].set_text("test");
+        app.filters[Tab::Runs as usize].repo = "/work/tests".into();
+        app.filter_mut().set_text("lint");
+        app.move_by(0);
+        app.handle(&paths, click_control("all-attention"))
+            .await
+            .unwrap();
+        assert!(app.tab == Tab::Runs);
+        assert_eq!(app.selected(), "r1");
+        assert!(app.filter().action == ActionFilter::NeedsAction);
+        app.handle(&paths, click_control("back")).await.unwrap();
+        assert!(app.tab == Tab::Overview);
+        assert_eq!(app.filter().text(), "lint");
+        assert_eq!(app.selected(), "r1");
+        assert_eq!(app.filters[Tab::Runs as usize].repo, "/work/tests");
+        assert_eq!(app.filters[Tab::Runs as usize].text(), "test");
+
+        app.upcoming.enable_calendar();
+        app.upcoming.key(&Key::named("v"));
+        app.upcoming
+            .calendar_mut()
+            .unwrap()
+            .filters
+            .set_text("deploy");
+        app.handle(&paths, click_control("all-schedule"))
+            .await
+            .unwrap();
+        assert!(app.tab == Tab::Schedule);
+        assert_eq!(app.upcoming.mode_key(), "schedule");
+        assert!(app.filter().text().is_empty());
+        app.navigate(&paths, Tab::Schedule).await;
+        assert!(app.upcoming.calendar().is_some());
+        assert_eq!(app.filter().text(), "deploy");
+    }
+
+    #[tokio::test]
+    async fn full_task_history_can_open_over_an_existing_history_page_and_return() {
+        use crate::{
+            model::RunStatus,
+            store::{Store, timeline::testing::run},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(
+            Some(dir.path().join("config.toml")),
+            Some(dir.path().into()),
+        )
+        .unwrap();
+        std::fs::write(
+            &paths.config,
+            r#"
+[tasks.build]
+repo = "/tmp"
+base_branch = "main"
+enabled = false
+prompt = "Check"
+dtstart = "2026-01-01T09:00:00"
+rrule = "FREQ=DAILY"
+"#,
+        )
+        .unwrap();
+        let mut store = Store::open(&paths.database).unwrap();
+        let at = "2026-11-30T02:00:00Z".parse().unwrap();
+        for id in ["build", "other"] {
+            store
+                .save(&run(id, id, at, RunStatus::Success), "finished")
+                .unwrap();
+        }
+        let mut app = Dashboard {
+            tab: Tab::History,
+            ..Default::default()
+        };
+        app.filter_mut().set_text("other");
+        app.reload(&paths).await;
+        assert_eq!(app.selected(), "other");
+        app.show_task(&paths, "build", None).await.unwrap();
+        app.handle(&paths, click_control("task-history"))
+            .await
+            .unwrap();
+        assert_eq!(app.selected(), "build");
+        assert_eq!(app.runs().len(), 1);
+        app.handle(&paths, click_control("clear-history-task"))
+            .await
+            .unwrap();
+        assert_eq!(app.runs().len(), 2);
+        app.handle(&paths, click_control("back")).await.unwrap();
+        assert_eq!(app.task.as_ref().unwrap().value["task"]["id"], "build");
+        app.handle(&paths, click_control("back")).await.unwrap();
+        assert_eq!(app.filter().text(), "other");
+        assert_eq!(app.selected(), "other");
+    }
+
+    #[tokio::test]
+    async fn pausing_freezes_automatic_reads_but_allows_manual_refresh_and_typing() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(
+            Some(dir.path().join("config.toml")),
+            Some(dir.path().into()),
+        )
+        .unwrap();
+        let mut app = Dashboard {
+            tab: Tab::History,
+            updated: Some(Local::now() - chrono::TimeDelta::minutes(3)),
+            history: json!([{"id":"old"}]),
+            ..Default::default()
+        };
+        assert!(app.update_label().0.starts_with("Stale"));
+        app.handle(&paths, Input::Key(Key::named("p")))
+            .await
+            .unwrap();
+        app.tick(&paths).await;
+        assert_eq!(app.runs()[0]["id"], "old");
+        assert!(app.update_label().0.starts_with("Paused"));
+        app.handle(&paths, click_control("refresh")).await.unwrap();
+        assert!(app.runs().is_empty());
+        assert!(app.paused_at.is_some());
+        app.handle(&paths, Input::Key(Key::named("/")))
+            .await
+            .unwrap();
+        for text in ["p", "?"] {
+            app.handle(
+                &paths,
+                Input::Key(Key {
+                    text: Some(text.into()),
+                    ..Key::named(text)
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(app.filter().text(), "p?");
+        assert!(app.dialog.is_none());
+        app.handle(&paths, Input::Key(Key::named("escape")))
+            .await
+            .unwrap();
+        app.handle(&paths, Input::Key(Key::named("?")))
+            .await
+            .unwrap();
+        assert!(app.view(160).plain(160).contains("Keyboard shortcuts"));
+        app.handle(&paths, Input::Key(Key::named("escape")))
+            .await
+            .unwrap();
+        app.handle(&paths, Input::Key(Key::named("p")))
+            .await
+            .unwrap();
+        assert!(app.paused_at.is_none());
+        assert!(app.update_label().0.starts_with("Updated"));
+    }
+
+    #[tokio::test]
+    async fn named_views_survive_restart_and_match_full_repo_paths_without_crossing_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(
+            Some(dir.path().join("config.toml")),
+            Some(dir.path().into()),
+        )
+        .unwrap();
+        let config = ["one", "two"]
+            .map(|root| {
+                format!(
+                    r#"
+[tasks.build_{root}]
+repo = "/tmp/{root}/org/check"
+base_branch = "main"
+enabled = false
+prompt = "Check"
+dtstart = "2026-01-01T09:00:00"
+rrule = "FREQ=DAILY"
+"#
+                )
+            })
+            .join("");
+        std::fs::write(&paths.config, config).unwrap();
+        let mut app = Dashboard {
+            tab: Tab::Tasks,
+            ..Default::default()
+        };
+        app.reload(&paths).await;
+        app.filter_mut().set_text("build");
+        app.filter_mut().repo = "/tmp/two/org/check".into();
+        app.filter_mut().status = "Disabled".into();
+        app.tasks.column = "task".into();
+        app.tasks.descending = true;
+        app.handle(&paths, click_control("saved-views"))
+            .await
+            .unwrap();
+        app.handle(
+            &paths,
+            Input::Key(Key {
+                text: Some("確認用".into()),
+                ..Key::named("paste")
+            }),
+        )
+        .await
+        .unwrap();
+        app.handle(&paths, click_control("views-save"))
+            .await
+            .unwrap();
+
+        let mut app = Dashboard::default();
+        app.load_settings(&paths);
+        app.handle(&paths, click_control("saved-views"))
+            .await
+            .unwrap();
+        assert!(!app.view(160).plain(160).contains("確認用"));
+        app.handle(&paths, click_control("views-close"))
+            .await
+            .unwrap();
+        app.navigate(&paths, Tab::Tasks).await;
+        app.handle(&paths, click_control("saved-views"))
+            .await
+            .unwrap();
+        app.handle(&paths, click_control("views-open-0"))
+            .await
+            .unwrap();
+        assert_eq!(app.selected(), "build_two");
+        assert_eq!(app.tasks.visible(app.filter()).len(), 1);
+        assert_eq!(app.filter().text(), "build");
+        assert_eq!(app.filter().status, "Disabled");
+        assert_eq!(app.tasks.column, "task");
+        assert!(app.tasks.descending);
+
+        app.handle(&paths, click_control("saved-views"))
+            .await
+            .unwrap();
+        app.handle(&paths, click_control("views-remove-0"))
+            .await
+            .unwrap();
+        app.handle(&paths, click_control("views-confirm"))
+            .await
+            .unwrap();
+        app.handle(&paths, click_control("views-close"))
+            .await
+            .unwrap();
+        app.filter_mut().clear();
+        app.load_settings(&paths);
+        app.handle(&paths, click_control("saved-views"))
+            .await
+            .unwrap();
+        app.handle(&paths, click_control("views-open-0"))
+            .await
+            .unwrap();
+        assert!(app.filter().text().is_empty());
     }
 
     #[tokio::test]
@@ -2021,7 +2521,8 @@ rrule = "FREQ=DAILY"
         app.tab = Tab::History;
         app.move_by(0);
         assert_eq!(app.selected(), "r3");
-        app.filter_mut().status = "working".into();
+        app.filter_mut().statuses =
+            super::super::facets::StatusFilter::from_key("working").unwrap();
         app.move_by(0);
         assert_eq!(app.selected(), "");
     }

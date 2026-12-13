@@ -2,7 +2,7 @@
 //! from the same reload.
 
 use super::super::forecast::{BucketUse, Delay, PoolUse};
-use super::super::{EMPTY, Upcoming, layout, span};
+use super::super::{EMPTY, Filters, Upcoming, layout, span};
 use super::{Limitation, Projection, Scenario, Source, share};
 use crate::model::{RunRecord, RunStatus};
 use chrono::{DateTime, Local, Utc};
@@ -139,7 +139,7 @@ impl Forecast {
     }
 
     fn bucket_picker(&self, upcoming: &Upcoming) -> ui::Row<()> {
-        let options: Vec<_> = std::iter::once(SelectOption::new("", "All time buckets"))
+        let options: Vec<_> = std::iter::once(SelectOption::new("", "All"))
             .chain(
                 upcoming
                     .buckets
@@ -160,16 +160,20 @@ impl Forecast {
                     }),
             )
             .collect();
-        layout::toolbar()
-            .key("forecast-controls")
-            .child(ui::text("Time bucket").tone(Tone::Muted))
-            .child(
-                ui::select()
-                    .key("forecast-bucket")
-                    .aria("Forecast time bucket")
-                    .value(&upcoming.forecast_bucket)
-                    .options(options),
-            )
+        let row = layout::toolbar().key("forecast-controls").child(
+            ui::select()
+                .key("forecast-bucket")
+                .label("Time bucket")
+                .aria("Forecast time bucket")
+                .value(&upcoming.forecast_bucket)
+                .options(options),
+        );
+        if let Some(index) = upcoming.buckets.position(&upcoming.forecast_bucket) {
+            row.child(upcoming.bucket_chip(index))
+                .child(layout::reset_filters())
+        } else {
+            row
+        }
     }
 
     fn capacity_chart(&self, upcoming: &Upcoming) -> (ui::Chart<()>, f64) {
@@ -317,7 +321,7 @@ impl Forecast {
             .child(self.caveats())
     }
 
-    fn pools(&self, selected: Option<usize>) -> ui::Card<()> {
+    fn pools(&self, selected: Option<usize>, f: &Filters) -> ui::Card<()> {
         let (from, to) = self.bounds(selected);
         layout::card("Execution slots & resources", Icon::Gauge)
             .key("resources")
@@ -326,7 +330,7 @@ impl Forecast {
                 clock(from),
                 clock(to)
             )))
-            .child(self.pool_table(selected))
+            .child(f.table(self.pool_table(selected)))
             .child(note(
                 "At limit measures elapsed time. Expected wait adds up the time runs spend blocked here.",
             ))
@@ -336,6 +340,7 @@ impl Forecast {
         &self,
         upcoming: &Upcoming,
         page: ui::Col<()>,
+        f: &Filters,
     ) -> ui::Col<()> {
         let selected = upcoming.buckets.position(&upcoming.forecast_bucket);
         let slots = &self.projection.pools[0];
@@ -370,13 +375,14 @@ impl Forecast {
         ));
         self.overview(upcoming, page, stats)
             .child(card)
-            .child(self.pools(selected))
+            .child(self.pools(selected, f))
     }
 
     pub(in crate::cli::tern::upcoming) fn waits(
         &self,
         upcoming: &Upcoming,
         page: ui::Col<()>,
+        f: &Filters,
     ) -> ui::Col<()> {
         let selected = upcoming.buckets.position(&upcoming.forecast_bucket);
         let model = &self.projection;
@@ -388,13 +394,13 @@ impl Forecast {
             StatItem::new("Work beyond range", duration(model.beyond)).sub("Expected slot time"),
         ];
         self.overview(upcoming, page, stats)
-            .child(self.waits_by_resource(selected))
+            .child(self.waits_by_resource(selected, f))
             .child(self.longest_waits(upcoming))
-            .child(self.tracked(upcoming))
+            .child(self.tracked(upcoming, f))
             .child(self.follow_ups(upcoming, selected))
     }
 
-    fn waits_by_resource(&self, selected: Option<usize>) -> ui::Card<()> {
+    fn waits_by_resource(&self, selected: Option<usize>, f: &Filters) -> ui::Card<()> {
         let card = layout::card("Waits by resource", Icon::Gauge).key("wait-resources");
         let pools = &self.projection.pools;
         let rows: Vec<_> = pools
@@ -432,7 +438,7 @@ impl Forecast {
         let card = card
             .child(note(format!("{} – {} · Local time", clock(from), clock(to))))
             .child(
-                ui::table()
+                f.table(ui::table()
                     .key("resource-waits")
                     .col(Column::new("pool", "Resource").priority(6.).grow(1.))
                     .col(numeric("capacity", "Limit", 2.))
@@ -440,7 +446,7 @@ impl Forecast {
                     .col(numeric("full", "At limit", 4.))
                     .col(numeric("wait", "Expected wait", 5.))
                     .col(Column::new("status", "Status").priority(3.))
-                    .rows(rows),
+                    .rows(rows)),
             )
             .child(note(
                 "At limit measures elapsed time. Expected wait adds up the time runs spend blocked here.",
@@ -532,7 +538,7 @@ impl Forecast {
             .child(note(format!("{kind} · due {}", clock(due))))
     }
 
-    fn tracked(&self, upcoming: &Upcoming) -> ui::Card<()> {
+    fn tracked(&self, upcoming: &Upcoming, f: &Filters) -> ui::Card<()> {
         let section = layout::card("Runs at refresh", Icon::Activity).key("tracked-runs");
         let count = self.running.len() + self.queued.len() + self.locked.len();
         if count == 0 {
@@ -551,7 +557,7 @@ impl Forecast {
             } else if run.status == RunStatus::Starting {
                 ("Starting", Tone::Info)
             } else {
-                ("Running", Tone::Info)
+                ("Working", Tone::Info)
             };
             let remains = remaining.map_or_else(
                 || "remaining time unknown".to_owned(),
@@ -566,7 +572,12 @@ impl Forecast {
             } else {
                 format!("due {} · not estimated", clock(run.scheduled_at))
             };
-            rows.push(tracked_run_row(run, "Queued", Tone::Pending, timing));
+            rows.push(tracked_run_row(
+                run,
+                "Queued",
+                crate::cli::tern::status_tone(RunStatus::Queued),
+                timing,
+            ));
         }
         for &index in &self.locked {
             rows.push(tracked_run_row(
@@ -577,14 +588,16 @@ impl Forecast {
             ));
         }
         section.child(
-            ui::table()
-                .key("queue-runs")
-                .selectable(true)
-                .col(Column::new("task", "Task").priority(4.).grow(1.))
-                .col(Column::new("state", "State").priority(3.))
-                .col(Column::new("timing", "Forecast note").priority(2.).grow(1.))
-                .col(Column::new("id", "Run ID").priority(1.).mono(true))
-                .rows(rows),
+            f.table(
+                ui::table()
+                    .key("queue-runs")
+                    .selectable(true)
+                    .col(Column::new("task", "Task").priority(4.).grow(1.))
+                    .col(Column::new("state", "State").priority(3.))
+                    .col(Column::new("timing", "Forecast note").priority(2.).grow(1.))
+                    .col(Column::new("id", "Run ID").priority(1.).mono(true))
+                    .rows(rows),
+            ),
         )
     }
 
@@ -634,7 +647,7 @@ impl Forecast {
             let (title, hint) = if bucket.is_some() {
                 (
                     "No checks due or eligible in this bucket",
-                    "Choose All time buckets to see checks in the full range.",
+                    "Reset the time bucket to see checks in the full range.",
                 )
             } else {
                 (
@@ -837,7 +850,7 @@ rrule = "FREQ=DAILY;COUNT=1"
     #[test]
     fn capacity_explains_low_occupancy_on_a_percent_scale() {
         let (upcoming, forecast) = fixture();
-        let page = Node::from(forecast.capacity(&upcoming, ui::col()));
+        let page = Node::from(forecast.capacity(&upcoming, ui::col(), &Filters::default()));
         let card = child(&page, "occupancy");
         let chart = child(card, "slot-occupancy").props();
         assert_eq!(chart["kind"], "area");
@@ -859,7 +872,7 @@ rrule = "FREQ=DAILY;COUNT=1"
     #[test]
     fn waits_show_only_delays_and_saturated_pools_for_the_selected_range() {
         let (mut upcoming, forecast) = fixture();
-        let page = Node::from(forecast.waits(&upcoming, ui::col()));
+        let page = Node::from(forecast.waits(&upcoming, ui::col(), &Filters::default()));
         let card = child(&page, "wait-resources");
         let rows = child(card, "resource-waits").props()["rows"]
             .as_array()
@@ -878,7 +891,7 @@ rrule = "FREQ=DAILY;COUNT=1"
         upcoming
             .forecast_bucket
             .clone_from(&upcoming.buckets.list[1].id);
-        let page = Node::from(forecast.waits(&upcoming, ui::col()));
+        let page = Node::from(forecast.waits(&upcoming, ui::col(), &Filters::default()));
         let card = child(&page, "wait-resources");
         assert!(card.child_nodes().iter().any(|node| {
             node.kind() == "empty"
@@ -894,7 +907,7 @@ rrule = "FREQ=DAILY;COUNT=1"
     #[test]
     fn waits_tabulates_tracked_runs_with_their_full_selection_ids() {
         let (upcoming, forecast) = fixture();
-        let page = Node::from(forecast.waits(&upcoming, ui::col()));
+        let page = Node::from(forecast.waits(&upcoming, ui::col(), &Filters::default()));
         let table = child(child(&page, "tracked-runs"), "queue-runs");
         assert_eq!(table.kind(), "table");
         assert_eq!(table.props()["selectable"], true);
@@ -911,7 +924,7 @@ rrule = "FREQ=DAILY;COUNT=1"
         assert_eq!(row["cells"]["task"], "second");
         assert_eq!(
             row["cells"]["state"],
-            json!({"text": "Queued", "dot": "pending"}),
+            json!({"text": "Queued", "dot": "neutral"}),
         );
         assert_eq!(
             row["cells"]["id"],

@@ -1,6 +1,7 @@
 use super::{Calendar, Effect, Paths, facets::Facets, layout::Zoom};
-use crate::cli::tern::{layout, save_state};
+use crate::cli::tern::{facets::Repositories, layout, save_state};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{fs, os::unix::fs::DirBuilderExt, path::Path};
 use tern_sdk::ui::{self, SelectOption, Tone};
 
@@ -117,11 +118,38 @@ impl Preferences {
 }
 
 impl Calendar {
+    pub(in crate::cli::tern) fn view_settings(&self) -> Value {
+        serde_json::to_value(&self.prefs).expect("calendar preferences are serializable")
+    }
+
+    pub(in crate::cli::tern) fn apply_view_settings(&mut self, value: &Value) -> eyre::Result<()> {
+        eyre::ensure!(value.is_object(), "Expected calendar preferences");
+        let prefs = Preferences::deserialize(value)?;
+        eyre::ensure!(prefs.custom.valid(), "Invalid calendar hours");
+        self.prefs = prefs;
+        self.prefs_overridden = self.settings_path.is_none();
+        self.save_preferences();
+        self.invalid_window = None;
+        self.agenda = None;
+        self.three_start = None;
+        self.pinned_minute = None;
+        self.filters.selected.clear();
+        self.days = Default::default();
+        self.recenter = true;
+        Ok(())
+    }
+
     pub(super) fn load_preferences(&mut self, paths: &Paths) {
         if self.settings_path.is_none() {
             let path = paths.state_dir.join("calendar.json");
-            self.prefs = Preferences::load(&path);
+            let pending = std::mem::take(&mut self.prefs_overridden);
+            if !pending {
+                self.prefs = Preferences::load(&path);
+            }
             self.settings_path = Some(path);
+            if pending {
+                self.save_preferences();
+            }
         }
     }
 
@@ -137,12 +165,16 @@ impl Calendar {
 
     pub(super) fn change_hours(&mut self, key: &str, value: &str) -> Effect {
         if key == "cal-hours" {
-            self.prefs.hours = match value {
+            let hours = match value {
                 "all" => Hours::All,
                 "work" => Hours::Work,
                 "custom" => Hours::Custom,
                 _ => return Effect::None,
             };
+            if self.prefs.hours == hours && self.invalid_window.is_none() {
+                return Effect::None;
+            }
+            self.prefs.hours = hours;
         } else {
             if self.prefs.hours != Hours::Custom {
                 return Effect::None;
@@ -159,9 +191,26 @@ impl Calendar {
         }
         self.invalid_window = None;
         self.pinned_minute = None;
-        self.group = None;
+        self.reset_agenda();
+        self.recenter = true;
         self.save_preferences();
         Effect::Reload
+    }
+
+    pub(super) fn chips(&self, repos: &Repositories<'_>) -> Vec<ui::Button<()>> {
+        let mut chips = self.prefs.facets.chips(repos);
+        if self.prefs.hours != Hours::All {
+            let Window { from, until } = self.prefs.window();
+            let hours = format!(
+                "Hours: {:02}:{:02}–{:02}:{:02}",
+                from / 60,
+                from % 60,
+                until / 60,
+                until % 60
+            );
+            chips.push(layout::chip("cal-chip-hours", &hours));
+        }
+        chips
     }
 
     pub(super) fn options(&self, row: ui::Row<()>) -> ui::Row<()> {
@@ -174,6 +223,7 @@ impl Calendar {
             ui::select()
                 .key("cal-hours")
                 .aria("Local time range")
+                .size(ui::Size::Sm)
                 .value(hours)
                 .options(vec![
                     SelectOption::new("all", "All day"),
@@ -218,11 +268,12 @@ impl Calendar {
                 row = row.child(ui::text("End must be after start").tone(Tone::Error));
             }
         }
-        if !self.agenda {
+        if self.agenda.is_none() {
             row = row.child(
                 ui::select()
                     .key("cal-colour")
                     .label("Color")
+                    .size(ui::Size::Sm)
                     .value(if self.prefs.by_status {
                         "status"
                     } else {
@@ -232,14 +283,6 @@ impl Calendar {
                         SelectOption::new("repo", "Repository"),
                         SelectOption::new("status", "Status"),
                     ]),
-            );
-        }
-        if self.has_filters() || !self.filters.text().is_empty() {
-            row = row.child(
-                ui::button("Reset")
-                    .key("cal-reset")
-                    .title("Clear calendar filters")
-                    .on_click(()),
             );
         }
         row

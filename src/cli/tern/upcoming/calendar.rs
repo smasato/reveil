@@ -31,6 +31,11 @@ const PAGE: usize = 80;
 const WEEK_COLS: u32 = 112;
 const THREE_COLS: u32 = 64;
 
+// Tern dates are four-digit civil dates. These bounds also leave room to
+// project a calendar boundary into UTC in any offset.
+const FIRST_DATE: NaiveDate = NaiveDate::from_ymd_opt(1, 1, 1).unwrap();
+const LAST_DATE: NaiveDate = NaiveDate::from_ymd_opt(9999, 12, 31).unwrap();
+
 /// One definition per recurring task, replacement, or recorded segment. A
 /// minutely rule doesn't need thousands of copies of its task and repository.
 struct Source {
@@ -76,7 +81,11 @@ impl Source {
                 ..
             } => "Scheduled",
             Kind::Plan { origin, .. } => origin.label(),
-            Kind::Run { running: true, .. } => "Running",
+            Kind::Run {
+                running: true,
+                status,
+                ..
+            } if status.holds_slot() => "Running",
             Kind::Run { label, .. } => label,
         }
     }
@@ -98,7 +107,63 @@ struct Entry {
     slice: Slice,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Subset {
+    Failures,
+    Success,
+    Warnings,
+    Skipped,
+    Due,
+}
+
+impl Subset {
+    const ALL: [Self; 5] = [
+        Self::Failures,
+        Self::Success,
+        Self::Warnings,
+        Self::Skipped,
+        Self::Due,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Failures => "fail",
+            Self::Success => "ok",
+            Self::Warnings => "warn",
+            Self::Skipped => "skip",
+            Self::Due => "due",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Failures => "Failure history",
+            Self::Success => "Success history",
+            Self::Warnings => "Warning history",
+            Self::Skipped => "Skipped history",
+            Self::Due => "Scheduled occurrences",
+        }
+    }
+}
+
 impl Entry {
+    fn subset(&self) -> Option<Subset> {
+        match self.source.kind {
+            Kind::Run { status, .. } => match status {
+                RunStatus::Failed | RunStatus::TimedOut => Some(Subset::Failures),
+                RunStatus::Success => Some(Subset::Success),
+                RunStatus::Attention
+                | RunStatus::Interrupted
+                | RunStatus::Unknown
+                | RunStatus::Missed => Some(Subset::Warnings),
+                RunStatus::Skipped => Some(Subset::Skipped),
+                _ => None,
+            },
+            Kind::Plan { .. } if self.slice.start == self.at => Some(Subset::Due),
+            Kind::Plan { .. } => None,
+        }
+    }
+
     fn seconds(&self) -> f64 {
         (self.slice.end - self.slice.start).as_seconds_f64()
     }
@@ -153,6 +218,33 @@ impl Day {
     }
 }
 
+struct Position {
+    focus: Option<NaiveDate>,
+    three_start: Option<NaiveDate>,
+    selected: String,
+    pinned_minute: Option<u32>,
+}
+
+struct Drill {
+    kind: Subset,
+    ids: HashSet<String>,
+    group_position: Option<Position>,
+}
+
+#[derive(Default)]
+struct Agenda {
+    grid_position: Option<Position>,
+    /// Identity, not row positions: refreshes and searches may reorder the day.
+    group: Option<HashSet<String>>,
+    drill: Option<Drill>,
+}
+
+impl Agenda {
+    fn ids(&self) -> Option<&HashSet<String>> {
+        self.drill.as_ref().map(|d| &d.ids).or(self.group.as_ref())
+    }
+}
+
 #[derive(Default)]
 pub(in crate::cli::tern) struct Calendar {
     pub(in crate::cli::tern) filters: Filters,
@@ -164,14 +256,13 @@ pub(in crate::cli::tern) struct Calendar {
     three_start: Option<NaiveDate>,
     prefs: Preferences,
     settings_path: Option<PathBuf>,
+    prefs_overridden: bool,
     save_error: Option<String>,
     invalid_window: Option<Window>,
     cols: Option<u32>,
     pinned_minute: Option<u32>,
     palette: view::Palette,
-    agenda: bool,
-    /// Identity, not row positions: refreshes and narrowing a search may reorder the day.
-    group: Option<HashSet<String>>,
+    agenda: Option<Agenda>,
     recenter: bool,
 }
 
@@ -192,6 +283,15 @@ impl Calendar {
         } else {
             date - TimeDelta::days(weekday(date) as i64)
         }
+    }
+
+    fn date_count(&self) -> usize {
+        let days = if self.prefs.period == Period::Three {
+            3
+        } else {
+            7
+        };
+        days.min((LAST_DATE - self.first()).num_days() as usize + 1)
     }
 
     fn index(&self) -> usize {
@@ -216,8 +316,7 @@ impl Calendar {
 
     fn range(&self, cols: u32) -> Range<usize> {
         match self.period(cols) {
-            Period::Week if !self.agenda => 0..7,
-            Period::Three if !self.agenda => 0..3,
+            Period::Week | Period::Three if self.agenda.is_none() => 0..self.date_count(),
             _ => self.index()..self.index() + 1,
         }
     }
@@ -255,14 +354,16 @@ impl Calendar {
         }
         self.prefs.period = period;
         self.three_start = None;
-        self.agenda = false;
-        self.group = None;
+        let agenda = self.agenda.take();
         self.recenter = true;
         self.save_preferences();
         if old == Period::Three || period == Period::Three {
             self.days = Default::default();
             Effect::Reload
         } else {
+            if agenda.as_ref().and_then(Agenda::ids).is_some() {
+                self.refilter(false);
+            }
             Effect::Redraw
         }
     }
@@ -349,11 +450,7 @@ impl Calendar {
     ) -> Vec<String> {
         self.load_preferences(paths);
         self.now = now;
-        let dates = if self.prefs.period == Period::Three {
-            Week::starting(self.first(), 3, &Local)
-        } else {
-            Week::new(self.date(), &Local)
-        };
+        let dates = Week::starting(self.first(), self.date_count() as i64, &Local);
         let window = self.prefs.window();
         let week = dates.during(window.from, window.until);
         let mut errors = Vec::new();
@@ -408,8 +505,9 @@ impl Calendar {
 
     fn refilter(&mut self, follow: bool) {
         self.filters.text().clone_into(&mut self.query);
+        let ids = self.agenda.as_ref().and_then(Agenda::ids);
         for day in &mut self.days {
-            day.filter(&self.filters, &self.prefs.facets, self.group.as_ref());
+            day.filter(&self.filters, &self.prefs.facets, ids);
         }
         if follow
             && self.day().visible.is_empty()
@@ -433,7 +531,7 @@ impl Calendar {
         self.prefs.facets = Facets::default();
         self.save_preferences();
         if reload {
-            self.group = None;
+            self.reset_agenda();
             self.pinned_minute = None;
             Effect::Reload
         } else {
@@ -497,44 +595,152 @@ impl Calendar {
     }
 
     fn go(&mut self, date: Option<NaiveDate>) -> Effect {
+        self.go_from(date, self.first())
+    }
+
+    fn go_from(&mut self, date: Option<NaiveDate>, start: NaiveDate) -> Effect {
+        if date.is_some_and(|d| !(FIRST_DATE..=LAST_DATE).contains(&d)) {
+            return Effect::None;
+        }
         let first = self.first();
         self.three_start = date
             .filter(|&d| {
-                self.prefs.period == Period::Three && (0..3).contains(&(d - first).num_days())
+                self.prefs.period == Period::Three && (0..3).contains(&(d - start).num_days())
             })
-            .map(|_| first);
+            .map(|_| start);
         self.focus = date;
         self.filters.selected.clear();
         self.pinned_minute = None;
         self.recenter = true;
-        self.clear_group();
+        let was_scoped = self.reset_agenda();
+        self.after_navigation(first, was_scoped)
+    }
+
+    fn after_navigation(&mut self, first: NaiveDate, was_scoped: bool) -> Effect {
         if first != self.first() {
             self.days = Default::default();
             Effect::Reload
         } else {
+            if was_scoped {
+                self.refilter(false);
+            }
             Effect::Redraw
         }
     }
 
+    fn shifted_date(&self, days: i64) -> Option<NaiveDate> {
+        self.date()
+            .checked_add_signed(TimeDelta::days(days))
+            .filter(|date| (FIRST_DATE..=LAST_DATE).contains(date))
+    }
+
     fn shift(&mut self, days: i64) -> Effect {
-        let delta = TimeDelta::days(days);
-        let first = self.first();
-        let effect = self.go(Some(self.date() + delta));
+        let Some(date) = self.shifted_date(days) else {
+            return Effect::None;
+        };
+        let mut start = self.first();
         if self.prefs.period == Period::Three && days.unsigned_abs() >= 3 {
-            self.three_start = Some(first + delta);
+            start = (start + TimeDelta::days(days)).max(FIRST_DATE);
         }
-        effect
+        self.go_from(Some(date), start)
     }
 
-    fn clear_group(&mut self) {
-        if self.group.take().is_some() {
+    fn position(&self) -> Position {
+        Position {
+            focus: self.focus,
+            three_start: self.three_start,
+            selected: self.filters.selected.clone(),
+            pinned_minute: self.pinned_minute,
+        }
+    }
+
+    fn restore(&mut self, position: Position) {
+        self.focus = position.focus;
+        self.three_start = position.three_start;
+        self.filters.selected = position.selected;
+        self.pinned_minute = position.pinned_minute;
+        self.recenter = true;
+    }
+
+    fn reset_agenda(&mut self) -> bool {
+        self.agenda
+            .as_mut()
+            .is_some_and(|agenda| std::mem::take(agenda).ids().is_some())
+    }
+
+    fn open_agenda(&mut self) {
+        self.agenda = Some(Agenda {
+            grid_position: Some(self.position()),
+            ..Default::default()
+        });
+    }
+
+    fn toggle_agenda(&mut self) -> Effect {
+        if self.agenda.is_some() {
+            self.leave_agenda(false)
+        } else {
+            self.open_agenda();
+            Effect::Redraw
+        }
+    }
+
+    fn leave_agenda(&mut self, back: bool) -> Effect {
+        let Some(mut agenda) = self.agenda.take() else {
+            return Effect::None;
+        };
+        if back
+            && let Some(position) = agenda
+                .drill
+                .as_mut()
+                .and_then(|drill| drill.group_position.take())
+        {
+            agenda.drill = None;
+            self.agenda = Some(agenda);
+            self.restore(position);
             self.refilter(false);
+            return Effect::Redraw;
         }
+        let first = self.first();
+        let was_scoped = agenda.ids().is_some();
+        if let Some(position) = agenda.grid_position {
+            self.restore(position);
+        }
+        self.after_navigation(first, was_scoped)
     }
 
-    fn toggle_agenda(&mut self) {
-        self.clear_group();
-        self.agenda = !self.agenda;
+    fn whole_day(&mut self) -> Effect {
+        let Some(agenda) = &mut self.agenda else {
+            return Effect::None;
+        };
+        agenda.drill = None;
+        agenda.group = None;
+        self.refilter(false);
+        Effect::Redraw
+    }
+
+    fn drill(&mut self, index: usize, kind: Subset) -> Effect {
+        let ids: HashSet<_> = self.days[index]
+            .matching()
+            .filter(|e| e.subset() == Some(kind))
+            .map(|e| e.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return Effect::None;
+        }
+        let group_position = self.agenda.as_ref().map(|_| self.position());
+        if self.agenda.is_none() {
+            self.open_agenda();
+        }
+        self.focus_day(index);
+        let agenda = self.agenda.as_mut().unwrap();
+        agenda.drill = Some(Drill {
+            kind,
+            ids,
+            group_position,
+        });
+        self.refilter(false);
+        self.move_by(0);
+        Effect::Redraw
     }
 
     fn activate(&mut self, id: &str, count: usize) -> Effect {
@@ -550,23 +756,25 @@ impl Calendar {
         if count == 0 || count > day.visible.len() - start {
             return Effect::None;
         }
-        if count > 1 {
+        if count > 1 && self.agenda.is_none() {
             let ids: HashSet<_> = (start..start + count)
                 .map(|i| day.at(i).id.clone())
                 .collect();
+            self.open_agenda();
             if !ids.contains(&self.filters.selected) {
                 id.clone_into(&mut self.filters.selected);
             }
             self.focus_day(index);
-            self.group = Some(ids);
-            self.agenda = true;
+            self.agenda.as_mut().unwrap().group = Some(ids);
             self.refilter(false);
             Effect::Redraw
-        } else {
+        } else if count == 1 {
             self.focus_day(index);
             self.pinned_minute = None;
             id.clone_into(&mut self.filters.selected);
             Effect::Open
+        } else {
+            Effect::None
         }
     }
 
@@ -591,6 +799,11 @@ impl Calendar {
                     return Effect::None;
                 };
                 match key {
+                    "cal-date" => {
+                        return value
+                            .parse()
+                            .map_or(Effect::None, |date| self.go(Some(date)));
+                    }
                     "cal-zoom" => {
                         let Some(zoom) = Zoom::ALL.into_iter().find(|z| z.label() == value) else {
                             return Effect::None;
@@ -609,11 +822,32 @@ impl Calendar {
                 }
             }
             Event::Select(s) | Event::Activate(s)
-                if self.agenda && s.id.ends_with(".calendar-agenda") =>
+                if self.agenda.is_some() && s.id.ends_with(".calendar-agenda") =>
             {
                 return self.activate(&s.item, 1);
             }
             Event::Action(a) => {
+                if let Some((kind, date)) = a
+                    .act
+                    .strip_prefix("calendar-count:")
+                    .and_then(|s| s.split_once(':'))
+                {
+                    let Some(kind) = Subset::ALL.into_iter().find(|c| c.key() == kind) else {
+                        return Effect::None;
+                    };
+                    let Some(index) = date
+                        .parse::<NaiveDate>()
+                        .ok()
+                        .and_then(|date| usize::try_from((date - self.first()).num_days()).ok())
+                        .filter(|i| self.range(self.cols.unwrap_or(WEEK_COLS)).contains(i))
+                    else {
+                        return Effect::None;
+                    };
+                    if self.agenda.is_none() {
+                        return self.drill(index, kind);
+                    }
+                    return Effect::None;
+                }
                 if let Some(id) = a.act.strip_prefix("calendar-open:") {
                     return self.activate(id, 1);
                 }
@@ -649,9 +883,18 @@ impl Calendar {
                     "cal-zoom-in" => self.zoom_by(true),
                     "cal-zoom-out" => self.zoom_by(false),
                     "cal-fit" => self.set_zoom(Zoom::Fit),
-                    "cal-reset" => return self.clear_filters(),
-                    "cal-agenda" => self.toggle_agenda(),
-                    "cal-whole-day" => self.clear_group(),
+                    "cal-chip-hours" => return self.change_hours("cal-hours", "all"),
+                    "cal-agenda" => return self.toggle_agenda(),
+                    "cal-whole-day" => return self.whole_day(),
+                    "cal-back" => return self.leave_agenda(true),
+                    "cal-group-failures"
+                        if self
+                            .agenda
+                            .as_ref()
+                            .is_some_and(|a| a.group.is_some() && a.drill.is_none()) =>
+                    {
+                        return self.drill(self.index(), Subset::Failures);
+                    }
                     "cal-earlier" => self.move_by(-(PAGE as isize)),
                     "cal-later" => self.move_by(PAGE as isize),
                     _ => {
@@ -690,7 +933,7 @@ impl Calendar {
         if key.is("g") {
             return self.go(None);
         }
-        if key.is("t") && !self.agenda {
+        if key.is("t") && self.agenda.is_none() {
             let cols = self.cols.unwrap_or(WEEK_COLS);
             return self.switch(match self.period(cols) {
                 Period::Week => Period::Three,
@@ -699,17 +942,20 @@ impl Calendar {
                 Period::Day if cols >= THREE_COLS => Period::Three,
                 Period::Day => return Effect::None,
             });
-        } else if key.is("space") || (key.is("escape") && self.agenda) {
-            self.toggle_agenda();
-        } else if self.agenda && (key.is("page_up") || key.is("page_down")) {
+        } else if key.is("space") {
+            return self.toggle_agenda();
+        } else if key.is("escape") && self.agenda.is_some() {
+            return self.leave_agenda(true);
+        } else if self.agenda.is_some() && (key.is("page_up") || key.is("page_down")) {
             self.move_by(if key.is("page_up") {
                 -(PAGE as isize)
             } else {
                 PAGE as isize
             });
-        } else if !self.agenda && key.is("0") {
+        } else if self.agenda.is_none() && key.is("0") {
             self.set_zoom(Zoom::default());
-        } else if !self.agenda && (key.is("+") || key.typed() == Some("+") || key.is("-")) {
+        } else if self.agenda.is_none() && (key.is("+") || key.typed() == Some("+") || key.is("-"))
+        {
             self.zoom_by(!key.is("-"));
         } else {
             return Effect::None;
@@ -718,7 +964,7 @@ impl Calendar {
     }
 
     pub(in crate::cli::tern) fn in_agenda(&self) -> bool {
-        self.agenda
+        self.agenda.is_some()
     }
 
     pub(in crate::cli::tern) fn can_switch_period(&self, cols: u32) -> bool {
@@ -731,7 +977,7 @@ impl Calendar {
 
     /// Only reveal on a change of target, never on every five-second tick.
     pub(in crate::cli::tern) fn anchor(&self, cols: u32) -> Option<(NaiveDate, usize, u32, u32)> {
-        if self.agenda || self.zoom(cols) == Zoom::Fit {
+        if self.agenda.is_some() || self.zoom(cols) == Zoom::Fit {
             return None;
         }
         let scale = self.scale(cols);

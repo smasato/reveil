@@ -1,33 +1,19 @@
 use super::{
     EMPTY, Filters,
     attention::{self, ActionFilter, Category, needs_action},
-    calendar_time, field, format_duration, items, layout, local_time, relative, resources,
-    run_tone, scalar_text, status_label, time_cell, timestamp,
+    calendar_time,
+    facets::{Repositories, Status, StatusCounts, StatusScope, run_status},
+    field, format_duration, items, layout, local_time, relative, resources, run_tone, scalar_text,
+    status_label, time_cell, timestamp,
 };
 use crate::model::RunStatus;
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
-use tern_sdk::ui::{
-    self, BadgeSpec, Cell, Column, Icon, SelectOption, StatItem, TableRow, TextCell, Tone,
+use tern_sdk::{
+    Event,
+    ui::{self, BadgeSpec, Cell, Column, Icon, SelectOption, StatItem, TableRow, TextCell, Tone},
 };
-
-pub(super) const STATUSES: [(&str, RunStatus); 13] = [
-    ("queued", RunStatus::Queued),
-    ("starting", RunStatus::Starting),
-    ("working", RunStatus::Working),
-    ("attention", RunStatus::Attention),
-    ("success", RunStatus::Success),
-    ("no_changes", RunStatus::NoChanges),
-    ("failed", RunStatus::Failed),
-    ("timed_out", RunStatus::TimedOut),
-    ("interrupted", RunStatus::Interrupted),
-    ("unknown", RunStatus::Unknown),
-    ("missed", RunStatus::Missed),
-    ("skipped", RunStatus::Skipped),
-    ("cancelled", RunStatus::Cancelled),
-];
 
 /// A cell never wraps, and a report may be a megabyte long.
 const SUMMARY_CELL: usize = 72;
@@ -109,28 +95,46 @@ fn pr_cell(run: &Value) -> Cell {
     }
 }
 
+fn matches_run_scope(run: &Value, f: &Filters, status: &str) -> bool {
+    (f.repo.is_empty() || f.repo == text(run, "repo"))
+        && f.action.matches(run)
+        && (f.matches(
+            ["task_id", "id", "branch", "repo", "summary", "status"].map(|k| text(run, k)),
+        ) || (status.contains('_') && f.matches([status_label(status).as_str()]))
+            || f.matches([attention::label(run)])
+            || attention::pull_requests(run)
+                .any(|pull_request| f.matches([pull_request.url, pull_request.label().as_str()])))
+}
+
 pub(super) fn visible_runs<'a>(
     runs: &'a [Value],
     f: &'a Filters,
 ) -> impl Iterator<Item = &'a Value> + Clone {
     runs.iter().filter(move |run| {
         let status = text(run, "status");
-        (f.status.is_empty() || f.status == status)
-            && f.action.matches(run)
-            && (f.matches(
-                ["task_id", "id", "branch", "repo", "summary", "status"].map(|k| text(run, k)),
-            ) || (status.contains('_') && f.matches([status_label(status).as_str()]))
-                || f.matches([attention::label(run)])
-                || attention::pull_requests(run).any(|pull_request| {
-                    f.matches([pull_request.url, pull_request.label().as_str()])
-                }))
+        (!f.statuses.is_active() || f.statuses.matches_run(run, run_status(status)))
+            && matches_run_scope(run, f, status)
     })
+}
+
+pub(in crate::cli::tern) fn run_filter_event(f: &mut Filters, event: &Event) -> bool {
+    f.statuses.event(StatusScope::Runs, event)
 }
 
 pub(super) fn run_table<'a>(
     runs: impl Iterator<Item = &'a Value> + Clone,
     empty: &str,
     active: bool,
+    now: DateTime<Utc>,
+) -> ui::Table<()> {
+    build_run_table(runs, empty, active, None, now)
+}
+
+fn build_run_table<'a>(
+    runs: impl Iterator<Item = &'a Value> + Clone,
+    empty: &str,
+    active: bool,
+    repos: Option<&Repositories<'_>>,
     now: DateTime<Utc>,
 ) -> ui::Table<()> {
     let ids = RunIds::new(runs.clone().map(|r| text(r, "id")));
@@ -168,7 +172,7 @@ pub(super) fn run_table<'a>(
                     },
                 )
         };
-        TableRow::new(id)
+        let row = TableRow::new(id)
             .menu("Open details")
             .cell("id", ids.cell(id))
             .cell("task", field(run, "task_id"))
@@ -183,121 +187,150 @@ pub(super) fn run_table<'a>(
             .cell("duration", duration)
             .cell("branch", field(run, "branch"))
             .cell("scheduled", date(scheduled))
-            .cell("deadline", date(timestamp(&run["deadline"])))
-    });
-    ui::table()
-        .col(Column::new("task", "Task").priority(8.))
-        .col(Column::new("status", "Status").priority(7.))
-        .col(Column::new("action", "Action").priority(if active { 6.75 } else { 5.8 }))
-        .col(Column::new("pr", "PR").priority(if active { 6.5 } else { 5.6 }))
-        .col(
-            Column::new("summary", "Summary")
-                .priority(if active { 6.1 } else { 5.2 })
-                .grow(1.)
-                .truncate(ui::Truncate::End),
-        )
-        .col(
-            Column::new("started", if active { "Started" } else { "Time" }).priority(if active {
-                5.
+            .cell("deadline", date(timestamp(&run["deadline"])));
+        if let Some(repos) = repos {
+            let path = text(run, "repo");
+            let repo = if path.is_empty() {
+                TextCell::new(EMPTY)
             } else {
-                6.
-            }),
-        )
-        .col(
-            Column::new("duration", "Duration")
-                .priority(if active { 6.3 } else { 5.5 })
-                .align(ui::TextAlign::End)
-                .mono(true),
-        )
-        .col(Column::new("id", "Run ID").priority(4.).mono(true))
-        .col(Column::new("branch", "Branch").priority(3.))
-        .col(Column::new("scheduled", "Scheduled").priority(2.))
-        .col(Column::new("deadline", "Deadline").priority(1.))
-        .empty(empty)
-        .rows(rows.collect::<Vec<_>>())
+                TextCell::new(repos.label(path)).title(path)
+            };
+            row.cell("repo", repo)
+        } else {
+            row
+        }
+    });
+    let table =
+        ui::table()
+            .col(Column::new("task", "Task").priority(8.))
+            .col(Column::new("status", "Status").priority(7.))
+            .col(Column::new("action", "Action").priority(if active { 6.75 } else { 5.8 }))
+            .col(Column::new("pr", "PR").priority(if active { 6.5 } else { 5.6 }))
+            .col(
+                Column::new("summary", "Summary")
+                    .priority(if active { 6.1 } else { 5.2 })
+                    .grow(1.)
+                    .truncate(ui::Truncate::End),
+            )
+            .col(
+                Column::new("started", if active { "Started" } else { "Time" })
+                    .priority(if active { 5. } else { 6. }),
+            )
+            .col(
+                Column::new("duration", "Duration")
+                    .priority(if active { 6.3 } else { 5.5 })
+                    .align(ui::TextAlign::End)
+                    .mono(true),
+            )
+            .col(Column::new("id", "Run ID").priority(4.).mono(true))
+            .col(Column::new("branch", "Branch").priority(3.))
+            .col(Column::new("scheduled", "Scheduled").priority(2.))
+            .col(Column::new("deadline", "Deadline").priority(1.));
+    let table = if repos.is_some() {
+        table.col(Column::new("repo", "Repo").priority(3.5))
+    } else {
+        table
+    };
+    table.empty(empty).rows(rows.collect::<Vec<_>>())
 }
 
 /// A live choice stays available when the last matching run leaves. History
 /// queries the whole store, so the loaded page must not limit its choices.
-fn run_options(live: Option<&[Value]>, f: &Filters) -> (Vec<SelectOption>, Vec<SelectOption>) {
-    let mut statuses = vec![SelectOption::new("", "All")];
+fn action_options(live: Option<&[Value]>, action: ActionFilter) -> Vec<SelectOption> {
     let mut actions = vec![
         SelectOption::new("", "Any"),
         SelectOption::new(ActionFilter::NeedsAction.key(), "Needs action"),
     ];
     let mut present = 0u8;
-    let mut states = BTreeSet::new();
     if let Some(runs) = live {
-        for run in runs {
-            states.insert(text(run, "status"));
-            if let Some(category) = Category::of(run) {
-                present |= 1 << category as u8;
-            }
-        }
-    }
-    for (key, _) in STATUSES {
-        if live.is_none() || states.contains(key) || f.status == key {
-            statuses.push(SelectOption::new(key, status_label(key)));
+        for category in runs.iter().filter_map(Category::of) {
+            present |= 1 << category as u8;
         }
     }
     for category in Category::ALL {
         if live.is_none()
             || present & (1 << category as u8) != 0
-            || f.action == ActionFilter::Category(category)
+            || action == ActionFilter::Category(category)
         {
             actions.push(SelectOption::new(category.filter(), category.label()));
         }
     }
-    (statuses, actions)
+    actions
 }
 
 fn filtered_runs(
     page: ui::Col<()>,
-    summary: ui::Stats<()>,
+    repos: Repositories<'_>,
+    mut chips: Vec<ui::Button<()>>,
     runs: &[Value],
     f: &Filters,
-    scope: Option<ui::Row<()>>,
+    history: Option<ui::Row<()>>,
     now: DateTime<Utc>,
 ) -> ui::Col<()> {
-    let active = scope.is_none();
-    let visible = visible_runs(runs, f);
-    let shown = visible.clone().count();
+    let active = history.is_none();
+    let scope = if active {
+        StatusScope::Runs
+    } else {
+        StatusScope::History
+    };
+    let mut counts = StatusCounts::default();
+    let mut visible = Vec::new();
+    for run in runs {
+        let status = text(run, "status");
+        if !matches_run_scope(run, f, status) {
+            continue;
+        }
+        let status = run_status(status);
+        if let Some(status) = status {
+            counts[Status::Run(status).index()] += 1;
+        }
+        if f.statuses.matches_run(run, status) {
+            visible.push(run);
+        }
+    }
+    let shown = visible.len();
     let placeholder = if active {
         "Search tasks, run IDs, branches, repos, results, PRs"
     } else {
         "Search loaded tasks, run IDs, branches, repos, results, PRs"
     };
-    let (statuses, actions) = run_options(active.then_some(runs), f);
-    let selectors = layout::toolbar()
-        .child(
-            ui::select()
-                .key("status")
-                .label("Status")
-                .value(&f.status)
-                .options(statuses),
-        )
+    let controls = layout::toolbar()
+        .child(f.statuses.selector(scope, &counts))
+        .child(repos.selector("repo", &f.repo))
         .child(
             ui::select()
                 .key("action")
                 .label("Action")
+                .size(ui::Size::Sm)
                 .value(f.action.key())
-                .options(actions),
-        );
-    let bar = f.bar(placeholder, shown, runs.len()).child(selectors);
-    let page = layout::list(page, summary, bar);
-    let page = match scope {
-        Some(scope) => page.child(scope),
-        None => page,
+                .options(action_options(active.then_some(runs), f.action)),
+        )
+        .children(history);
+    chips.extend(f.statuses.chips(scope));
+    if !f.repo.is_empty() {
+        chips.push(repos.chip("clear-repo", &f.repo));
+    }
+    let action = match f.action {
+        ActionFilter::All => None,
+        ActionFilter::NeedsAction => Some("Needs action"),
+        ActionFilter::Category(category) => Some(category.label()),
     };
+    if let Some(action) = action {
+        chips.push(layout::chip("clear-action", action));
+    }
+
+    let page = f.toolbar(page, placeholder, shown, runs.len(), Some(controls), chips);
     let empty = if active {
         "No tracked runs"
     } else {
         "No runs match this history"
     };
-    let table = run_table(visible, empty, active, now)
-        .key("runs")
-        .selectable(true)
-        .selected(&f.selected);
+    let table = f.table(
+        build_run_table(visible.into_iter(), empty, active, Some(&repos), now)
+            .key("runs")
+            .selectable(true)
+            .selected(&f.selected),
+    );
     layout::results(
         page,
         table,
@@ -332,7 +365,7 @@ fn attention_stat(runs: &[Value]) -> StatItem {
         }
     }
     let stat = StatItem::new("Attention", total.to_string())
-        .title("Runs with Attention status, including released runs")
+        .title("Loaded runs with Attention status, including released runs")
         .tone(if blocking {
             Tone::Warning
         } else {
@@ -352,11 +385,13 @@ fn attention_stat(runs: &[Value]) -> StatItem {
     }
 }
 
-pub(super) fn history(
+pub(super) fn history<'a>(
     page: ui::Col<()>,
     scope: ui::Row<()>,
-    runs: &[Value],
-    f: &Filters,
+    chips: Vec<ui::Button<()>>,
+    known_repos: impl IntoIterator<Item = &'a str>,
+    runs: &'a [Value],
+    f: &'a Filters,
     now: DateTime<Utc>,
 ) -> ui::Col<()> {
     let mut success = 0;
@@ -370,20 +405,42 @@ pub(super) fn history(
             _ => (),
         }
     }
-    let summary = ui::stats([
-        StatItem::new("Loaded", runs.len().to_string()).sub("Search & stats cover loaded runs"),
-        StatItem::new("Success", success.to_string()).tone(Tone::Success),
-        StatItem::new("No changes", no_changes.to_string()),
-        StatItem::new("Failed", failed.to_string())
-            .sub("Includes timeouts")
-            .tone(if failed > 0 {
-                Tone::Error
-            } else {
-                Tone::Neutral
-            }),
-        attention_stat(runs),
+    let summary = layout::summary([
+        (
+            StatItem::new("Loaded", runs.len().to_string()).sub("Search & stats cover loaded runs"),
+            "summary-history-loaded",
+        ),
+        (
+            StatItem::new("Success", success.to_string())
+                .title("Successful runs among loaded history")
+                .tone(Tone::Success),
+            "summary-history-success",
+        ),
+        (
+            StatItem::new("No changes", no_changes.to_string())
+                .title("Runs with no changes among loaded history"),
+            "summary-history-no_changes",
+        ),
+        (
+            StatItem::new("Failed", failed.to_string())
+                .sub("Includes timeouts")
+                .title("Failed or timed out runs among loaded history")
+                .tone(if failed > 0 {
+                    Tone::Error
+                } else {
+                    Tone::Neutral
+                }),
+            "summary-history-failures",
+        ),
+        (attention_stat(runs), "summary-history-attention"),
     ]);
-    filtered_runs(page, summary, runs, f, Some(scope), now)
+    let repo = Repositories::new(
+        known_repos
+            .into_iter()
+            .chain(runs.iter().map(|run| text(run, "repo"))),
+        &f.repo,
+    );
+    filtered_runs(page.child(summary), repo, chips, runs, f, Some(scope), now)
 }
 
 pub(super) fn runs(
@@ -399,7 +456,7 @@ pub(super) fn runs(
     let mut queued = 0;
     let mut action = 0;
     for run in runs {
-        let status = RunStatus::deserialize(&run["status"]).ok();
+        let status = run_status(text(run, "status"));
         if standalone {
             working += usize::from(status == Some(RunStatus::Working));
             queued += usize::from(status == Some(RunStatus::Queued));
@@ -451,21 +508,34 @@ pub(super) fn runs(
     }
     page = match filters {
         Some(f) => {
-            let summary = ui::stats([
-                StatItem::new("Tracked runs", runs.len().to_string()),
-                blocked(),
-                StatItem::new("Needs action", action.to_string()).tone(if action > 0 {
-                    Tone::Warning
-                } else {
-                    Tone::Neutral
-                }),
-                if paused {
-                    StatItem::new("Dispatch", "Paused").tone(Tone::Warning)
-                } else {
-                    StatItem::new("Dispatch", "Enabled").tone(Tone::Success)
-                },
+            let summary = layout::summary([
+                (
+                    StatItem::new("Tracked runs", runs.len().to_string()).title("All tracked runs"),
+                    "summary-run-all",
+                ),
+                // The rows are runs, not distinct tasks.
+                (blocked(), ""),
+                (
+                    StatItem::new("Needs action", action.to_string())
+                        .title("Runs needing action among all tracked runs")
+                        .tone(if action > 0 {
+                            Tone::Warning
+                        } else {
+                            Tone::Neutral
+                        }),
+                    "summary-run-needs",
+                ),
+                (
+                    if paused {
+                        StatItem::new("Dispatch", "Paused").tone(Tone::Warning)
+                    } else {
+                        StatItem::new("Dispatch", "Enabled").tone(Tone::Success)
+                    },
+                    "",
+                ),
             ]);
-            let page = filtered_runs(page, summary, runs, f, None, now);
+            let repo = Repositories::new(runs.iter().map(|run| text(run, "repo")), &f.repo);
+            let page = filtered_runs(page.child(summary), repo, Vec::new(), runs, f, None, now);
             resources::panel(page, value)
         }
         None => page.child(run_table(runs.iter(), "No tracked runs", true, now)),
@@ -538,13 +608,21 @@ pub(super) fn locks(
         .iter()
         .filter_map(|lock| timestamp(&lock["acquired_at"]))
         .min();
-    let stats = ui::stats([
-        StatItem::new("Held locks", locks.len().to_string()),
-        StatItem::new("Holders", holders.len().to_string()),
-        match oldest {
-            Some(at) => StatItem::new("Oldest lock", calendar_time(at, now)).sub(relative(at, now)),
-            None => StatItem::new("Oldest lock", EMPTY),
-        },
+    let stats = layout::summary([
+        (
+            StatItem::new("Held locks", locks.len().to_string()).title("All currently held locks"),
+            "summary-locks-all",
+        ),
+        (StatItem::new("Holders", holders.len().to_string()), ""),
+        (
+            match oldest {
+                Some(at) => {
+                    StatItem::new("Oldest lock", calendar_time(at, now)).sub(relative(at, now))
+                }
+                None => StatItem::new("Oldest lock", EMPTY),
+            },
+            "",
+        ),
     ]);
     if !f.status.is_empty() {
         holders.insert(&f.status);
@@ -576,25 +654,42 @@ pub(super) fn locks(
         })
         .collect::<Vec<_>>();
     let shown = rows.len();
-    let bar = f
-        .bar("Search locks, tasks, run IDs", shown, locks.len())
-        .child(
-            ui::select()
-                .key("status")
-                .label("Holder")
-                .value(&f.status)
-                .options(options),
-        );
-    let page = layout::list(page, stats, bar);
-    let table = ui::table()
-        .key("locks")
-        .selectable(true)
-        .selected(&f.selected)
-        .col(Column::new("name", "Lock").priority(4.).grow(1.))
-        .col(Column::new("task", "Task").priority(3.))
-        .col(Column::new("run", "Run ID").priority(2.).mono(true))
-        .col(Column::new("at", "Acquired").priority(1.))
-        .rows(rows);
+    let mut chips = Vec::new();
+    if !f.status.is_empty() {
+        let label = options
+            .iter()
+            .find(|option| option.value == f.status)
+            .and_then(|option| option.label.as_deref())
+            .unwrap_or(&f.status);
+        chips.push(layout::chip("clear-status", label));
+    }
+    let controls = layout::toolbar().child(
+        ui::select()
+            .key("status")
+            .label("Holder")
+            .size(ui::Size::Sm)
+            .value(&f.status)
+            .options(options),
+    );
+    let page = f.toolbar(
+        page.child(stats),
+        "Search locks, tasks, run IDs",
+        shown,
+        locks.len(),
+        Some(controls),
+        chips,
+    );
+    let table = f.table(
+        ui::table()
+            .key("locks")
+            .selectable(true)
+            .selected(&f.selected)
+            .col(Column::new("name", "Lock").priority(4.).grow(1.))
+            .col(Column::new("task", "Task").priority(3.))
+            .col(Column::new("run", "Run ID").priority(2.).mono(true))
+            .col(Column::new("at", "Acquired").priority(1.))
+            .rows(rows),
+    );
     layout::results(
         page,
         table,
@@ -609,8 +704,12 @@ pub(super) fn locks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::tern::facets::StatusFilter;
     use serde_json::json;
-    use tern_sdk::{Key, View};
+    use tern_sdk::{
+        Key, View,
+        wire::{Action, Change},
+    };
 
     const PR: &str = "https://github.com/acme/app/pull/12";
     const REPORTED: &str = "2030-04-07T09:03:12Z";
@@ -666,16 +765,47 @@ mod tests {
         ];
         let mut filters = Filters::default();
         for (key, expected) in cases {
-            filters.status.clear();
-            filters.action = ActionFilter::from_key(key).unwrap_or_else(|| {
-                filters.status = key.into();
-                ActionFilter::All
-            });
+            filters.statuses = StatusFilter::from_key(key).unwrap_or_default();
+            filters.action = ActionFilter::from_key(key).unwrap_or_default();
             assert_eq!(ids(&runs, &filters), expected, "{key}");
         }
-        filters.status = "failed".into();
+        filters.statuses = StatusFilter::from_key("failed").unwrap();
         filters.action = ActionFilter::NeedsAction;
         assert_eq!(ids(&runs, &filters), ["broken"]);
+    }
+
+    #[test]
+    fn run_status_chips_remove_only_their_pick_and_preserve_exact_repo_scope() {
+        let runs = json!([
+            {"id": "failed", "status": "failed", "repo": "/a/check"},
+            {"id": "timed-out", "status": "timed_out", "repo": "/a/check"},
+            {"id": "routine", "status": "no_changes", "repo": "/a/check"},
+            {"id": "other", "status": "failed", "repo": "/b/check"},
+            {"id": "similar", "status": "timed_out", "repo": "/a/check-extra"},
+        ]);
+        let mut filters = Filters::default();
+        filters.repo = "/a/check".into();
+        for status in ["toggle:failed", "toggle:timed_out"] {
+            assert!(run_filter_event(
+                &mut filters,
+                &Event::Change(Change {
+                    id: "main.filters.status".into(),
+                    value: json!(status),
+                    ..Change::default()
+                })
+            ));
+        }
+        assert_eq!(ids(&runs, &filters), ["failed", "timed-out"]);
+
+        assert!(run_filter_event(
+            &mut filters,
+            &Event::Action(Action {
+                act: "click".into(),
+                id: "main.filters.clear-run-status-failed".into(),
+                ..Action::default()
+            })
+        ));
+        assert_eq!(ids(&runs, &filters), ["timed-out"]);
     }
 
     #[test]
@@ -709,18 +839,15 @@ mod tests {
                 "artifacts": [PR], "auto_clear_candidate": true},
             {"status": "failed"},
         ]);
-        let mut filters = Filters::default();
-        filters.action = ActionFilter::Category(Category::Released);
-        filters.status = "queued".into();
-        let (statuses, actions) = run_options(Some(items(&runs)), &filters);
-        let values = |options: Vec<SelectOption>| {
-            options
+        let actions = action_options(
+            Some(items(&runs)),
+            ActionFilter::Category(Category::Released),
+        );
+        assert_eq!(
+            actions
                 .into_iter()
                 .map(|option| option.value)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            values(actions),
+                .collect::<Vec<_>>(),
             [
                 "",
                 "needs_action",
@@ -729,7 +856,6 @@ mod tests {
                 "released"
             ]
         );
-        assert_eq!(values(statuses), ["", "queued", "attention", "failed"]);
     }
 
     #[test]
@@ -862,6 +988,8 @@ mod tests {
             .main(history(
                 ui::col(),
                 ui::row(),
+                Vec::new(),
+                [],
                 items(&runs),
                 &Filters::default(),
                 Utc::now(),

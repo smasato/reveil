@@ -63,6 +63,16 @@ pub(super) fn card(title: &str, icon: Icon) -> ui::Card<()> {
     ui::card().head(title).icon(icon)
 }
 
+/// Tern uses the slot name as the direct child's key. Keep the action below it.
+pub(super) fn card_link(label: &str, key: &str) -> ui::Row<()> {
+    toolbar().child(
+        ui::button(label)
+            .key(key)
+            .icon(Icon::ArrowRight)
+            .on_click(()),
+    )
+}
+
 pub(super) fn empty(title: &str, icon: Icon, hint: &str) -> ui::Empty<()> {
     let state = ui::empty(title).icon(icon).variant("inline");
     if hint.is_empty() {
@@ -80,9 +90,45 @@ pub(super) fn no_matches(title: &str) -> ui::Empty<()> {
     )
 }
 
-/// A summary always describes the source, not just the matching rows.
-pub(super) fn list(page: ui::Col<()>, summary: ui::Stats<()>, filters: ui::Row<()>) -> ui::Col<()> {
-    page.child(summary).child(filters)
+pub(super) fn repo_label(path: &str) -> &str {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path)
+}
+
+pub(super) fn reset_filters() -> ui::Button<()> {
+    ui::button("Reset")
+        .key("reset-filters")
+        .title("Clear search and filters")
+        .on_click(())
+}
+
+pub(super) fn chip(key: &str, label: &str) -> ui::Button<()> {
+    ui::button(format!("{label} ×"))
+        .key(key)
+        .title(format!("Remove {label} filter"))
+        .aria(format!("Remove {label} filter"))
+        .on_click(())
+}
+
+/// Tern addresses a stats strip, not the individual figures inside it.
+pub(super) fn summary(
+    items: impl IntoIterator<Item = (ui::StatItem, &'static str)>,
+) -> ui::Row<()> {
+    let mut row = toolbar().key("summary").align("start");
+    for (item, key) in items {
+        let tile = ui::stats([item]);
+        row = row.child(if key.is_empty() {
+            tile
+        } else {
+            tile.key(key)
+                .role("summary-link")
+                .title("Show the items behind this count")
+                .on_click(())
+        });
+    }
+    row
 }
 
 pub(super) fn results(

@@ -102,7 +102,7 @@ fn dense_markers_open_only_the_group_and_keep_day_pagination_separate() {
         week.start + TimeDelta::minutes(359)
     );
     calendar.key(&Key::named("escape"));
-    assert!(!calendar.agenda);
+    assert!(!calendar.in_agenda());
 }
 
 #[test]
@@ -218,6 +218,149 @@ fn click(act: &str) -> Event {
     })
 }
 
+fn button_click(key: &str) -> Event {
+    Event::Action(tern_sdk::wire::Action {
+        id: format!("main.calendar.{key}"),
+        act: "click".into(),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn date_picker_jumps_across_years_and_bounds_both_pointer_and_key_navigation() {
+    let week = monday();
+    let today = week.start.with_timezone(&Local).date_naive();
+    let mut calendar = Calendar {
+        now: week.start,
+        ..Default::default()
+    };
+    let leap_day = NaiveDate::from_ymd_opt(2040, 2, 29).unwrap();
+    assert_eq!(
+        calendar.event(&change("cal-date", "2040-02-29")),
+        Effect::Reload
+    );
+    assert_eq!(calendar.date(), leap_day);
+    for invalid in ["", "2041-02-29", "2040-04-31", "0000-12-31", "+10000-01-01"] {
+        assert_eq!(calendar.event(&change("cal-date", invalid)), Effect::None);
+        assert_eq!(calendar.date(), leap_day);
+    }
+
+    assert_eq!(
+        calendar.event(&change("cal-date", "0001-01-01")),
+        Effect::Reload
+    );
+    assert_eq!(calendar.event(&button_click("cal-prev-week")), Effect::None);
+    assert_eq!(calendar.key(&Key::named("left")), Effect::None);
+    assert_eq!(calendar.date(), FIRST_DATE);
+    assert_eq!(
+        calendar.event(&change("cal-date", "9999-12-31")),
+        Effect::Reload
+    );
+    assert_eq!(calendar.event(&button_click("cal-next-week")), Effect::None);
+    assert_eq!(calendar.key(&Key::named("right")), Effect::None);
+    assert_eq!(
+        calendar.first() + TimeDelta::days(calendar.range(160).len() as i64 - 1),
+        LAST_DATE
+    );
+    assert_eq!(calendar.event(&button_click("cal-today")), Effect::Reload);
+    assert_eq!(calendar.date(), today);
+    assert_eq!(calendar.focus, None);
+}
+
+#[test]
+fn day_counts_open_exact_clipped_segments_and_restore_the_grid_cursor() {
+    let week = monday().during(9 * 60, 18 * 60);
+    let mut calendar = Calendar {
+        focus: Some(week.first),
+        now: week.end,
+        pinned_minute: Some(10 * 60),
+        ..Default::default()
+    };
+    let hour = |h| week.start + TimeDelta::hours(h);
+    for (id, segment, status, from, end, repo) in [
+        ("resumed", 0, RunStatus::Failed, 17, 34, "/work/app"),
+        ("before-hours", 0, RunStatus::Failed, 28, 32, "/work/app"),
+        ("resumed", 1, RunStatus::TimedOut, 35, 36, "/work/app"),
+        ("resumed", 2, RunStatus::Success, 37, 38, "/work/app"),
+        ("another", 0, RunStatus::Failed, 38, 39, "/work/others"),
+        ("skipped", 0, RunStatus::Skipped, 39, 39, "/work/app"),
+    ] {
+        calendar.add_run(
+            &week,
+            CalendarRun {
+                id: id.into(),
+                task: id.into(),
+                repo: repo.into(),
+                status,
+                segment,
+                start: hour(from),
+                end: Some(hour(end)),
+            },
+        );
+    }
+    calendar.push(&week, &source(None), hour(40), hour(40));
+    calendar.event(&change("cal-repo", "/work/app"));
+    calendar.move_by(0);
+    let origin = calendar.filters.selected.clone();
+    let target = week.first.succ_opt().unwrap();
+    let click_count =
+        |c: &mut Calendar, kind| c.event(&click(&format!("calendar-count:{kind}:{target}")));
+
+    assert_eq!(click_count(&mut calendar, "fail"), Effect::Redraw);
+    assert_eq!(calendar.date(), target);
+    let text = View::new()
+        .main(calendar.view(ui::col(), 160, week.end))
+        .plain(160);
+    assert!(text.contains("Failure history · 2 of 2 calendar slices"));
+    assert!(text.contains("Segment"));
+    assert!(
+        calendar
+            .day()
+            .matching()
+            .map(|e| (e.at, e.slice.start, e.slice.end))
+            .eq([
+                (hour(17), hour(33), hour(34)),
+                (hour(35), hour(35), hour(36)),
+            ])
+    );
+
+    // Clearing the repo facet cannot add a failure that wasn't behind the count.
+    calendar.event(&change("cal-repo", ""));
+    assert_eq!(calendar.day().visible.len(), 2);
+    let resume = calendar.day().at(1);
+    let expected_id = format!(
+        "r:resumed:1:{}:{}",
+        hour(35).timestamp_micros(),
+        hour(35).timestamp_micros()
+    );
+    assert_eq!(resume.id, expected_id);
+    let select = Event::Select(tern_sdk::wire::Select {
+        id: "main.body.calendar-agenda".into(),
+        item: expected_id.clone(),
+        ..Default::default()
+    });
+    assert_eq!(calendar.event(&select), Effect::Open);
+    assert_eq!(calendar.filters.selected, expected_id);
+    assert_eq!(calendar.run_row(&expected_id), Some("resumed"));
+    assert_eq!(calendar.key(&Key::named("escape")), Effect::Redraw);
+    assert!(!calendar.in_agenda());
+    assert_eq!(calendar.date(), week.first);
+    assert_eq!(calendar.filters.selected, origin);
+    assert_eq!(calendar.pinned_minute, Some(10 * 60));
+
+    for (kind, run, task) in [
+        ("ok", Some("resumed"), None),
+        ("skip", Some("skipped"), None),
+        ("due", None, Some(("check", Some(hour(40))))),
+    ] {
+        assert_eq!(click_count(&mut calendar, kind), Effect::Redraw);
+        assert_eq!(calendar.day().visible.len(), 1);
+        assert_eq!(calendar.run_row(&calendar.filters.selected), run);
+        assert_eq!(calendar.task_row(&calendar.filters.selected), task);
+        assert_eq!(calendar.key(&Key::named("escape")), Effect::Redraw);
+    }
+}
+
 #[test]
 fn group_alerts_and_slot_totals_follow_status_repo_search_and_agenda() {
     let week = monday();
@@ -232,6 +375,7 @@ fn group_alerts_and_slot_totals_follow_status_repo_search_and_agenda() {
         ("check", RunStatus::Attention, "/a", 0),
         ("skip", RunStatus::Skipped, "/a", 0),
         ("ok", RunStatus::Success, "/a", 60),
+        ("late", RunStatus::Failed, "/b", 120),
     ] {
         let start = week.start + TimeDelta::minutes(minute);
         calendar.add_run(
@@ -260,11 +404,50 @@ fn group_alerts_and_slot_totals_follow_status_repo_search_and_agenda() {
     };
     let all = text(&calendar);
     assert!(all.contains("2 fail · 1 warn · 4 entries"), "{all}");
-    assert!(all.contains("2 fail · 1 ok · 1 skip"));
-    assert!(all.contains("40m actual"));
+    assert!(all.contains("1 ok"));
+    assert!(all.contains("1 skip"));
+    assert!(all.contains("50m actual"));
+
+    let attention = calendar.day().at(2).id.clone();
+    calendar.filters.selected = attention.clone();
+    calendar.pinned_minute = Some(15);
+    let first = calendar.day().at(0).id.clone();
+    assert_eq!(
+        calendar.event(&click(&format!("calendar-more:4:{first}"))),
+        Effect::Redraw
+    );
+    assert!(text(&calendar).contains("Failure history · 2"));
+    assert_eq!(
+        calendar.event(&button_click("cal-group-failures")),
+        Effect::Redraw
+    );
+    assert!(text(&calendar).contains("Failure history · Selected group · 2 of 2 calendar slices"));
+    assert!(
+        calendar
+            .day()
+            .matching()
+            .map(|e| e.source.task.as_str())
+            .eq(["alpha", "beta"])
+    );
+    assert_eq!(calendar.key(&Key::named("escape")), Effect::Redraw);
+    assert_eq!(calendar.filters.selected, attention);
+    assert!(text(&calendar).contains("Selected group · 4 of 4 entries"));
+    assert_eq!(
+        calendar.event(&button_click("cal-group-failures")),
+        Effect::Redraw
+    );
+    assert_eq!(
+        calendar.event(&button_click("cal-whole-day")),
+        Effect::Redraw
+    );
+    assert_eq!(calendar.day().visible.len(), 6);
+    assert_eq!(calendar.key(&Key::named("escape")), Effect::Redraw);
+    assert_eq!(calendar.filters.selected, attention);
+    assert_eq!(calendar.pinned_minute, Some(15));
+
     calendar.event(&change("cal-status", "failures"));
     calendar.move_by(0);
-    assert!(text(&calendar).contains("20m actual"));
+    assert!(text(&calendar).contains("30m actual"));
     calendar.event(&change("cal-repo", "/a"));
     calendar.move_by(0);
     assert_eq!(calendar.day().visible.len(), 1);
@@ -282,16 +465,16 @@ fn group_alerts_and_slot_totals_follow_status_repo_search_and_agenda() {
     assert!(text(&calendar).contains("alpha"));
     assert!(!text(&calendar).contains("beta"));
     calendar.clear_filters();
-    assert_eq!(calendar.day().visible.len(), 5);
+    assert_eq!(calendar.day().visible.len(), 6);
     calendar.event(&change("cal-status", "hide-routine"));
-    assert_eq!(calendar.day().visible.len(), 4);
+    assert_eq!(calendar.day().visible.len(), 5);
     for status in ["skipped", "no_changes"] {
         calendar.event(&Event::Action(tern_sdk::wire::Action {
             id: format!("main.cal-chips.cal-chip-{status}"),
             act: "click".into(),
             ..Default::default()
         }));
-        assert_eq!(calendar.day().visible.len(), 5);
+        assert_eq!(calendar.day().visible.len(), 6);
     }
     assert!(!calendar.has_filters());
 }
@@ -399,4 +582,70 @@ rrule = "FREQ=HOURLY"
     assert!(!restored.has_filters());
     assert_eq!(restored.prefs.window().minutes(), 1440);
     assert!(restored.day().visible.len() >= 23);
+}
+
+#[test]
+fn named_calendar_preferences_apply_atomically_and_win_over_a_fresh_disk_load() {
+    let week = monday();
+    let mut saved = Calendar::default();
+    saved.event(&change("cal-hours", "custom"));
+    saved.event(&change("cal-from-hour", "10"));
+    saved.event(&change("cal-zoom", "300%"));
+    saved.event(&change("cal-colour", "status"));
+    saved.event(&change("cal-status", "failures"));
+    saved.event(&change("cal-repo", "/work/repo"));
+    let settings = saved.view_settings();
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(None, Some(dir.path().join("state"))).unwrap();
+    let mut disk = Calendar::default();
+    disk.load_preferences(&paths);
+    disk.event(&change("cal-hours", "work"));
+
+    let mut calendar = Calendar {
+        focus: Some(week.first),
+        pinned_minute: Some(60),
+        ..Default::default()
+    };
+    calendar.push(&week, &source(None), week.start, week.start);
+    calendar.refilter(false);
+    calendar.key(&Key::named("space"));
+    calendar.move_by(0);
+    let selected = calendar.filters.selected.clone();
+    let mut invalid = settings.clone();
+    invalid["custom"]["until"] = 5000.into();
+    assert!(calendar.apply_view_settings(&invalid).is_err());
+    assert!(calendar.in_agenda());
+    assert_eq!(
+        calendar.task_row(&selected),
+        Some(("check", Some(week.start)))
+    );
+    assert_eq!(calendar.filters.selected, selected);
+    assert_eq!(calendar.prefs.window().minutes(), 1440);
+
+    calendar.invalid_window = Some(Window {
+        from: 600,
+        until: 30,
+    });
+    calendar.apply_view_settings(&settings).unwrap();
+    calendar.load_preferences(&paths);
+    assert_eq!(calendar.view_settings(), settings);
+    let mut reopened = Calendar::default();
+    reopened.load_preferences(&paths);
+    assert_eq!(reopened.view_settings(), settings);
+    assert_eq!(calendar.date(), week.first);
+    assert!(!calendar.in_agenda());
+    assert_eq!(calendar.pinned_minute, None);
+    assert!(calendar.invalid_window.is_none());
+    assert_eq!(
+        calendar.event(&button_click("cal-chip-hours")),
+        Effect::Reload
+    );
+    assert_eq!(calendar.prefs.window().minutes(), 1440);
+    assert!(calendar.prefs.facets.active());
+
+    calendar.apply_view_settings(&settings).unwrap();
+    let mut reopened = Calendar::default();
+    reopened.load_preferences(&paths);
+    assert_eq!(reopened.view_settings(), settings);
 }

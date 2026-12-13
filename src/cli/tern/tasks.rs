@@ -1,5 +1,7 @@
 use super::{
-    EMPTY, Filters, calendar_time, layout, local_time, model_label, model_name, relative,
+    EMPTY, Filters, calendar_time,
+    facets::Repositories,
+    layout, local_time, model_label, model_name, relative,
     resources::{self, Constraints},
     run_tone, status_label, time_cell,
 };
@@ -11,10 +13,7 @@ use crate::{
 use chrono::{DateTime, Utc};
 use eyre::Result;
 use serde_json::Value;
-use std::{
-    cmp::Ordering,
-    collections::{BTreeSet, HashMap},
-};
+use std::{cmp::Ordering, collections::HashMap};
 use tern_sdk::{
     View,
     ui::{self, Column, Icon, SelectOption, Sort, StatItem, TableRow, TextCell, Tone},
@@ -29,9 +28,9 @@ impl TaskRow {
         }
     }
 
-    fn table_row(&self) -> TableRow {
+    fn table_row(&self, repos: Option<&Repositories<'_>>) -> TableRow {
         let (status, tone) = self.status();
-        TableRow::new(&self.id)
+        let row = TableRow::new(&self.id)
             .cell("task", self.id.as_str())
             .cell("status", TextCell::new(status).dot(tone))
             .cell(
@@ -42,8 +41,15 @@ impl TaskRow {
                     self.description.as_str()
                 },
             )
-            .cell("repo", self.repo.as_str())
-            .cell("timeout", self.timeout.as_str())
+            .cell("timeout", self.timeout.as_str());
+        if let Some(repos) = repos {
+            row.cell(
+                "repo",
+                TextCell::new(repos.label(&self.repo)).title(&self.repo),
+            )
+        } else {
+            row.cell("repo", self.repo.as_str())
+        }
     }
 
     fn next_cell(&self, now: DateTime<Utc>, compact: bool) -> TextCell {
@@ -73,26 +79,6 @@ impl TaskRow {
             TextCell::new(text).title(title)
         }
     }
-}
-
-fn stats(rows: &[TaskRow], schedule: StatItem, constrained: Option<usize>) -> ui::Stats<()> {
-    let enabled = rows.iter().filter(|r| r.enabled).count();
-    ui::stats(
-        [
-            StatItem::new("Tasks", rows.len().to_string()),
-            StatItem::new("Enabled", enabled.to_string()).tone(Tone::Success),
-            StatItem::new("Disabled", (rows.len() - enabled).to_string()),
-            schedule,
-        ]
-        .into_iter()
-        .chain(constrained.map(|count| {
-            StatItem::new("Constrained", count.to_string()).tone(if count > 0 {
-                Tone::Warning
-            } else {
-                Tone::Neutral
-            })
-        })),
-    )
 }
 
 fn table(interactive: bool) -> ui::Table<()> {
@@ -161,14 +147,20 @@ fn last_cell(run: Option<&LatestRun>, now: DateTime<Utc>, compact: bool) -> Text
 pub(crate) fn tasks_view(rows: &[TaskRow]) -> View {
     let table = table(false).empty("No matching tasks").rows(
         rows.iter()
-            .map(|row| row.table_row().cell("next", row.label.as_str()))
+            .map(|row| row.table_row(None).cell("next", row.label.as_str()))
             .collect::<Vec<_>>(),
     );
     let next = rows
         .first()
         .and_then(|r| r.next)
         .map_or_else(|| EMPTY.to_owned(), local_time);
-    let summary = stats(rows, StatItem::new(layout::NEXT_RUN, next), None);
+    let enabled = rows.iter().filter(|r| r.enabled).count();
+    let summary = ui::stats([
+        StatItem::new("Tasks", rows.len().to_string()),
+        StatItem::new("Enabled", enabled.to_string()).tone(Tone::Success),
+        StatItem::new("Disabled", (rows.len() - enabled).to_string()),
+        StatItem::new(layout::NEXT_RUN, next),
+    ]);
     View::new().main(tern_sdk::nodes![summary, table])
 }
 
@@ -302,9 +294,67 @@ impl Tasks {
         }
     }
 
+    fn summary(&self) -> ui::Row<()> {
+        let mut enabled = 0;
+        let mut rescheduled = 0;
+        let mut constrained = 0;
+        for row in &self.rows {
+            enabled += usize::from(row.enabled);
+            rescheduled += usize::from(row.rescheduled);
+            constrained += usize::from(self.constraints.contains_key(&row.id));
+        }
+        let stat = |label, count: usize, tone, key: &'static str| {
+            (
+                StatItem::new(label, count.to_string())
+                    .title("All configured tasks")
+                    .tone(tone),
+                if count > 0 { key } else { "" },
+            )
+        };
+        let warning = |count| {
+            if count > 0 {
+                Tone::Warning
+            } else {
+                Tone::Neutral
+            }
+        };
+        layout::summary(
+            [
+                stat(
+                    "All configured tasks",
+                    self.rows.len(),
+                    Tone::Neutral,
+                    "summary-tasks-all",
+                ),
+                stat("Enabled", enabled, Tone::Success, "summary-tasks-enabled"),
+                stat(
+                    "Disabled",
+                    self.rows.len() - enabled,
+                    Tone::Neutral,
+                    "summary-tasks-disabled",
+                ),
+                stat(
+                    "Rescheduled",
+                    rescheduled,
+                    warning(rescheduled),
+                    "summary-tasks-rescheduled",
+                ),
+            ]
+            .into_iter()
+            .chain(self.live_status.then(|| {
+                stat(
+                    "Constrained",
+                    constrained,
+                    warning(constrained),
+                    "summary-tasks-constrained",
+                )
+            })),
+        )
+    }
+
     pub fn view(
         &self,
-        mut page: ui::Col<()>,
+        page: ui::Col<()>,
         f: &Filters,
         now: DateTime<Utc>,
         cols: u32,
@@ -313,12 +363,21 @@ impl Tasks {
         let compact = (1..100).contains(&cols);
         let rows = self.visible(f);
         let shown = rows.len();
-        let repos: BTreeSet<_> = self.rows.iter().map(|r| r.repo.as_str()).collect();
+        let total = self.rows.len();
+        let repos = Repositories::new(self.rows.iter().map(|r| r.repo.as_str()), &f.repo);
+        let mut chips = Vec::new();
+        if !f.status.is_empty() {
+            chips.push(layout::chip("clear-status", &f.status));
+        }
+        if !f.repo.is_empty() {
+            chips.push(repos.chip("clear-repo", &f.repo));
+        }
         let mut selectors = layout::toolbar()
             .child(
                 ui::select()
                     .key("status")
-                    .label("Status")
+                    .label("Configuration")
+                    .size(ui::Size::Sm)
                     .value(&f.status)
                     .options(vec![
                         SelectOption::new("", "All"),
@@ -327,33 +386,32 @@ impl Tasks {
                         SelectOption::new("Rescheduled", "Rescheduled").group("Plan"),
                     ]),
             )
-            .child(
-                ui::select()
-                    .key("repo")
-                    .label("Repo")
-                    .value(&f.repo)
-                    .options(
-                        std::iter::once(SelectOption::new("", "All"))
-                            .chain(repos.into_iter().map(|s| SelectOption::new(s, s)))
-                            .collect::<Vec<_>>(),
-                    ),
-            );
+            .child(repos.selector("repo", &f.repo));
         if self.live_status {
             selectors = selectors.child(
                 ui::select()
                     .key("constraint")
                     .label("Constraints")
+                    .size(ui::Size::Sm)
                     .value(&self.constraint_filter)
                     .options(Constraints::options("All")),
             );
+            if !self.constraint_filter.is_empty() {
+                let label = match self.constraint_filter.as_str() {
+                    "constrained" => "Any constraint",
+                    label => label,
+                };
+                chips.push(layout::chip("clear-constraint", label));
+            }
         }
-        let filters = f
-            .bar(
-                "Search tasks, repos, models and constraints",
-                shown,
-                self.rows.len(),
-            )
-            .child(selectors);
+        let page = f.toolbar(
+            page.child(self.summary()),
+            "Search tasks, repos, models and constraints",
+            shown,
+            total,
+            Some(selectors),
+            chips,
+        );
         let sort = if self.descending {
             Sort::desc(self.sort_column())
         } else {
@@ -362,7 +420,7 @@ impl Tasks {
         let table = table(true).sort(sort).selected(&f.selected).rows(
             rows.into_iter()
                 .map(|row| {
-                    row.table_row()
+                    row.table_row(Some(&repos))
                         .menu("Open details")
                         .menu("Run now…")
                         .cell("constraint", self.constraints(&row.id).cell())
@@ -376,24 +434,11 @@ impl Tasks {
                 })
                 .collect::<Vec<_>>(),
         );
-        let changed = self.rows.iter().filter(|r| r.rescheduled).count();
-        let schedule = StatItem::new("Rescheduled", changed.to_string()).tone(if changed > 0 {
-            Tone::Warning
-        } else {
-            Tone::Neutral
-        });
-        let constrained = self.live_status.then(|| {
-            self.rows
-                .iter()
-                .filter(|row| self.constraints.contains_key(&row.id))
-                .count()
-        });
-        page = layout::list(page, stats(&self.rows, schedule, constrained), filters);
-        page = layout::results(
+        let mut page = layout::results(
             page,
-            table,
+            f.table(table),
             shown,
-            self.rows.len(),
+            total,
             "No tasks configured",
             "No matching tasks",
             Icon::ListChecks,

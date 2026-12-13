@@ -2,6 +2,8 @@ mod actions;
 mod attention;
 pub(super) mod dashboard;
 pub(super) mod detail;
+mod display;
+mod facets;
 mod filters;
 pub(super) mod insights;
 mod layout;
@@ -107,15 +109,21 @@ fn status_label(status: &str) -> String {
     label
 }
 
-fn run_tone(status: &str) -> Tone {
+fn status_tone(status: crate::model::RunStatus) -> Tone {
+    use crate::model::RunStatus::*;
     match status {
-        "success" | "no_changes" => Tone::Success,
-        "failed" | "timed_out" => Tone::Error,
-        "attention" | "interrupted" | "missed" | "unknown" => Tone::Warning,
-        "working" | "starting" => Tone::Info,
-        "queued" => Tone::Pending,
-        _ => Tone::Neutral,
+        Success => Tone::Success,
+        Failed | TimedOut => Tone::Error,
+        Attention | Interrupted | Missed | Unknown => Tone::Warning,
+        Working | Starting => Tone::Info,
+        Queued | NoChanges | Skipped | Cancelled => Tone::Neutral,
     }
+}
+
+fn run_tone(status: &str) -> Tone {
+    facets::run_status(status)
+        .map(status_tone)
+        .unwrap_or(Tone::Neutral)
 }
 
 fn timestamp(value: &Value) -> Option<DateTime<Utc>> {

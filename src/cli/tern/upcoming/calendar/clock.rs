@@ -1,7 +1,7 @@
 //! A local calendar week partitioned at midnights and offset changes.
 
 use super::super::buckets::clock_change;
-use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
+use chrono::{DateTime, NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
 
 const DAY: TimeDelta = TimeDelta::days(1);
 
@@ -37,27 +37,27 @@ impl Span {
 }
 
 impl Week {
+    #[cfg(test)]
     pub fn new<Tz: TimeZone>(day: NaiveDate, tz: &Tz) -> Self {
-        let first = day - TimeDelta::days(i64::from(day.weekday().num_days_from_monday()));
+        let first = day - TimeDelta::days(super::weekday(day) as i64);
         Self::starting(first, 7, tz)
     }
 
     pub fn starting<Tz: TimeZone>(first: NaiveDate, days: i64, tz: &Tz) -> Self {
         let next = first + TimeDelta::days(days);
-        let mut spans = Vec::with_capacity(8);
-        // Start before Monday at any UTC offset. Walking in UTC finds the
-        // first instant of each boundary even if its midnight is missing.
-        let mut at = first.and_time(NaiveTime::MIN).and_utc() - DAY;
-        let end = loop {
+        let mut spans = Vec::with_capacity(days as usize + 1);
+        let midnight_utc = first.and_time(NaiveTime::MIN).and_utc();
+        // Walk in UTC past both civil boundaries. A rollback after the
+        // first midnight can revisit the date outside either edge.
+        let mut at = midnight_utc - DAY;
+        let stop = next.and_time(NaiveTime::MIN).and_utc() + DAY;
+        while at < stop {
             let local = at.with_timezone(tz).naive_local();
             let date = local.date();
-            if date >= next {
-                break at;
-            }
             let midnight = at - (local - date.and_time(NaiveTime::MIN));
             let next_midnight = midnight + DAY;
             let until = clock_change(at, next_midnight, tz).unwrap_or(next_midnight);
-            if date >= first || !spans.is_empty() {
+            if (first..next).contains(&date) {
                 spans.push(Span {
                     date,
                     start: at,
@@ -66,11 +66,11 @@ impl Week {
                 });
             }
             at = until;
-        };
+        }
         Self {
             first,
-            start: spans[0].start,
-            end,
+            start: spans.first().map_or(midnight_utc, |span| span.start),
+            end: spans.last().map_or(midnight_utc, |span| span.end),
             spans,
             duration: DAY,
         }
@@ -281,6 +281,35 @@ mod tests {
                 ("2009-11-01", "2009-11-01T03:31:00Z", 0, 1),
             ],
         );
+    }
+
+    #[test]
+    fn a_midnight_rollback_keeps_only_the_requested_date_at_each_edge() {
+        let from = at("2009-11-01T02:29:00Z");
+        let until = at("2009-11-01T03:31:00Z");
+        for (day, expected) in [
+            (
+                "2009-10-31",
+                [
+                    ("2009-11-01T02:29:00Z", "2009-11-01T02:30:00Z"),
+                    ("2009-11-01T02:31:00Z", "2009-11-01T03:30:00Z"),
+                ],
+            ),
+            (
+                "2009-11-01",
+                [
+                    ("2009-11-01T02:30:00Z", "2009-11-01T02:31:00Z"),
+                    ("2009-11-01T03:30:00Z", "2009-11-01T03:31:00Z"),
+                ],
+            ),
+        ] {
+            let week = Week::starting(date(day), 1, &St_Johns);
+            assert!(
+                week.slices(from, until)
+                    .map(|s| (s.date, s.start, s.end))
+                    .eq(expected.map(|(start, end)| (date(day), at(start), at(end))))
+            );
+        }
     }
 
     #[test]

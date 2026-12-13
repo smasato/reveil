@@ -13,6 +13,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use tern_sdk::ui::{self, Column, Icon, StatItem, TableRow, TextCell, Tone};
 
+const OUTCOME_WINDOW: TimeDelta = TimeDelta::days(1);
+
 #[derive(Default)]
 pub(super) struct Overview {
     schedule: Upcoming,
@@ -34,10 +36,10 @@ fn recent(paths: &Paths, now: DateTime<Utc>) -> Result<HashMap<String, i64>> {
     if !paths.database.try_exists()? {
         return Ok(HashMap::new());
     }
-    Store::open_readonly(&paths.database)?.outcome_counts(now - TimeDelta::days(1), now)
+    Store::open_readonly(&paths.database)?.outcome_counts(now - OUTCOME_WINDOW, now)
 }
 
-fn live(run: &Value) -> bool {
+pub(super) fn live(run: &Value) -> bool {
     run["awaiting_stop"] == true
         || (run["released"] != true
             && matches!(
@@ -164,6 +166,11 @@ impl Overview {
         data
     }
 
+    /// The created-at bounds of the outcome counts, inclusive then exclusive.
+    pub(super) fn outcome_window(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+        self.observed_at.map(|at| (at - OUTCOME_WINDOW, at))
+    }
+
     pub fn upcoming(&self, f: &Filters) -> impl Iterator<Item = &Occurrence> {
         // The constraint filter focuses the overview on live state, not plans.
         self.schedule
@@ -262,17 +269,13 @@ impl Overview {
         group: Group,
         status: &Value,
         runs: &[&Value],
+        total: usize,
         f: &Filters,
         now: DateTime<Utc>,
     ) -> ui::Card<()> {
-        let mut card = group.card().meta(runs.len().to_string());
+        let mut card = group.card().meta(format!("{} / {total} shown", runs.len()));
         if group == Group::Attention {
-            card = card.end(
-                ui::button("View in Runs")
-                    .key("all-attention")
-                    .icon(Icon::ArrowRight)
-                    .on_click(()),
-            );
+            card = card.end(layout::card_link("View in Runs", "all-attention"));
         }
         let table = if group == Group::Active {
             ui::table()
@@ -299,17 +302,19 @@ impl Overview {
             lists::run_table(runs.iter().copied(), "No matching runs", true, now)
         };
         card.child(
-            table
-                .key(group.table_key())
-                .selectable(true)
-                .selected(&f.selected),
+            f.table(
+                table
+                    .key(group.table_key())
+                    .selectable(true)
+                    .selected(&f.selected),
+            ),
         )
     }
 
     fn outcomes(&self) -> ui::Card<()> {
         let card = layout::card("Recent outcomes", Icon::Chart)
             .key("overview-outcomes")
-            .meta("Created in the last 24 hours");
+            .meta("All runs created in the last 24 hours");
         if let Some(error) = &self.history_error {
             return card
                 .child(layout::empty("History unavailable", Icon::Warn, error).tone(Tone::Error));
@@ -323,18 +328,48 @@ impl Overview {
         }
         let count = |key: &str| self.counts.get(key).copied().unwrap_or_default();
         let failed = count("failed") + count("timed_out");
-        card.child(ui::stats([
-            StatItem::new("Success", count("success").to_string()).tone(Tone::Success),
-            StatItem::new("No changes", count("no_changes").to_string()),
-            StatItem::new("Failed", failed.to_string())
-                .sub("Includes timeouts")
-                .tone(if failed > 0 {
-                    Tone::Error
-                } else {
-                    Tone::Neutral
-                }),
-            StatItem::new("Skipped", count("skipped").to_string()),
-            StatItem::new("Missed", count("missed").to_string()),
+        let stat = |label, count: i64, tone, key: &'static str| {
+            (
+                StatItem::new(label, count.to_string()).tone(tone),
+                if count > 0 { key } else { "" },
+            )
+        };
+        let (failure, failure_key) = stat(
+            "Failed",
+            failed,
+            if failed > 0 {
+                Tone::Error
+            } else {
+                Tone::Neutral
+            },
+            "summary-overview-failed",
+        );
+        card.child(layout::summary([
+            stat(
+                "Success",
+                count("success"),
+                Tone::Success,
+                "summary-overview-success",
+            ),
+            stat(
+                "No changes",
+                count("no_changes"),
+                Tone::Neutral,
+                "summary-overview-no-changes",
+            ),
+            (failure.sub("Includes timeouts"), failure_key),
+            stat(
+                "Skipped",
+                count("skipped"),
+                Tone::Neutral,
+                "summary-overview-skipped",
+            ),
+            stat(
+                "Missed",
+                count("missed"),
+                Tone::Neutral,
+                "summary-overview-missed",
+            ),
         ]))
     }
 
@@ -373,26 +408,30 @@ impl Overview {
             .collect::<Vec<_>>();
         let plans = self.upcoming(f).collect::<Vec<_>>();
         let focused = !f.status.is_empty();
-        let total = totals.iter().sum::<usize>()
-            + scheduled_constraints.len()
-            + if focused {
-                0
-            } else {
-                self.schedule.rows.len().min(3)
-            };
+        let total =
+            totals.iter().sum::<usize>() + scheduled_constraints.len() + self.schedule.rows.len();
         let shown =
             groups.iter().map(Vec::len).sum::<usize>() + constraint_rows.len() + plans.len();
-        let mut bar = f.bar("Search runs, tasks and constraints", shown, total);
-        if !status.is_null() || focused {
-            bar = bar.child(
+        let online = !status.is_null();
+        let controls = (online || focused).then(|| {
+            layout::toolbar().child(
                 ui::select()
                     .key("status")
                     .label("Constraints")
                     .value(&f.status)
                     .options(Constraints::options("All")),
-            );
-        }
-        let online = !status.is_null();
+            )
+        });
+        let chips = focused
+            .then(|| {
+                let label = match f.status.as_str() {
+                    "constrained" => "Any constraint",
+                    label => label,
+                };
+                layout::chip("clear-status", label)
+            })
+            .into_iter()
+            .collect();
         let summary = Group::ALL.into_iter().map(|group| {
             let count = totals[group as usize];
             let value = if online {
@@ -400,20 +439,57 @@ impl Overview {
             } else {
                 EMPTY.to_owned()
             };
-            let stat = StatItem::new(group.label(), value);
-            if online && group == Group::Attention && count > 0 {
-                stat.tone(Tone::Warning)
+            let scope = if online {
+                "All tracked runs"
             } else {
-                stat
+                "Daemon offline"
+            };
+            let mut stat = StatItem::new(group.label(), value);
+            match group {
+                Group::Attention => {
+                    stat = stat.sub(scope);
+                    if online && count > 0 {
+                        stat = stat.tone(Tone::Warning);
+                    }
+                }
+                Group::Active => {
+                    stat = stat.title(format!("{scope} · Includes runs still stopping"))
+                }
+                Group::Merging => stat = stat.title(scope),
             }
+            let key = if online && count > 0 {
+                match group {
+                    Group::Attention => "summary-overview-attention",
+                    Group::Active => "summary-overview-active",
+                    Group::Merging => "summary-overview-merging",
+                }
+            } else {
+                ""
+            };
+            (stat, key)
         });
         let enabled = self.config_error.is_none().then(|| {
-            StatItem::new(
-                "Enabled tasks",
-                format!("{} / {}", self.enabled, self.total),
+            (
+                StatItem::new(
+                    "Enabled tasks",
+                    format!("{} / {}", self.enabled, self.total),
+                )
+                .sub("All configured tasks"),
+                if self.enabled > 0 {
+                    "summary-overview-enabled"
+                } else {
+                    ""
+                },
             )
         });
-        page = layout::list(page, ui::stats(summary.chain(enabled)), bar);
+        page = f.toolbar(
+            page.child(layout::summary(summary.chain(enabled))),
+            "Search runs, tasks and constraints",
+            shown,
+            total,
+            controls,
+            chips,
+        );
         if !online {
             page = page.child(layout::empty(
                 "Live runs and constraints unavailable while offline",
@@ -432,23 +508,36 @@ impl Overview {
         for group in Group::ALL {
             let rows = &groups[group as usize];
             if !rows.is_empty() {
-                page = page.child(self.live_group(group, status, rows, f, now));
+                page = page.child(self.live_group(
+                    group,
+                    status,
+                    rows,
+                    totals[group as usize],
+                    f,
+                    now,
+                ));
             }
         }
         if !constraint_rows.is_empty() {
             page = page.child(
                 layout::card("Task schedule constraints", Icon::Gauge)
                     .key("overview-schedule-constraints")
-                    .meta(constraint_rows.len().to_string())
+                    .meta(format!(
+                        "{} / {} shown",
+                        constraint_rows.len(),
+                        scheduled_constraints.len()
+                    ))
                     .child(
-                        ui::table()
-                            .key("overview-tasks")
-                            .selectable(true)
-                            .selected(&f.selected)
-                            .col(Column::new("task", "Task").grow(1.).priority(5.))
-                            .col(Column::new("configuration", "Configuration").priority(3.))
-                            .col(Column::new("constraint", "Current constraints").priority(4.))
-                            .rows(constraint_rows),
+                        f.table(
+                            ui::table()
+                                .key("overview-tasks")
+                                .selectable(true)
+                                .selected(&f.selected)
+                                .col(Column::new("task", "Task").grow(1.).priority(5.))
+                                .col(Column::new("configuration", "Configuration").priority(3.))
+                                .col(Column::new("constraint", "Current constraints").priority(4.))
+                                .rows(constraint_rows),
+                        ),
                     ),
             );
         }
@@ -461,37 +550,38 @@ impl Overview {
                 .meta(if plans.is_empty() {
                     "Local time".to_owned()
                 } else {
-                    format!("{} · Local time", plans.len())
+                    format!(
+                        "{} / {} shown · Local time",
+                        plans.len(),
+                        self.schedule.rows.len()
+                    )
                 })
-                .end(
-                    ui::button("View in Schedule")
-                        .key("all-schedule")
-                        .icon(Icon::ArrowRight)
-                        .on_click(()),
-                );
+                .end(layout::card_link("View in Schedule", "all-schedule"));
             page = page.child(if plans.is_empty() {
                 card.child(layout::empty("No upcoming runs", Icon::Clock, ""))
             } else {
                 card.child(
-                    ui::table()
-                        .key("upcoming")
-                        .selectable(true)
-                        .selected(&f.selected)
-                        .col(Column::new("task", "Task").grow(1.).priority(3.))
-                        .col(Column::new("at", "Scheduled").priority(2.))
-                        .col(Column::new("model", "Model · effort").priority(1.))
-                        .rows(
-                            plans
-                                .into_iter()
-                                .map(|r| {
-                                    TableRow::new(&r.id)
-                                        .menu("Open details")
-                                        .cell("task", r.task.as_str())
-                                        .cell("at", time_cell(r.at, now))
-                                        .cell("model", r.model.as_str())
-                                })
-                                .collect::<Vec<_>>(),
-                        ),
+                    f.table(
+                        ui::table()
+                            .key("overview-upcoming-rows")
+                            .selectable(true)
+                            .selected(&f.selected)
+                            .col(Column::new("task", "Task").grow(1.).priority(3.))
+                            .col(Column::new("at", "Scheduled").priority(2.))
+                            .col(Column::new("model", "Model · effort").priority(1.))
+                            .rows(
+                                plans
+                                    .into_iter()
+                                    .map(|r| {
+                                        TableRow::new(&r.id)
+                                            .menu("Open details")
+                                            .cell("task", r.task.as_str())
+                                            .cell("at", time_cell(r.at, now))
+                                            .cell("model", r.model.as_str())
+                                    })
+                                    .collect::<Vec<_>>(),
+                            ),
+                    ),
                 )
             });
         }
@@ -544,11 +634,11 @@ rrule = "FREQ=DAILY;COUNT=1"
         let page = ui::Node::from(overview.view(ui::col(), &status, &filters, now));
 
         for (key, meta) in [
-            ("overview-attention", "1"),
-            ("overview-active", "1"),
-            ("overview-merging", "1"),
-            ("overview-schedule-constraints", "1"),
-            ("overview-upcoming", "1 · Local time"),
+            ("overview-attention", "1 / 1 shown"),
+            ("overview-active", "1 / 2 shown"),
+            ("overview-merging", "1 / 1 shown"),
+            ("overview-schedule-constraints", "1 / 1 shown"),
+            ("overview-upcoming", "1 / 1 shown · Local time"),
         ] {
             let card = page
                 .child_nodes()

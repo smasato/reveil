@@ -877,7 +877,10 @@ fn recent_runs(
 ) -> ui::Card<()> {
     let card = detail_card("Recent runs", Icon::History, interactive);
     let card = if interactive {
-        card.key("recent-runs")
+        card.key("recent-runs").end(
+            layout::card_link("View full history", "task-history")
+                .title("View all recorded runs for this task"),
+        )
     } else {
         card
     };
@@ -899,9 +902,12 @@ fn recent_runs(
     if let Some(id) = selected.filter(|id| !id.is_empty()) {
         table = table.selected(id);
     }
-    card.meta(format!("Latest {HISTORY_LIMIT}"))
-        .inset(true)
-        .child(table)
+    let scope = if interactive {
+        format!("Showing {} most recent", runs.len())
+    } else {
+        format!("Latest {HISTORY_LIMIT}")
+    };
+    card.meta(scope).inset(true).child(table)
 }
 
 pub(crate) fn view(value: &Value, selected: Option<&str>) -> View {

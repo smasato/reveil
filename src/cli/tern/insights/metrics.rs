@@ -12,7 +12,7 @@ use crate::store::insights::{OutcomeReason, ReviewBlock, RunFacts, WaitKind};
 
 /// What became of a run.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Fate {
+pub(super) enum Fate {
     /// omp started, or the run failed on its way there.
     Executed,
     /// A pre-run check ended the run as `no_changes` before omp started.
@@ -23,7 +23,7 @@ enum Fate {
     Idle,
 }
 
-fn fate_of(run: &RunFacts) -> Fate {
+pub(super) fn fate_of(run: &RunFacts) -> Fate {
     if run.agent || run.reason == Some(OutcomeReason::AgentNoChanges) {
         return Fate::Executed;
     }
@@ -87,6 +87,9 @@ pub(super) struct Tally {
     pub executions: u32,
     /// Executions that ended in `success`.
     pub changes: u32,
+    /// Recorded runs with these outcomes, whether or not they executed.
+    pub skipped: u32,
+    pub no_changes: u32,
     /// Runs pre-run checks ended as `no_changes` before omp started.
     pub avoided: u32,
     /// Runs a failing preflight check skipped.
@@ -130,6 +133,8 @@ impl Tally {
         self.occurrences += other.occurrences;
         self.executions += other.executions;
         self.changes += other.changes;
+        self.skipped += other.skipped;
+        self.no_changes += other.no_changes;
         self.avoided += other.avoided;
         self.check_failures += other.check_failures;
         self.failed += other.failed;
@@ -282,6 +287,8 @@ impl Report {
             let lock_skip = run.reason == Some(OutcomeReason::TaskLocked);
             let mut one = Tally {
                 occurrences: 1,
+                skipped: (run.status == RunStatus::Skipped).into(),
+                no_changes: (run.status == RunStatus::NoChanges).into(),
                 lock_skips: lock_skip.into(),
                 last_lock_skip: lock_skip.then_some(run.finished_at.unwrap_or(run.created_at)),
                 followed_up: run.follow_up.is_some().into(),

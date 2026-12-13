@@ -1,13 +1,18 @@
-use super::{attention::ActionFilter, layout};
+use super::{attention::ActionFilter, display::Display, facets::StatusFilter, layout};
 use tern_sdk::{Key, ui, wire::Edit};
 
 /// Kept separately for each tab, including the caret and selected row.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Filters {
     pub selected: String,
     pub status: String,
+    pub statuses: StatusFilter,
     pub action: ActionFilter,
     pub repo: String,
+    pub display: Display,
+    pub screen: &'static str,
+    pub narrow: bool,
+    pub expanded: bool,
     query: LineInput,
     needle: String,
 }
@@ -34,7 +39,25 @@ impl Filters {
         self.query.caret()
     }
 
-    pub fn bar(&self, placeholder: &str, shown: usize, total: usize) -> ui::Row<()> {
+    pub fn set_text(&mut self, text: &str) {
+        if self.query.replace(0, self.query.text.len(), text) {
+            self.needle = text.trim().to_lowercase();
+        }
+    }
+
+    pub fn table(&self, table: ui::Table<()>) -> ui::Table<()> {
+        self.display.table(table)
+    }
+
+    pub fn toolbar(
+        &self,
+        mut page: ui::Col<()>,
+        placeholder: &str,
+        shown: usize,
+        total: usize,
+        controls: Option<ui::Row<()>>,
+        chips: Vec<ui::Button<()>>,
+    ) -> ui::Col<()> {
         let search = ui::input()
             .key("search")
             .placeholder(placeholder)
@@ -46,10 +69,43 @@ impl Filters {
             .text(self.text())
             .cursor(self.caret())
             .grow(1.);
-        layout::toolbar()
+        let mut bar = layout::toolbar()
             .key("filters")
             .child(search)
-            .child(ui::badge(format!("{shown} / {total}")).title("Matching / total"))
+            .child(ui::badge(format!("{shown} / {total}")).title("Shown / total in this view"));
+        let mut details = None;
+        if let Some(controls) = controls {
+            if self.narrow {
+                bar = bar.child(
+                    ui::button(if self.expanded {
+                        "Hide filters"
+                    } else {
+                        "Filters"
+                    })
+                    .key("filters-more")
+                    .icon(ui::Icon::Sliders)
+                    .on_click(()),
+                );
+                if self.expanded {
+                    details = Some(controls);
+                }
+            } else {
+                bar = bar.child(controls);
+            }
+        }
+        if chips.is_empty() && !self.text().is_empty() {
+            bar = bar.child(layout::reset_filters());
+        }
+        page = page.child(bar).children(details);
+        if !chips.is_empty() {
+            page = page.child(
+                layout::toolbar()
+                    .key("chips")
+                    .children(chips)
+                    .child(layout::reset_filters()),
+            );
+        }
+        page
     }
 
     pub fn clear(&mut self) {
@@ -71,7 +127,7 @@ impl Filters {
 }
 
 /// A single-line Tern field. The native editor counts UTF-16 units, Rust slices bytes.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct LineInput {
     text: String,
     cursor: usize,

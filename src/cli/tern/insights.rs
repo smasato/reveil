@@ -15,7 +15,7 @@ mod metrics;
 use super::{EMPTY, Filters, format_duration, format_usd as money, layout};
 use crate::cli::plural;
 use crate::costs::{Role, Spend};
-use crate::model::{CommandError, ErrorCode};
+use crate::model::{CommandError, ErrorCode, RunStatus};
 use crate::paths::Paths;
 use crate::store::{
     Store,
@@ -24,10 +24,11 @@ use crate::store::{
 use chrono::{DateTime, TimeDelta, Utc};
 use eyre::Result;
 use ledger::{Ledger, Reading, Want};
-use metrics::{NoChangeSpend, Report, Tally};
+use metrics::{Fate, NoChangeSpend, Report, Tally, fate_of};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tern_sdk::View;
 use tern_sdk::ui::{
     self, Column, SelectOption, Sort, StatItem, TableRow, TextAlign, TextCell, Tone,
@@ -36,8 +37,20 @@ use tern_sdk::ui::{
 /// The periods offered, in days.
 const PERIODS: [u32; 3] = [7, 14, 30];
 
+const TASK_FIGURES: [(&str, &str, f64); 8] = [
+    ("executions", "Executions", 8.),
+    ("changes", "Changes", 6.),
+    ("duration", "Avg duration", 4.),
+    ("cost", "Cost", 7.),
+    ("per_change", "Cost / change", 5.),
+    ("avoided", "Preflight avoided", 1.),
+    ("failed", "Failure rate", 3.),
+    ("attention", "Attention rate", 2.),
+];
+
 pub(super) const PERIOD_HISTORY: &str = "insight-period-history";
 pub(super) const REASON_HISTORY_PREFIX: &str = "insight-reason-";
+pub(super) const COUNT_HISTORY_PREFIX: &str = "insight-count-";
 
 pub(super) fn reason_label(reason: OutcomeReason) -> &'static str {
     match reason {
@@ -85,6 +98,13 @@ impl Default for Insights {
             usage: None,
         }
     }
+}
+
+#[derive(Deserialize)]
+struct ViewSettings {
+    days: u32,
+    column: String,
+    descending: bool,
 }
 
 /// `text` as a lower bound, when part of what it counts is unknown.
@@ -304,7 +324,7 @@ fn wait_cell(tally: &Tally, kind: WaitKind) -> TextCell {
     ))
 }
 
-fn diagnostics(rows: &[(&str, &Tally)]) -> ui::Card<()> {
+fn diagnostics(rows: &[(&str, &Tally)], f: &Filters) -> ui::Card<()> {
     let figure = |id: &str, head: &str, priority: f64| {
         Column::new(id, head)
             .priority(priority)
@@ -312,6 +332,7 @@ fn diagnostics(rows: &[(&str, &Tally)]) -> ui::Card<()> {
     };
     let mut card = layout::card("Task outcomes and waits", ui::Icon::Clock)
         .key("task-outcomes")
+        .meta("Matching tasks")
         .collapsible(true);
     if rows
         .iter()
@@ -323,7 +344,7 @@ fn diagnostics(rows: &[(&str, &Tally)]) -> ui::Card<()> {
         );
     }
     card.child(
-        ui::table()
+        f.table(ui::table()
             .key("task-diagnostics")
             .col(Column::new("task", "Task").priority(7.).grow(1.))
             .col(figure("streak", "Agent no-change streak", 6.))
@@ -349,7 +370,7 @@ fn diagnostics(rows: &[(&str, &Tally)]) -> ui::Card<()> {
                     .cell("merge_wait", wait_cell(tally, WaitKind::Merge))
                     .cell("lock_skips", tally.lock_skips.to_string())
                     .cell("resolved", share_cell(tally.follow_up_rate(), tally.resolved, tally.followed_up, None))
-            }).collect::<Vec<_>>()),
+            }).collect::<Vec<_>>())),
     )
 }
 
@@ -381,7 +402,9 @@ fn recommendations<'a>(
     for &(task, tally) in rows {
         let mut suggest = |row: ui::Row<()>| {
             let current = card.take().unwrap_or_else(|| {
-                layout::card("Recommendations", ui::Icon::Info).key("recommendations")
+                layout::card("Recommendations", ui::Icon::Info)
+                    .key("recommendations")
+                    .meta("Matching tasks")
             });
             card = Some(current.child(row));
         };
@@ -435,62 +458,166 @@ fn sort_key(column: &str, tally: &Tally) -> Option<f64> {
     }
 }
 
-/// How much ran, and how much of it pre-run checks spared.
-fn activity(now: &Tally, earlier: Option<&Tally>) -> ui::Stats<()> {
-    let starts = now.avoided + now.executions;
-    ui::stats([
-        tile(
-            "Executions",
-            now.executions.to_string(),
-            [grew(
-                Some(f64::from(now.executions)),
-                earlier.map(|tally| f64::from(tally.executions)),
-                whole,
-            )],
-        )
-        .title(format!(
-            "Runs that started omp, or failed on their way there, of {} recorded",
-            now.occurrences
-        )),
-        tile(
-            "Changes",
-            now.changes.to_string(),
+#[derive(Clone, Copy)]
+enum CountMetric {
+    Runs,
+    Executions,
+    Changes,
+    Failed,
+    Skipped,
+    NoChanges,
+}
+
+impl CountMetric {
+    const ALL: [Self; 6] = [
+        Self::Runs,
+        Self::Executions,
+        Self::Changes,
+        Self::Failed,
+        Self::Skipped,
+        Self::NoChanges,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Runs => "insight-count-runs",
+            Self::Executions => "insight-count-executions",
+            Self::Changes => "insight-count-changes",
+            Self::Failed => "insight-count-failed",
+            Self::Skipped => "insight-count-skipped",
+            Self::NoChanges => "insight-count-no-changes",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Runs => "Recorded runs",
+            Self::Executions => "Executions",
+            Self::Changes => "Changes",
+            Self::Failed => "Failed executions",
+            Self::Skipped => "Skipped",
+            Self::NoChanges => "No changes",
+        }
+    }
+
+    fn count(self, tally: &Tally) -> u32 {
+        match self {
+            Self::Runs => tally.occurrences,
+            Self::Executions => tally.executions,
+            Self::Changes => tally.changes,
+            Self::Failed => tally.failed,
+            Self::Skipped => tally.skipped,
+            Self::NoChanges => tally.no_changes,
+        }
+    }
+
+    fn includes(self, run: &RunFacts) -> bool {
+        match self {
+            Self::Runs => true,
+            Self::Executions => fate_of(run) == Fate::Executed,
+            Self::Changes => run.status == RunStatus::Success && fate_of(run) == Fate::Executed,
+            Self::Failed => {
+                matches!(run.status, RunStatus::Failed | RunStatus::TimedOut)
+                    && fate_of(run) == Fate::Executed
+            }
+            Self::Skipped => run.status == RunStatus::Skipped,
+            Self::NoChanges => run.status == RunStatus::NoChanges,
+        }
+    }
+
+    fn tile(
+        self,
+        now: &Tally,
+        earlier: Option<&Tally>,
+        note: Option<String>,
+        title: impl Into<String>,
+    ) -> (StatItem, &'static str) {
+        let count = self.count(now);
+        let item = tile(
+            self.label(),
+            count.to_string(),
             [
-                metrics::ratio(now.changes, now.executions)
-                    .map(|share| format!("{} of executions", percent(share))),
+                note,
                 grew(
-                    Some(f64::from(now.changes)),
-                    earlier.map(|tally| f64::from(tally.changes)),
+                    Some(f64::from(count)),
+                    earlier.map(|tally| f64::from(self.count(tally))),
                     whole,
                 ),
             ],
         )
-        .title("Executions that ended with outcome success"),
-        tile(
-            "Avg duration",
-            now.mean_secs().map_or_else(|| EMPTY.to_owned(), span),
-            [grew(
-                now.mean_secs(),
-                earlier.and_then(Tally::mean_secs),
-                span,
-            )],
-        )
-        .title(
-            "Mean length of an execution's last segment, without the wait for a human before it",
-        ),
-        tile(
-            "Preflight avoided",
-            now.avoidance().map_or_else(|| EMPTY.to_owned(), percent),
-            [
-                (starts > 0).then(|| format!("{} of {starts} starts", now.avoided)),
-                moved(now.avoidance(), earlier.and_then(Tally::avoidance)),
-            ],
-        )
-        .title(format!(
-            "Runs pre-run checks ended as no changes before omp started; failing preflight checks skipped {}",
-            now.check_failures
-        )),
+        .title(title);
+        let item = if matches!(self, Self::Failed) && count > 0 {
+            item.tone(Tone::Error)
+        } else {
+            item
+        };
+        (item, if count > 0 { self.key() } else { "" })
+    }
+}
+
+/// The recorded runs, including outcomes that never reached execution.
+fn outcomes(now: &Tally, earlier: Option<&Tally>) -> ui::Row<()> {
+    layout::summary([
+        CountMetric::Runs.tile(now, earlier, None, "All runs recorded in this period"),
+        CountMetric::Failed.tile(now, earlier, None, "Executions that failed or timed out"),
+        CountMetric::Skipped.tile(now, earlier, None, "Runs recorded as skipped"),
+        CountMetric::NoChanges.tile(now, earlier, None, "Runs that ended with no changes"),
     ])
+    .key("period-outcomes")
+}
+
+/// How much ran, and how much of it pre-run checks spared.
+fn activity(now: &Tally, earlier: Option<&Tally>) -> ui::Row<()> {
+    let starts = now.avoided + now.executions;
+    layout::summary([
+        CountMetric::Executions.tile(
+            now,
+            earlier,
+            None,
+            format!(
+                "Runs that started omp, or failed on their way there, of {} recorded",
+                now.occurrences
+            ),
+        ),
+        CountMetric::Changes.tile(
+            now,
+            earlier,
+            metrics::ratio(now.changes, now.executions)
+                .map(|share| format!("{} of executions", percent(share))),
+            "Executions that ended with outcome success",
+        ),
+        (
+            tile(
+                "Avg duration",
+                now.mean_secs().map_or_else(|| EMPTY.to_owned(), span),
+                [grew(
+                    now.mean_secs(),
+                    earlier.and_then(Tally::mean_secs),
+                    span,
+                )],
+            )
+            .title(
+                "Mean length of an execution's last segment, without the wait for a human before it",
+            ),
+            "",
+        ),
+        (
+            tile(
+                "Preflight avoided",
+                now.avoidance().map_or_else(|| EMPTY.to_owned(), percent),
+                [
+                    (starts > 0).then(|| format!("{} of {starts} starts", now.avoided)),
+                    moved(now.avoidance(), earlier.and_then(Tally::avoidance)),
+                ],
+            )
+            .title(format!(
+                "Runs pre-run checks ended as no changes before omp started; failing preflight checks skipped {}",
+                now.check_failures
+            )),
+            "",
+        ),
+    ])
+    .key("activity-summary")
 }
 
 /// What the executions cost, and how often they went wrong.
@@ -631,6 +758,37 @@ impl Insights {
             && let Ok(days) = value.parse::<u32>()
             && PERIODS.contains(&days)
         {
+            self.set_days(days);
+        }
+    }
+
+    pub(super) fn view_settings(&self) -> Value {
+        let (column, descending) = self.order();
+        json!({ "days": self.days, "column": column, "descending": descending })
+    }
+
+    pub(super) fn apply_view_settings(&mut self, state: &Value) -> Result<()> {
+        let ViewSettings {
+            days,
+            column,
+            descending,
+        } = ViewSettings::deserialize(state)?;
+        eyre::ensure!(
+            PERIODS.contains(&days),
+            "Invalid Insights period: {days} days"
+        );
+        eyre::ensure!(
+            column == "task" || TASK_FIGURES.iter().any(|&(key, _, _)| key == column),
+            "Unknown Insights sort column: {column}"
+        );
+        self.set_days(days);
+        self.column = column;
+        self.descending = descending;
+        Ok(())
+    }
+
+    fn set_days(&mut self, days: u32) {
+        if self.days != days {
             self.days = days;
             if let Some(at) = self.read_at {
                 self.summarize(at);
@@ -665,6 +823,20 @@ impl Insights {
             .map(|run| run.id.as_str())
     }
 
+    /// The all-task population behind a summary count, from the displayed snapshot.
+    pub(super) fn count_runs(&self, metric: &str) -> Option<(&'static str, HashSet<String>)> {
+        self.read_at?;
+        let metric = CountMetric::ALL
+            .into_iter()
+            .find(|entry| entry.key().strip_prefix(COUNT_HISTORY_PREFIX) == Some(metric))?;
+        let ids = self
+            .period_runs()
+            .filter(|run| metric.includes(run))
+            .map(|run| run.id.clone())
+            .collect();
+        Some((metric.label(), ids))
+    }
+
     /// The tasks shown, in the order shown.
     pub fn visible(&self, f: &Filters) -> impl Iterator<Item = &str> {
         self.rows(f).into_iter().map(|(task, _)| task)
@@ -675,17 +847,26 @@ impl Insights {
         let summary = layout::card("Summary", ui::Icon::Chart)
             .key("summary")
             .meta("All tasks");
+        let controls = Some(self.controls());
         // Figures of a history that could not be read would all read as zero.
         let Some(read_at) = self.read_at else {
+            let summary = summary
+                .child(self.period_context(false))
+                .child(layout::empty(
+                    "Run history not loaded",
+                    ui::Icon::History,
+                    "Use Refresh to read recorded runs.",
+                ));
             return layout::screen(
                 header,
-                page.child(self.scope(false))
-                    .child(summary.child(layout::empty(
-                        "Run history not loaded",
-                        ui::Icon::History,
-                        "Use Refresh to read recorded runs.",
-                    )))
-                    .child(f.bar("Search tasks", 0, 0)),
+                f.toolbar(
+                    page.child(summary),
+                    "Search tasks",
+                    0,
+                    0,
+                    controls,
+                    Vec::new(),
+                ),
             );
         };
         let [current, previous] = &self.report.periods;
@@ -693,14 +874,19 @@ impl Insights {
         let earlier = (previous.occurrences > 0).then_some(previous);
         let rows = self.rows(f);
         let total = self.report.tasks[0].len();
-        let page = page
-            .child(self.scope(earlier.is_some()))
-            .child(
-                summary
-                    .child(activity(current, earlier))
-                    .child(spending(current, earlier)),
-            )
-            .child(f.bar("Search tasks", rows.len(), total));
+        let summary = summary
+            .child(self.period_context(earlier.is_some()))
+            .child(outcomes(current, earlier))
+            .child(activity(current, earlier))
+            .child(spending(current, earlier));
+        let page = f.toolbar(
+            page.child(summary),
+            "Search tasks",
+            rows.len(),
+            total,
+            controls,
+            Vec::new(),
+        );
         let mut page = if rows.is_empty() {
             let empty = if total == 0 {
                 layout::empty(
@@ -717,7 +903,8 @@ impl Insights {
             };
             page.child(empty.frame(true))
         } else {
-            page.child(self.table(&rows, f)).child(diagnostics(&rows))
+            page.child(f.table(self.table(&rows, f)))
+                .child(diagnostics(&rows, f))
         };
         if let Some(recommendations) = recommendations(&rows, self.period_runs(), read_at) {
             page = page.child(recommendations);
@@ -725,7 +912,7 @@ impl Insights {
         if let Some(reasons) = self.outcome_reasons() {
             page = page.child(reasons);
         }
-        if let Some(costs) = self.costs() {
+        if let Some(costs) = self.costs(f) {
             page = page.child(costs);
         }
         layout::screen(header, page)
@@ -783,16 +970,20 @@ impl Insights {
         rows
     }
 
-    /// The period picker, and what the figures are set against.
-    fn scope(&self, compared: bool) -> ui::Row<()> {
+    fn period_context(&self, compared: bool) -> ui::TextNode<()> {
         let days = self.days;
-        let basis = match (self.read_at.is_some(), compared) {
-            (false, _) => "Runs counted by record time".into(),
-            (true, true) => format!("Runs counted by record time · prev is the {days} days before"),
+        let basis = "runs counted by record time";
+        let text = match (self.read_at.is_some(), compared) {
+            (false, _) => format!("Last {days} days · {basis}"),
+            (true, true) => format!("Last {days} days · {basis} · prev is the {days} days before"),
             (true, false) => {
-                format!("Runs counted by record time · no runs in the {days} days before")
+                format!("Last {days} days · {basis} · no runs in the {days} days before")
             }
         };
+        ui::text(text).tone(Tone::Muted)
+    }
+
+    fn controls(&self) -> ui::Row<()> {
         let history = ui::button("Open period history")
             .key(PERIOD_HISTORY)
             .icon(ui::Icon::History)
@@ -808,13 +999,12 @@ impl Insights {
                 ui::select()
                     .key("period")
                     .label("Period")
-                    .value(days.to_string())
+                    .value(self.days.to_string())
                     .options(PERIODS.map(|days| {
                         SelectOption::new(days.to_string(), format!("Last {days} days"))
                     })),
             )
             .child(history)
-            .child(ui::text(basis).tone(Tone::Muted))
     }
 
     fn outcome_reasons(&self) -> Option<ui::Card<()>> {
@@ -889,7 +1079,7 @@ impl Insights {
     }
 
     /// Who was paid, and why some of the cost may be missing.
-    fn costs(&self) -> Option<ui::Card<()>> {
+    fn costs(&self, f: &Filters) -> Option<ui::Card<()>> {
         let models = &self.report.models;
         let caveats = self.caveats();
         if models.is_empty() && caveats.is_empty() {
@@ -965,31 +1155,27 @@ impl Insights {
         };
         Some(
             card.child(ui::stats(roles)).child(
-                ui::table()
-                    .key("models")
-                    .col(Column::new("model", "Model").priority(9.).grow(1.))
-                    .col(figure("total", "Cost", 8.))
-                    .col(figure("share", "Share", 5.))
-                    .col(figure(Role::Main.key(), Role::Main.label(), 7.))
-                    .col(figure(Role::Advisor.key(), Role::Advisor.label(), 6.))
-                    .col(figure(Role::Subagent.key(), Role::Subagent.label(), 3.))
-                    .col(figure(Role::Utility.key(), Role::Utility.label(), 2.))
-                    .col(figure("requests", "Requests", 1.))
-                    .col(figure("before", "Prev", 4.))
-                    .rows(rows),
+                f.table(
+                    ui::table()
+                        .key("models")
+                        .col(Column::new("model", "Model").priority(9.).grow(1.))
+                        .col(figure("total", "Cost", 8.))
+                        .col(figure("share", "Share", 5.))
+                        .col(figure(Role::Main.key(), Role::Main.label(), 7.))
+                        .col(figure(Role::Advisor.key(), Role::Advisor.label(), 6.))
+                        .col(figure(Role::Subagent.key(), Role::Subagent.label(), 3.))
+                        .col(figure(Role::Utility.key(), Role::Utility.label(), 2.))
+                        .col(figure("requests", "Requests", 1.))
+                        .col(figure("before", "Prev", 4.))
+                        .rows(rows),
+                ),
             ),
         )
     }
 
     fn table(&self, rows: &[(&str, &Tally)], f: &Filters) -> ui::Table<()> {
         let (column, descending) = self.order();
-        let figure = |id: &str, head: &str, priority: f64| {
-            Column::new(id, head)
-                .priority(priority)
-                .align(TextAlign::End)
-                .sortable(true)
-        };
-        ui::table()
+        let table = ui::table()
             .key("insights")
             .selectable(true)
             .selected(&f.selected)
@@ -1003,15 +1189,17 @@ impl Insights {
                     .priority(9.)
                     .grow(1.)
                     .sortable(true),
-            )
-            .col(figure("executions", "Executions", 8.))
-            .col(figure("changes", "Changes", 6.))
-            .col(figure("duration", "Avg duration", 4.))
-            .col(figure("cost", "Cost", 7.))
-            .col(figure("per_change", "Cost / change", 5.))
-            .col(figure("avoided", "Preflight avoided", 1.))
-            .col(figure("failed", "Failure rate", 3.))
-            .col(figure("attention", "Attention rate", 2.))
+            );
+        TASK_FIGURES
+            .into_iter()
+            .fold(table, |table, (id, label, priority)| {
+                table.col(
+                    Column::new(id, label)
+                        .priority(priority)
+                        .align(TextAlign::End)
+                        .sortable(true),
+                )
+            })
             .rows(
                 rows.iter()
                     .map(|&(task, tally)| task_row(task, tally))
@@ -1217,7 +1405,7 @@ fn dollars(amount: Option<f64>, bound: bool) -> Option<f64> {
 mod tests {
     use super::*;
     use crate::costs::fixtures::{reply, side_request};
-    use crate::model::{FollowUp, NativeSession, RunRecord, RunStatus};
+    use crate::model::{FollowUp, NativeSession, RunRecord};
     use crate::store::RunEvent;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -1440,12 +1628,117 @@ mod tests {
         insights.change("period", "14");
         let text = shown(&insights, &f);
         for figure in [
-            "Executions: 4  ·  Changes: 2 (50% of executions)  ·  Avg duration: 15m  ·",
+            "Executions: 4",
+            "Changes: 2 (50% of executions)",
+            "Avg duration: 15m",
             "Cost: $14.00  ·  Cost / change: $7.00  ·",
             "no runs in the 14 days before",
         ] {
             assert!(text.contains(figure), "{figure:?} is missing from:\n{text}");
         }
+    }
+
+    #[test]
+    fn count_links_keep_the_all_tasks_snapshot_during_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = state(
+            dir.path(),
+            &[
+                started(record("change", "deps", 0, RunStatus::Success), 0),
+                started(record("check", "docs", 7, RunStatus::NoChanges), 0),
+                started(record("failure", "deps", 2, RunStatus::Failed), 1),
+                started(record("timeout", "docs", 3, RunStatus::TimedOut), 1),
+                record("skipped", "docs", 4, RunStatus::Skipped),
+                started(record("preflight-failed", "deps", 5, RunStatus::Skipped), 1),
+                record("queued", "docs", 6, RunStatus::Queued),
+                started(record("older", "deps", 8, RunStatus::NoChanges), 0),
+                started(record("future", "docs", -1, RunStatus::Success), 1),
+            ],
+        );
+        let mut store = Store::open(&paths.database).unwrap();
+        store
+            .save_event(
+                &started(record("agent", "docs", 1, RunStatus::NoChanges), 1),
+                "agent report",
+                RunEvent::AgentNoChanges,
+            )
+            .unwrap();
+
+        let mut insights = Insights::default();
+        insights.refresh(&paths, at()).unwrap();
+        store
+            .save(
+                &record("after-refresh", "docs", 0, RunStatus::Skipped),
+                "recorded",
+            )
+            .unwrap();
+        let mut f = Filters::default();
+        f.key(&Key {
+            text: Some("deps".into()),
+            ..Key::named("paste")
+        });
+        assert_eq!(insights.visible(&f).collect::<Vec<_>>(), ["deps"]);
+        let text = shown(&insights, &f);
+        for (metric, ids) in [
+            (
+                "runs",
+                &[
+                    "change",
+                    "check",
+                    "failure",
+                    "timeout",
+                    "skipped",
+                    "preflight-failed",
+                    "queued",
+                    "agent",
+                ][..],
+            ),
+            ("executions", &["change", "failure", "timeout", "agent"]),
+            ("changes", &["change"]),
+            ("failed", &["failure", "timeout"]),
+            ("skipped", &["skipped", "preflight-failed"]),
+            ("no-changes", &["check", "agent"]),
+        ] {
+            let (label, actual) = insights.count_runs(metric).unwrap();
+            let figure = format!("{label}: {}", ids.len());
+            assert!(
+                text.contains(&figure),
+                "{figure:?} is missing from:\n{text}"
+            );
+            assert_eq!(actual, ids.iter().map(|&id| id.to_owned()).collect());
+        }
+    }
+
+    #[test]
+    fn restoring_a_saved_view_reuses_the_snapshot_for_the_restored_period_and_sort() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = state(
+            dir.path(),
+            &[
+                record("recent", "alpha", 1, RunStatus::Queued),
+                record("older", "zeta", 10, RunStatus::Skipped),
+            ],
+        );
+        let mut saved = Insights::default();
+        saved.change("period", "14");
+        saved.column = "task".into();
+        saved.descending = true;
+        let mut insights = Insights::default();
+        insights.refresh(&paths, at()).unwrap();
+        let f = Filters::default();
+        assert_eq!(insights.visible(&f).collect::<Vec<_>>(), ["alpha"]);
+
+        insights
+            .apply_view_settings(&saved.view_settings())
+            .unwrap();
+        let period = Some((14, [at() - TimeDelta::days(14), at()]));
+        assert_eq!(insights.history_period(), period);
+        assert_eq!(insights.visible(&f).collect::<Vec<_>>(), ["zeta", "alpha"]);
+
+        let bad = json!({ "days": 7, "column": "not-a-column", "descending": false });
+        assert!(insights.apply_view_settings(&bad).is_err());
+        assert_eq!(insights.history_period(), period);
+        assert_eq!(insights.visible(&f).collect::<Vec<_>>(), ["zeta", "alpha"]);
     }
 
     #[test]
@@ -1837,7 +2130,10 @@ mod tests {
 
         let text = shown(&insights, &f);
         for figure in [
-            "Executions: 0  ·  Changes: 0  ·  Avg duration: —  ·  Preflight avoided: —",
+            "Executions: 0",
+            "Changes: 0",
+            "Avg duration: —",
+            "Preflight avoided: —",
             // Nothing ran, so nothing was spent; a rate of nothing is no rate.
             "Cost: $0.00  ·  Cost / change: —  ·  Failure rate: —  ·  Attention rate: —",
             "No runs in the last 7 days",

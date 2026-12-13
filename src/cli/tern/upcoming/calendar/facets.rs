@@ -1,156 +1,16 @@
-use super::{Entry, Filters, Kind, RunStatus, Source};
-use crate::cli::tern::{lists::STATUSES, status_label};
+use super::{Entry, Filters, Kind, Source};
+use crate::cli::tern::facets::{Repositories, Status, StatusCounts, StatusFilter, StatusScope};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeSet,
-    ffi::OsStr,
-    path::{Path, PathBuf},
-};
-use tern_sdk::{
-    Event,
-    ui::{self, Icon, SelectOption},
-};
+use std::path::{Path, PathBuf};
+use tern_sdk::{Event, ui};
 
-const STATUS: &str = "cal-status";
 const REPO: &str = "cal-repo";
-const TOGGLE: &str = "toggle:";
+const REPO_CHIP: &str = "cal-chip-repo";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Status {
-    Scheduled,
-    Run(RunStatus),
-}
-
-impl Status {
-    fn of(kind: &Kind) -> Self {
-        match *kind {
-            Kind::Plan { .. } => Self::Scheduled,
-            Kind::Run { status, .. } => Self::Run(status),
-        }
-    }
-
-    fn choices() -> impl Iterator<Item = (&'static str, Self)> {
-        std::iter::once(("scheduled", Self::Scheduled)).chain(
-            STATUSES
-                .into_iter()
-                .map(|(key, status)| (key, Self::Run(status))),
-        )
-    }
-
-    fn index(self) -> usize {
-        match self {
-            Self::Scheduled => 0,
-            Self::Run(status) => 1 + status as usize,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum StatusFilter {
-    #[default]
-    All,
-    HideRoutine,
-    Failures,
-    Active,
-    Scheduled,
-    Executed,
-    Manual(Vec<Status>),
-    Exclude(RunStatus),
-}
-
-impl StatusFilter {
-    const PRESETS: [(Self, &str, &str); 6] = [
-        (Self::All, "", "All"),
-        (Self::HideRoutine, "hide-routine", "Hide routine"),
-        (Self::Failures, "failures", "Failures"),
-        (Self::Active, "active", "Active"),
-        (Self::Scheduled, "scheduled", "Scheduled"),
-        (Self::Executed, "executed", "Executed"),
-    ];
-
-    fn matches(&self, kind: &Kind) -> bool {
-        use RunStatus::{Failed, Missed, NoChanges, Queued, Skipped, TimedOut};
-        match self {
-            Self::All => true,
-            Self::Active => matches!(kind, Kind::Run { running: true, .. }),
-            Self::HideRoutine => !matches!(Status::of(kind), Status::Run(NoChanges | Skipped)),
-            Self::Failures => matches!(Status::of(kind), Status::Run(Failed | TimedOut)),
-            Self::Scheduled => matches!(kind, Kind::Plan { .. }),
-            Self::Executed => !matches!(
-                Status::of(kind),
-                Status::Scheduled | Status::Run(Queued | Skipped | Missed)
-            ),
-            Self::Manual(statuses) => statuses.contains(&Status::of(kind)),
-            Self::Exclude(status) => Status::of(kind) != Status::Run(*status),
-        }
-    }
-
-    fn choose(&mut self, value: &str) -> bool {
-        if let Some((preset, ..)) = Self::PRESETS.into_iter().find(|(_, key, _)| *key == value) {
-            *self = preset;
-        } else if let Some(key) = value.strip_prefix(TOGGLE)
-            && let Some((_, status)) = Status::choices().find(|(value, _)| *value == key)
-        {
-            if let Self::Manual(statuses) = self {
-                if let Some(i) = statuses.iter().position(|s| *s == status) {
-                    statuses.remove(i);
-                    if statuses.is_empty() {
-                        *self = Self::All;
-                    }
-                } else {
-                    statuses.push(status);
-                }
-            } else {
-                *self = Self::Manual(vec![status]);
-            }
-        } else {
-            return false;
-        }
-        true
-    }
-
-    fn selector(&self, counts: &[usize; STATUSES.len() + 1]) -> ui::Select<()> {
-        let manual = match self {
-            Self::Manual(statuses) => Some(statuses),
-            _ => None,
-        };
-        let mut selected = "";
-        let presets = Self::PRESETS.into_iter().map(|(preset, key, label)| {
-            if self == &preset {
-                selected = key;
-            }
-            SelectOption::new(key, label).group("Presets")
-        });
-        let statuses = [true, false]
-            .into_iter()
-            .flat_map(|present| {
-                Status::choices().filter(move |(_, status)| (counts[status.index()] > 0) == present)
-            })
-            .map(|(key, status)| {
-                let option = SelectOption::new(format!("{TOGGLE}{key}"), status_label(key))
-                    .group("Individual statuses")
-                    .detail(counts[status.index()].to_string());
-                if manual.is_some_and(|statuses| statuses.contains(&status)) {
-                    option.icon(Icon::Check)
-                } else {
-                    option
-                }
-            });
-        let selector = ui::select()
-            .key(STATUS)
-            .label("Status")
-            .aria("Calendar status")
-            .size(ui::Size::Sm)
-            .options(presets.chain(statuses).collect::<Vec<_>>());
-        // Tern retains the last pointer pick until `value` changes. A
-        // placeholder alone would show only the last of several selections.
-        match self {
-            Self::Manual(statuses) => selector.value(format!("{} selected", statuses.len())),
-            Self::Exclude(_) => selector.value("Custom"),
-            _ => selector.value(selected),
-        }
+fn status(kind: &Kind) -> Status {
+    match *kind {
+        Kind::Plan { .. } => Status::Scheduled,
+        Kind::Run { status, .. } => Status::Run(status),
     }
 }
 
@@ -167,45 +27,32 @@ impl Facets {
     }
 
     pub(super) fn matches(&self, source: &Source) -> bool {
-        self.matches_repo(&source.repo) && self.status.matches(&source.kind)
+        self.matches_repo(&source.repo)
+            && self.status.matches(
+                status(&source.kind),
+                matches!(source.kind, Kind::Run { running: true, .. }),
+            )
     }
 
     pub(super) fn active(&self) -> bool {
-        self.repo.is_some() || self.status != StatusFilter::All
+        self.repo.is_some() || self.status.is_active()
     }
 
     pub(super) fn event(&mut self, event: &Event) -> bool {
-        if let Event::Action(a) = event
-            && a.act == "click"
-            && let Some(key) =
-                a.id.rsplit('.')
-                    .next()
-                    .and_then(|key| key.strip_prefix("cal-chip-"))
-            && let Some((_, status)) = Status::choices().find(|(name, _)| *name == key)
-        {
-            match (&self.status, status) {
-                (StatusFilter::HideRoutine, Status::Run(RunStatus::Skipped)) => {
-                    self.status = StatusFilter::Exclude(RunStatus::NoChanges)
-                }
-                (StatusFilter::HideRoutine, Status::Run(RunStatus::NoChanges)) => {
-                    self.status = StatusFilter::Exclude(RunStatus::Skipped)
-                }
-                (StatusFilter::Exclude(s), Status::Run(picked)) if *s == picked => {
-                    self.status = StatusFilter::All
-                }
-                (StatusFilter::Manual(statuses), _) if statuses.contains(&status) => {
-                    return self.status.choose(&format!("{TOGGLE}{key}"));
-                }
-                _ => return false,
-            }
+        if self.status.event(StatusScope::Calendar, event) {
             return true;
         }
-        let Event::Change(change) = event else {
-            return false;
-        };
-        match (change.id.rsplit('.').next(), change.value.as_str()) {
-            (Some(STATUS), Some(value)) => self.status.choose(value),
-            (Some(REPO), Some(value)) => {
+        match event {
+            Event::Action(action)
+                if action.act == "click" && action.id.rsplit('.').next() == Some(REPO_CHIP) =>
+            {
+                self.repo = None;
+                true
+            }
+            Event::Change(change) if change.id.rsplit('.').next() == Some(REPO) => {
+                let Some(value) = change.value.as_str() else {
+                    return false;
+                };
                 let repo = (!value.is_empty()).then(|| Path::new(value));
                 if self.repo.as_deref() != repo {
                     self.repo = repo.map(Path::to_owned);
@@ -216,107 +63,59 @@ impl Facets {
         }
     }
 
-    pub(super) fn chips(&self, page: ui::Col<()>) -> ui::Col<()> {
-        let excluded = match self.status {
-            StatusFilter::HideRoutine | StatusFilter::Exclude(_) => true,
-            StatusFilter::Manual(_) => false,
-            _ => return page,
-        };
-        let mut row = crate::cli::tern::layout::toolbar().key("cal-chips");
-        for (key, status) in Status::choices() {
-            let show = match &self.status {
-                StatusFilter::Manual(statuses) => statuses.contains(&status),
-                StatusFilter::HideRoutine => matches!(
-                    status,
-                    Status::Run(RunStatus::NoChanges | RunStatus::Skipped)
-                ),
-                StatusFilter::Exclude(s) => status == Status::Run(*s),
-                _ => false,
-            };
-            if show {
-                let label = status_label(key);
-                let prefix = if excluded { "− " } else { "" };
-                row = row.child(
-                    ui::button(format!("{prefix}{label}  ×"))
-                        .key(format!("cal-chip-{key}"))
-                        .title(format!("Remove {label} filter"))
-                        .on_click(()),
-                );
-            }
+    pub(super) fn chips(&self, repos: &Repositories<'_>) -> Vec<ui::Button<()>> {
+        let mut chips = self.status.chips(StatusScope::Calendar);
+        if let Some(repo) = self.repo.as_deref().and_then(Path::to_str) {
+            chips.push(repos.chip(REPO_CHIP, repo));
         }
-        page.child(row)
+        chips
     }
 
     pub(super) fn controls<'a>(
-        &self,
+        &'a self,
         row: ui::Row<()>,
         entries: impl Iterator<Item = &'a Entry>,
         search: &Filters,
-    ) -> ui::Row<()> {
-        let mut counts = [0; STATUSES.len() + 1];
-        let mut repos = BTreeSet::new();
-        // Keep the selected repo even when the search or time window hides it.
-        repos.extend(self.repo.as_deref().map(named_repo));
-        for entry in entries {
-            let source = &entry.source;
-            if source.matches(search) {
-                repos.insert(named_repo(&source.repo));
-                if self.matches_repo(&source.repo) {
-                    counts[Status::of(&source.kind).index()] += 1;
+    ) -> (ui::Row<()>, Repositories<'a>) {
+        let mut counts = StatusCounts::default();
+        let selected = self
+            .repo
+            .as_deref()
+            .and_then(Path::to_str)
+            .unwrap_or_default();
+        let repos = Repositories::new(
+            entries.filter_map(|entry| {
+                let source = &entry.source;
+                if !source.matches(search) {
+                    return None;
                 }
-            }
-        }
-        row.child(self.status.selector(&counts)).child(
-            ui::select()
-                .key(REPO)
-                .label("Repo")
-                .aria("Calendar repository")
-                .size(ui::Size::Sm)
-                .max(ui::Bound::w(ui::Extent::Ch(28.)))
-                .value(
-                    self.repo
-                        .as_deref()
-                        .and_then(Path::to_str)
-                        .unwrap_or_default(),
-                )
-                .options(repo_options(repos)),
-        )
+                if self.matches_repo(&source.repo) {
+                    counts[status(&source.kind).index()] += 1;
+                }
+                source.repo.to_str()
+            }),
+            selected,
+        );
+        let row = row
+            .child(self.status.selector(StatusScope::Calendar, &counts))
+            .child(repos.selector(REPO, selected).aria("Calendar repository"));
+        (row, repos)
     }
-}
-
-fn named_repo(path: &Path) -> (&OsStr, &Path) {
-    (path.file_name().unwrap_or(path.as_os_str()), path)
-}
-
-fn repo_options(repos: BTreeSet<(&OsStr, &Path)>) -> Vec<SelectOption> {
-    let mut options = Vec::with_capacity(repos.len() + 1);
-    options.push(SelectOption::new("", "All"));
-    let mut previous = None;
-    let mut repos = repos.into_iter().peekable();
-    while let Some((name, path)) = repos.next() {
-        let duplicate =
-            previous == Some(name) || repos.peek().is_some_and(|(next, _)| *next == name);
-        previous = Some(name);
-        if let Some(value) = path.to_str() {
-            let label = name.to_str().unwrap_or(value);
-            options.push(if duplicate || label == value {
-                SelectOption::new(value, value)
-            } else {
-                SelectOption::new(value, label).detail(value)
-            });
-        }
-    }
-    options
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Origin, clock::Slice, status_label};
+    use super::super::{Origin, RunStatus, clock::Slice, status_label};
     use super::*;
     use chrono::{DateTime, Utc};
     use serde_json::{Value, json};
     use std::rc::Rc;
-    use tern_sdk::{Key, wire::Change};
+    use tern_sdk::{
+        Key,
+        wire::{Action, Change},
+    };
+
+    const STATUS: &str = "cal-status";
 
     fn pick(facets: &mut Facets, key: &str, value: &str) {
         assert!(facets.event(&Event::Change(Change {
@@ -338,6 +137,18 @@ mod tests {
                 running,
             },
         }
+    }
+
+    #[test]
+    fn stored_calendar_picks_keep_their_wire_format() {
+        let prefs = json!({
+            "status": {"manual": ["scheduled", {"run": "timed_out"}]},
+            "repo": "/work/repo"
+        });
+        let facets: Facets = serde_json::from_value(prefs.clone()).unwrap();
+        assert!(facets.matches(&run("check", "/work/repo", RunStatus::TimedOut, false)));
+        assert!(!facets.matches(&run("check", "/work/repo", RunStatus::Failed, false)));
+        assert_eq!(serde_json::to_value(facets).unwrap(), prefs);
     }
 
     #[test]
@@ -436,7 +247,12 @@ mod tests {
         assert!(!facets.matches(&skipped));
         pick(&mut facets, STATUS, "toggle:failed");
         assert!(facets.active() && facets.matches(&skipped) && !facets.matches(&other));
-        pick(&mut facets, REPO, "");
+
+        assert!(facets.event(&Event::Action(Action {
+            id: format!("main.filters.{REPO_CHIP}"),
+            act: "click".into(),
+            ..Action::default()
+        })));
         assert!(!facets.active() && facets.matches(&other));
     }
 
@@ -488,6 +304,7 @@ mod tests {
         pick(&mut facets, STATUS, "toggle:failed");
         let row: ui::Node<()> = facets
             .controls(ui::row(), entries.iter(), &search("build"))
+            .0
             .into();
         let [status, repo] = row.child_nodes() else {
             panic!("expected status and repo selectors")
@@ -501,6 +318,7 @@ mod tests {
 
         let row: ui::Node<()> = facets
             .controls(ui::row(), entries.iter(), &search("remote"))
+            .0
             .into();
         let [status, repo] = row.child_nodes() else {
             panic!("expected status and repo selectors")

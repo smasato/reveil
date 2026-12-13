@@ -1631,7 +1631,7 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
         outln!("no tasks configured; add one with `reveil task add`");
         return Ok(());
     }
-    let rows = task_rows(config.tasks, &overrides);
+    let rows = task_rows(config.tasks, &overrides, repo_label);
     if let Some(session) = tern::connect()? {
         return tern::render(session, tern::tasks::tasks_view(&rows));
     }
@@ -1673,6 +1673,7 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
 fn task_rows(
     tasks: BTreeMap<String, crate::model::Task>,
     overrides: &BTreeMap<String, crate::model::Override>,
+    repo: impl Fn(&Path) -> String,
 ) -> Vec<TaskRow> {
     let now = chrono::Utc::now();
     let mut rows = tasks
@@ -1693,7 +1694,7 @@ fn task_rows(
                 model: task.model,
                 thinking: task.thinking,
                 advisor: task.advisor_model,
-                repo: repo_label(&task.repo),
+                repo: repo(&task.repo),
                 timeout: humantime::format_duration(std::time::Duration::from_secs(
                     task.timeout_secs,
                 ))

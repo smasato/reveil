@@ -17,6 +17,7 @@ use chrono::{DateTime, Local, SecondsFormat, TimeDelta, Utc};
 use estimate::{Estimate, Estimates, SAMPLE, WINDOW_DAYS, missing, span};
 use eyre::{Context, Result};
 use scenario::{Check, Scenario, prediction::Forecast};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
@@ -29,11 +30,13 @@ use tern_sdk::{Event, Key};
 const LIMIT: usize = 20;
 /// Rows listed at once. The search and the time buckets reach the rest.
 const LISTED: usize = 200;
+const RESCHEDULED: &str = "Rescheduled";
 /// The longest window `reveil schedule` previews.
 const MAX_AHEAD: TimeDelta = TimeDelta::days(366);
 
 /// How far ahead the timeline looks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum Range {
     /// The next [`LIMIT`] occurrences, however far away.
     #[default]
@@ -83,7 +86,8 @@ impl Range {
 }
 
 /// The schedule as a list or calendar, or a view of the capacity forecast.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum Mode {
     #[default]
     Schedule,
@@ -115,7 +119,8 @@ impl Mode {
 }
 
 /// What the bars of the time buckets compare.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum Metric {
     /// Scheduled occurrences.
     #[default]
@@ -223,13 +228,20 @@ pub(super) struct Occurrence {
 impl Occurrence {
     fn matches(&self, f: &Filters) -> bool {
         let kind = self.origin.label();
-        (f.status.is_empty() || f.status == kind)
+        let rescheduled = self.origin != Origin::Regular;
+        let selected = match f.status.as_str() {
+            "" => true,
+            RESCHEDULED => rescheduled,
+            label => label == kind,
+        };
+        selected
             && f.matches([
                 self.task.as_str(),
                 self.model.as_str(),
                 self.advisor.as_str(),
                 kind,
                 self.reason.as_str(),
+                if rescheduled { RESCHEDULED } else { "" },
             ])
     }
 
@@ -387,6 +399,17 @@ pub(super) struct Upcoming {
     slots: usize,
 }
 
+#[derive(Deserialize)]
+struct ViewSettings {
+    mode: Mode,
+    #[serde(default)]
+    range: Range,
+    #[serde(default)]
+    metric: Metric,
+    #[serde(default)]
+    bucket: String,
+}
+
 /// A future replacement suppresses every regular date through its due time.
 /// `after` can also be just before the first date of a later calendar week.
 fn scan_task(
@@ -408,6 +431,75 @@ fn scan_task(
 }
 
 impl Upcoming {
+    pub(super) fn mode_key(&self) -> &'static str {
+        self.mode.id()
+    }
+
+    pub(super) fn has_bucket(&self) -> bool {
+        match self.mode {
+            Mode::Schedule => !self.bucket.is_empty(),
+            Mode::Capacity | Mode::Waits => !self.forecast_bucket.is_empty(),
+            Mode::Calendar => false,
+        }
+    }
+
+    pub(super) fn clear_bucket(&mut self) {
+        match self.mode {
+            Mode::Schedule => self.bucket.clear(),
+            Mode::Capacity | Mode::Waits => self.forecast_bucket.clear(),
+            Mode::Calendar => (),
+        }
+    }
+
+    fn bucket_chip(&self, index: usize) -> ui::Button<()> {
+        let bucket = &self.buckets.list[index];
+        layout::chip("clear-bucket", &format!("Time bucket: {}", bucket.label))
+            .title(format!("Remove time bucket: {}", bucket.title))
+    }
+
+    pub(super) fn open_next(&mut self) {
+        self.mode = Mode::Schedule;
+        self.range = Range::Next;
+        self.clear_bucket();
+    }
+
+    pub(super) fn view_settings(&self) -> Value {
+        let mode = self.mode_key();
+        let range = self.range.id();
+        match self.mode {
+            Mode::Schedule => json!({
+                "mode": mode, "range": range, "metric": self.metric.id(), "bucket": self.bucket,
+            }),
+            Mode::Calendar => json!({ "mode": mode }),
+            Mode::Capacity | Mode::Waits => json!({
+                "mode": mode, "range": range, "bucket": self.forecast_bucket,
+            }),
+        }
+    }
+
+    /// Install a saved mode and its controls before reloading the schedule.
+    pub(super) fn apply_view_settings(&mut self, state: &Value) -> Result<()> {
+        let settings =
+            ViewSettings::deserialize(state).wrap_err("Invalid schedule view settings")?;
+        match settings.mode {
+            Mode::Schedule => {
+                self.range = settings.range;
+                self.metric = settings.metric;
+                self.bucket = settings.bucket;
+            }
+            Mode::Calendar if !self.calendar_available() => {
+                eyre::bail!("Calendar is unavailable in this Tern session");
+            }
+            Mode::Calendar => (), // Calendar restores its own controls.
+            Mode::Capacity | Mode::Waits => {
+                self.range = settings.range;
+                self.forecast_bucket = settings.bucket;
+            }
+        }
+        self.mode = settings.mode;
+        Ok(())
+    }
+
     pub(super) fn bucketed(&self) -> bool {
         !self.buckets.list.is_empty()
     }
@@ -418,6 +510,10 @@ impl Upcoming {
 
     pub(super) fn enable_calendar(&mut self) {
         self.calendar = Some(Box::default());
+    }
+
+    pub(super) fn calendar_available(&self) -> bool {
+        self.calendar.is_some()
     }
 
     /// Older renderers may advertise styles but reject a particular sheet.
@@ -445,7 +541,7 @@ impl Upcoming {
     fn modes(&self) -> impl Iterator<Item = Mode> {
         Mode::ALL
             .into_iter()
-            .filter(|mode| *mode != Mode::Calendar || self.calendar.is_some())
+            .filter(|mode| *mode != Mode::Calendar || self.calendar_available())
     }
 
     fn active_range(&self) -> Range {
@@ -731,13 +827,13 @@ impl Upcoming {
             .title(bucket.title.as_str())
     }
 
-    fn stats(&self, total: &Tally, tallies: &[Tally], now: DateTime<Utc>) -> ui::Stats<()> {
+    fn stats(&self, total: &Tally, tallies: &[Tally], now: DateTime<Utc>) -> ui::Row<()> {
         let counted = self.buckets.list.is_empty();
         let scheduled = StatItem::new(
             if counted { "Upcoming" } else { "Scheduled" },
             total.count.to_string(),
         )
-        .sub(format!("{} · Local time", self.range.label()));
+        .sub(format!("All · {} · Local time", self.range.label()));
         let load = match total.load_text() {
             Some(load) => {
                 let mut sub = format!(
@@ -755,8 +851,9 @@ impl Upcoming {
             None => StatItem::new("Estimated load", EMPTY),
         };
         let changed = total.rescheduled();
-        let mut rescheduled =
-            StatItem::new("Rescheduled", changed.to_string()).tone(if changed > 0 {
+        let mut rescheduled = StatItem::new(RESCHEDULED, changed.to_string())
+            .title("All rescheduled occurrences in this range")
+            .tone(if changed > 0 {
                 Tone::Warning
             } else {
                 Tone::Neutral
@@ -773,7 +870,26 @@ impl Upcoming {
         } else {
             StatItem::new(layout::NEXT_RUN, EMPTY)
         };
-        ui::stats([scheduled, load, rescheduled, last])
+        layout::summary([
+            (
+                scheduled,
+                if total.count > 0 {
+                    "summary-schedule-all"
+                } else {
+                    ""
+                },
+            ),
+            (load, ""),
+            (
+                rescheduled,
+                if changed > 0 {
+                    "summary-schedule-rescheduled"
+                } else {
+                    ""
+                },
+            ),
+            (last, ""),
+        ])
     }
 
     fn range_toolbar(&self) -> ui::Row<()> {
@@ -789,9 +905,10 @@ impl Upcoming {
             .child(range)
     }
 
-    fn bucket_card(&self, tallies: &[Tally]) -> ui::Card<()> {
+    fn bucket_card(&self, tallies: &[Tally], f: &Filters) -> ui::Card<()> {
         layout::card("Time buckets", ui::Icon::Chart)
             .key("time-buckets")
+            .meta("Matching runs across all buckets")
             .child(
                 layout::toolbar()
                     .child(ui::text("Compare by").tone(Tone::Muted))
@@ -804,7 +921,7 @@ impl Upcoming {
                         .aria("Compare time buckets by"),
                     ),
             )
-            .child(self.bucket_table(tallies))
+            .child(f.table(self.bucket_table(tallies)))
             .child(ui::text(
                 "Estimated load counts work when it is due. Capacity shows when slots are occupied.",
             ).tone(Tone::Muted))
@@ -905,7 +1022,7 @@ impl Upcoming {
                 .child(calendar.toolbar(cols));
         }
         let mut page = page.child(modes);
-        if self.mode != Mode::Calendar {
+        if !self.searchable() {
             page = page.child(self.range_toolbar());
         }
         if !self.errors.is_empty() {
@@ -918,8 +1035,8 @@ impl Upcoming {
         match (self.mode, &self.forecast) {
             (Mode::Schedule, _) => self.schedule_view(page, f, now),
             (Mode::Calendar, _) => self.calendar().unwrap().view(page, cols, now),
-            (Mode::Capacity, Some(forecast)) => forecast.capacity(self, page),
-            (Mode::Waits, Some(forecast)) => forecast.waits(self, page),
+            (Mode::Capacity, Some(forecast)) => forecast.capacity(self, page, f),
+            (Mode::Waits, Some(forecast)) => forecast.waits(self, page, f),
             (mode, None) => page.child(layout::empty(
                 &format!("{} forecast unavailable", mode.label()),
                 ui::Icon::Warn,
@@ -933,30 +1050,36 @@ impl Upcoming {
         let summary = self.stats(&total, &all, now);
         // The buckets count what the search and the schedule filter keep, so
         // each bar says what choosing its bucket lists.
-        let (matched, kept) = self.tally(self.matching(f));
+        let (matched, kept) = if f.status.is_empty() && f.text().trim().is_empty() {
+            (total, all)
+        } else {
+            self.tally(self.matching(f))
+        };
         let bucketed = self.bucketed();
-        let listed = self
-            .buckets
-            .position(&self.bucket)
-            .map_or(matched.count, |bucket| kept[bucket].count);
-        let mut filters = layout::toolbar().child(
+        let chosen = self.buckets.position(&self.bucket);
+        let listed = chosen.map_or(matched.count, |bucket| kept[bucket].count);
+        let mut filters = self.range_toolbar().child(
             ui::select()
                 .key("status")
                 .label("Schedule")
                 .aria("Schedule type")
                 .value(&f.status)
                 .options(
-                    std::iter::once(SelectOption::new("", "All"))
-                        .chain(
-                            [
-                                Origin::Regular,
-                                Origin::Manual,
-                                Origin::Usage,
-                                Origin::Agent,
-                            ]
-                            .map(|origin| SelectOption::new(origin.label(), origin.label())),
-                        )
-                        .collect::<Vec<_>>(),
+                    [
+                        SelectOption::new("", "All"),
+                        SelectOption::new(RESCHEDULED, RESCHEDULED),
+                    ]
+                    .into_iter()
+                    .chain(
+                        [
+                            Origin::Regular,
+                            Origin::Manual,
+                            Origin::Usage,
+                            Origin::Agent,
+                        ]
+                        .map(|origin| SelectOption::new(origin.label(), origin.label())),
+                    )
+                    .collect::<Vec<_>>(),
                 ),
         );
         if bucketed {
@@ -977,12 +1100,23 @@ impl Upcoming {
                     ),
             );
         }
-        let bar = f
-            .bar("Search tasks and models", listed, self.rows.len())
-            .child(filters);
-        let page = layout::list(page, summary, bar);
+        let mut chips = Vec::new();
+        if !f.status.is_empty() {
+            chips.push(layout::chip("clear-status", &f.status));
+        }
+        if let Some(index) = chosen {
+            chips.push(self.bucket_chip(index));
+        }
+        let page = f.toolbar(
+            page.child(summary),
+            "Search tasks and models",
+            listed.min(LISTED),
+            self.rows.len(),
+            Some(filters),
+            chips,
+        );
         let page = self.occurrences(page, f, now, listed);
-        page.children((bucketed && matched.count > 0).then(|| self.bucket_card(&kept)))
+        page.children((bucketed && matched.count > 0).then(|| self.bucket_card(&kept, f)))
     }
 
     fn occurrences(
@@ -1013,28 +1147,30 @@ impl Upcoming {
         let rows: Vec<_> = self.visible(f).map(|row| row.table_row(now)).collect();
         let shown = rows.len();
         page = page.child(
-            ui::table()
-                .key("upcoming")
-                .selectable(true)
-                .selected(&f.selected)
-                .col(Column::new("at", "Scheduled").priority(7.))
-                .col(Column::new("task", "Task").priority(6.).grow(1.))
-                .col(Column::new("kind", "Schedule").priority(5.))
-                .col(
-                    Column::new("rate", "Launch rate")
-                        .priority(4.)
-                        .align(TextAlign::End)
-                        .mono(true),
-                )
-                .col(
-                    Column::new("run", "Avg run")
-                        .priority(3.)
-                        .align(TextAlign::End)
-                        .mono(true),
-                )
-                .col(Column::new("model", "Model · effort").priority(2.))
-                .col(Column::new("advisor", "Advisor · effort").priority(1.))
-                .rows(rows),
+            f.table(
+                ui::table()
+                    .key("upcoming")
+                    .selectable(true)
+                    .selected(&f.selected)
+                    .col(Column::new("at", "Scheduled").priority(7.))
+                    .col(Column::new("task", "Task").priority(6.).grow(1.))
+                    .col(Column::new("kind", "Schedule").priority(5.))
+                    .col(
+                        Column::new("rate", "Launch rate")
+                            .priority(4.)
+                            .align(TextAlign::End)
+                            .mono(true),
+                    )
+                    .col(
+                        Column::new("run", "Avg run")
+                            .priority(3.)
+                            .align(TextAlign::End)
+                            .mono(true),
+                    )
+                    .col(Column::new("model", "Model · effort").priority(2.))
+                    .col(Column::new("advisor", "Advisor · effort").priority(1.))
+                    .rows(rows),
+            ),
         );
         if listed > shown {
             page = page.child(
@@ -1049,7 +1185,7 @@ impl Upcoming {
     }
 
     fn set_mode(&mut self, mode: Mode) -> Effect {
-        if self.mode == mode || (mode == Mode::Calendar && self.calendar.is_none()) {
+        if self.mode == mode || (mode == Mode::Calendar && !self.calendar_available()) {
             return Effect::None;
         }
         if mode == Mode::Calendar || self.mode == Mode::Calendar {
@@ -1744,6 +1880,12 @@ rrule = "FREQ=HOURLY"
 
         let text = plain(&schedule, &Filters::default(), now);
         assert!(text.contains("Rescheduled: 3 (1 manual · 1 usage · 1 agent)"));
+        let mut rescheduled = Filters::default();
+        RESCHEDULED.clone_into(&mut rescheduled.status);
+        assert_eq!(
+            tasks(&schedule, &rescheduled),
+            ["held", "throttled", "asked"]
+        );
         for (task, label) in [
             ("plain", "Regular"),
             ("held", "Manual change"),
@@ -1825,7 +1967,7 @@ rrule = "FREQ=HOURLY"
 
         let now_bucket = &schedule.buckets.list[0];
         let text = plain(&schedule, &all, now);
-        assert!(text.contains("Scheduled: 27 (Next 24 hours · Local time)"));
+        assert!(text.contains("Scheduled: 27 (All · Next 24 hours · Local time)"));
         assert!(text.contains("Rescheduled: 0"));
         assert!(text.contains(&format!("Peak: {} (2 runs)", now_bucket.label)));
         assert!(text.contains("Range Next 20  [Next 24 hours]  Next 7 days"));
@@ -1885,7 +2027,7 @@ rrule = "FREQ=HOURLY"
         assert_eq!(schedule.rows.len(), 289);
         assert_eq!(schedule.visible(&all).count(), LISTED);
         let text = plain(&schedule, &all, now);
-        assert!(text.contains("289 / 289"));
+        assert!(text.contains("200 / 289"));
         assert!(text.contains("Listing the first 200 of 289 matching runs."));
 
         // The last row of the range is past the cut, yet the search finds it.
@@ -1968,7 +2110,7 @@ rrule = "FREQ=HOURLY"
 
         // busy 24 × 15m and heavy 2h; idle, still and calm never start omp.
         let text = plain(&schedule, &all, now);
-        assert!(text.contains("Scheduled: 52 (Next 24 hours · Local time)"));
+        assert!(text.contains("Scheduled: 52 (All · Next 24 hours · Local time)"));
         assert!(
             text.contains(
                 "Estimated load: 8h (13 of 51 expected to start omp · 1 without history)"
@@ -2045,7 +2187,7 @@ rrule = "FREQ=HOURLY"
         let missing = search("not in the schedule");
         schedule.sync_filters(&missing);
         let text = plain(&schedule, &missing, now);
-        assert!(text.contains("Scheduled: 2 (Next 24 hours · Local time)"));
+        assert!(text.contains("Scheduled: 2 (All · Next 24 hours · Local time)"));
         assert!(text.contains("No matching scheduled runs"));
     }
 
@@ -2093,6 +2235,15 @@ rrule = "FREQ=HOURLY"
             "{text}"
         );
 
+        schedule.clear_bucket();
+        let whole_day = plain(&schedule, &all, now);
+        assert!(
+            whole_day
+                .lines()
+                .any(|line| line.contains("Execution slots") && line.contains("6%")),
+            "{whole_day}"
+        );
+        assert_eq!(schedule.key(&Key::named("right")), Effect::Redraw);
         assert_eq!(schedule.key(&Key::named("right")), Effect::Redraw);
         assert_eq!(schedule.forecast_bucket, schedule.buckets.list[1].id);
         assert_eq!(
@@ -2231,7 +2382,7 @@ rrule = "FREQ=HOURLY"
         assert_eq!(schedule.key(&Key::named("t")), Effect::Reload);
         schedule.fill(&config, &none, now);
         let text = plain(&schedule, &all, now);
-        assert!(text.contains("Scheduled: 0 (Next 24 hours · Local time)"));
+        assert!(text.contains("Scheduled: 0 (All · Next 24 hours · Local time)"));
         assert!(text.contains("Peak: —"));
         assert!(text.contains("No runs in the next 24 hours"));
         assert_eq!(schedule.key(&Key::named("right")), Effect::None);
@@ -2247,6 +2398,44 @@ rrule = "FREQ=HOURLY"
         assert_eq!(schedule.key(&chord), Effect::None);
         assert_eq!(schedule.key(&Key::named("t")), Effect::Reload);
         assert_eq!(schedule.range, Range::Next);
+    }
+
+    #[test]
+    fn saved_list_bucket_applies_on_reload_and_opens_next_without_it() {
+        let config = config(&[
+            ("early", "2026-01-01T00:10:00", "FREQ=DAILY"),
+            ("late", "2026-01-01T02:10:00", "FREQ=DAILY"),
+        ]);
+        let now = at("2026-01-01T00:00:00Z");
+        let overrides = BTreeMap::new();
+        let mut schedule = Upcoming {
+            range: Range::Day,
+            metric: Metric::Load,
+            ..Upcoming::default()
+        };
+        schedule.fill(&config, &overrides, now);
+        let bucket = schedule.buckets.list[schedule.rows[0].bucket].id.clone();
+        assert_eq!(schedule.choose(&bucket), Effect::Redraw);
+
+        let mut restored = Upcoming::default();
+        restored
+            .apply_view_settings(&schedule.view_settings())
+            .unwrap();
+        restored.fill(&config, &overrides, now);
+        assert_eq!(restored.mode_key(), "schedule");
+        assert!(restored.has_bucket());
+        assert_eq!(tasks(&restored, &Filters::default()), ["early"]);
+
+        let invalid = json!({ "mode": "capacity", "range": "week", "bucket": false });
+        assert!(restored.apply_view_settings(&invalid).is_err());
+        assert_eq!(tasks(&restored, &Filters::default()), ["early"]);
+
+        restored.open_next();
+        restored.fill(&config, &overrides, now);
+        assert!(!restored.has_bucket());
+        assert_eq!(restored.range, Range::Next);
+        assert_eq!(restored.metric, Metric::Load);
+        assert!(tasks(&restored, &Filters::default()).contains(&"late"));
     }
 
     /// The preview of the 24 hours after `now`.

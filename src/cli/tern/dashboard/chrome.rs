@@ -1,6 +1,6 @@
 use super::{
-    Action, Dashboard, EMPTY, TABS, Tab, actions, button, detail, feedback, field, items, lists,
-    needs_action, resources, run_detail,
+    ANALYSIS_REFRESH, Action, Dashboard, Dialog, EMPTY, REFRESH, TABS, Tab, actions, button,
+    detail, feedback, field, items, lists, needs_action, resources, run_detail,
 };
 use crate::cli::tern::{layout, model_name};
 use chrono::Utc;
@@ -25,6 +25,36 @@ impl Tab {
 }
 
 impl Dashboard {
+    pub(super) fn update_label(&self) -> (String, Tone) {
+        if self.reports_open() && self.reports.busy() && !self.reports.analytics() {
+            return ("Refreshing…".into(), Tone::Info);
+        }
+        let time = self
+            .updated
+            .map_or_else(|| EMPTY.to_owned(), |at| at.format("%H:%M:%S").to_string());
+        let snapshot = self.reading_older() || (self.reports_open() && !self.reports.analytics());
+        let interval =
+            if self.reports_open() || (self.tab == Tab::Schedule && !self.upcoming.searchable()) {
+                ANALYSIS_REFRESH
+            } else {
+                REFRESH
+            };
+        let stale = self.refresh_failed
+            || self.status_error.is_some()
+            || (!snapshot
+                && self.paused_at.is_none()
+                && self.updated.is_some_and(|at| {
+                    (Utc::now() - at.to_utc()).num_seconds() > 2 * interval.as_secs() as i64
+                }));
+        match (self.paused_at.is_some(), stale, snapshot) {
+            (true, true, _) => (format!("Paused · Stale · {time}"), Tone::Warning),
+            (true, _, _) => (format!("Paused · {time}"), Tone::Warning),
+            (_, true, _) => (format!("Stale · {time}"), Tone::Warning),
+            (_, _, true) => (format!("Snapshot · {time}"), Tone::Muted),
+            _ => (format!("Updated {time}"), Tone::Muted),
+        }
+    }
+
     fn status_bar(&self) -> ui::StatusBar<()> {
         let status = &self.status;
         let mut bar = ui::status().key("health");
@@ -47,6 +77,14 @@ impl Dashboard {
                 queued += usize::from(run["status"] == "queued");
                 action += usize::from(needs_action(run));
             }
+            let count = |text, key: &str, title: &str| {
+                let segment = ui::seg(text);
+                if self.browsing() && self.insight_task.is_none() && self.loaded_filter.is_none() {
+                    segment.key(key).title(title).on_click(())
+                } else {
+                    segment
+                }
+            };
             bar = bar
                 .child(
                     ui::seg("Daemon online")
@@ -64,34 +102,45 @@ impl Dashboard {
                     .priority(5.),
                 )
                 .child(
-                    ui::seg(format!("Working {working}"))
-                        .icon(Icon::Activity)
-                        .priority(3.),
+                    count(
+                        format!("Working {working}"),
+                        "summary-run-working",
+                        "Show working runs",
+                    )
+                    .icon(Icon::Activity)
+                    .priority(3.),
                 )
                 .child(
-                    ui::seg(format!("Queued {queued}"))
-                        .icon(Icon::Clock)
-                        .priority(4.),
+                    count(
+                        format!("Queued {queued}"),
+                        "summary-run-queued",
+                        "Show queued runs",
+                    )
+                    .icon(Icon::Clock)
+                    .priority(4.),
                 )
                 .child(
-                    ui::seg(format!("Needs action {action}"))
-                        .icon(Icon::Bell)
-                        .priority(9.)
-                        .tone(if action > 0 {
-                            Tone::Warning
-                        } else {
-                            Tone::Neutral
-                        }),
+                    count(
+                        format!("Needs action {action}"),
+                        "summary-run-needs",
+                        "Show runs needing action",
+                    )
+                    .icon(Icon::Bell)
+                    .priority(9.)
+                    .tone(if action > 0 {
+                        Tone::Warning
+                    } else {
+                        Tone::Neutral
+                    }),
                 );
         }
-        let at = self
-            .updated
-            .map_or_else(|| EMPTY.to_owned(), |t| t.format("%H:%M:%S").to_string());
+        let (text, tone) = self.update_label();
         bar.child(
-            ui::seg(format!("Updated {at}"))
+            ui::seg(text)
+                .key("updated")
                 .side("right")
-                .priority(2.)
-                .tone(Tone::Muted),
+                .priority(11.)
+                .tone(tone),
         )
     }
 
@@ -99,6 +148,9 @@ impl Dashboard {
         let label = TABS[self.tab as usize].1;
         let mut nav = layout::toolbar().key("nav");
         if self.browsing() && self.insight_task.is_none() {
+            if !self.links.is_empty() || self.loaded_filter.is_some() {
+                nav = nav.child(button("Back", "back").icon(Icon::Back).keys(["esc"]));
+            }
             if cols < 92 {
                 nav = nav.child(ui::icon(self.tab.icon()).aria(label)).child(
                     ui::select()
@@ -134,20 +186,37 @@ impl Dashboard {
             nav = nav.child(trail);
         }
         nav = nav.child(ui::spacer().grow(1.));
-        for (label, key, icon) in [
-            ("Quick open", "jump", Icon::Search),
-            ("Refresh", "refresh", Icon::Repeat),
-            ("Quit", "quit", Icon::LogOut),
+        let (pause, icon) = if self.paused_at.is_some() {
+            ("Resume", Icon::Play)
+        } else {
+            ("Pause", Icon::Pause)
+        };
+        for (label, key, icon, chord) in [
+            ("Saved views", "saved-views", Icon::Save, ""),
+            ("Display", "display", Icon::Sliders, ""),
+            ("Quick open", "jump", Icon::Search, "Ctrl+K"),
+            ("Refresh", "refresh", Icon::Repeat, "Ctrl+R"),
+            (pause, "pause", icon, "P"),
+            ("Shortcuts", "help", Icon::Help, "?"),
+            ("Quit", "quit", Icon::LogOut, "Q"),
         ] {
-            let mut control = button(if cols >= 124 { label } else { "" }, key)
+            if (key == "saved-views" && !self.can_save_view())
+                || (key == "display" && !self.configurable())
+            {
+                continue;
+            }
+            let text = cols >= 170 && !matches!(key, "help" | "quit")
+                || (cols >= 124 && matches!(key, "saved-views" | "display" | "refresh"));
+            let mut control = button(if text { label } else { "" }, key)
                 .aria(label)
                 .icon(icon)
-                .title(label);
-            if key == "jump" {
-                control = control.title("Quick open (Ctrl+K)");
-                if cols >= 148 {
-                    control = control.keys(["ctrl+k"]);
-                }
+                .title(if chord.is_empty() {
+                    label.to_owned()
+                } else {
+                    format!("{label} ({chord})")
+                });
+            if key == "pause" && self.paused_at.is_some() {
+                control = control.tone(Tone::Warning);
             }
             nav = nav.child(control);
         }
@@ -170,15 +239,31 @@ impl Dashboard {
         page
     }
 
-    fn hints(&self, cols: u32) -> ui::Row<()> {
+    fn hints(&self, cols: u32, full: bool) -> ui::Row<()> {
         let mut row = layout::toolbar();
         let hint = |key: &str, label: &str| {
-            ui::row()
+            let item = ui::row()
                 .align("center")
                 .gap("sm")
                 .child(ui::kbd([key]))
-                .child(ui::text(label).tone(Tone::Muted))
+                .child(ui::text(label).tone(if full { Tone::Neutral } else { Tone::Muted }));
+            if full {
+                item.min(ui::Bound::w(ui::Extent::Ch(25.)))
+            } else {
+                item
+            }
         };
+        if !full && let Some(dialog) = &self.dialog {
+            return match dialog {
+                Dialog::Help => row.child(hint("esc", "Close shortcuts")),
+                Dialog::Views(_) => row
+                    .child(hint("enter", "Save view"))
+                    .child(hint("esc", "Cancel")),
+                Dialog::Display(_) => row
+                    .child(hint("ctrl+enter", "Apply"))
+                    .child(hint("esc", "Cancel")),
+            };
+        }
         if self.pending.is_some() {
             return row
                 .child(hint("ctrl+enter", "Confirm"))
@@ -190,20 +275,11 @@ impl Dashboard {
                 .child(hint("enter", "Open"))
                 .child(hint("esc", "Close"));
         }
-        let can_clear_filters =
-            self.browsing() && self.insight_task.is_none() && self.has_active_filters();
         if self.searching {
             return row
                 .child(hint("enter", "Finish search"))
-                .child(hint("ctrl+u", "Clear"))
-                .child(hint(
-                    "esc",
-                    if can_clear_filters {
-                        "Clear filters"
-                    } else {
-                        "Back"
-                    },
-                ));
+                .child(hint("ctrl+u", "Clear search"))
+                .child(hint("esc", "Keep search"));
         } else if let Some(run) = &self.run {
             row = row.child(hint("tab", "Section"));
             if run_detail::has_tab(&run["run"]) {
@@ -246,8 +322,14 @@ impl Dashboard {
                         .child(hint("←→", "Day"))
                         .child(hint("[ ]", "Week"))
                         .child(hint("g", "Today"));
+                    if full {
+                        row = row.child(hint("space", "Agenda / grid"));
+                    }
                     if calendar.in_agenda() {
-                        row = row.child(hint("esc", "Grid"));
+                        row = row.child(hint("esc", "Back to grid"));
+                        if full {
+                            row = row.child(hint("PgUp PgDn", "Previous / next page"));
+                        }
                     } else {
                         if calendar.can_switch_period(cols) {
                             row = row.child(hint("t", "Range"));
@@ -267,7 +349,7 @@ impl Dashboard {
             if self.searchable() {
                 row = row.child(hint("/", "Search"));
                 if !self.selected().is_empty() {
-                    if cols >= 92 {
+                    if full || cols >= 92 {
                         row = row.child(hint("↑↓", "Select"));
                     }
                     row = row.child(hint(
@@ -285,17 +367,65 @@ impl Dashboard {
             } else {
                 hint("tab", "Switch")
             });
-            if can_clear_filters
-                && !(self.tab == Tab::Schedule
-                    && self.upcoming.calendar().is_some_and(|c| c.in_agenda()))
-            {
-                row = row.child(hint("esc", "Clear filters"));
+            if self.loaded_filter.is_some() || !self.links.is_empty() {
+                row = row.child(hint("esc", "Back"));
             }
         }
-        if cols >= 105 {
+        if full {
+            row = row
+                .child(hint("ctrl+k", "Quick open"))
+                .child(hint("ctrl+r", "Refresh"))
+                .child(hint(
+                    "p",
+                    if self.paused_at.is_some() {
+                        "Resume auto-refresh"
+                    } else {
+                        "Pause auto-refresh"
+                    },
+                ))
+                .child(hint("?", "Close shortcuts"));
+            if self.insight_task.is_none() {
+                row = row.child(hint(
+                    "shift+tab",
+                    if self.browsing() {
+                        "Previous tab"
+                    } else {
+                        "Previous section"
+                    },
+                ));
+            }
+            if self.searchable() {
+                row = row
+                    .child(hint("ctrl+u", "Clear while searching"))
+                    .child(hint("esc", "Finish search, keep filters"));
+            }
+        } else if cols >= 85 {
+            row = row.child(hint("?", "Shortcuts"));
+        }
+        if full || cols >= 105 {
             row = row.child(hint("q", "Quit"));
         }
         row
+    }
+
+    fn shortcuts(&self, cols: u32) -> ui::Overlay<()> {
+        let screen = if self.run.is_some() {
+            "Run details"
+        } else if self.task.is_some() {
+            "Task details"
+        } else if self.insight_task.is_some() {
+            "Insights history"
+        } else {
+            TABS[self.tab as usize].1
+        };
+        ui::overlay()
+            .key("shortcuts")
+            .modal(true)
+            .size("lg")
+            .head(format!("Keyboard shortcuts · {screen}"))
+            .icon(Icon::Keyboard)
+            .child(self.hints(cols, true))
+            .foot(layout::toolbar().child(button("Close", "help-close").keys(["esc"])))
     }
 
     pub(super) fn view(&self, cols: u32) -> View {
@@ -303,7 +433,7 @@ impl Dashboard {
         let online = !self.status.is_null();
         let page = self.header(cols);
         let f = self.filter();
-        let now = Utc::now();
+        let now = self.paused_at.unwrap_or_else(Utc::now);
         let view = if let Some(value) = &self.run {
             dock = dock.child(actions::run_buttons(
                 &value["run"],
@@ -379,8 +509,14 @@ impl Dashboard {
         if let Some(error) = &self.error {
             dock = dock.child(feedback(&Tone::Error, error));
         }
-        let view = view.dock(dock.child(self.hints(cols)).child(self.status_bar()));
-        if let Some(action) = &self.pending {
+        let view = view.dock(dock.child(self.hints(cols, false)).child(self.status_bar()));
+        if let Some(dialog) = &self.dialog {
+            view.layer([match dialog {
+                Dialog::Help => self.shortcuts(cols),
+                Dialog::Views(form) => self.saved_views(form),
+                Dialog::Display(editor) => editor.view(),
+            }])
+        } else if let Some(action) = &self.pending {
             view.layer([self.confirmation(action)])
         } else if let Some(picker) = &self.picker {
             view.layer([picker.view()])

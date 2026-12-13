@@ -1,42 +1,57 @@
 use super::{
-    Calendar, Day, Entry, Kind, Origin, PAGE, Period, RunStatus, WEEK_COLS, Zoom,
+    Agenda, Calendar, Day, Entry, FIRST_DATE, Kind, LAST_DATE, Origin, PAGE, Period, RunStatus,
+    Subset, WEEK_COLS, Zoom,
     layout::{Block, Scale},
     span,
 };
-use crate::cli::tern::{layout, local_time_tz};
-use chrono::{DateTime, Local, TimeDelta, Timelike, Utc};
+use crate::cli::tern::{facets::Repositories, layout, local_time_tz, status_tone};
+use chrono::{DateTime, Datelike, Local, NaiveDate, TimeDelta, Timelike, Utc};
 use std::{
     collections::BTreeMap,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
 };
 use tern_sdk::ui::{
-    self, Actions, Column, Icon, SelectOption, TableRow, Tone,
+    self, Actions, Column, Icon, SelectOption, TableRow, TextCell, Tone,
     html::{self, El},
 };
 
 #[derive(Default)]
-struct Outcomes {
-    success: usize,
-    failed: usize,
-    warning: usize,
-    skipped: usize,
+struct Counts([usize; Subset::ALL.len()]);
+
+impl Counts {
+    fn add(&mut self, entry: &Entry) {
+        if let Some(kind) = entry.subset() {
+            self.0[kind as usize] += 1;
+        }
+    }
+
+    fn get(&self, kind: Subset) -> usize {
+        self.0[kind as usize]
+    }
 }
 
-impl Outcomes {
-    fn add(&mut self, entry: &Entry) {
-        if let Kind::Run { status, .. } = entry.source.kind {
-            match status {
-                RunStatus::Success => self.success += 1,
-                RunStatus::Failed | RunStatus::TimedOut => self.failed += 1,
-                RunStatus::Skipped => self.skipped += 1,
-                RunStatus::Attention
-                | RunStatus::Interrupted
-                | RunStatus::Unknown
-                | RunStatus::Missed => self.warning += 1,
-                _ => (),
-            }
-        }
+impl Subset {
+    fn count_button(self, count: usize, date: NaiveDate) -> El<()> {
+        let kind = self.key();
+        let title = format!(
+            "{} · {count} shown · {}",
+            self.title(),
+            date.format("%A, %B %-d, %Y")
+        );
+        let class = match self {
+            Self::Failures => "cal-count cal-failed",
+            Self::Warnings => "cal-count cal-warning",
+            Self::Success => "cal-count cal-success",
+            Self::Due | Self::Skipped => "cal-count",
+        };
+        html::button("")
+            .class(class)
+            .key(kind)
+            .aria(&title)
+            .title(title)
+            .child(html::span(format!("{count} {kind}")))
+            .actions(Actions::new().click(format!("calendar-count:{kind}:{date}")))
     }
 }
 
@@ -44,7 +59,6 @@ impl Outcomes {
 struct Totals {
     actual: f64,
     load: f64,
-    planned: usize,
     unknown: usize,
 }
 
@@ -53,7 +67,6 @@ impl Totals {
         match &entry.source.kind {
             Kind::Run { .. } => self.actual += entry.seconds(),
             Kind::Plan { estimate, .. } => {
-                self.planned += usize::from(entry.slice.start == entry.at);
                 if let Some(e) = estimate {
                     // Apportion expected load across civil days, not the
                     // unweighted height of the card or the wall-clock gap.
@@ -114,14 +127,12 @@ impl Palette {
     }
 }
 
-fn repo_name(path: &Path) -> &str {
-    path.file_name()
-        .unwrap_or(path.as_os_str())
-        .to_str()
-        .unwrap_or_default()
-}
-
-fn repositories(repos: BTreeMap<&Path, Totals>, total: f64, palette: &Palette) -> El<()> {
+fn repositories(
+    repos: BTreeMap<&Path, Totals>,
+    total: f64,
+    palette: &Palette,
+    names: &Repositories<'_>,
+) -> El<()> {
     let mut segments: Vec<_> = repos
         .into_iter()
         .filter(|(_, t)| t.actual + t.load > 0.)
@@ -136,7 +147,7 @@ fn repositories(repos: BTreeMap<&Path, Totals>, total: f64, palette: &Palette) -
                 .class(format!("cal-share {}", palette.colour(repo)))
                 .basis(seconds / total)
                 .title(format!("{} · {}", repo.display(), t.summary()))
-                .child(html::div().text(repo_name(repo)))
+                .child(html::div().text(names.label(repo.to_str().unwrap_or_default())))
                 .child(
                     html::div()
                         .class("cal-bar")
@@ -192,7 +203,9 @@ impl Entry {
                     title.push_str(reason);
                 }
             }
-            Kind::Run { id, .. } => title.push_str(&format!("\n{id}")),
+            Kind::Run { id, segment, .. } => {
+                title.push_str(&format!("\n{id} · Segment {segment}"));
+            }
         }
         title
     }
@@ -215,49 +228,82 @@ impl Calendar {
         }
         match entry.source.kind {
             Kind::Plan { .. } => "cal-purple",
-            Kind::Run { running: true, .. } => "cal-blue",
-            Kind::Run { status, .. } => match status {
-                RunStatus::Success => "cal-green",
-                RunStatus::Failed | RunStatus::TimedOut => "cal-red",
-                RunStatus::NoChanges | RunStatus::Skipped | RunStatus::Cancelled => "cal-muted",
-                _ => "cal-orange",
+            Kind::Run { status, .. } => match status_tone(status) {
+                Tone::Success => "cal-green",
+                Tone::Error => "cal-red",
+                Tone::Warning => "cal-orange",
+                Tone::Info => "cal-blue",
+                Tone::Pending => "cal-purple",
+                _ => "cal-muted",
             },
         }
     }
 
     pub(in crate::cli::tern::upcoming) fn toolbar(&self, cols: u32) -> ui::Row<()> {
-        let period = if self.agenda {
+        let period = if self.agenda.is_some() {
             Period::Day
         } else {
             self.period(cols)
         };
-        let (prev, next, unit) = match period {
-            Period::Day => ("cal-prev-day", "cal-next-day", "day"),
-            Period::Three => ("cal-prev-three", "cal-next-three", "three days"),
-            Period::Week => ("cal-prev-week", "cal-next-week", "week"),
-        };
-        let label = if period == Period::Day {
-            self.date().format("%a, %b %-d, %Y").to_string()
-        } else {
-            let first = self.first();
-            let last = first + TimeDelta::days(self.range(cols).len() as i64 - 1);
-            format!("{} – {}", first.format("%b %-d"), last.format("%b %-d, %Y"))
+        let (prev, next, unit, step) = match period {
+            Period::Day => ("cal-prev-day", "cal-next-day", "day", 1),
+            Period::Three => ("cal-prev-three", "cal-next-three", "three days", 3),
+            Period::Week => ("cal-prev-week", "cal-next-week", "week", 7),
         };
         let mut row = layout::toolbar()
             .key("calendar-controls")
+            .child(button("Today", "cal-today").title("Return to today (g)"))
             .child(
-                button("", prev)
-                    .icon(Icon::ArrowLeft)
-                    .aria(format!("Previous {unit}")),
-            )
-            .child(button("Today", "cal-today"))
-            .child(
-                button("", next)
-                    .icon(Icon::ArrowRight)
-                    .aria(format!("Next {unit}")),
-            )
-            .child(ui::text(label));
-        if !self.agenda {
+                layout::toolbar()
+                    .gap("xs")
+                    .child(
+                        button("", prev)
+                            .icon(Icon::ArrowLeft)
+                            .disabled(self.shifted_date(-step).is_none())
+                            .aria(format!("Previous {unit}")),
+                    )
+                    .child(
+                        ui::date()
+                            .key("cal-date")
+                            .role("calendar-jump")
+                            .aria("Jump to date")
+                            .title("Jump to date")
+                            .value(self.date().to_string())
+                            .today(self.now.with_timezone(&Local).date_naive().to_string())
+                            .min(FIRST_DATE.to_string())
+                            .max(LAST_DATE.to_string()),
+                    )
+                    .child(
+                        button("", next)
+                            .icon(Icon::ArrowRight)
+                            .disabled(self.shifted_date(step).is_none())
+                            .aria(format!("Next {unit}")),
+                    ),
+            );
+        if period != Period::Day {
+            let first = self.first();
+            let last = first + TimeDelta::days(self.range(cols).len() as i64 - 1);
+            row = row.child(
+                ui::text(if first.month() == last.month() {
+                    format!("{}–{}", first.format("%b %-d"), last.day())
+                } else {
+                    format!("{}–{}", first.format("%b %-d"), last.format("%b %-d"))
+                })
+                .tone(Tone::Muted),
+            );
+        }
+        if let Some(agenda) = &self.agenda {
+            if agenda
+                .drill
+                .as_ref()
+                .is_some_and(|d| d.group_position.is_some())
+            {
+                row = row.child(button("Back to group", "cal-back").title("Back to group (Esc)"));
+            }
+            if agenda.ids().is_some() {
+                row = row.child(button("Whole day", "cal-whole-day"));
+            }
+        } else {
             if self.can_switch_period(cols) {
                 let choices = [("week", "Week"), ("three", "3 Days"), ("day", "Day")];
                 row = row.child(
@@ -302,12 +348,17 @@ impl Calendar {
                     button("Fit day", "cal-fit").title("Fit the displayed hours without scrolling"),
                 );
             }
-        } else if self.group.is_some() {
-            row = row.child(button("Whole day", "cal-whole-day"));
         }
         row.child(
-            button(if self.agenda { "Grid" } else { "Agenda" }, "cal-agenda")
-                .title("Toggle the selected day's agenda (Space)"),
+            button(
+                if self.agenda.is_some() {
+                    "Grid"
+                } else {
+                    "Agenda"
+                },
+                "cal-agenda",
+            )
+            .title("Toggle the selected day's agenda (Space)"),
         )
     }
 
@@ -321,28 +372,40 @@ impl Calendar {
         let range = self.range(cols);
         let days = &self.days[range.clone()];
         let shown = days.iter().map(|d| d.visible.len()).sum();
-        let entries = days.iter().flat_map(|day| &day.entries).filter(|entry| {
-            self.group
-                .as_ref()
-                .is_none_or(|ids| ids.contains(&entry.id))
-        });
-        let count = if self.group.is_some() {
+        let ids = self.agenda.as_ref().and_then(Agenda::ids);
+        let entries = days
+            .iter()
+            .flat_map(|day| &day.entries)
+            .filter(|entry| ids.is_none_or(|ids| ids.contains(&entry.id)));
+        let count = if ids.is_some() {
             entries.clone().count()
         } else {
             days.iter().map(|d| d.entries.len()).sum()
         };
-        let filters = self
-            .filters
-            .bar("Search task, repository or status", shown, count);
-        let mut filters = self.options(self.prefs.facets.controls(filters, entries, &self.filters));
+        let (controls, names) =
+            self.prefs
+                .facets
+                .controls(layout::toolbar(), entries, &self.filters);
+        let controls = self.options(controls);
+        let chips = self.chips(&names);
+        let placeholder = "Search task, repository or status";
         let mut page = page;
         if let Some(error) = &self.save_error {
             page = page.child(ui::text(error.as_str()).tone(Tone::Warning));
         }
-        if self.agenda {
-            return self.agenda_view(self.prefs.facets.chips(page.child(filters)));
+        if let Some(agenda) = &self.agenda {
+            let page = self.filters.toolbar(
+                page.child(self.agenda_summary(agenda)),
+                placeholder,
+                shown,
+                count,
+                Some(controls),
+                chips,
+            );
+            return self.agenda_view(page, &names);
         }
         let today = now.with_timezone(&Local);
+        let first = self.first();
         let mut totals = Totals::default();
         let mut repos = BTreeMap::<&Path, Totals>::new();
         let mut head = html::div().key("dates").class("cal-cols cal-dates").child(
@@ -352,12 +415,12 @@ impl Calendar {
                 .title(today.format("%Z %:z").to_string()),
         );
         for i in range.clone() {
-            let date = self.first() + TimeDelta::days(i as i64);
+            let date = first + TimeDelta::days(i as i64);
             let mut day = Totals::default();
-            let mut outcomes = Outcomes::default();
+            let mut counts = Counts::default();
             for entry in self.days[i].matching() {
                 day.add(entry);
-                outcomes.add(entry);
+                counts.add(entry);
                 repos.entry(&entry.source.repo).or_default().add(entry);
             }
             totals.actual += day.actual;
@@ -370,50 +433,43 @@ impl Calendar {
             if i == index {
                 class.push_str(" cal-focus");
             }
-            let Outcomes {
-                success,
-                failed,
-                skipped,
-                ..
-            } = outcomes;
-            let mut date_button = html::button("")
-                .class(class)
-                .key(format!("cal-day-{i}"))
-                .on_click(())
-                .title(format!(
-                    "{} · {success} success · {failed} failed (incl. timeout) · {skipped} skipped",
-                    day.summary()
-                ))
-                .child(html::strong(date.format("%a %-d").to_string()))
-                .child(html::span(format!(
-                    "{} · {} due",
-                    span(day.actual),
-                    day.planned
-                )));
-            if success + failed + skipped > 0 {
-                let text = if failed > 0 {
-                    format!("{failed} fail · {success} ok · {skipped} skip")
-                } else {
-                    format!("{success} ok · {skipped} skip")
-                };
-                date_button = date_button.child(html::span(text).class(if failed > 0 {
-                    "cal-failed"
-                } else {
-                    "cal-outcomes"
-                }));
-            }
-            head = head.child(date_button);
+            let count_buttons = Subset::ALL.into_iter().filter_map(|kind| {
+                let count = counts.get(kind);
+                (count > 0).then(|| kind.count_button(count, date))
+            });
+            let date_label = date.format("%A, %B %-d, %Y");
+            head = head.child(
+                html::div()
+                    .class(class)
+                    .key(format!("date{i}"))
+                    .child(
+                        html::button("")
+                            .class("cal-date-pick")
+                            .key(format!("cal-day-{i}"))
+                            .on_click(())
+                            .aria(format!("Select {date_label}"))
+                            .title(format!("{date_label} · {}", day.summary()))
+                            .child(html::strong(date.format("%a %-d").to_string()))
+                            .child(html::span(span(day.actual)).class("cal-date-actual")),
+                    )
+                    .child(html::div().class("cal-counts").children(count_buttons)),
+            );
         }
-        filters = filters.child(
-            ui::text(totals.summary())
-                .tone(Tone::Muted)
-                .title("Slot time so far · expected load at the observed launch rate"),
+        let summary = ui::text(totals.summary()).tone(Tone::Muted).title(
+            "Matching slots in the displayed hours · expected load at the observed launch rate",
         );
-        let mut page = self.prefs.facets.chips(page.child(filters));
+        let mut page = self.filters.toolbar(
+            page.child(summary),
+            placeholder,
+            shown,
+            count,
+            Some(controls),
+            chips,
+        );
         let total = totals.actual + totals.load;
         let show_repo = repos.len() > 1;
         if show_repo && total > 0. {
-            page = page.child(repositories(repos, total, &self.palette));
+            page = page.child(repositories(repos, total, &self.palette, &names));
         }
         let selection = match self.selected() {
             Some(entry) => {
@@ -458,9 +514,9 @@ impl Calendar {
         let now_minute = f64::from(today.num_seconds_from_midnight()) / 60.;
         let now_fraction = (now_minute - f64::from(window.from)) / f64::from(window.minutes());
         for i in range {
-            let date = self.first() + TimeDelta::days(i as i64);
+            let date = first + TimeDelta::days(i as i64);
             let mut day = self
-                .column(&self.days[i], scale, lanes, show_repo)
+                .column(&self.days[i], scale, lanes, show_repo.then_some(&names))
                 .key(format!("day{i}"));
             if date == today.date_naive() && (0.0..1.0).contains(&now_fraction) {
                 day = day.child(
@@ -480,10 +536,10 @@ impl Calendar {
         page.child(
             html::div()
                 .key("cal")
-                .class(match days.len() {
-                    1 => "cal-frame cal-day",
-                    3 => "cal-frame cal-three",
-                    _ => "cal-frame",
+                .class(match self.period(cols) {
+                    Period::Day => "cal-frame cal-day",
+                    Period::Three => "cal-frame cal-three",
+                    Period::Week => "cal-frame",
                 })
                 .grow(1.)
                 .shrink(1.)
@@ -493,7 +549,13 @@ impl Calendar {
         )
     }
 
-    fn column(&self, day: &Day, scale: Scale, limit: usize, show_repo: bool) -> El<()> {
+    fn column(
+        &self,
+        day: &Day,
+        scale: Scale,
+        limit: usize,
+        names: Option<&Repositories<'_>>,
+    ) -> El<()> {
         let mut column = html::div().class("cal-column");
         let mut cursor = 0.;
         let selected = day.position(&self.filters.selected);
@@ -513,7 +575,7 @@ impl Calendar {
                     let fraction = (block.bottom - block.top) / height;
                     let active = selected.is_some_and(|i| block.rows.contains(&i));
                     lane = lane.child(
-                        self.card(day, &block, active, scale, show_repo)
+                        self.card(day, &block, active, scale, names)
                             .basis(fraction)
                             .shrink(0.),
                     );
@@ -533,20 +595,22 @@ impl Calendar {
         block: &Block,
         selected: bool,
         scale: Scale,
-        show_repo: bool,
+        names: Option<&Repositories<'_>>,
     ) -> El<()> {
         let entry = day.at(block.rows.start);
         let active = if selected { " cal-active" } else { "" };
         if block.rows.len() > 1 {
             let count = block.rows.len();
-            let mut outcomes = Outcomes::default();
+            let mut failed = 0;
+            let mut warning = 0;
             for index in block.rows.clone() {
-                outcomes.add(day.at(index));
+                match day.at(index).subset() {
+                    Some(Subset::Failures) => failed += 1,
+                    Some(Subset::Warnings) => warning += 1,
+                    _ => (),
+                }
             }
             let time = entry.slice.start.with_timezone(&Local).format("%H:%M");
-            let Outcomes {
-                failed, warning, ..
-            } = outcomes;
             let title = format!(
                 "{time} · {count} entries · {failed} failed · {warning} warnings · Open group"
             );
@@ -567,11 +631,16 @@ impl Calendar {
                 .actions(Actions::new().click(format!("calendar-more:{count}:{}", entry.id)));
         }
         let source = &entry.source;
-        let style = if matches!(source.kind, Kind::Plan { .. }) {
-            "cal-plan"
-        } else {
-            "cal-run"
-        };
+        let dashed = matches!(source.kind, Kind::Plan { .. })
+            || self.prefs.by_status
+                && matches!(
+                    source.kind,
+                    Kind::Run {
+                        status: RunStatus::Queued,
+                        ..
+                    }
+                );
+        let style = if dashed { "cal-dashed" } else { "cal-run" };
         let pixels = (entry.slice.bottom - entry.slice.top) * f64::from(scale.height);
         let title = match source.kind {
             Kind::Plan {
@@ -610,8 +679,10 @@ impl Calendar {
             card = card.class(format!("cal-card {style} {colour}{active}"));
         }
         card = card.child(html::strong(title));
-        if show_repo && pixels >= 54. {
-            card = card.child(html::span(repo_name(&source.repo)));
+        if let Some(names) = names.filter(|_| pixels >= 54.) {
+            card = card.child(html::span(
+                names.label(source.repo.to_str().unwrap_or_default()),
+            ));
         }
         if pixels >= 37. {
             card = card.child(html::span(entry.duration()).class("cal-duration"));
@@ -619,18 +690,62 @@ impl Calendar {
         card
     }
 
-    fn agenda_view(&self, mut page: ui::Col<()>) -> ui::Col<()> {
+    fn agenda_summary(&self, agenda: &Agenda) -> ui::Row<()> {
         let day = self.day();
-        let count = day.visible.len();
-        if let Some(ids) = &self.group {
-            page = page.child(
-                ui::text(format!("Selected group · {count} of {} entries", ids.len()))
-                    .tone(Tone::Muted),
+        let shown = day.visible.len();
+        if let Some(drill) = &agenda.drill {
+            let title = if drill.group_position.is_some() {
+                format!("{} · Selected group", drill.kind.title())
+            } else {
+                drill.kind.title().into()
+            };
+            let scope = if drill.kind == Subset::Due {
+                "occurrences"
+            } else {
+                "calendar slices"
+            };
+            return layout::toolbar().child(
+                ui::text(format!("{title} · {shown} of {} {scope}", drill.ids.len()))
+                    .tone(if drill.kind == Subset::Failures {
+                        Tone::Error
+                    } else {
+                        Tone::Muted
+                    })
+                    .title("Entries behind the count in the displayed local-time window"),
             );
         }
+        if let Some(ids) = &agenda.group {
+            let mut summary = layout::toolbar().child(
+                ui::text(format!("Selected group · {shown} of {} entries", ids.len()))
+                    .tone(Tone::Muted),
+            );
+            let failed = day
+                .matching()
+                .filter(|e| e.subset() == Some(Subset::Failures))
+                .count();
+            if failed > 0 {
+                summary = summary.child(
+                    ui::button(format!("Failure history · {failed}"))
+                        .key("cal-group-failures")
+                        .on_click(())
+                        .tone(Tone::Error)
+                        .title("Show only failed and timed-out slices from this group"),
+                );
+            }
+            return summary;
+        }
+        layout::toolbar().child(ui::text("Day agenda").tone(Tone::Muted))
+    }
+
+    fn agenda_view(&self, mut page: ui::Col<()>, names: &Repositories<'_>) -> ui::Col<()> {
+        let day = self.day();
+        let count = day.visible.len();
         if count == 0 {
             return page.child(
-                if self.has_filters() || !self.filters.text().is_empty() || self.group.is_some() {
+                if self.has_filters()
+                    || !self.filters.text().is_empty()
+                    || self.agenda.as_ref().and_then(Agenda::ids).is_some()
+                {
                     layout::no_matches("No matching entries").frame(true)
                 } else {
                     layout::empty("No entries on this day", Icon::History, "").frame(true)
@@ -652,31 +767,60 @@ impl Calendar {
         }
         let rows = (first..end).map(|i| {
             let e = day.at(i);
-            TableRow::new(&e.id)
-                .cell(
-                    "time",
-                    e.slice
-                        .start
-                        .with_timezone(&Local)
-                        .format("%H:%M:%S %:z")
-                        .to_string(),
-                )
+            let time = TextCell::new(
+                e.slice
+                    .start
+                    .with_timezone(&Local)
+                    .format("%H:%M:%S %:z")
+                    .to_string(),
+            )
+            .title(format!(
+                "Calendar slice: {} – {}",
+                local_time_tz(e.slice.start),
+                local_time_tz(e.slice.end),
+            ));
+            let mut status = TextCell::new(e.source.label());
+            if matches!(e.source.kind, Kind::Plan { .. }) {
+                status = status.dot(Tone::Pending);
+            }
+            let mut row = TableRow::new(&e.id)
+                .cell("time", time)
                 .cell("task", e.source.task.as_str())
-                .cell("status", e.source.label())
                 .cell("duration", e.duration())
-                .cell("repo", repo_name(&e.source.repo))
+                .cell(
+                    "repo",
+                    TextCell::new(names.label(e.source.repo.to_str().unwrap_or_default()))
+                        .title(e.source.repo.display().to_string()),
+                );
+            if let Kind::Run {
+                id,
+                segment,
+                status: run_status,
+                ..
+            } = &e.source.kind
+            {
+                status = status.dot(status_tone(*run_status));
+                row = row.cell(
+                    "segment",
+                    TextCell::new(segment.to_string()).title(format!(
+                        "{id} · Segment {segment}\nStarted {}",
+                        local_time_tz(e.at)
+                    )),
+                );
+            }
+            row.cell("status", status)
         });
-        page.child(
-            ui::table()
-                .key("calendar-agenda")
-                .selectable(true)
-                .selected(&self.filters.selected)
-                .col(Column::new("time", "Local time").priority(5.))
-                .col(Column::new("task", "Task").grow(1.).priority(4.))
-                .col(Column::new("status", "Status").priority(3.))
-                .col(Column::new("duration", "Duration").priority(2.))
-                .col(Column::new("repo", "Repository").priority(1.))
-                .rows(rows.collect::<Vec<_>>()),
-        )
+        let table = ui::table()
+            .key("calendar-agenda")
+            .selectable(true)
+            .selected(&self.filters.selected)
+            .col(Column::new("time", "Slice start").priority(5.))
+            .col(Column::new("task", "Task").grow(1.).priority(6.))
+            .col(Column::new("status", "Status").priority(4.))
+            .col(Column::new("segment", "Segment").priority(3.))
+            .col(Column::new("duration", "Duration").priority(2.))
+            .col(Column::new("repo", "Repository").priority(1.))
+            .rows(rows.collect::<Vec<_>>());
+        page.child(self.filters.table(table))
     }
 }
