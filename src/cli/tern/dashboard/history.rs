@@ -1,8 +1,8 @@
 use super::super::{
     Filters,
-    attention::{Category, needs_action},
+    attention::{ActionFilter, Category},
     insights::{PERIOD_HISTORY, REASON_HISTORY_PREFIX, reason_label},
-    lists, status_label,
+    layout, lists,
 };
 use super::{Dashboard, Tab};
 use crate::{
@@ -29,28 +29,11 @@ const PERIOD: &str = "history-period";
 const DATES: &str = "history-dates";
 const REASON: &str = "history-reason";
 const AGENT: &str = "history-agent";
-const WAIT: &str = "history-wait";
 const NEW_WINDOW: &str = "history-new-window";
 const MORE: &str = "history-more";
 
-const STATUSES: [(&str, RunStatus); 13] = [
-    ("queued", RunStatus::Queued),
-    ("starting", RunStatus::Starting),
-    ("working", RunStatus::Working),
-    ("attention", RunStatus::Attention),
-    ("success", RunStatus::Success),
-    ("no_changes", RunStatus::NoChanges),
-    ("failed", RunStatus::Failed),
-    ("timed_out", RunStatus::TimedOut),
-    ("interrupted", RunStatus::Interrupted),
-    ("unknown", RunStatus::Unknown),
-    ("missed", RunStatus::Missed),
-    ("skipped", RunStatus::Skipped),
-    ("cancelled", RunStatus::Cancelled),
-];
-
 fn run_status(key: &str) -> Option<RunStatus> {
-    STATUSES
+    lists::STATUSES
         .iter()
         .find_map(|&(value, status)| (value == key).then_some(status))
 }
@@ -238,37 +221,10 @@ impl Agent {
 }
 
 #[derive(Clone, Copy, Default)]
-enum Wait {
-    #[default]
-    All,
-    NeedsAction,
-    Category(Category),
-}
-
-impl Wait {
-    fn key(self) -> &'static str {
-        match self {
-            Self::All => "",
-            Self::NeedsAction => "needs_action",
-            Self::Category(category) => category.filter(),
-        }
-    }
-
-    fn matches(self, run: &Value) -> bool {
-        match self {
-            Self::All => true,
-            Self::NeedsAction => needs_action(run),
-            Self::Category(category) => Category::of(run) == Some(category),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Default)]
 struct Criteria {
     period: Period,
     event_reason: Option<&'static str>,
     agent: Agent,
-    wait: Wait,
 }
 
 #[derive(Default)]
@@ -334,6 +290,7 @@ struct Read<'a> {
     task: Option<&'a str>,
     criteria: Criteria,
     status: Option<RunStatus>,
+    action: ActionFilter,
     outcome: Option<&'a Outcome>,
 }
 
@@ -371,15 +328,15 @@ impl Read<'_> {
             reason: reason.map(str::to_owned),
             agent_started: matches!(self.criteria.agent, Agent::Started),
             unreleased: !matches!(
-                self.criteria.wait,
-                Wait::All | Wait::Category(Category::Released)
+                self.action,
+                ActionFilter::All | ActionFilter::Category(Category::Released)
             ),
             cursor,
             ..HistoryQuery::default()
         };
         let known: HashSet<_> = loaded.map(run_id).collect();
         let post_filter = self.outcome.is_some()
-            || !matches!(self.criteria.wait, Wait::All)
+            || self.action != ActionFilter::All
             || matches!(self.criteria.agent, Agent::NotStarted);
         let mut reader = HistoryReader::default();
         for _ in 0..MAX_READS {
@@ -394,7 +351,7 @@ impl Read<'_> {
                 let id = run_id(run);
                 !known.contains(id)
                     && self.criteria.agent.matches(run)
-                    && self.criteria.wait.matches(run)
+                    && self.action.matches(run)
                     && self.outcome.is_none_or(|outcome| outcome.ids.contains(id))
             }));
             if self
@@ -423,11 +380,12 @@ impl Dashboard {
             .map_or((None, PAGE_SIZE), |(task, limit)| (task.as_deref(), *limit))
     }
 
-    fn history_read(&self, criteria: Criteria, status: Option<RunStatus>) -> Read<'_> {
+    fn history_read(&self, criteria: Criteria) -> Read<'_> {
         Read {
             task: self.history_start().0,
             criteria,
-            status,
+            status: run_status(&self.filter().status),
+            action: self.filter().action,
             outcome: self.history_ui.outcome(),
         }
     }
@@ -449,7 +407,7 @@ impl Dashboard {
         let listing = self.history_ui.listing();
         let limit = listing.limit.max(self.history_start().1);
         let page = self
-            .history_read(listing.criteria, run_status(&self.filter().status))
+            .history_read(listing.criteria)
             .fetch(paths, limit, None, std::iter::empty())
             .await?;
         self.replace_history(page, limit);
@@ -468,7 +426,7 @@ impl Dashboard {
         {
             let loaded = self.runs().iter().chain(&listing.pending);
             Some(
-                self.history_read(listing.criteria, run_status(&self.filter().status))
+                self.history_read(listing.criteria)
                     .fetch(paths, needed, Some(cursor.clone()), loaded)
                     .await?,
             )
@@ -494,22 +452,7 @@ impl Dashboard {
     pub(super) fn history_view(&self, page: ui::Col<()>, now: DateTime<Utc>) -> ui::Col<()> {
         let listing = self.history_ui.listing();
         let criteria = listing.criteria;
-        let mut scope = criteria.period.label();
-        if let Some(task) = self.history_start().0 {
-            scope.push_str(" · ");
-            scope.push_str(task);
-        }
-        if let Some(outcome) = self.history_ui.outcome() {
-            scope.push_str(" · ");
-            scope.push_str(reason_label(outcome.reason));
-        }
-        let mut scope = ui::row()
-            .key("history-scope")
-            .gap("sm")
-            .wrap(true)
-            .align("center")
-            .child(ui::icon(ui::Icon::History))
-            .child(ui::text(scope).tone(Tone::Muted));
+        let mut scope = layout::toolbar().key("history-scope");
         if self.insight_task.is_none() {
             scope = scope.child(criteria.period.selector());
             match criteria.period {
@@ -542,52 +485,15 @@ impl Dashboard {
                 _ => (),
             }
         }
-        let mut controls = ui::row()
-            .key("history-options")
-            .gap("sm")
-            .wrap(true)
-            .align("center")
-            .child(
-                ui::select()
-                    .key("status")
-                    .label("Status")
-                    .value(&self.filter().status)
-                    .options(
-                        std::iter::once(SelectOption::new("", "All"))
-                            .chain(
-                                STATUSES.map(|(key, _)| SelectOption::new(key, status_label(key))),
-                            )
-                            .collect::<Vec<_>>(),
-                    ),
-            )
-            .child(
-                ui::select()
-                    .key(AGENT)
-                    .label("omp")
-                    .value(criteria.agent.key())
-                    .options(Agent::OPTIONS.map(|(_, key, label)| SelectOption::new(key, label))),
-            )
-            .child(
-                ui::select()
-                    .key(WAIT)
-                    .label("Action")
-                    .value(criteria.wait.key())
-                    .options(
-                        [
-                            SelectOption::new("", "Any"),
-                            SelectOption::new("needs_action", "Needs action"),
-                        ]
-                        .into_iter()
-                        .chain(
-                            Category::ALL.map(|category| {
-                                SelectOption::new(category.filter(), category.label())
-                            }),
-                        )
-                        .collect::<Vec<_>>(),
-                    ),
-            );
+        scope = scope.child(
+            ui::select()
+                .key(AGENT)
+                .label("omp")
+                .value(criteria.agent.key())
+                .options(Agent::OPTIONS.map(|(_, key, label)| SelectOption::new(key, label))),
+        );
         if self.history_ui.outcome().is_none() {
-            controls = controls.child(
+            scope = scope.child(
                 ui::select()
                     .key(REASON)
                     .label("Event reason")
@@ -602,12 +508,20 @@ impl Dashboard {
                     ),
             );
         }
-        let page = lists::history(
-            page.child(scope).child(controls),
-            self.runs(),
-            self.filter(),
-            now,
-        );
+        let task = self.history_start().0;
+        if !matches!(criteria.period, Period::All) || task.is_some() {
+            let mut label = criteria.period.label();
+            if let Some(task) = task {
+                label.push_str(" · ");
+                label.push_str(task);
+            }
+            if let Some(outcome) = self.history_ui.outcome() {
+                label.push_str(" · ");
+                label.push_str(reason_label(outcome.reason));
+            }
+            scope = scope.child(ui::text(label).tone(Tone::Muted));
+        }
+        let page = lists::history(page.child(scope), self.runs(), self.filter(), now);
         if listing.has_more() {
             page.child(
                 ui::row().child(
@@ -651,6 +565,7 @@ impl Dashboard {
             task,
             criteria,
             status: None,
+            action: ActionFilter::All,
             outcome: outcome.as_ref(),
         }
         .fetch(paths, PAGE_SIZE, None, std::iter::empty())
@@ -702,8 +617,8 @@ impl Dashboard {
             self.more_history(paths).await?;
             return Ok(true);
         }
-        let mut criteria = self.history_ui.listing().criteria;
-        let mut status = run_status(&self.filter().status);
+        let mut read = self.history_read(self.history_ui.listing().criteria);
+        let criteria = &mut read.criteria;
         let mut selected_status = None;
         let mut period_changed = false;
         match (key, value) {
@@ -774,25 +689,18 @@ impl Dashboard {
                 };
                 criteria.agent = agent;
             }
-            (WAIT, Some(value)) => {
-                criteria.wait = match value.as_str() {
-                    Some("") => Wait::All,
-                    Some("needs_action") => Wait::NeedsAction,
-                    Some(key) => {
-                        let Some(category) = Category::from_filter(key) else {
-                            return Ok(true);
-                        };
-                        Wait::Category(category)
-                    }
-                    None => return Ok(true),
+            ("action", Some(value)) => {
+                let Some(selected) = value.as_str().and_then(ActionFilter::from_key) else {
+                    return Ok(true);
                 };
+                read.action = selected;
             }
             ("status", Some(value)) => {
                 let Some(key) = value.as_str() else {
                     return Ok(true);
                 };
-                status = run_status(key);
-                if status.is_none() && !key.is_empty() {
+                read.status = run_status(key);
+                if read.status.is_none() && !key.is_empty() {
                     return Ok(true);
                 }
                 selected_status = Some(key);
@@ -800,19 +708,20 @@ impl Dashboard {
             _ => return Ok(false),
         }
         let limit = self.history_start().1;
-        let page = self
-            .history_read(criteria, status)
-            .fetch(paths, limit, None, std::iter::empty())
-            .await?;
+        let page = read.fetch(paths, limit, None, std::iter::empty()).await?;
+        let Read {
+            criteria, action, ..
+        } = read;
+        if let Some(status) = selected_status {
+            status.clone_into(&mut self.filter_mut().status);
+        }
+        self.filter_mut().action = action;
         let listing = self.history_ui.listing_mut();
         listing.criteria = criteria;
         listing.reading_older = false;
         self.replace_history(page, limit);
         if period_changed {
             self.history_ui.date_start = None;
-        }
-        if let Some(status) = selected_status {
-            status.clone_into(&mut self.filter_mut().status);
         }
         self.searching = false;
         self.error = None;
@@ -966,7 +875,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ids(&app), ["resumed"]);
-        app.history_event(&paths, &change(WAIT, json!("needs_action")))
+        app.history_event(&paths, &change("action", json!("needs_action")))
             .await
             .unwrap();
         app.history_event(&paths, &change(AGENT, json!("not-started")))

@@ -3,13 +3,13 @@ use tern_sdk::ui::{self, Icon, StatItem, Tone};
 use tokio::runtime::Handle;
 
 use super::{
-    Cache, Outcome, Request, cost, count, dollars, duration_value, error, heading, link, loading,
-    muted, run_button, section, task_button, time, warning, window,
+    Cache, Outcome, Request, cost, count, dollars, duration_value, heading, link, loading, muted,
+    run_button, summary, task_button, time, unavailable, warning, window,
 };
 use crate::{
     cli::{
         periodic,
-        tern::{items, run_tone, status_label},
+        tern::{items, layout, run_tone, status_label},
     },
     paths::Paths,
 };
@@ -48,30 +48,36 @@ impl Period {
         cache: &Cache<Self>,
         markdown: bool,
     ) -> ui::Col<()> {
-        let (title, icon, basis, runs, cost_basis) = match self {
+        let (period, basis, runs, cost_basis) = match self {
             Self::Daily => (
-                "Daily report",
-                Icon::Clock,
-                "Last 24 hours · A run is counted when it first reports a result.",
+                "Last 24 hours",
+                "Runs counted at their first result",
                 "First results",
                 "Requests made in this window",
             ),
             Self::Weekly => (
-                "Weekly report",
-                Icon::History,
-                "Last 7 days · Runs are counted by their scheduled due time.",
+                "Last 7 days",
+                "Runs counted by scheduled due time",
                 "Runs due",
                 "Full cost of runs due in this window",
             ),
         };
-        let head = heading(icon, title).key("report-summary").wrap(true);
+        let scope = layout::toolbar()
+            .key("report-summary")
+            .child(ui::badge(period));
+        let summary = summary().meta(basis);
         let snapshot = match &cache.ready {
-            None => return page.child(head).child(loading("Building report…")),
-            Some(Err(message)) => {
+            None => {
                 return page
-                    .child(head)
-                    .child(error(format!("Report unavailable: {message}")))
-                    .child(muted("Use Refresh to try again."));
+                    .child(scope)
+                    .child(summary.child(loading("Building report…")));
+            }
+            Some(Err(message)) => {
+                return page.child(scope).child(summary.child(unavailable(
+                    "Report unavailable",
+                    message,
+                    "Use Refresh to try again.",
+                )));
             }
             Some(Ok(snapshot)) => snapshot,
         };
@@ -81,29 +87,32 @@ impl Period {
             ("Japanese Markdown", Icon::ListChecks)
         };
         let report = &snapshot.value;
-        let page = page
-            .child(
-                head.child(
+        let page = page.child(
+            scope
+                .child(
                     ui::button(label)
                         .key("report-markdown")
                         .icon(icon)
                         .on_click(()),
+                )
+                .child(
+                    muted(format!(
+                        "Window: {} (end excluded)",
+                        window(report, "since", "until")
+                    ))
+                    .title(format!("Generated: {}", time(&report["generated_at"]))),
                 ),
-            )
-            .child(muted(basis))
-            .child(ui::text(format!(
-                "Window: {} (end excluded)",
-                window(report, "since", "until")
-            )))
-            .child(muted(format!(
-                "Generated: {}",
-                time(&report["generated_at"])
-            )));
+        );
         if markdown {
             return page.child(
-                ui::code(snapshot.markdown.as_str())
-                    .lang("markdown")
-                    .wrap(true),
+                layout::card("Japanese Markdown", Icon::ListChecks)
+                    .key("markdown")
+                    .meta(basis)
+                    .child(
+                        ui::code(snapshot.markdown.as_str())
+                            .lang("markdown")
+                            .wrap(true),
+                    ),
             );
         }
         let overall = &report["overall"];
@@ -115,7 +124,7 @@ impl Period {
         };
         let needs_action = count(&current["needs_action"]);
         let partial = spend["partial"] == true;
-        let mut page = page.child(ui::stats([
+        let mut summary = summary.child(ui::stats([
             StatItem::new(runs, count(&overall["runs"]).to_string()),
             StatItem::new("Agent starts", count(&overall["agent_started"]).to_string()),
             StatItem::new("Spend (USD)", cost(&spend["cost_usd"], partial)).sub(cost_basis),
@@ -129,29 +138,26 @@ impl Period {
                 count(&report["active"]["count"]).to_string(),
             ),
         ]));
+        if count(&overall["runs"]) > 0 {
+            let statuses = items(&report["statuses"]).iter().filter_map(Value::as_str);
+            summary = summary.child(layout::toolbar().children(statuses.map(|status| {
+                ui::badge(format!(
+                    "{} {}",
+                    status_label(status),
+                    count(&overall["by_status"][status])
+                ))
+                .tone(run_tone(status))
+            })));
+        }
         if partial {
-            page = page.child(warning(format!(
+            summary = summary.child(warning(format!(
                 "Spend is incomplete: {}/{} transcripts read; {} unpriced requests.",
                 count(&spend["sessions_read"]),
                 count(&spend["sessions"]),
                 count(&spend["unpriced_requests"]),
             )));
         }
-        let mut outcomes = ui::row().gap("sm").wrap(true);
-        for status in items(&report["statuses"]).iter().filter_map(Value::as_str) {
-            outcomes = outcomes.child(
-                ui::badge(format!(
-                    "{} {}",
-                    status_label(status),
-                    count(&overall["by_status"][status])
-                ))
-                .tone(run_tone(status)),
-            );
-        }
-        if count(&overall["runs"]) > 0 {
-            page = page.child(outcomes);
-        }
-        page = page.child(current_attention(current));
+        let page = page.child(summary).child(current_attention(current));
         match self {
             Self::Daily => page
                 .child(result_rows(
@@ -159,6 +165,10 @@ impl Period {
                     "First results",
                     Icon::Check,
                     items(&report["results"]),
+                    (
+                        "No first results to review",
+                        "See Summary for all counted results.",
+                    ),
                     |run| format!("First result: {}", time(&run["first_result_at"])),
                 ))
                 .child(result_rows(
@@ -166,6 +176,10 @@ impl Period {
                     "Results after resume",
                     Icon::History,
                     items(&report["resumed"]),
+                    (
+                        "No resumed results",
+                        "Runs that finish after resuming appear here.",
+                    ),
                     |run| {
                         let before = run["previous_status"].as_str().map(status_label);
                         let finished = time(&run["finished_at"]);
@@ -186,6 +200,10 @@ impl Period {
                     "Failed or unresolved runs",
                     Icon::Warn,
                     items(&report["failures"]["runs"]),
+                    (
+                        "No failed or unresolved runs in this window",
+                        "Use Daily to review recently reported results.",
+                    ),
                     |run| format!("Due: {}", time(&run["scheduled_at"])),
                 ))
                 .child(week_waits(&report["attention"]))
@@ -202,23 +220,23 @@ fn rows(
     icon: Icon,
     title: &str,
     data: &[Value],
-    empty: &str,
+    (empty, hint): (&str, &str),
     row: impl FnMut(&Value) -> ui::Col<()>,
-) -> ui::Section<()> {
-    let section = section(key, icon, format!("{title} · {}", data.len())).collapsible(true);
+) -> ui::Card<()> {
+    let card = layout::card(title, icon)
+        .key(key)
+        .meta(format!("{} listed", data.len()));
     if data.is_empty() {
-        section.child(muted(empty))
+        card.child(layout::empty(empty, Icon::Info, hint))
     } else {
-        section.children(data.iter().map(row))
+        card.collapsible(true).children(data.iter().map(row))
     }
 }
 
 fn run_row(run: &Value, detail: &str) -> ui::Col<()> {
     let status = run["status"].as_str().unwrap_or("unknown");
     let id = run["run_id"].as_str().unwrap_or_default();
-    let mut head = ui::row()
-        .gap("sm")
-        .wrap(true)
+    let mut head = layout::toolbar()
         .child(ui::text(run["task_id"].as_str().unwrap_or_default()))
         .child(ui::badge(status_label(status)).tone(run_tone(status)));
     if !id.is_empty() {
@@ -245,20 +263,24 @@ fn result_rows(
     label: &str,
     icon: Icon,
     data: &[Value],
+    empty: (&str, &str),
     detail: impl Fn(&Value) -> String,
-) -> ui::Section<()> {
-    rows(key, icon, label, data, "None in this window.", |run| {
+) -> ui::Card<()> {
+    rows(key, icon, label, data, empty, |run| {
         run_row(run, &detail(run))
     })
 }
 
-fn current_attention(attention: &Value) -> ui::Section<()> {
+fn current_attention(attention: &Value) -> ui::Card<()> {
     rows(
         "current-attention",
         Icon::Bell,
         "Current attention",
         items(&attention["runs"]),
-        "No runs require review or are waiting for merge.",
+        (
+            "No runs awaiting review or merge",
+            "Open Runs to see active or queued work.",
+        ),
         |run| {
             let category = run["category"].as_str().unwrap_or("unclassified");
             let label = match category {
@@ -276,18 +298,19 @@ fn current_attention(attention: &Value) -> ui::Section<()> {
     )
 }
 
-fn artifacts(data: &[Value]) -> ui::Section<()> {
+fn artifacts(data: &[Value]) -> ui::Card<()> {
     rows(
         "artifacts",
         Icon::Branch,
         "Artifacts",
         data,
-        "No artifacts reported.",
+        (
+            "No artifacts reported",
+            "Links appear here when runs report artifacts.",
+        ),
         |artifact| {
-            let mut row = ui::row()
-                .gap("sm")
-                .wrap(true)
-                .child(ui::text(artifact["task_id"].as_str().unwrap_or_default()));
+            let mut row =
+                layout::toolbar().child(ui::text(artifact["task_id"].as_str().unwrap_or_default()));
             if artifact["resumed"] == true {
                 row = row.child(ui::badge("After resume"));
             }
@@ -301,20 +324,18 @@ fn artifacts(data: &[Value]) -> ui::Section<()> {
     )
 }
 
-fn skipped(data: &[Value]) -> ui::Section<()> {
+fn skipped(data: &[Value]) -> ui::Card<()> {
     rows(
         "skipped",
         Icon::Info,
-        "Skipped, missed or cancelled",
+        "Skipped, missed or cancelled runs",
         data,
-        "None in this window.",
+        ("None in this window", "See Summary for other outcomes."),
         |entry| {
             let task = entry["task_id"].as_str().unwrap_or_default();
             let status = entry["status"].as_str().unwrap_or("unknown");
             ui::col().child(
-                ui::row()
-                    .gap("sm")
-                    .wrap(true)
+                layout::toolbar()
                     .child(task_button(task))
                     .child(ui::text(format!(
                         "{} {} · {}",
@@ -327,12 +348,12 @@ fn skipped(data: &[Value]) -> ui::Section<()> {
     )
 }
 
-fn tasks(report: &Value, period: Period) -> ui::Section<()> {
+fn tasks(report: &Value, period: Period) -> ui::Card<()> {
     let tallies = &report["tasks"];
     let daily_cost = (period == Period::Daily)
         .then(|| report["cost"]["tasks"].as_object())
         .flatten();
-    let ids = tallies
+    let mut ids = tallies
         .as_object()
         .into_iter()
         .flat_map(|value| value.keys())
@@ -341,42 +362,42 @@ fn tasks(report: &Value, period: Period) -> ui::Section<()> {
                 .into_iter()
                 .flat_map(|value| value.keys())
                 .filter(|id| tallies.get(*id).is_none()),
-        );
-    let mut panel = section("task-summary", Icon::ListChecks, "By task")
+        )
+        .peekable();
+    let panel = layout::card("By task", Icon::ListChecks).key("task-summary");
+    if ids.peek().is_none() {
+        return panel.child(layout::empty(
+            "No task activity in this window",
+            Icon::ListChecks,
+            "Use Analytics to look at a longer period.",
+        ));
+    }
+    panel
         .collapsible(true)
-        .collapsed(true);
-    let mut any = false;
-    for id in ids {
-        any = true;
-        let tally = &tallies[id];
-        let mut facts = ui::row()
-            .gap("sm")
-            .wrap(true)
-            .child(task_button(id))
-            .child(ui::text(format!(
-                "Runs {} · Agent starts {}",
-                count(&tally["runs"]),
-                count(&tally["agent_started"]),
-            )));
-        let spent = match period {
-            Period::Daily => daily_cost
-                .and_then(|value| value.get(id))
-                .map(|v| (&v["cost_usd"], v["partial"] == true)),
-            Period::Weekly => Some((&tally["cost_usd"], tally["cost_partial"] == true)),
-        };
-        if let Some((usd, partial)) = spent {
-            facts = facts.child(muted(format!("Spend {}", cost(usd, partial))));
-        }
-        panel = panel.child(facts);
-    }
-    if any {
-        panel
-    } else {
-        panel.child(muted("No task activity in this window."))
-    }
+        .collapsed(true)
+        .children(ids.map(|id| {
+            let tally = &tallies[id];
+            let mut facts = layout::toolbar()
+                .child(task_button(id))
+                .child(ui::text(format!(
+                    "Runs {} · Agent starts {}",
+                    count(&tally["runs"]),
+                    count(&tally["agent_started"]),
+                )));
+            let spent = match period {
+                Period::Daily => daily_cost
+                    .and_then(|value| value.get(id))
+                    .map(|v| (&v["cost_usd"], v["partial"] == true)),
+                Period::Weekly => Some((&tally["cost_usd"], tally["cost_partial"] == true)),
+            };
+            if let Some((usd, partial)) = spent {
+                facts = facts.child(muted(format!("Spend {}", cost(usd, partial))));
+            }
+            facts
+        }))
 }
 
-fn week_waits(attention: &Value) -> ui::Section<()> {
+fn week_waits(attention: &Value) -> ui::Card<()> {
     let data = items(&attention["runs"]);
     let state = |run: &Value| {
         if run["open"] == true {
@@ -390,7 +411,10 @@ fn week_waits(attention: &Value) -> ui::Section<()> {
         Icon::Bell,
         "Waits for runs due in this window",
         data,
-        "No recorded waits.",
+        (
+            "No recorded waits",
+            "See Current attention for runs waiting now.",
+        ),
         |run| {
             run_row(
                 run,
@@ -410,14 +434,12 @@ fn week_waits(attention: &Value) -> ui::Section<()> {
     )))
 }
 
-fn week_costs(report: &Value) -> ui::Section<()> {
+fn week_costs(report: &Value) -> ui::Card<()> {
     let previous = &report["previous"];
     let total = &previous["overall"];
-    let mut panel = section(
-        "week-costs",
-        Icon::Chart,
-        "Cost increases and no-change runs",
-    );
+    let mut panel = layout::card("Cost increases and no-change runs", Icon::Chart)
+        .key("week-costs")
+        .collapsible(true);
     if !previous.is_null() {
         panel = panel.child(muted(format!(
             "Previous window: {} · {} runs · {}",
@@ -434,8 +456,10 @@ fn week_costs(report: &Value) -> ui::Section<()> {
     )));
     let increases = items(&report["increased"]);
     if increases.is_empty() {
-        panel = panel.child(muted(
-            "No recorded cost increase or rise in no-change launches.",
+        panel = panel.child(layout::empty(
+            "No recorded cost increase or rise in no-change launches",
+            Icon::Check,
+            "Use Analytics to inspect the spend by task or model.",
         ));
     }
     for task in increases {
@@ -456,9 +480,7 @@ fn week_costs(report: &Value) -> ui::Section<()> {
             None => "change unknown".into(),
         };
         panel = panel.child(
-            ui::row()
-                .gap("sm")
-                .wrap(true)
+            layout::toolbar()
                 .child(task_button(id))
                 .child(ui::text(format!(
                     "{} → {} ({change})",
@@ -477,11 +499,18 @@ fn week_costs(report: &Value) -> ui::Section<()> {
     panel
 }
 
-fn forecast(value: &Value) -> ui::Section<()> {
-    let mut panel = section("forecast", Icon::Gauge, "Congestion forecast · next 7 days");
+fn forecast(value: &Value) -> ui::Card<()> {
+    let mut panel = layout::card("Congestion forecast", Icon::Gauge)
+        .key("forecast")
+        .meta("Next 7 days");
     if let Some(message) = value["error"].as_str() {
-        return panel.child(error(format!("Forecast unavailable: {message}")));
+        return panel.child(unavailable(
+            "Forecast unavailable",
+            message,
+            "Check the schedule configuration, then use Refresh.",
+        ));
     }
+    panel = panel.collapsible(true);
     let capacity = &value["capacity"];
     let slots = &capacity["slots"];
     let unknown = ["occurrences", "follow_ups", "running", "queued"]
@@ -538,11 +567,19 @@ fn forecast(value: &Value) -> ui::Section<()> {
     }
     let busy = items(&value["busiest"]);
     if busy.is_empty() {
-        panel = panel.child(muted(if partial {
-            "No busiest hours can be identified from the known load."
+        panel = panel.child(if partial {
+            layout::empty(
+                "No busiest hours can be identified from the known load",
+                Icon::Info,
+                "Review the incomplete estimates above.",
+            )
         } else {
-            "No projected slot use."
-        }));
+            layout::empty(
+                "No projected slot use",
+                Icon::Gauge,
+                "Open Schedule to see upcoming work.",
+            )
+        });
     } else {
         panel = panel.child(heading(Icon::Activity, "Busiest hours with estimates"));
     }
@@ -601,7 +638,7 @@ mod tests {
         let text = View::new()
             .main(Period::Daily.view(ui::col(), &cache, false))
             .plain(200);
-        assert!(text.contains("First results · 0"));
+        assert!(text.contains("First results: 0"));
         assert!(text.contains("Previous result: Attention"));
         assert!(text.contains("https://example.test/pull/1"));
     }
@@ -611,7 +648,9 @@ mod tests {
         let text = View::new()
             .main(forecast(&json!({"error": "no config"})))
             .plain(160);
-        assert!(text.contains("Forecast unavailable: no config"));
+        assert!(text.contains("Forecast unavailable"));
+        assert!(text.contains("no config"));
+        assert!(text.contains("use Refresh"));
         assert!(!text.contains("No projected slot use"));
     }
 }

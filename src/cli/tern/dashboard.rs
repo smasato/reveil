@@ -7,6 +7,7 @@ mod reports;
 use super::{
     EMPTY, Filters,
     actions::{self, Action},
+    attention::ActionFilter,
     detail, field,
     insights::Insights,
     items, lists, needs_action,
@@ -451,7 +452,7 @@ impl Dashboard {
         } else if self.searching {
             Some(if self.split(self.inspector.cols) {
                 SPLIT_SEARCH
-            } else if self.tab == Tab::Schedule || self.reports_open() {
+            } else if self.reports_open() {
                 SEARCH
             } else {
                 LIST_SEARCH
@@ -678,15 +679,13 @@ impl Dashboard {
             Input::Key(k) if k.is("q") => return Ok(false),
             Input::Key(k) if k.is("escape") => back = true,
             Input::Key(k) if k.is("/") && self.searchable() => self.searching = true,
-            Input::Key(k)
-                if self.run.is_none()
-                    && self.task.is_some()
-                    && (k.is("tab") || k.is("shift+tab")) =>
-            {
-                if let Some(task) = &mut self.task {
+            Input::Key(k) if !self.browsing() && (k.is("tab") || k.is("shift+tab")) => {
+                if let Some(run) = &mut self.run {
+                    self.timeline.switch(paths, run, k.shift).await?;
+                } else if let Some(task) = &mut self.task {
                     task.next_run.switch(k.shift);
+                    self.move_by(0);
                 }
-                self.move_by(0);
             }
             Input::Key(k)
                 if self.browsing()
@@ -776,6 +775,10 @@ impl Dashboard {
                             .change(e.id.rsplit('.').next().unwrap_or_default(), value);
                     } else if self.tab == Tab::Tasks && e.id.ends_with(".constraint") {
                         self.tasks.set_constraint_filter(value);
+                    } else if self.tab == Tab::Runs && e.id.ends_with(".action") {
+                        if let Some(action) = ActionFilter::from_key(value) {
+                            self.filter_mut().action = action;
+                        }
                     } else if e.id.ends_with(".repo") {
                         self.filter_mut().repo = value.to_owned();
                     } else if e.id.ends_with(".status") {
@@ -819,7 +822,8 @@ impl Dashboard {
                 "all-attention" if self.browsing() && self.tab == Tab::Overview => {
                     let runs = &mut self.filters[Tab::Runs as usize];
                     runs.clear();
-                    runs.status = "needs_action".into();
+                    runs.status.clear();
+                    runs.action = ActionFilter::NeedsAction;
                     tab = Some(Tab::Runs);
                 }
                 "all-schedule" if self.browsing() && self.tab == Tab::Overview => {
@@ -1174,6 +1178,95 @@ rrule = "FREQ=DAILY"
     }
 
     #[tokio::test]
+    async fn schedule_previews_the_selected_occurrence_and_keeps_search_across_empty_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(
+            Some(dir.path().join("config.toml")),
+            Some(dir.path().into()),
+        )
+        .unwrap();
+        std::fs::write(
+            &paths.config,
+            r#"
+[tasks.daily]
+repo = "/tmp"
+base_branch = "main"
+enabled = true
+prompt = "Check"
+dtstart = "2026-01-01T09:00:00"
+rrule = "FREQ=DAILY"
+"#,
+        )
+        .unwrap();
+        let mut app = Dashboard {
+            tab: Tab::Schedule,
+            ..Default::default()
+        };
+        app.reload(&paths).await;
+        app.prepare_inspector(&paths, 120);
+        let (id, at) = app
+            .upcoming
+            .visible(app.filter())
+            .nth(1)
+            .map(|row| (row.id.clone(), row.at))
+            .unwrap();
+        let select = |table: &str| {
+            Input::Event(Event::Select(tern_sdk::wire::Select {
+                id: table.into(),
+                item: id.clone(),
+                ..Default::default()
+            }))
+        };
+        app.handle(&paths, select("main.browser.list.upcoming"))
+            .await
+            .unwrap();
+        app.prepare_inspector(&paths, 120);
+        assert!(app.browsing());
+        assert_eq!(app.selected(), id);
+        assert!(app.view(120).plain(120).contains("Selected occurrence"));
+        app.handle(&paths, Input::Key(Key::named("enter")))
+            .await
+            .unwrap();
+        assert_eq!(app.task.as_ref().unwrap().occurrence, Some(at));
+        app.handle(&paths, Input::Key(Key::named("escape")))
+            .await
+            .unwrap();
+        app.handle(&paths, Input::Key(Key::named("/")))
+            .await
+            .unwrap();
+        assert_eq!(app.focus(), Some(SPLIT_SEARCH));
+        app.handle(
+            &paths,
+            Input::Key(Key {
+                text: Some("absent".into()),
+                ..Key::named("paste")
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.selected(), "");
+        assert_eq!(app.focus(), Some(LIST_SEARCH));
+        app.handle(
+            &paths,
+            Input::Key(Key {
+                ctrl: true,
+                ..Key::named("u")
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.focus(), Some(SPLIT_SEARCH));
+        app.handle(&paths, Input::Key(Key::named("escape")))
+            .await
+            .unwrap();
+        app.prepare_inspector(&paths, 119);
+        app.handle(&paths, select("main.list.upcoming"))
+            .await
+            .unwrap();
+        assert_eq!(app.task.as_ref().unwrap().occurrence, Some(at));
+    }
+
+    #[tokio::test]
     async fn disabling_lists_cancelled_checks_but_keeps_memory() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(
@@ -1279,10 +1372,11 @@ rrule = "FREQ=DAILY"
         app.move_by(0);
         assert_eq!(app.selected(), "closed");
         let screen = app.view(200).plain(200);
-        let (actions, rest) = screen.split_once("Running & queued").unwrap();
-        assert!(actions.contains("Needs action") && actions.contains("[PR closed]"));
+        let (groups, preview) = screen.split_once("Recent outcomes").unwrap();
+        let (_, cards) = groups.rsplit_once("Needs action").unwrap();
+        let (actions, merge_group) = cards.split_once("Waiting for merge").unwrap();
+        assert!(actions.contains("[PR closed]"));
         assert!(actions.contains("#42") && !actions.contains("[Waiting for merge]"));
-        let (merge_group, preview) = rest.split_once("Recent outcomes").unwrap();
         assert!(
             merge_group.contains("[Waiting for merge]") && !merge_group.contains("[PR closed]")
         );
@@ -1304,7 +1398,7 @@ rrule = "FREQ=DAILY"
         };
         app.move_by(0);
         app.move_by(1);
-        app.filter_mut().status = "needs_action".into();
+        app.filter_mut().action = ActionFilter::NeedsAction;
         app.move_by(0);
         assert_eq!(app.selected(), "r2");
         app.filter_mut().key(&Key {

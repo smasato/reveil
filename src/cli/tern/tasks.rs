@@ -1,5 +1,5 @@
 use super::{
-    EMPTY, Filters, calendar_time, local_time, model_label, model_name, relative,
+    EMPTY, Filters, calendar_time, layout, local_time, model_label, model_name, relative,
     resources::{self, Constraints},
     run_tone, status_label, time_cell,
 };
@@ -108,15 +108,7 @@ fn table(interactive: bool) -> ui::Table<()> {
             10.,
         ),
         ("constraint", "Current constraints", 9.),
-        (
-            "next",
-            if interactive {
-                "Next planned"
-            } else {
-                "Next run"
-            },
-            if interactive { 8. } else { 3. },
-        ),
+        ("next", layout::NEXT_RUN, if interactive { 8. } else { 3. }),
         ("last", "Last run", 6.),
         ("model", "Model · effort", 5.),
         ("advisor", "Advisor · effort", 4.),
@@ -176,7 +168,7 @@ pub(crate) fn tasks_view(rows: &[TaskRow]) -> View {
         .first()
         .and_then(|r| r.next)
         .map_or_else(|| EMPTY.to_owned(), local_time);
-    let summary = stats(rows, StatItem::new("Next run", next), None);
+    let summary = stats(rows, StatItem::new(layout::NEXT_RUN, next), None);
     View::new().main(tern_sdk::nodes![summary, table])
 }
 
@@ -316,64 +308,70 @@ impl Tasks {
         // Leave room for Last run before Tern hides lower-priority columns.
         let compact = (1..100).contains(&cols);
         let rows = self.visible(f);
+        let shown = rows.len();
         let repos: BTreeSet<_> = self.rows.iter().map(|r| r.repo.as_str()).collect();
-        let mut filters = f
-            .bar(
-                "Search tasks, repos, models and constraints",
-                rows.len(),
-                self.rows.len(),
-            )
-            .child(ui::select().key("status").value(&f.status).options(vec![
-                SelectOption::new("", "All tasks"),
-                SelectOption::new("Enabled", "Enabled").group("Configuration"),
-                SelectOption::new("Disabled", "Disabled").group("Configuration"),
-                SelectOption::new("Rescheduled", "Rescheduled").group("Plan"),
-            ]))
+        let mut selectors = layout::toolbar()
             .child(
-                ui::select().key("repo").value(&f.repo).options(
-                    std::iter::once(SelectOption::new("", "All repos"))
-                        .chain(repos.into_iter().map(|s| SelectOption::new(s, s)))
-                        .collect::<Vec<_>>(),
-                ),
+                ui::select()
+                    .key("status")
+                    .label("Status")
+                    .value(&f.status)
+                    .options(vec![
+                        SelectOption::new("", "All"),
+                        SelectOption::new("Enabled", "Enabled").group("Configuration"),
+                        SelectOption::new("Disabled", "Disabled").group("Configuration"),
+                        SelectOption::new("Rescheduled", "Rescheduled").group("Plan"),
+                    ]),
+            )
+            .child(
+                ui::select()
+                    .key("repo")
+                    .label("Repo")
+                    .value(&f.repo)
+                    .options(
+                        std::iter::once(SelectOption::new("", "All"))
+                            .chain(repos.into_iter().map(|s| SelectOption::new(s, s)))
+                            .collect::<Vec<_>>(),
+                    ),
             );
         if self.live_status {
-            filters = filters.child(
+            selectors = selectors.child(
                 ui::select()
                     .key("constraint")
+                    .label("Constraints")
                     .value(&self.constraint_filter)
-                    .options(Constraints::options("All constraint states")),
+                    .options(Constraints::options("All")),
             );
         }
+        let filters = f
+            .bar(
+                "Search tasks, repos, models and constraints",
+                shown,
+                self.rows.len(),
+            )
+            .child(selectors);
         let sort = if self.descending {
             Sort::desc(self.sort_column())
         } else {
             Sort::asc(self.sort_column())
         };
-        let table = table(true)
-            .empty(if self.rows.is_empty() {
-                "No tasks configured"
-            } else {
-                "No matching tasks"
-            })
-            .sort(sort)
-            .selected(&f.selected)
-            .rows(
-                rows.into_iter()
-                    .map(|row| {
-                        row.table_row()
-                            .menu("Open details")
-                            .menu("Run now…")
-                            .cell("constraint", self.constraints(&row.id).cell())
-                            .cell("next", row.next_cell(now, compact))
-                            .cell("last", last_cell(self.last_runs.get(&row.id), now, compact))
-                            .cell(
-                                "model",
-                                model_label(row.model.as_deref(), row.thinking.as_deref()),
-                            )
-                            .cell("advisor", model_name(row.advisor.as_deref()))
-                    })
-                    .collect::<Vec<_>>(),
-            );
+        let table = table(true).sort(sort).selected(&f.selected).rows(
+            rows.into_iter()
+                .map(|row| {
+                    row.table_row()
+                        .menu("Open details")
+                        .menu("Run now…")
+                        .cell("constraint", self.constraints(&row.id).cell())
+                        .cell("next", row.next_cell(now, compact))
+                        .cell("last", last_cell(self.last_runs.get(&row.id), now, compact))
+                        .cell(
+                            "model",
+                            model_label(row.model.as_deref(), row.thinking.as_deref()),
+                        )
+                        .cell("advisor", model_name(row.advisor.as_deref()))
+                })
+                .collect::<Vec<_>>(),
+        );
         let changed = self.rows.iter().filter(|r| r.rescheduled).count();
         let schedule = StatItem::new("Rescheduled", changed.to_string()).tone(if changed > 0 {
             Tone::Warning
@@ -386,20 +384,24 @@ impl Tasks {
                 .filter(|row| self.constraints.contains_key(&row.id))
                 .count()
         });
-        page = page
-            .child(stats(&self.rows, schedule, constrained))
-            .child(filters);
-        if !self.live_status {
-            page = page.child(
-                ui::row()
-                    .gap("sm")
-                    .child(ui::icon(Icon::Info).tone(Tone::Muted))
-                    .child(
-                        ui::text("Current constraints unavailable while offline").tone(Tone::Muted),
-                    ),
-            );
+        page = layout::list(page, stats(&self.rows, schedule, constrained), filters);
+        page = layout::results(
+            page,
+            table,
+            shown,
+            self.rows.len(),
+            "No tasks configured",
+            "No matching tasks",
+            Icon::ListChecks,
+        );
+        if !self.live_status && shown > 0 {
+            page = page.child(layout::empty(
+                "Current constraints unavailable while offline",
+                Icon::Info,
+                "",
+            ));
         }
-        page.child(table)
+        page
     }
 }
 

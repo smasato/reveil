@@ -84,7 +84,7 @@ impl Category {
         }
     }
 
-    /// The status filter value selecting this category; never a run status.
+    /// The action filter value selecting this category; never a run status.
     pub(super) fn filter(self) -> &'static str {
         match self {
             Self::NeedsReply => "needs_reply",
@@ -126,6 +126,41 @@ impl Category {
                 "The run waits for a reply or for its pull request to merge; only a running daemon can tell which."
             }
             Self::Released => "The run no longer blocks the task.",
+        }
+    }
+}
+
+/// Shared by the live list and the history query, independently of run status.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum ActionFilter {
+    #[default]
+    All,
+    NeedsAction,
+    Category(Category),
+}
+
+impl ActionFilter {
+    pub(super) fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "" => Some(Self::All),
+            "needs_action" => Some(Self::NeedsAction),
+            key => Category::from_filter(key).map(Self::Category),
+        }
+    }
+
+    pub(super) fn key(self) -> &'static str {
+        match self {
+            Self::All => "",
+            Self::NeedsAction => "needs_action",
+            Self::Category(category) => category.filter(),
+        }
+    }
+
+    pub(super) fn matches(self, run: &Value) -> bool {
+        match self {
+            Self::All => true,
+            Self::NeedsAction => needs_action(run),
+            Self::Category(category) => Category::of(run) == Some(category),
         }
     }
 }

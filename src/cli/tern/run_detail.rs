@@ -1,8 +1,8 @@
 //! A run's outcome, recovery context and audit history.
 
 use super::{
-    EMPTY, attention::Category, field, items, local_time, run_field, run_tone, status_label,
-    timestamp,
+    EMPTY, attention::Category, field, items, layout, local_time, run_field, run_tone,
+    status_label, timestamp,
 };
 use crate::{
     cli::history::show,
@@ -23,10 +23,9 @@ use tern_sdk::{Event, View};
 /// its click, and the `o` key, with [`open_tab`].
 const OPEN_TAB: &str = "open-tab";
 
-const OPEN_HISTORY: &str = "run-history";
+const SECTION: &str = "run-section";
 const OLDER_EVENTS: &str = "run-history-older";
 const LATEST_EVENTS: &str = "run-history-latest";
-const CLOSE_HISTORY: &str = "run-history-close";
 const HISTORY_PAGE: usize = 8;
 
 const RUN_DETAILS: &[(&str, &str)] = &[
@@ -215,42 +214,50 @@ fn notice(run: &Value, interactive: bool) -> Option<ui::TextNode<()>> {
     Some(ui::text(format!("{}: {}{next}", category.label(), category.hint())).tone(category.tone()))
 }
 
-fn outcome(run: &Value, interactive: bool) -> ui::Card<()> {
+fn identity(run: &Value, interactive: bool) -> ui::Card<()> {
     let status = nonblank(&run["status"]).unwrap_or(EMPTY);
-    let mut card = ui::card().head(field(run, "task_id"));
-    if interactive {
-        card = card.key("run-outcome").icon(status_icon(status));
-    }
-    let status_badge = ui::badge(status_label(status)).tone(run_tone(status));
-    let mut card = if run["released"] == true {
-        card.end(
-            ui::row()
-                .gap("sm")
-                .wrap(true)
-                .child(status_badge)
-                .child(ui::badge("Released").tone(Tone::Neutral)),
-        )
+    let task = field(run, "task_id");
+    let card = if interactive {
+        let card = layout::card(&task, Icon::Activity).key("run-identity");
+        match nonblank(&run["id"]) {
+            Some(id) => card.meta(id),
+            None => card,
+        }
     } else {
-        card.end(status_badge)
+        ui::card().head(task)
     };
-    if let Some(summary) = nonblank(&run["summary"]) {
-        card = card.child(ui::text(summary));
+    let status_badge = ui::badge(status_label(status)).tone(run_tone(status));
+    let released = (run["released"] == true).then(|| ui::badge("Released").tone(Tone::Neutral));
+    let open_tab = (interactive && has_tab(run))
+        .then(|| button("Open Tern tab", OPEN_TAB, Icon::Tern).keys(["o"]));
+    if released.is_none() && open_tab.is_none() {
+        return card.end(status_badge);
     }
-    if let Some(notice) = notice(run, interactive) {
-        card = card.child(notice);
-    }
-    if interactive && has_tab(run) {
-        card = card.child(
-            ui::row().child(
-                ui::button("Open Tern tab")
-                    .icon(Icon::Tern)
-                    .key(OPEN_TAB)
-                    .keys(["o"])
-                    .on_click(()),
-            ),
-        );
-    }
-    card
+    let controls = if interactive {
+        layout::toolbar()
+    } else {
+        ui::row().gap("sm").wrap(true)
+    };
+    card.end(
+        controls
+            .child(status_badge)
+            .children(released)
+            .children(open_tab),
+    )
+}
+
+fn outcome(run: &Value, interactive: bool) -> Option<ui::Card<()>> {
+    let summary = nonblank(&run["summary"]);
+    let notice = notice(run, interactive);
+    let card = if interactive {
+        if summary.is_none() && notice.is_none() {
+            return None;
+        }
+        layout::card("Outcome", Icon::Message).key("run-outcome")
+    } else {
+        identity(run, false)
+    };
+    Some(card.children(summary.map(ui::text::<()>)).children(notice))
 }
 
 fn status_icon(status: &str) -> Icon {
@@ -264,14 +271,17 @@ fn status_icon(status: &str) -> Icon {
     }
 }
 
-fn artifact_card(run: &Value) -> Option<ui::Card<()>> {
+fn artifact_card(run: &Value, interactive: bool) -> Option<ui::Card<()>> {
     let mut artifacts = artifacts(run).peekable();
     artifacts.peek()?;
-    Some(
-        artifacts.fold(ui::card().head("Artifacts"), |card, artifact| {
-            card.child(ui::text(artifact_text(artifact)))
-        }),
-    )
+    let card = if interactive {
+        layout::card("Artifacts", Icon::Link).key("run-artifacts")
+    } else {
+        ui::card().head("Artifacts")
+    };
+    Some(artifacts.fold(card, |card, artifact| {
+        card.child(ui::text(artifact_text(artifact)))
+    }))
 }
 
 /// The tab and conversation Tern has to hold before the run's tab is shown.
@@ -308,10 +318,9 @@ pub(super) async fn open_tab(paths: &Paths, run: &Value) -> (Tone, String) {
 /// The run as `reveil show` prints it: nothing in it answers a click.
 pub(super) fn view(value: &Value) -> View {
     let run = &value["run"];
-    let mut page = ui::col().child(outcome(run, false));
-    if let Some(card) = artifact_card(run) {
-        page = page.child(card);
-    }
+    let mut page = ui::col()
+        .children(outcome(run, false))
+        .children(artifact_card(run, false));
 
     let mut info = ui::kv().item("Run ID", field(run, "id"));
     for &(key, label) in RUN_DETAILS {
@@ -359,9 +368,30 @@ struct History {
     head: Option<String>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Section {
+    #[default]
+    Overview,
+    Events,
+    Execution,
+}
+
+impl Section {
+    const ALL: [Self; 3] = [Self::Overview, Self::Events, Self::Execution];
+
+    fn tab(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Overview => ("overview", "Overview"),
+            Self::Events => ("events", "Events"),
+            Self::Execution => ("execution", "Execution"),
+        }
+    }
+}
+
 /// An open run's latest state and an independent, explicitly paged audit view.
 #[derive(Default)]
 pub(super) struct Timeline {
+    section: Section,
     cursor: Option<String>,
     origin: Option<Value>,
     update: Option<Value>,
@@ -369,6 +399,38 @@ pub(super) struct Timeline {
 }
 
 impl Timeline {
+    pub(super) async fn switch(
+        &mut self,
+        paths: &Paths,
+        shown: &mut Value,
+        backwards: bool,
+    ) -> Result<()> {
+        let count = Section::ALL.len();
+        let step = if backwards { count - 1 } else { 1 };
+        let section = Section::ALL[(self.section as usize + step) % count];
+        self.select(paths, shown, section).await
+    }
+
+    async fn select(&mut self, paths: &Paths, shown: &mut Value, section: Section) -> Result<()> {
+        if section == Section::Events && self.history.is_none() {
+            self.latest_events(paths, shown).await?;
+        }
+        self.section = section;
+        Ok(())
+    }
+
+    async fn latest_events(&mut self, paths: &Paths, shown: &mut Value) -> Result<()> {
+        let page = show::event_page(paths, run_id(shown)?, None, HISTORY_PAGE).await?;
+        if page.first_cursor != self.cursor {
+            self.refresh(paths, shown).await?;
+        }
+        self.history = Some(History {
+            head: page.first_cursor.clone(),
+            page,
+        });
+        Ok(())
+    }
+
     pub(super) async fn open(&mut self, paths: &Paths, id: &str) -> Result<Value> {
         let show::RunSnapshot {
             run,
@@ -380,7 +442,7 @@ impl Timeline {
             cursor,
             origin,
             update,
-            history: None,
+            ..Self::default()
         };
         Ok(Value::from_iter([("run", run)]))
     }
@@ -406,23 +468,23 @@ impl Timeline {
         shown: &mut Value,
         event: &Event,
     ) -> Result<bool> {
+        if let Event::Select(tab) = event
+            && tab.id.rsplit('.').next() == Some(SECTION)
+            && let Some(section) = Section::ALL.into_iter().find(|s| s.tab().0 == tab.item)
+            && self.section != section
+        {
+            self.select(paths, shown, section).await?;
+            return Ok(true);
+        }
+
         let Event::Action(action) = event else {
             return Ok(false);
         };
-        if action.act != "click" {
+        if self.section != Section::Events || action.act != "click" {
             return Ok(false);
         }
         match action.id.rsplit('.').next().unwrap_or_default() {
-            OPEN_HISTORY | LATEST_EVENTS => {
-                let page = show::event_page(paths, run_id(shown)?, None, HISTORY_PAGE).await?;
-                if page.first_cursor != self.cursor {
-                    self.refresh(paths, shown).await?;
-                }
-                self.history = Some(History {
-                    head: page.first_cursor.clone(),
-                    page,
-                });
-            }
+            LATEST_EVENTS => self.latest_events(paths, shown).await?,
             OLDER_EVENTS => {
                 if let Some(history) = &mut self.history
                     && let Some(before) = history.page.next_cursor.as_deref()
@@ -431,25 +493,40 @@ impl Timeline {
                         show::event_page(paths, run_id(shown)?, Some(before), HISTORY_PAGE).await?;
                 }
             }
-            CLOSE_HISTORY => self.history = None,
             _ => return Ok(false),
         }
         Ok(true)
     }
 
-    pub(super) fn page(&self, mut page: ui::Col<()>, shown: &Value) -> View {
+    pub(super) fn page(&self, page: ui::Col<()>, shown: &Value) -> View {
         let run = &shown["run"];
-        page = page.child(outcome(run, true));
-        if let Some(card) = artifact_card(run) {
-            page = page.child(card.key("run-artifacts").icon(Icon::Link));
-        }
+        let page = page.child(identity(run, true)).child(layout::modes(
+            SECTION,
+            "Run sections",
+            self.section.tab().0,
+            Section::ALL.map(Section::tab),
+        ));
+        let page = match self.section {
+            Section::Overview => page
+                .children(outcome(run, true))
+                .children(artifact_card(run, true))
+                .child(self.details(run)),
+            Section::Events => page.child(self.activity()),
+            Section::Execution => page.child(
+                layout::card("Execution details", Icon::Gear)
+                    .key("run-execution")
+                    .child(execution_details(run, ui::kv())),
+            ),
+        };
+        View::new().main(page)
+    }
+
+    fn details(&self, run: &Value) -> ui::Card<()> {
         let trigger = self
             .origin
             .as_ref()
             .and_then(RunEvent::trigger_from_snapshot);
-        let mut info = ui::kv()
-            .item("Run ID", field(run, "id"))
-            .item("Trigger", trigger_label(run, trigger));
+        let mut info = ui::kv().item("Trigger", trigger_label(run, trigger));
         if let Some(reason) = self
             .origin
             .as_ref()
@@ -460,10 +537,8 @@ impl Timeline {
         for (label, value) in facts(run, RUN_DETAILS) {
             info = info.item(label, value.into_owned());
         }
-        let mut details = ui::card()
+        let mut details = layout::card("Run details", Icon::Info)
             .key("run-details")
-            .icon(Icon::Info)
-            .head("Run details")
             .child(info);
         if let Some(update) = &self.update
             && self
@@ -488,41 +563,21 @@ impl Timeline {
             };
             details = details.child(jump_run(label, source));
         }
-        View::new().main(
-            page.child(details).child(self.activity()).child(
-                ui::card()
-                    .key("run-execution")
-                    .icon(Icon::Gear)
-                    .head("Execution details")
-                    .collapsible(true)
-                    .collapsed(true)
-                    .child(execution_details(run, ui::kv())),
-            ),
-        )
+        details
     }
 
     fn activity(&self) -> ui::Card<()> {
-        let card = ui::card()
-            .key("run-activity")
-            .icon(Icon::History)
-            .head("Event history");
-        let Some(history) = &self.history else {
-            return if self.cursor.is_some() {
-                card.child(button("View event history", OPEN_HISTORY, Icon::List))
-            } else {
-                card.child(no_events())
-            };
-        };
+        let card = layout::card("Event history", Icon::History).key("run-activity");
+        let history = self
+            .history
+            .as_ref()
+            .expect("selecting Events loads its first page");
         let latest = if history.page.first_cursor == history.head {
             button("Refresh events", LATEST_EVENTS, Icon::Repeat)
         } else {
             button("Latest events", LATEST_EVENTS, Icon::ArrowUp)
         };
-        let mut controls = ui::row()
-            .gap("sm")
-            .wrap(true)
-            .child(button("Hide history", CLOSE_HISTORY, Icon::X))
-            .child(latest);
+        let mut controls = layout::toolbar().child(latest);
         if history.page.next_cursor.is_some() {
             controls = controls.child(button("Older events", OLDER_EVENTS, Icon::ArrowDown));
         }
@@ -572,7 +627,11 @@ fn jump_run(text: &str, id: &str) -> ui::Button<()> {
 }
 
 fn no_events() -> ui::Empty<()> {
-    ui::empty("No events recorded").icon(Icon::History)
+    layout::empty(
+        "No events recorded",
+        Icon::History,
+        "Refresh to check for new events.",
+    )
 }
 
 #[cfg(test)]
@@ -608,6 +667,14 @@ mod tests {
         Event::Action(tern_sdk::wire::Action {
             id: format!("main.run-activity.{key}"),
             act: "click".into(),
+            ..Default::default()
+        })
+    }
+
+    fn pick_section(section: Section) -> Event {
+        Event::Select(tern_sdk::wire::Select {
+            id: format!("main.views.{SECTION}"),
+            item: section.tab().0.into(),
             ..Default::default()
         })
     }
@@ -665,6 +732,7 @@ mod tests {
             "target": target(),
         });
         let waiting = render(run.clone());
+        assert!(waiting.contains("https://github.com/acme/app/pull/12"));
         assert!(waiting.contains("Waiting for merge: PR state unverified here."));
         assert!(waiting.contains("verifying a qualifying merge"));
         assert!(!waiting.contains("Respond in the run's Tern tab"));
@@ -691,11 +759,25 @@ mod tests {
         assert!(!unknown.contains("Respond in the run's Tern tab"));
     }
 
-    #[test]
-    fn the_tab_button_needs_an_open_tab_and_a_surface_that_listens() {
-        let mut value = json!({"run": {"status": "working", "target": target()}});
+    #[tokio::test]
+    async fn the_tab_button_needs_an_open_tab_and_a_surface_that_listens() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(&dir);
+        let at = timestamp(&json!("2030-04-07T09:03:12Z")).unwrap();
+        let mut run = recorded("report.daily", "report", at, RunStatus::Working);
+        run.target = Some(serde_json::from_value(target()).unwrap());
+        run.tab_closed = false;
+        Store::open(&paths.database)
+            .unwrap()
+            .save(&run, "Agent started")
+            .unwrap();
+        let mut timeline = Timeline::default();
+        let mut value = timeline.open(&paths, &run.id).await.unwrap();
         assert!(has_tab(&value["run"]));
-        assert!(page(&value).plain(180).contains(BUTTON));
+        for _ in Section::ALL {
+            assert!(timeline.page(ui::col(), &value).plain(180).contains(BUTTON));
+            timeline.switch(&paths, &mut value, false).await.unwrap();
+        }
         assert!(!view(&value).plain(180).contains(BUTTON));
 
         value["run"]["tab_closed"] = json!(true);
@@ -878,11 +960,15 @@ mod tests {
         assert!(snapshot.contains("Open source run"));
         assert!(!snapshot.contains("Audit entry 0"));
 
-        timeline
-            .event(&paths, &mut shown, &click(OPEN_HISTORY))
-            .await
-            .unwrap();
+        assert!(
+            timeline
+                .event(&paths, &mut shown, &pick_section(Section::Events))
+                .await
+                .unwrap()
+        );
         let newest = timeline.page(ui::col(), &shown).plain(180);
+        assert!(newest.contains("[Events]"));
+        assert!(!newest.contains("Open source run"));
         assert!(newest.contains("Audit entry 0"));
         assert!(newest.contains("Older events"));
         timeline
@@ -901,11 +987,24 @@ mod tests {
         timeline.refresh(&paths, &mut shown).await.unwrap();
         let historical = timeline.page(ui::col(), &shown).plain(180);
         assert!(historical.contains("[Working]"));
-        let (details, history) = historical.split_once("Event history").unwrap();
-        assert!(details.contains("Agent started"));
-        assert!(history.contains("New events are available"));
-        assert!(!history.contains("Agent started"));
+        assert!(historical.contains("[Events]"));
+        assert!(historical.contains("New events are available"));
+        assert!(!historical.contains("Agent started"));
 
+        timeline.switch(&paths, &mut shown, true).await.unwrap();
+        let overview = timeline.page(ui::col(), &shown).plain(180);
+        assert!(overview.contains("[Overview]"));
+        assert!(overview.contains("Agent started"));
+        assert!(!overview.contains("New events are available"));
+
+        timeline.switch(&paths, &mut shown, true).await.unwrap();
+        let execution = timeline.page(ui::col(), &shown).plain(180);
+        assert!(execution.contains("[Execution]"));
+        assert!(execution.contains("Execution segment"));
+        assert!(!execution.contains("Run details"));
+
+        timeline.switch(&paths, &mut shown, false).await.unwrap();
+        timeline.switch(&paths, &mut shown, false).await.unwrap();
         assert!(timeline.open(&paths, "missing").await.is_err());
         assert!(
             timeline
@@ -919,9 +1018,21 @@ mod tests {
             .await
             .unwrap();
         let refreshed = timeline.page(ui::col(), &shown).plain(180);
-        let (_, history) = refreshed.split_once("Event history").unwrap();
-        assert!(history.contains("Agent started"));
-        assert!(!history.contains("New events are available"));
+        assert!(refreshed.contains("[Events]"));
+        assert!(refreshed.contains("Agent started"));
+        assert!(!refreshed.contains("New events are available"));
+
+        let other = recorded("report.other", "report", at, RunStatus::Queued);
+        store.save(&other, "Another run queued").unwrap();
+        let mut shown = timeline.open(&paths, &other.id).await.unwrap();
+        let overview = timeline.page(ui::col(), &shown).plain(180);
+        assert!(overview.contains("[Overview]"));
+        assert!(overview.contains("report.other"));
+
+        timeline.switch(&paths, &mut shown, false).await.unwrap();
+        let events = timeline.page(ui::col(), &shown).plain(180);
+        assert!(events.contains("Another run queued"));
+        assert!(!events.contains("Agent started"));
     }
 
     #[test]

@@ -12,7 +12,7 @@
 mod ledger;
 mod metrics;
 
-use super::{EMPTY, Filters};
+use super::{EMPTY, Filters, layout};
 use crate::cli::plural;
 use crate::costs::{Role, Spend};
 use crate::model::{CommandError, ErrorCode};
@@ -328,9 +328,9 @@ fn diagnostics(rows: &[(&str, &Tally)]) -> ui::Card<()> {
             .priority(priority)
             .align(TextAlign::End)
     };
-    let mut card = ui::card()
+    let mut card = layout::card("Task outcomes and waits", ui::Icon::Clock)
         .key("task-outcomes")
-        .head("Task outcomes and waits");
+        .collapsible(true);
     if rows
         .iter()
         .any(|(_, tally)| tally.wait(WaitKind::Unclassified).present())
@@ -396,12 +396,11 @@ fn recommendations<'a>(
         }
     }
     let mut card = None;
-    let row = || ui::row().gap("sm").wrap(true).align("center");
     for &(task, tally) in rows {
         let mut suggest = |row: ui::Row<()>| {
-            let current: ui::Card<()> = card
-                .take()
-                .unwrap_or_else(|| ui::card().key("recommendations").head("Recommendations"));
+            let current = card.take().unwrap_or_else(|| {
+                layout::card("Recommendations", ui::Icon::Info).key("recommendations")
+            });
             card = Some(current.child(row));
         };
         if tally.no_change_streak >= 3 {
@@ -409,7 +408,7 @@ fn recommendations<'a>(
                 || "cost unavailable for agent no-change runs this period".to_owned(),
                 |cost| format!("{cost} spent on agent no-change runs this period"),
             );
-            let mut recommendation = row().child(ui::text(format!(
+            let mut recommendation = layout::toolbar().child(ui::text(format!(
                 "{task}: {} consecutive agent no-change runs; {spending}. Consider adding a preflight check.",
                 tally.no_change_streak,
             )));
@@ -423,7 +422,7 @@ fn recommendations<'a>(
             && tally.last_lock_skip.is_some_and(|skip| skip >= block.since)
         {
             suggest(
-                row()
+                layout::toolbar()
                     .child(ui::text(format!(
                         "{task}: blocked for {}; {} same-task lock skip{} this period.",
                         span((now - block.since).as_seconds_f64()),
@@ -690,35 +689,60 @@ impl Insights {
     }
 
     pub fn view(&self, page: ui::Col<()>, f: &Filters, _now: DateTime<Utc>) -> View {
+        let summary = layout::card("Summary", ui::Icon::Chart)
+            .key("summary")
+            .meta("All tasks");
         // Figures of a history that could not be read would all read as zero.
         let Some(read_at) = self.read_at else {
-            let unread = ui::text("The run history is not read yet").tone(Tone::Muted);
-            return View::new().main(page.child(unread).child(f.bar("Search tasks", 0, 0)));
+            return View::new().main(
+                page.child(self.scope(false))
+                    .child(summary.child(layout::empty(
+                        "Run history not loaded",
+                        ui::Icon::History,
+                        "Use Refresh to read recorded runs.",
+                    )))
+                    .child(f.bar("Search tasks", 0, 0)),
+            );
         };
         let [current, previous] = &self.report.periods;
         // An earlier period without a run is nothing to compare with.
         let earlier = (previous.occurrences > 0).then_some(previous);
         let rows = self.rows(f);
-        let mut page = page
+        let total = self.report.tasks[0].len();
+        let page = page
             .child(self.scope(earlier.is_some()))
-            .child(activity(current, earlier))
-            .child(spending(current, earlier));
+            .child(
+                summary
+                    .child(activity(current, earlier))
+                    .child(spending(current, earlier)),
+            )
+            .child(f.bar("Search tasks", rows.len(), total));
+        let mut page = if rows.is_empty() {
+            let empty = if total == 0 {
+                layout::empty(
+                    &format!("No runs in the last {} days", self.days),
+                    ui::Icon::History,
+                    "Choose a longer period or run a task, then use Refresh.",
+                )
+            } else {
+                layout::empty(
+                    "No matching tasks",
+                    ui::Icon::Search,
+                    "Clear the task search or try another term.",
+                )
+            };
+            page.child(empty.frame(true))
+        } else {
+            page.child(self.table(&rows, f)).child(diagnostics(&rows))
+        };
+        if let Some(recommendations) = recommendations(&rows, self.period_runs(), read_at) {
+            page = page.child(recommendations);
+        }
         if let Some(reasons) = self.outcome_reasons() {
             page = page.child(reasons);
         }
-        for caveat in self.caveats() {
-            page = page.child(ui::text(caveat).tone(Tone::Muted));
-        }
-        if !self.report.models.is_empty() {
-            page = page.child(self.costs());
-        }
-        let bar = f.bar("Search tasks", rows.len(), self.report.tasks[0].len());
-        page = page.child(bar).child(self.table(&rows, f));
-        if !rows.is_empty() {
-            page = page.child(diagnostics(&rows));
-        }
-        if let Some(recommendations) = recommendations(&rows, self.period_runs(), read_at) {
-            page = page.child(recommendations);
+        if let Some(costs) = self.costs() {
+            page = page.child(costs);
         }
         View::new().main(page)
     }
@@ -778,47 +802,45 @@ impl Insights {
     /// The period picker, and what the figures are set against.
     fn scope(&self, compared: bool) -> ui::Row<()> {
         let days = self.days;
-        let before = if compared {
-            format!("prev is the {days} days before")
-        } else {
-            format!("no runs in the {days} days before")
+        let basis = match (self.read_at.is_some(), compared) {
+            (false, _) => "Runs counted by record time".into(),
+            (true, true) => format!("Runs counted by record time · prev is the {days} days before"),
+            (true, false) => {
+                format!("Runs counted by record time · no runs in the {days} days before")
+            }
         };
-        ui::row()
+        let history = ui::button("Open period history")
+            .key(PERIOD_HISTORY)
+            .icon(ui::Icon::History)
+            .on_click(());
+        let history = if self.read_at.is_some() {
+            history
+        } else {
+            history.disabled("Run history is not loaded.")
+        };
+        layout::toolbar()
             .key("scope")
-            .gap("sm")
-            .wrap(true)
             .child(
-                ui::select().key("period").value(days.to_string()).options(
-                    PERIODS.map(|days| {
+                ui::select()
+                    .key("period")
+                    .label("Period")
+                    .value(days.to_string())
+                    .options(PERIODS.map(|days| {
                         SelectOption::new(days.to_string(), format!("Last {days} days"))
-                    }),
-                ),
+                    })),
             )
-            .child(
-                ui::button("Open period history")
-                    .key(PERIOD_HISTORY)
-                    .icon(ui::Icon::History)
-                    .on_click(()),
-            )
-            .child(
-                ui::text(format!("Runs count by when they were recorded · {before}"))
-                    .tone(Tone::Muted),
-            )
+            .child(history)
+            .child(ui::text(basis).tone(Tone::Muted))
     }
 
-    fn outcome_reasons(&self) -> Option<ui::Row<()>> {
+    fn outcome_reasons(&self) -> Option<ui::Card<()>> {
         let mut counts = OutcomeReason::ALL
             .into_iter()
             .zip(&self.report.reasons[0])
             .filter(|&(_, count)| *count > 0)
             .peekable();
         counts.peek()?;
-        let row = ui::row()
-            .key("outcome-reasons")
-            .wrap(true)
-            .gap("sm")
-            .child(ui::text("No-change and skip reasons").tone(Tone::Muted));
-        Some(counts.fold(row, |row, (reason, count)| {
+        let row = counts.fold(layout::toolbar(), |row, (reason, count)| {
             let label = reason_label(reason);
             let figure = if reason == OutcomeReason::AgentNoChanges {
                 let spend = &self.report.periods[0].no_change_spend;
@@ -834,7 +856,14 @@ impl Insights {
                     .title("Open the runs behind this count")
                     .on_click(()),
             )
-        }))
+        });
+        Some(
+            layout::card("No-change and skip reasons", ui::Icon::History)
+                .key("outcome-reasons")
+                .meta("All tasks")
+                .collapsible(true)
+                .child(row),
+        )
     }
 
     /// Why the cost of the period is not the whole cost.
@@ -875,9 +904,30 @@ impl Insights {
         caveats
     }
 
-    /// Who was paid: the roles of a run, and the models behind them.
-    fn costs(&self) -> ui::Card<()> {
+    /// Who was paid, and why some of the cost may be missing.
+    fn costs(&self) -> Option<ui::Card<()>> {
         let models = &self.report.models;
+        let caveats = self.caveats();
+        if models.is_empty() && caveats.is_empty() {
+            return None;
+        }
+        let title = if models.is_empty() {
+            "Cost coverage"
+        } else {
+            "Cost by role and model"
+        };
+        let card = layout::card(title, ui::Icon::Chart)
+            .key("insights-cost")
+            .meta("All tasks")
+            .collapsible(true)
+            .children(
+                caveats
+                    .into_iter()
+                    .map(|note| ui::text(note).tone(Tone::Muted)),
+            );
+        if models.is_empty() {
+            return Some(card);
+        }
         let paid = |period: usize, role: Role| self.report.paid(period, role);
         let priced: f64 = Role::ALL.iter().map(|&role| paid(0, role).cost).sum();
         let roles = Role::ALL.map(|role| {
@@ -929,12 +979,8 @@ impl Insights {
                 .priority(priority)
                 .align(TextAlign::End)
         };
-        ui::card()
-            .key("insights-cost")
-            .head("Cost by role and model")
-            .collapsible(true)
-            .child(ui::stats(roles))
-            .child(
+        Some(
+            card.child(ui::stats(roles)).child(
                 ui::table()
                     .key("models")
                     .col(Column::new("model", "Model").priority(9.).grow(1.))
@@ -947,7 +993,8 @@ impl Insights {
                     .col(figure("requests", "Requests", 1.))
                     .col(figure("before", "Prev", 4.))
                     .rows(rows),
-            )
+            ),
+        )
     }
 
     fn table(&self, rows: &[(&str, &Tally)], f: &Filters) -> ui::Table<()> {
@@ -981,11 +1028,6 @@ impl Insights {
             .col(figure("avoided", "Preflight avoided", 1.))
             .col(figure("failed", "Failure rate", 3.))
             .col(figure("attention", "Attention rate", 2.))
-            .empty(if self.report.tasks[0].is_empty() {
-                format!("No runs in the last {} days", self.days)
-            } else {
-                "No matching tasks".to_owned()
-            })
             .rows(
                 rows.iter()
                     .map(|&(task, tally)| task_row(task, tally))
@@ -1787,7 +1829,15 @@ mod tests {
             ..Key::named("paste")
         });
         assert_eq!(insights.visible(&f).collect::<Vec<_>>(), ["docs"]);
-        assert!(shown(&insights, &f).contains("1 / 2"));
+        let filtered = shown(&insights, &f);
+        assert!(filtered.contains("1 / 2"));
+        assert!(
+            !filtered
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some("deps"))
+        );
+        assert!(filtered.contains("Cost: ≥ $2.00 (1 of 3 sessions)"));
+        assert_eq!(row(&filtered, "openai/new")[1], "Unpriced");
     }
 
     #[test]

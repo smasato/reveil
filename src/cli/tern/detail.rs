@@ -1,8 +1,8 @@
 //! Task detail, with sectioned controls for the dashboard and a full printout.
 
 use super::{
-    EMPTY, OMP_DEFAULT, actions::Action, field, items, local_time, model_name, relative, run_table,
-    run_tone, status_label, timestamp, upcoming::Origin,
+    EMPTY, OMP_DEFAULT, actions::Action, field, items, layout, local_time, model_name, relative,
+    run_table, run_tone, status_label, timestamp, upcoming::Origin,
 };
 use crate::{
     cli::{
@@ -223,17 +223,6 @@ impl NextRun {
         matches!(self.section, Section::Overview | Section::Runs)
     }
 
-    fn tabs(&self) -> ui::Tabs<()> {
-        let mut tabs = ui::tabs()
-            .key(SECTION)
-            .active(self.section.tab().0)
-            .on_select(|_| ());
-        for (id, label) in Section::ALL.map(Section::tab) {
-            tabs = tabs.tab(id, label);
-        }
-        tabs
-    }
-
     /// The fields as shown on `tz`'s clock.
     fn parts<Tz: TimeZone>(
         &self,
@@ -297,10 +286,7 @@ impl NextRun {
                  earlier scheduled occurrences are skipped.",
             )
             .child(
-                ui::row()
-                    .gap("sm")
-                    .align("center")
-                    .wrap(true)
+                layout::toolbar()
                     .child(date)
                     .child(clock("next-hour", "Hour", hour, 24))
                     .child(ui::text(":"))
@@ -414,15 +400,15 @@ fn effort_label(model: &str, thinking: Option<&str>) -> String {
 fn next_stat(next: &Value, now: DateTime<Utc>) -> StatItem {
     let Some(at) = timestamp(&next["at"]) else {
         return match next["label"].as_str() {
-            Some("disabled") => StatItem::new("Next run", "Disabled"),
+            Some("disabled") => StatItem::new(layout::NEXT_RUN, "Disabled"),
             Some("invalid schedule") => {
-                StatItem::new("Next run", "Invalid schedule").tone(Tone::Error)
+                StatItem::new(layout::NEXT_RUN, "Invalid schedule").tone(Tone::Error)
             }
-            Some("never") => StatItem::new("Next run", "No scheduled run"),
-            _ => StatItem::new("Next run", field(next, "label")),
+            Some("never") => StatItem::new(layout::NEXT_RUN, "No scheduled run"),
+            _ => StatItem::new(layout::NEXT_RUN, field(next, "label")),
         };
     };
-    let stat = StatItem::new("Next run", local_time(at));
+    let stat = StatItem::new(layout::NEXT_RUN, local_time(at));
     let wait = relative(at, now);
     if next["rescheduled"] == true {
         stat.sub(format!("{wait} · {}", origin(&next["override"]).label()))
@@ -449,24 +435,46 @@ fn last_stat(runs: &[Value], unavailable: bool, now: DateTime<Utc>) -> StatItem 
     }
 }
 
+fn detail_card(title: &str, icon: Icon, interactive: bool) -> ui::Card<()> {
+    if interactive {
+        layout::card(title, icon)
+    } else {
+        ui::card().head(title)
+    }
+}
+
+fn identity(task: &Value, interactive: bool) -> ui::Card<()> {
+    let (status, tone) = if task["enabled"] == true {
+        ("Enabled", Tone::Success)
+    } else {
+        ("Disabled", Tone::Neutral)
+    };
+    let card = detail_card(&field(task, "id"), Icon::ListChecks, interactive)
+        .end(ui::badge(status).tone(tone));
+    let card = match task["source"].as_str() {
+        Some(source) => card.meta(source),
+        None => card,
+    };
+    if interactive {
+        card.key("task-identity")
+    } else {
+        card
+    }
+}
+
 fn overview(
     task: &Value,
     next: &Value,
     last: StatItem,
     occurrence: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
+    interactive: bool,
 ) -> ui::Card<()> {
-    let (status, tone) = if task["enabled"] == true {
-        ("Enabled", Tone::Success)
+    let mut overview = if interactive {
+        layout::card("Task overview", Icon::Gauge).key("task-overview")
     } else {
-        ("Disabled", Tone::Neutral)
+        identity(task, false)
     };
-    let mut overview = ui::card()
-        .head(field(task, "id"))
-        .end(ui::badge(status).tone(tone));
-    if let Some(source) = task["source"].as_str() {
-        overview = overview.meta(source);
-    }
     if let Some(description) = task["description"].as_str().filter(|text| !text.is_empty()) {
         overview = overview.child(ui::text(description));
     }
@@ -573,14 +581,35 @@ fn reference(value: &str) -> Text {
     }
 }
 
+fn empty_state(
+    card: ui::Card<()>,
+    title: &str,
+    icon: Icon,
+    hint: &str,
+    interactive: bool,
+) -> ui::Card<()> {
+    if interactive {
+        card.child(layout::empty(title, icon, hint))
+    } else {
+        card.child(ui::text(format!("{title}.")).tone(Tone::Muted))
+    }
+}
+
 fn memory_card(value: &Value, online: Option<bool>) -> ui::Card<()> {
-    let mut card = ui::card().head("Task memory").key("memory");
+    let interactive = online.is_some();
+    let mut card = detail_card("Task memory", Icon::Message, interactive).key("memory");
     if let Some(error) = state_error(value, "memory_error") {
         return card.child(ui::text(format!("Task memory unavailable: {error}")).tone(Tone::Error));
     }
     let memory = &value["memory"];
     if memory.is_null() {
-        return card.child(ui::text("No task memory saved.").tone(Tone::Muted));
+        return empty_state(
+            card,
+            "No task memory saved",
+            Icon::Message,
+            "Context appears here when a run saves memory for this task.",
+            interactive,
+        );
     }
     let mut info = ui::kv();
     for (key, label) in [("decision", "Decision"), ("next_check", "Next check")] {
@@ -601,9 +630,7 @@ fn memory_card(value: &Value, online: Option<bool>) -> ui::Card<()> {
             .icon(Icon::X)
             .variant("danger");
         card = card.child(
-            ui::row()
-                .gap("sm")
-                .wrap(true)
+            layout::toolbar()
                 .children(source_run_button(memory))
                 .child(if online {
                     button.on_click(())
@@ -616,13 +643,19 @@ fn memory_card(value: &Value, online: Option<bool>) -> ui::Card<()> {
 }
 
 fn hold_card(value: &Value, interactive: bool) -> ui::Card<()> {
-    let card = ui::card().key("hold").head("Held pull request");
+    let card = detail_card("Held pull request", Icon::Merge, interactive).key("hold");
     if let Some(error) = state_error(value, "hold_error") {
         return card.child(ui::text(format!("Hold unavailable: {error}")).tone(Tone::Error));
     }
     let hold = &value["hold"];
     if hold.is_null() {
-        return card.child(ui::text("No held pull request recorded.").tone(Tone::Muted));
+        return empty_state(
+            card,
+            "No held pull request recorded",
+            Icon::Merge,
+            "Check recent runs for pull requests reported by this task.",
+            interactive,
+        );
     }
     card.meta("As reported by the source run")
         .child(
@@ -637,13 +670,20 @@ fn hold_card(value: &Value, interactive: bool) -> ui::Card<()> {
 }
 
 fn follow_ups_card(value: &Value, online: Option<bool>) -> ui::Card<()> {
-    let card = ui::card().key("follow-ups").head("Pending follow-ups");
+    let interactive = online.is_some();
+    let card = detail_card("Pending follow-ups", Icon::Repeat, interactive).key("follow-ups");
     if let Some(error) = state_error(value, "follow_ups_error") {
         return card.child(ui::text(format!("Follow-ups unavailable: {error}")).tone(Tone::Error));
     }
     let pending = items(&value["follow_ups"]);
     if pending.is_empty() {
-        return card.child(ui::text("No pending follow-ups.").tone(Tone::Muted));
+        return empty_state(
+            card,
+            "No pending follow-ups",
+            Icon::Repeat,
+            "Follow-ups appear here when a run requests another check.",
+            interactive,
+        );
     }
     card.meta(pending.len().to_string())
         .children(pending.iter().map(|item| {
@@ -675,9 +715,7 @@ fn follow_ups_card(value: &Value, online: Option<bool>) -> ui::Card<()> {
                     (false, _) => button.disabled("Start the daemon to cancel follow-ups."),
                 };
                 check = check.child(
-                    ui::row()
-                        .gap("sm")
-                        .wrap(true)
+                    layout::toolbar()
                         .children(source_run_button(item))
                         .child(button),
                 );
@@ -812,11 +850,24 @@ fn recent_runs(
     selected: Option<&str>,
     interactive: bool,
 ) -> ui::Card<()> {
-    let card = ui::card().head("Recent runs");
+    let card = detail_card("Recent runs", Icon::History, interactive);
+    let card = if interactive {
+        card.key("recent-runs")
+    } else {
+        card
+    };
     if let Some(error) = error {
         return card.child(ui::text(format!("Recent runs unavailable: {error}")).tone(Tone::Error));
     }
-    let mut table = run_table(runs, "No runs recorded for this task");
+    let empty = "No runs recorded for this task";
+    if interactive && runs.is_empty() {
+        return card.child(layout::empty(
+            empty,
+            Icon::History,
+            "Check back after this task runs.",
+        ));
+    }
+    let mut table = run_table(runs, empty);
     if interactive {
         table = table.key("runs").selectable(true);
     }
@@ -870,7 +921,12 @@ fn render(
     let now = Utc::now();
 
     if let Some((form, _)) = controls {
-        page = page.child(form.tabs());
+        page = page.child(identity(task, true)).child(layout::modes(
+            SECTION,
+            "Task sections",
+            form.section.tab().0,
+            Section::ALL.map(Section::tab),
+        ));
     }
     if shown(Section::Overview) {
         page = page
@@ -880,6 +936,7 @@ fn render(
                 last_stat(runs, history_error.is_some(), now),
                 occurrence,
                 now,
+                interactive,
             ))
             .children(state);
     }
@@ -889,9 +946,8 @@ fn render(
     if shown(Section::Schedule) {
         page = page
             .child(
-                ui::card()
+                detail_card("Schedule", Icon::Clock, interactive)
                     .key("schedule")
-                    .head("Schedule")
                     .child(schedule(task, next))
                     .children(
                         interactive
@@ -916,8 +972,7 @@ fn render(
             Some(source) => format!("{count} · {source}"),
             None => count,
         };
-        let prompt_card = ui::card()
-            .head("Prompt")
+        let prompt_card = detail_card("Prompt", Icon::ListChecks, interactive)
             .meta(meta)
             .collapsible(interactive)
             .collapsed(interactive);
@@ -928,8 +983,7 @@ fn render(
         };
         page = page
             .child(
-                ui::card()
-                    .head("Effective configuration")
+                detail_card("Effective configuration", Icon::Gear, interactive)
                     .child(settings(value)),
             )
             .child(prompt_card);
@@ -1013,14 +1067,14 @@ mod tests {
         let next: DateTime<Utc> = "2030-04-07T09:03:12Z".parse().unwrap();
         let selected: DateTime<Utc> = "2030-04-09T11:00:00Z".parse().unwrap();
         let value = json!({
-            "task": {"id": "report", "enabled": true},
+            "task": {"id": "report", "enabled": true, "source": "tasks/reports.toml"},
             "next_run": {
                 "at": next,
                 "rescheduled": true,
                 "override": {"source_run": null, "reason": null},
             },
         });
-        let form = NextRun::default();
+        let mut form = NextRun::default();
         let text = page(ui::col(), &value, None, Some(selected), &form, true, None).plain(240);
 
         assert!(text.contains("[Enabled]"));
@@ -1031,6 +1085,14 @@ mod tests {
         assert!(next_stat.contains(" · Manual change)"));
         assert!(text.contains("Recent runs"));
         assert!(!text.contains("Agent reschedule"));
+
+        form.switch(false);
+        let runs = page(ui::col(), &value, None, Some(selected), &form, true, None).plain(240);
+        assert!(runs.contains("[Runs]"));
+        assert!(runs.contains("[Enabled]"));
+        assert!(runs.contains("tasks/reports.toml"));
+        assert!(runs.contains("Recent runs"));
+        assert!(!runs.contains("Selected occurrence:"));
     }
 
     #[test]
@@ -1241,6 +1303,16 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("Clear memory"));
+
+        let mut form = NextRun::default();
+        assert!(matches!(
+            form.event(&pick_section(Section::Context), &value, false, Utc::now()),
+            Step::Edited
+        ));
+        let context = page(ui::col(), &value, None, None, &form, false, None).plain(240);
+        assert!(context.contains("Waiting for release"));
+        assert!(context.contains("Open source run"));
+        assert!(!context.contains("/opt/check"));
     }
 
     #[test]

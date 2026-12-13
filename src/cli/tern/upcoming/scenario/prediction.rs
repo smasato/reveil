@@ -2,7 +2,7 @@
 //! from the same reload.
 
 use super::super::forecast::{BucketUse, Delay};
-use super::super::{EMPTY, Upcoming, span};
+use super::super::{EMPTY, Upcoming, layout, span};
 use super::{Limitation, Projection, Scenario, Source, share};
 use crate::model::RunStatus;
 use chrono::{DateTime, Local, Utc};
@@ -160,15 +160,13 @@ impl Forecast {
                     }),
             )
             .collect();
-        ui::row()
-            .gap("sm")
-            .align("center")
-            .wrap(true)
-            .child(ui::icon(Icon::Clock))
-            .child(ui::text("Time bucket"))
+        layout::toolbar()
+            .key("forecast-controls")
+            .child(ui::text("Time bucket").tone(Tone::Muted))
             .child(
                 ui::select()
                     .key("forecast-bucket")
+                    .aria("Forecast time bucket")
                     .value(&upcoming.forecast_bucket)
                     .options(options),
             )
@@ -258,7 +256,7 @@ impl Forecast {
 
     fn caveats(&self) -> ui::Col<()> {
         let mut notes = ui::col().gap("xs").child(note(
-            "History-weighted estimates for the whole schedule, not dispatch times. Schedule filters do not change the forecast.",
+            "These projections use recent run history and are not a dispatch plan. Schedule filters do not affect them.",
         ));
         let missing = self
             .unknown
@@ -269,10 +267,7 @@ impl Forecast {
             .collect::<Vec<_>>();
         if !missing.is_empty() {
             notes = notes.child(
-                ui::row()
-                    .gap("sm")
-                    .align("center")
-                    .wrap(true)
+                layout::toolbar()
                     .child(ui::icon(Icon::Warn).tone(Tone::Warning))
                     .child(
                         ui::text(format!(
@@ -307,11 +302,21 @@ impl Forecast {
         notes
     }
 
-    fn pools(&self, upcoming: &Upcoming, selected: Option<usize>) -> ui::Col<()> {
-        let (from, to) = self.bounds(selected);
-        ui::col()
-            .gap("xs")
+    fn overview(
+        &self,
+        upcoming: &Upcoming,
+        page: ui::Col<()>,
+        stats: [StatItem; 4],
+    ) -> ui::Col<()> {
+        page.child(ui::stats(stats))
             .child(self.bucket_picker(upcoming))
+            .child(self.caveats())
+    }
+
+    fn pools(&self, title: &str, selected: Option<usize>) -> ui::Card<()> {
+        let (from, to) = self.bounds(selected);
+        layout::card(title, Icon::Gauge)
+            .key("resources")
             .child(note(format!(
                 "{} – {} · Local time",
                 clock(from),
@@ -319,7 +324,7 @@ impl Forecast {
             )))
             .child(self.pool_table(selected))
             .child(note(
-                "At limit is elapsed time; expected wait sums the time runs spend blocked here.",
+                "At limit measures elapsed time. Expected wait adds up the time runs spend blocked here.",
             ))
     }
 
@@ -329,10 +334,29 @@ impl Forecast {
         page: ui::Col<()>,
     ) -> ui::Col<()> {
         let selected = upcoming.buckets.position(&upcoming.forecast_bucket);
-        page.child(self.caveats())
-            .child(heading(Icon::Chart, "Occupancy by time"))
-            .child(self.capacity_chart(upcoming, selected))
-            .child(self.pools(upcoming, selected))
+        let slots = &self.projection.pools[0];
+        let (from, to) = self.bounds(None);
+        let occupancy = share(slots.busy, slots.limit, (to - from).as_seconds_f64())
+            .map_or_else(|| EMPTY.to_owned(), percent);
+        let stats = [
+            StatItem::new("Execution slots", slots.limit.to_string()).sub("Configured limit"),
+            StatItem::new("Avg. slot occupancy", occupancy).sub("Across the full range"),
+            StatItem::new("Peak slots in use", number(slots.peak)).sub("Expected at once"),
+            StatItem::new("At slot limit", duration(slots.full)).sub("Elapsed time in range"),
+        ];
+        let chart = layout::card("Slot occupancy by time", Icon::Chart).key("occupancy");
+        let chart = if slots.busy > 0.0 {
+            chart.child(self.capacity_chart(upcoming, selected))
+        } else {
+            chart.child(layout::empty(
+                "No projected slot use",
+                Icon::Chart,
+                "Try a longer range. Work without a duration estimate is not included.",
+            ))
+        };
+        self.overview(upcoming, page, stats)
+            .child(chart)
+            .child(self.pools("Execution slots & resources", selected))
     }
 
     pub(in crate::cli::tern::upcoming) fn waits(
@@ -342,27 +366,32 @@ impl Forecast {
     ) -> ui::Col<()> {
         let selected = upcoming.buckets.position(&upcoming.forecast_bucket);
         let model = &self.projection;
-        page.child(self.caveats())
-            .child(ui::stats([
-                StatItem::new("Delayed starts", number(model.delayed)).sub("Expected in range"),
-                StatItem::new("Still waiting", number(model.unstarted))
-                    .sub("Expected at range end"),
-                StatItem::new("Queue overlaps skipped", number(model.skipped))
-                    .sub("Expected in range"),
-                StatItem::new("Work beyond range", duration(model.beyond))
-                    .sub("Expected slot time"),
-            ]))
-            .child(heading(Icon::Gauge, "Waits by resource"))
-            .child(self.pools(upcoming, selected))
+        let stats = [
+            StatItem::new("Delayed starts", number(model.delayed)).sub("Expected in range"),
+            StatItem::new("Still waiting", number(model.unstarted)).sub("Expected at range end"),
+            StatItem::new("Skipped overlaps", number(model.skipped))
+                .sub("Earlier run still queued"),
+            StatItem::new("Work beyond range", duration(model.beyond)).sub("Expected slot time"),
+        ];
+        self.overview(upcoming, page, stats)
+            .child(self.pools("Waits by resource", selected))
             .child(self.longest_waits(upcoming))
             .child(self.tracked(upcoming))
             .child(self.follow_ups(upcoming, selected))
     }
 
-    fn longest_waits(&self, upcoming: &Upcoming) -> ui::Col<()> {
-        let mut section = ui::col()
-            .gap("xs")
-            .child(heading(Icon::Clock, "Longest waits in range"));
+    fn longest_waits(&self, upcoming: &Upcoming) -> ui::Card<()> {
+        let mut section = layout::card("Longest waits in range", Icon::Clock).key("longest-waits");
+        if self.projection.longest.is_empty() && self.oldest_waiter.is_none() {
+            return section.child(layout::empty(
+                "No projected waits",
+                Icon::Clock,
+                "Try a longer range to look farther ahead.",
+            ));
+        }
+        section = section.child(note(
+            "Waits already underway are counted from the start of the forecast.",
+        ));
         for (delay, source) in self.projection.longest.iter().zip(&self.longest) {
             section = section.child(self.wait_row(upcoming, *source, delay, false));
         }
@@ -373,13 +402,6 @@ impl Forecast {
             .zip(self.oldest_waiter)
         {
             section = section.child(self.wait_row(upcoming, source, delay, true));
-        }
-        if self.projection.longest.is_empty() && self.oldest_waiter.is_none() {
-            section = section.child(note("No waits with a projected duration in this range."));
-        } else {
-            section = section.child(note(
-                "Waits already underway are counted from the start of the forecast.",
-            ));
         }
         section
     }
@@ -422,11 +444,8 @@ impl Forecast {
         } else {
             "wait before start"
         };
-        ui::row()
+        layout::toolbar()
             .key(format!("wait-{}-{ongoing}", delay.job))
-            .gap("sm")
-            .align("center")
-            .wrap(true)
             .child(link)
             .child(
                 ui::text(format!(
@@ -439,12 +458,14 @@ impl Forecast {
             .child(note(format!("{kind} · due {}", clock(due))))
     }
 
-    fn tracked(&self, upcoming: &Upcoming) -> ui::Col<()> {
-        let mut section = ui::col()
-            .gap("xs")
-            .child(heading(Icon::Activity, "Running & queued at refresh"));
+    fn tracked(&self, upcoming: &Upcoming) -> ui::Card<()> {
+        let mut section = layout::card("Runs at refresh", Icon::Activity).key("tracked-runs");
         if self.running.is_empty() && self.queued.is_empty() && self.locked.is_empty() {
-            return section.child(note("No runs in flight."));
+            return section.child(layout::empty(
+                "No runs in flight",
+                Icon::Activity,
+                "The forecast starts without active runs, queued runs, or task locks.",
+            ));
         }
         let tracked = &upcoming.estimates.tracked;
         for &(index, remaining) in &self.running {
@@ -496,10 +517,9 @@ impl Forecast {
         section
     }
 
-    fn follow_ups(&self, upcoming: &Upcoming, bucket: Option<usize>) -> ui::Col<()> {
-        let mut section = ui::col()
-            .gap("xs")
-            .child(heading(Icon::ListChecks, "Pending follow-up checks"));
+    fn follow_ups(&self, upcoming: &Upcoming, bucket: Option<usize>) -> ui::Card<()> {
+        let mut section =
+            layout::card("Pending follow-up checks", Icon::ListChecks).key("pending-checks");
         let mut has_checks = false;
         for timing in &self.checks {
             if bucket.is_some_and(|index| {
@@ -525,11 +545,8 @@ impl Forecast {
             }
             times.push_str(&format!(" · Expires {}", clock(check.expires_at)));
             section = section.child(
-                ui::row()
+                layout::toolbar()
                     .key(format!("check-{}", timing.index))
-                    .gap("sm")
-                    .align("center")
-                    .wrap(true)
                     .child(
                         task_link(
                             &check.task_id,
@@ -543,11 +560,18 @@ impl Forecast {
             );
         }
         if !has_checks {
-            section = section.child(note(if bucket.is_some() {
-                "No checks due or eligible in this bucket."
+            let (title, hint) = if bucket.is_some() {
+                (
+                    "No checks due or eligible in this bucket",
+                    "Choose All time buckets to see checks in the full range.",
+                )
             } else {
-                "No pending checks due in this range."
-            }));
+                (
+                    "No pending checks due in this range",
+                    "Try a longer range to look farther ahead.",
+                )
+            };
+            section = section.child(layout::empty(title, Icon::ListChecks, hint));
         }
         section
     }
@@ -598,14 +622,6 @@ fn note(text: impl Into<String>) -> ui::TextNode<()> {
     ui::text(text).tone(Tone::Muted)
 }
 
-fn heading(icon: Icon, label: &str) -> ui::Row<()> {
-    ui::row()
-        .gap("sm")
-        .align("center")
-        .child(ui::icon(icon))
-        .child(ui::text(label))
-}
-
 fn task_link(id: &str, label: impl Into<String>, icon: Icon) -> ui::Button<()> {
     ui::button(label)
         .key(format!("jump-task-{id}"))
@@ -630,11 +646,8 @@ fn tracked_row(
     state: &str,
     timing: impl Into<String>,
 ) -> ui::Row<()> {
-    ui::row()
+    layout::toolbar()
         .key(format!("tracked-{id}"))
-        .gap("sm")
-        .align("center")
-        .wrap(true)
         .child(run_link(id, task, icon))
         .child(ui::text(state))
         .child(note(timing))

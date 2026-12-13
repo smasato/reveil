@@ -5,44 +5,58 @@ use tern_sdk::ui::{self, Column, Icon, TableRow, TextAlign, Tone};
 
 use super::{
     super::{
-        UNKNOWN, count, dollars, duration, error, labeled_ids, link, muted, section, task_button,
-        time, warning, window,
+        UNKNOWN, count, dollars, duration, labeled_ids, link, muted, section, summary, task_button,
+        time, unavailable, warning, window,
     },
     Snapshot,
 };
 use crate::cli::{
     scalar_text,
-    tern::{items, status_label},
+    tern::{items, layout, status_label},
 };
 
-pub(super) fn comparison(mut page: ui::Col<()>, snapshot: &Snapshot) -> ui::Col<()> {
+pub(super) fn comparison(page: ui::Col<()>, snapshot: &Snapshot) -> ui::Col<()> {
+    const RETRY: &str = "Check the config files, then select Run comparison.";
+    let mut summary = summary();
     if let (Err(simulation), Err(diff)) = (&snapshot.simulation, &snapshot.diff)
         && simulation == diff
     {
-        return page.child(error(format!("Comparison unavailable: {simulation}")));
+        return page.child(summary.child(unavailable("Comparison unavailable", simulation, RETRY)));
     }
     let simulation = snapshot.simulation.as_ref().ok();
     let diff = snapshot.diff.as_ref().ok();
     if let Some(source) = simulation.or(diff) {
         for (key, label) in [("before", "Current config"), ("after", "Candidate config")] {
             if let Some(path) = source[key].as_str() {
-                page = page.child(muted(format!("{label}: {path}")));
+                summary = summary.child(muted(format!("{label}: {path}")));
             }
         }
     }
-    page = match &snapshot.simulation {
-        Ok(value) => page.child(impact(value)).child(uncertainty(value)),
-        Err(message) => page.child(error(format!("Schedule simulation unavailable: {message}"))),
+    if let Err(message) = &snapshot.diff {
+        summary = summary.child(unavailable("Config diff unavailable", message, RETRY));
+    }
+    summary = match &snapshot.simulation {
+        Ok(value) => summary
+            .meta("Schedule and cost impact")
+            .child(impact(value)),
+        Err(message) => summary.child(unavailable(
+            "Schedule simulation unavailable",
+            message,
+            RETRY,
+        )),
     };
-    page = match &snapshot.diff {
-        Ok(value) => page
-            .child(losses(value))
-            .child(next_runs(value))
-            .child(settings(value)),
-        Err(message) => page.child(error(format!("Config diff unavailable: {message}"))),
-    };
+    let mut page = page.child(summary);
+    if let Some(diff) = diff {
+        page = page.child(losses(diff)).child(next_runs(diff));
+    }
     if simulation.is_some() || diff.is_some() {
         page = page.child(tasks(simulation, diff));
+    }
+    if let Some(diff) = diff {
+        page = page.child(settings(diff));
+    }
+    if let Some(simulation) = simulation {
+        page = page.child(uncertainty(simulation));
     }
     page
 }
@@ -244,7 +258,7 @@ fn comparison_table(rows: Vec<TableRow>) -> ui::Table<()> {
         .rows(rows)
 }
 
-fn impact(value: &Value) -> ui::Section<()> {
+fn impact(value: &Value) -> ui::Col<()> {
     let sides = [&value["current"], &value["candidate"]];
     let coverage = sides.map(|side| Coverage::totals(side, &value["unknown"]));
     let rows = WORK
@@ -255,14 +269,17 @@ fn impact(value: &Value) -> ui::Section<()> {
             metric.row(values, coverage, value["delta"][metric.id].as_f64())
         })
         .collect();
-    section("simulation", Icon::Gauge, "Schedule and cost impact")
-        .child(muted(window(value, "now", "until")))
-        .child(muted("Difference is candidate minus current. Both use the same run history; partial values compare only known work and have no reliable difference."))
+    ui::col()
+        .gap("sm")
+        .child(muted(format!("Window: {}", window(value, "now", "until"))))
         .child(comparison_table(rows))
+        .child(muted("Difference is candidate minus current. Both use the same run history; partial estimates have no reliable difference."))
 }
 
-fn uncertainty(value: &Value) -> ui::Section<()> {
-    let mut panel = section("estimate-coverage", Icon::Info, "Estimate coverage");
+fn uncertainty(value: &Value) -> ui::Card<()> {
+    let mut panel = layout::card("Estimate coverage", Icon::Info)
+        .key("estimate-coverage")
+        .collapsible(true);
     let basis = &value["basis"];
     if let (Some(days), Some(sample), Some(prices)) = (
         basis["history_days"].as_u64(),
@@ -352,32 +369,39 @@ fn field_change(field: &Value) -> ui::Col<()> {
         )))
 }
 
-fn settings(value: &Value) -> ui::Section<()> {
+fn settings(value: &Value) -> ui::Card<()> {
     let changes = items(&value["settings"]);
-    let panel = section(
-        "config-settings",
-        Icon::Gear,
-        format!("Global setting changes · {}", changes.len()),
-    )
-    .collapsible(true);
+    let panel = layout::card("Global setting changes", Icon::Gear)
+        .key("config-settings")
+        .meta(changes.len().to_string());
     if changes.is_empty() {
-        panel.child(muted("No effective global setting changes."))
+        panel.child(layout::empty(
+            "No effective global setting changes",
+            Icon::Gear,
+            "See Per-task changes for task settings.",
+        ))
     } else {
-        panel.children(changes.iter().map(field_change))
+        panel
+            .collapsible(true)
+            .children(changes.iter().map(field_change))
     }
 }
 
-fn losses(value: &Value) -> ui::Section<()> {
+fn losses(value: &Value) -> ui::Card<()> {
     let context = &value["lost_context"];
     let overrides = items(&value["lost_overrides"]);
-    let mut panel = section(
-        "state-loss",
-        Icon::Warn,
-        "Context and schedules that would be lost",
-    );
+    let mut panel =
+        layout::card("Context and schedules that would be lost", Icon::Warn).key("state-loss");
+    if !context.is_null() && items(context).is_empty() && overrides.is_empty() {
+        return panel.child(layout::empty(
+            "No context or next-run overrides would be discarded",
+            Icon::Check,
+            "See Next-run changes for other schedule differences.",
+        ));
+    }
     if context.is_null() {
         panel = panel.child(warning(
-            "Context loss unknown: current task state could not be read.",
+            "Context loss unknown: current task state could not be read. Check the state directory and rerun the comparison.",
         ));
     } else if items(context).is_empty() {
         panel = panel.child(muted(
@@ -414,9 +438,7 @@ fn losses(value: &Value) -> ui::Section<()> {
         for row in overrides {
             let id = row["task"].as_str().unwrap_or(UNKNOWN);
             let mut entry = ui::col().child(
-                ui::row()
-                    .gap("sm")
-                    .wrap(true)
+                layout::toolbar()
                     .child(task_button(id))
                     .child(ui::badge("Next-run override discarded").tone(Tone::Warning))
                     .child(ui::text(format!(
@@ -435,16 +457,17 @@ fn losses(value: &Value) -> ui::Section<()> {
     panel
 }
 
-fn next_runs(value: &Value) -> ui::Section<()> {
+fn next_runs(value: &Value) -> ui::Card<()> {
     let changes = items(&value["next_runs"]);
-    let panel = section(
-        "next-runs",
-        Icon::Clock,
-        format!("Next-run changes · {}", changes.len()),
-    )
-    .collapsible(true);
+    let panel = layout::card("Next-run changes", Icon::Clock)
+        .key("next-runs")
+        .meta(changes.len().to_string());
     if changes.is_empty() {
-        return panel.child(muted("No changed next runs reported."));
+        return panel.child(layout::empty(
+            "No changed next runs reported",
+            Icon::Clock,
+            "Review the summary for changes over the forecast horizon.",
+        ));
     }
     let describe = |state: &Value| -> String {
         match state["label"].as_str() {
@@ -456,7 +479,7 @@ fn next_runs(value: &Value) -> ui::Section<()> {
             None => UNKNOWN.into(),
         }
     };
-    panel.children(changes.iter().map(|row| {
+    panel.collapsible(true).children(changes.iter().map(|row| {
         let id = row["task"].as_str().unwrap_or(UNKNOWN);
         let before = &row["before"];
         ui::col()
@@ -467,7 +490,7 @@ fn next_runs(value: &Value) -> ui::Section<()> {
 }
 
 fn task_title(id: &str, has_current: bool) -> ui::Row<()> {
-    let row = ui::row().gap("sm").wrap(true).align("center");
+    let row = layout::toolbar();
     if has_current {
         row.child(task_button(id))
     } else {
@@ -481,7 +504,7 @@ fn scheduled(side: &Value, task: &str) -> bool {
         .any(|error| error["task"].as_str() == Some(task))
 }
 
-fn tasks(simulation: Option<&Value>, diff: Option<&Value>) -> ui::Section<()> {
+fn tasks(simulation: Option<&Value>, diff: Option<&Value>) -> ui::Card<()> {
     let mut data = BTreeMap::<&str, [Option<&Value>; 2]>::new();
     for (id, task) in simulation
         .and_then(|value| value["tasks"].as_object())
@@ -495,7 +518,7 @@ fn tasks(simulation: Option<&Value>, diff: Option<&Value>) -> ui::Section<()> {
             data.entry(id).or_default()[1] = Some(task);
         }
     }
-    let mut panel = section("task-changes", Icon::ListChecks, "Per-task changes");
+    let mut panel = layout::card("Per-task changes", Icon::ListChecks).key("task-changes");
     let mut any = false;
     for (id, [work, changed]) in data {
         let available = ["current", "candidate"]
@@ -585,10 +608,22 @@ fn tasks(simulation: Option<&Value>, diff: Option<&Value>) -> ui::Section<()> {
         }
         panel = panel.child(row);
     }
-    if !any {
-        panel = panel.child(muted("No effective task or forecast changes reported."));
+    if any {
+        panel.collapsible(true)
+    } else {
+        let title = if simulation.is_none() {
+            "No effective task changes reported"
+        } else if diff.is_none() {
+            "No per-task forecast changes reported"
+        } else {
+            "No effective task or forecast changes reported"
+        };
+        panel.child(layout::empty(
+            title,
+            Icon::ListChecks,
+            "Choose another candidate or horizon to compare again.",
+        ))
     }
-    panel
 }
 
 #[cfg(test)]

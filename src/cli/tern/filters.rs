@@ -1,3 +1,4 @@
+use super::{attention::ActionFilter, layout};
 use tern_sdk::{Key, ui, wire::Edit};
 
 /// Kept separately for each tab, including the caret and selected row.
@@ -5,6 +6,7 @@ use tern_sdk::{Key, ui, wire::Edit};
 pub(super) struct Filters {
     pub selected: String,
     pub status: String,
+    pub action: ActionFilter,
     pub repo: String,
     query: LineInput,
     needle: String,
@@ -36,18 +38,18 @@ impl Filters {
         let search = ui::input()
             .key("search")
             .placeholder(placeholder)
+            .aria(placeholder)
+            .keys(["/"])
+            .min(ui::Bound::w(ui::Extent::Ch(20.)))
             .clear(true)
             .icon(ui::Icon::Search)
             .text(self.text())
             .cursor(self.caret())
             .grow(1.);
-        ui::row()
+        layout::toolbar()
             .key("filters")
-            .gap("sm")
-            .wrap(true)
-            .align("center")
             .child(search)
-            .child(ui::text(format!("{shown} / {total}")).tone(ui::Tone::Muted))
+            .child(ui::badge(format!("{shown} / {total}")).title("Matching / total"))
     }
 
     pub fn clear(&mut self) {

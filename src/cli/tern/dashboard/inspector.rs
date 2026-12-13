@@ -1,8 +1,8 @@
 //! A selection preview. Never fetch the run's event stream to draw a row.
 use super::{Dashboard, Paths, Tab, View, button, detail, field, items, resources};
 use crate::cli::tern::{
-    attention::Category, calendar_time, local_time, model_label, relative, run_tone, status_label,
-    timestamp,
+    attention::Category, calendar_time, layout, local_time, model_label, relative, run_tone,
+    status_label, timestamp,
 };
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -29,12 +29,13 @@ impl Dashboard {
     pub(super) fn split(&self, cols: u32) -> bool {
         cols >= 120
             && self.browsing()
+            && !self.selected().is_empty()
             && match self.tab {
                 Tab::Overview | Tab::Tasks | Tab::History => true,
                 Tab::Runs => !self.status.is_null(),
                 Tab::Locks => !self.locks.is_null(),
                 Tab::Insights => self.insight_task.is_some(),
-                Tab::Schedule => false,
+                Tab::Schedule => self.upcoming.searchable(),
             }
     }
 
@@ -91,16 +92,10 @@ impl Dashboard {
     }
 
     fn preview_pane(&self, now: DateTime<Utc>) -> ui::Col<()> {
-        let mut pane = ui::col().gap("sm");
+        let mut pane = ui::col().gap("md");
         let id = self.selected();
-        if id.is_empty() {
-            return pane.child(
-                ui::empty("No selection")
-                    .icon(Icon::Sidebar)
-                    .text("Select a row to see its details."),
-            );
-        }
         let open = button("Open details", "open-selected")
+            .variant("primary")
             .keys(["enter"])
             .icon(Icon::Expand);
         if let Some((task_id, occurrence)) = self.task_row(id)
@@ -109,14 +104,25 @@ impl Dashboard {
         {
             let task = match snapshot {
                 Ok(task) => task,
-                Err(error) => return pane.child(ui::text(error).tone(Tone::Error)),
+                Err(error) => {
+                    return pane.child(
+                        layout::empty("Task unavailable", Icon::Warn, error).tone(Tone::Error),
+                    );
+                }
             };
-            let mut actions = ui::row().wrap(true).gap("sm").child(open);
+            let mut actions = layout::toolbar().child(open);
             if !self.status.is_null() {
                 actions = actions.child(button("Run now", "run-selected").icon(Icon::Play));
             }
-            pane = pane.child(title(Icon::ListChecks, name)).child(actions);
             let config = &task["task"];
+            let (label, tone) = if config["enabled"] == true {
+                ("Enabled", Tone::Success)
+            } else {
+                ("Disabled", Tone::Neutral)
+            };
+            pane = pane
+                .child(title(Icon::ListChecks, name).child(ui::badge(label).tone(tone)))
+                .child(actions);
             if let Some(desc) = config["description"].as_str().filter(|s| !s.is_empty()) {
                 pane = pane.child(ui::text(desc).lines(3u32));
             }
@@ -124,26 +130,18 @@ impl Dashboard {
                 pane = pane.child(state);
             }
             if let Some(at) = occurrence {
-                pane = pane.child(when("Selected", at, now));
+                pane = pane.child(when("Selected occurrence", at, now));
             } else if let Some(at) = timestamp(&task["next_run"]["at"]) {
-                pane = pane.child(when("Scheduled", at, now));
+                pane = pane.child(when(layout::NEXT_RUN, at, now));
             }
             let mut info = ui::kv()
-                .item(
-                    "Schedule",
-                    if config["enabled"] == true {
-                        "Enabled"
-                    } else {
-                        "Disabled"
-                    },
-                )
                 .item(
                     "Model",
                     model_label(config["model"].as_str(), config["thinking"].as_str()),
                 )
                 .item("Repository", field(config, "repo"))
                 .item("Branch", field(config, "base_branch"))
-                .item("Time zone", field(config, "timezone"));
+                .item("Timezone", field(config, "timezone"));
             if let Some(follow) = task["follow_ups"].as_array()
                 && !follow.is_empty()
             {
@@ -185,17 +183,22 @@ impl Dashboard {
             return pane.child(ui::text(run_id)).child(open);
         };
         let status = run["status"].as_str().unwrap_or_default();
-        pane = pane
-            .child(title(Icon::Activity, &field(run, "task_id")))
-            .child(ui::text(run_id).tone(Tone::Muted))
-            .child(
-                ui::row()
-                    .wrap(true)
-                    .gap("sm")
-                    .align("center")
-                    .child(ui::badge(status_label(status)).tone(run_tone(status)))
-                    .child(open),
+        let mut actions = layout::toolbar().child(open);
+        if let Some(task) = run["task_id"].as_str() {
+            actions = actions.child(
+                ui::button("Open task")
+                    .icon(Icon::ListChecks)
+                    .key(format!("jump-task-{task}"))
+                    .on_click(()),
             );
+        }
+        pane = pane
+            .child(
+                title(Icon::Activity, &field(run, "task_id"))
+                    .child(ui::badge(status_label(status)).tone(run_tone(status))),
+            )
+            .child(actions)
+            .child(ui::text(run_id).tone(Tone::Muted));
         if let Some(category) = Category::of(run) {
             pane = pane
                 .child(ui::badge(category.label()).tone(category.tone()))
@@ -213,22 +216,12 @@ impl Dashboard {
                 pane = pane.child(when(label, at, now));
             }
         }
-        if let Some(task) = run["task_id"].as_str() {
-            pane = pane.child(
-                ui::button("Open task")
-                    .icon(Icon::ListChecks)
-                    .key(format!("jump-task-{task}"))
-                    .on_click(()),
-            );
-        }
         pane
     }
 }
 
 fn title(icon: Icon, label: &str) -> ui::Row<()> {
-    ui::row()
-        .gap("sm")
-        .align("center")
+    layout::toolbar()
         .child(ui::icon(icon))
         .child(ui::text(ui::Span::new(label).style("bold")))
 }

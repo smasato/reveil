@@ -9,11 +9,11 @@ use tern_sdk::{
 };
 use tokio::runtime::Handle;
 
-use super::{Cache, Outcome, Request, error, heading, loading, muted};
+use super::{Cache, Outcome, Request, loading, muted, summary, unavailable};
 use crate::{
     cli::{
         preview,
-        tern::{filters::LineInput, upcoming},
+        tern::{filters::LineInput, layout, upcoming},
     },
     paths::Paths,
 };
@@ -189,53 +189,67 @@ impl Compare {
             .aria("Candidate config path")
             .icon(Icon::Gear)
             .placeholder("/path/to/config.toml")
+            .title("Absolute, ~/…, or relative to the working directory.")
             .text(self.path.text())
             .cursor(self.path.caret())
             .clear(true)
             .mono(true)
             .on_focus(());
-        let page = page.child(
-            ui::col()
-                .key("report-compare")
-                .gap("sm")
-                .child(heading(Icon::Diff, "Compare configurations"))
-                .child(muted("Read-only preview. Nothing is saved or applied."))
-                .child(
-                    ui::field("Candidate config path")
-                        .key("candidate")
-                        .hint("Absolute, ~/…, or relative to the working directory.")
-                        .child(input),
-                )
-                .child(
-                    ui::row()
-                        .key("comparison-controls")
-                        .wrap(true)
-                        .gap("sm")
-                        .align("center")
-                        .child(
-                            ui::select()
-                                .key("horizon")
-                                .label("Forecast horizon")
-                                .value(self.horizon)
-                                .options(
-                                    HORIZONS.map(|(value, label)| SelectOption::new(value, label)),
-                                ),
-                        )
-                        .child(compare),
-                )
-                .child(muted(if self.focused {
-                    "Enter to compare · Esc to stop editing"
-                } else {
-                    "/ to edit candidate path · Enter to compare"
-                })),
-        );
+        let page = page
+            .child(
+                layout::toolbar()
+                    .key("report-compare")
+                    .align("end")
+                    .child(
+                        ui::field("Candidate config path")
+                            .key("candidate")
+                            .grow(1.)
+                            .min(ui::Bound::w(ui::Extent::Ch(28.)))
+                            .child(input),
+                    )
+                    .child(
+                        layout::toolbar()
+                            .key("comparison-controls")
+                            .child(
+                                ui::select()
+                                    .key("horizon")
+                                    .label("Horizon")
+                                    .value(self.horizon)
+                                    .options(
+                                        HORIZONS
+                                            .map(|(value, label)| SelectOption::new(value, label)),
+                                    ),
+                            )
+                            .child(compare),
+                    ),
+            )
+            .child(muted(if self.focused {
+                "Read-only preview · Enter to compare · Esc to stop editing"
+            } else {
+                "Read-only preview · / to edit the candidate path · Enter to compare"
+            }));
         match &self.cache.ready {
             Some(Ok(snapshot)) => view::comparison(page, snapshot),
-            Some(Err(message)) => page.child(error(message)),
-            None if busy => page.child(loading("Comparing configurations…")),
-            None => page.child(muted(
-                "Choose a candidate and horizon, then run the comparison.",
-            )),
+            Some(Err(message)) => page.child(summary().child(unavailable(
+                "Comparison unavailable",
+                message,
+                "Select Run comparison to try again.",
+            ))),
+            None if busy => page.child(summary().child(loading("Comparing configurations…"))),
+            None => {
+                let (title, hint) = if self.path_empty() {
+                    (
+                        "No candidate selected",
+                        "Enter a TOML path: absolute, ~/…, or relative to the working directory.",
+                    )
+                } else {
+                    (
+                        "Ready to compare",
+                        "Choose a horizon and select Run comparison.",
+                    )
+                };
+                page.child(summary().child(layout::empty(title, Icon::Diff, hint)))
+            }
         }
     }
 }
@@ -368,6 +382,7 @@ rrule = "FREQ=DAILY"
                 .any(|field| field.id() == HORIZON && field.props()["value"] == "24h")
         }));
         let text = View::new().main(compare.view(ui::col())).plain(160);
+        assert!(text.contains("Ready to compare"));
         assert!(!text.contains("old window"));
     }
 }

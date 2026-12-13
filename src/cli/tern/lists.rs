@@ -1,8 +1,8 @@
 use super::{
     EMPTY, Filters,
-    attention::{self, Category, needs_action},
-    calendar_time, field, items, relative, run_tone, scalar_text, status_label, time_cell,
-    timestamp,
+    attention::{self, ActionFilter, Category, needs_action},
+    calendar_time, field, items, layout, relative, resources, run_tone, scalar_text, status_label,
+    time_cell, timestamp,
 };
 use crate::model::RunStatus;
 use chrono::{DateTime, Utc};
@@ -10,11 +10,25 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use tern_sdk::ui::{
-    self, BadgeSpec, Cell, Column, SelectOption, StatItem, TableRow, TextCell, Tone,
+    self, BadgeSpec, Cell, Column, Icon, SelectOption, StatItem, TableRow, TextCell, Tone,
 };
 
-/// The status filter value for every run a human has to act on.
-const NEEDS_ACTION: &str = "needs_action";
+pub(super) const STATUSES: [(&str, RunStatus); 13] = [
+    ("queued", RunStatus::Queued),
+    ("starting", RunStatus::Starting),
+    ("working", RunStatus::Working),
+    ("attention", RunStatus::Attention),
+    ("success", RunStatus::Success),
+    ("no_changes", RunStatus::NoChanges),
+    ("failed", RunStatus::Failed),
+    ("timed_out", RunStatus::TimedOut),
+    ("interrupted", RunStatus::Interrupted),
+    ("unknown", RunStatus::Unknown),
+    ("missed", RunStatus::Missed),
+    ("skipped", RunStatus::Skipped),
+    ("cancelled", RunStatus::Cancelled),
+];
+
 /// A cell never wraps, and a report may be a megabyte long.
 const SUMMARY_CELL: usize = 240;
 /// The tooltip holds the rest of a short report.
@@ -99,16 +113,10 @@ pub(super) fn visible_runs<'a>(
     runs: &'a [Value],
     f: &'a Filters,
 ) -> impl Iterator<Item = &'a Value> + Clone {
-    let category = Category::from_filter(&f.status);
     runs.iter().filter(move |run| {
         let status = text(run, "status");
-        let eligible = match (f.status.as_str(), category) {
-            ("", _) => true,
-            (NEEDS_ACTION, _) => needs_action(run),
-            (_, Some(category)) => Category::of(run) == Some(category),
-            (state, None) => state == status,
-        };
-        eligible
+        (f.status.is_empty() || f.status == status)
+            && f.action.matches(run)
             && (f.matches(
                 ["task_id", "id", "branch", "repo", "summary", "status"].map(|k| text(run, k)),
             ) || (status.contains('_') && f.matches([status_label(status).as_str()]))
@@ -188,73 +196,94 @@ pub(super) fn run_table<'a>(
         .rows(rows.collect::<Vec<_>>())
 }
 
-/// What the status filter offers: every run, the runs that wait on someone
-/// by what they wait for, then each status the runs have. The selected value
-/// stays listed after its last run left.
-fn status_options(runs: &[Value], f: &Filters) -> Vec<SelectOption> {
-    let selected = Category::from_filter(&f.status);
-    let mut statuses: BTreeSet<_> = runs.iter().map(|r| text(r, "status")).collect();
-    if !f.status.is_empty() && f.status != NEEDS_ACTION && selected.is_none() {
-        statuses.insert(&f.status);
+/// A live choice stays available when the last matching run leaves. History
+/// queries the whole store, so the loaded page must not limit its choices.
+fn run_options(live: Option<&[Value]>, f: &Filters) -> (Vec<SelectOption>, Vec<SelectOption>) {
+    let mut statuses = vec![SelectOption::new("", "All")];
+    let mut actions = vec![
+        SelectOption::new("", "Any"),
+        SelectOption::new(ActionFilter::NeedsAction.key(), "Needs action"),
+    ];
+    let mut present = 0u8;
+    let mut states = BTreeSet::new();
+    if let Some(runs) = live {
+        for run in runs {
+            states.insert(text(run, "status"));
+            if let Some(category) = Category::of(run) {
+                present |= 1 << category as u8;
+            }
+        }
     }
-    let present = runs
-        .iter()
-        .filter_map(Category::of)
-        .fold(0u8, |seen, category| seen | (1 << category as u8));
-    let categories = Category::ALL
-        .into_iter()
-        .filter(|&category| present & (1 << category as u8) != 0 || selected == Some(category));
-    [
-        SelectOption::new("", "All statuses"),
-        SelectOption::new(NEEDS_ACTION, "Needs action").group("Action"),
-    ]
-    .into_iter()
-    .chain(
-        categories
-            .map(|category| SelectOption::new(category.filter(), category.label()).group("Action")),
-    )
-    .chain(
-        statuses
-            .into_iter()
-            .map(|s| SelectOption::new(s, status_label(s)).group("Status")),
-    )
-    .collect()
+    for (key, _) in STATUSES {
+        if live.is_none() || states.contains(key) || f.status == key {
+            statuses.push(SelectOption::new(key, status_label(key)));
+        }
+    }
+    for category in Category::ALL {
+        if live.is_none()
+            || present & (1 << category as u8) != 0
+            || f.action == ActionFilter::Category(category)
+        {
+            actions.push(SelectOption::new(category.filter(), category.label()));
+        }
+    }
+    (statuses, actions)
 }
 
 fn filtered_runs(
     page: ui::Col<()>,
+    summary: ui::Stats<()>,
     runs: &[Value],
     f: &Filters,
     active: bool,
     now: DateTime<Utc>,
 ) -> ui::Col<()> {
     let visible = visible_runs(runs, f);
+    let shown = visible.clone().count();
     let placeholder = if active {
         "Search tasks, run IDs, branches, repos, results, PRs"
     } else {
         "Search loaded tasks, run IDs, branches, repos, results, PRs"
     };
-    let mut bar = f.bar(placeholder, visible.clone().count(), runs.len());
-    if active {
-        bar = bar.child(
+    let (statuses, actions) = run_options(active.then_some(runs), f);
+    let selectors = layout::toolbar()
+        .child(
             ui::select()
                 .key("status")
+                .label("Status")
                 .value(&f.status)
-                .options(status_options(runs, f)),
+                .options(statuses),
+        )
+        .child(
+            ui::select()
+                .key("action")
+                .label("Action")
+                .value(f.action.key())
+                .options(actions),
         );
-    }
-    let empty = if !runs.is_empty() {
-        "No matching runs"
-    } else if active {
+    let bar = f.bar(placeholder, shown, runs.len()).child(selectors);
+    let page = layout::list(page, summary, bar);
+    let empty = if active {
         "No tracked runs"
     } else {
         "No runs match this history"
     };
-    page.child(bar).child(
-        run_table(visible, empty, active, now)
-            .key("runs")
-            .selectable(true)
-            .selected(&f.selected),
+    let table = run_table(visible, empty, active, now)
+        .key("runs")
+        .selectable(true)
+        .selected(&f.selected);
+    layout::results(
+        page,
+        table,
+        shown,
+        runs.len(),
+        empty,
+        "No matching runs",
+        if active {
+            Icon::Activity
+        } else {
+            Icon::History
+        },
     )
 }
 
@@ -276,11 +305,13 @@ fn attention_stat(runs: &[Value]) -> StatItem {
             categories[category as usize] += 1;
         }
     }
-    let stat = StatItem::new("Attention", total.to_string()).tone(if blocking {
-        Tone::Warning
-    } else {
-        Tone::Neutral
-    });
+    let stat = StatItem::new("Attention", total.to_string())
+        .title("Runs with Attention status, including released runs")
+        .tone(if blocking {
+            Tone::Warning
+        } else {
+            Tone::Neutral
+        });
     let breakdown = Category::ALL
         .into_iter()
         .zip(categories)
@@ -312,7 +343,7 @@ pub(super) fn history(
             _ => (),
         }
     }
-    let page = page.child(ui::stats([
+    let summary = ui::stats([
         StatItem::new("Loaded", runs.len().to_string()),
         StatItem::new("Success", success.to_string()).tone(Tone::Success),
         StatItem::new("No changes", no_changes.to_string()),
@@ -324,8 +355,8 @@ pub(super) fn history(
                 Tone::Neutral
             }),
         attention_stat(runs),
-    ]));
-    filtered_runs(page, runs, f, false, now)
+    ]);
+    filtered_runs(page, summary, runs, f, false, now)
 }
 
 pub(super) fn runs(
@@ -339,11 +370,14 @@ pub(super) fn runs(
     let mut blocked = BTreeSet::new();
     let mut working = 0;
     let mut queued = 0;
+    let mut action = 0;
     for run in runs {
         let status = RunStatus::deserialize(&run["status"]).ok();
         if standalone {
             working += usize::from(status == Some(RunStatus::Working));
             queued += usize::from(status == Some(RunStatus::Queued));
+        } else {
+            action += usize::from(needs_action(run));
         }
         if run["awaiting_stop"] == true
             || (run["released"] != true && status.is_some_and(RunStatus::blocks_task))
@@ -351,36 +385,34 @@ pub(super) fn runs(
             blocked.insert(text(run, "task_id"));
         }
     }
-    let mut badges = ui::row().gap("sm").wrap(true);
-    if standalone {
-        page = page.child(ui::stats([
-            StatItem::new(
-                "Occupied slots",
-                format!("{} / {}", value["occupied_slots"], value["max_concurrent"]),
-            ),
-            StatItem::new("Working", working.to_string()),
-            StatItem::new("Queued", queued.to_string()),
-            StatItem::new("Blocked tasks", blocked.len().to_string())
-                .sub("Includes active and queued"),
-        ]));
-        badges =
-            badges.child(ui::badge(format!("Daemon · PID {}", value["pid"])).tone(Tone::Success));
-    } else {
-        badges = badges.child(
-            ui::badge(format!("Blocked tasks: {}", blocked.len()))
-                .title("Includes active and queued"),
-        );
-    }
     let paused = !value["dispatch_suspended"].is_null() || !value["config_error"].is_null();
-    let mut badges = badges.child(if paused {
-        ui::badge("Dispatch paused").tone(Tone::Warning)
-    } else {
-        ui::badge("Dispatch enabled").tone(Tone::Success)
-    });
-    if value["backend_uncertain"] == true {
-        badges = badges.child(ui::badge("Backend uncertain").tone(Tone::Warning));
+    let blocked = || {
+        StatItem::new("Blocked tasks", blocked.len().to_string()).sub("Includes active and queued")
+    };
+    if standalone {
+        page = page
+            .child(ui::stats([
+                StatItem::new(
+                    "Occupied slots",
+                    format!("{} / {}", value["occupied_slots"], value["max_concurrent"]),
+                ),
+                StatItem::new("Working", working.to_string()),
+                StatItem::new("Queued", queued.to_string()),
+                blocked(),
+            ]))
+            .child(
+                layout::toolbar()
+                    .child(ui::badge(format!("Daemon · PID {}", value["pid"])).tone(Tone::Success))
+                    .child(if paused {
+                        ui::badge("Dispatch paused").tone(Tone::Warning)
+                    } else {
+                        ui::badge("Dispatch enabled").tone(Tone::Success)
+                    }),
+            );
     }
-    page = page.child(badges);
+    if value["backend_uncertain"] == true {
+        page = page.child(ui::badge("Backend uncertain").tone(Tone::Warning));
+    }
     for (label, reason) in [
         ("Config error", &value["config_error"]),
         ("Dispatch suspended", &value["dispatch_suspended"]),
@@ -391,7 +423,24 @@ pub(super) fn runs(
         }
     }
     page = match filters {
-        Some(f) => filtered_runs(page, runs, f, true, now),
+        Some(f) => {
+            let summary = ui::stats([
+                StatItem::new("Tracked runs", runs.len().to_string()),
+                blocked(),
+                StatItem::new("Needs action", action.to_string()).tone(if action > 0 {
+                    Tone::Warning
+                } else {
+                    Tone::Neutral
+                }),
+                if paused {
+                    StatItem::new("Dispatch", "Paused").tone(Tone::Warning)
+                } else {
+                    StatItem::new("Dispatch", "Enabled").tone(Tone::Success)
+                },
+            ]);
+            let page = filtered_runs(page, summary, runs, f, true, now);
+            resources::panel(page, value)
+        }
         None => page.child(run_table(runs.iter(), "No tracked runs", true, now)),
     };
     let mut details = ui::kv()
@@ -407,8 +456,7 @@ pub(super) fn runs(
         details = details.item("Override", scalar_text(entry));
     }
     page.child(
-        ui::card()
-            .head("Scheduler details")
+        layout::card("Scheduler details", Icon::Gear)
             .collapsible(true)
             .collapsed(true)
             .child(details),
@@ -448,7 +496,7 @@ pub(super) fn locks(
         holders.insert(&f.status);
     }
     let ids = RunIds::new(holders.iter().copied());
-    let options = std::iter::once(SelectOption::new("", "All holders"))
+    let options = std::iter::once(SelectOption::new("", "All"))
         .chain(
             holders
                 .into_iter()
@@ -469,23 +517,31 @@ pub(super) fn locks(
                 )
         })
         .collect::<Vec<_>>();
-    let bar = f
-        .bar("Search locks, run IDs", rows.len(), locks.len())
-        .child(ui::select().key("status").value(&f.status).options(options));
-    page.child(stats).child(bar).child(
-        ui::table()
-            .key("locks")
-            .selectable(true)
-            .selected(&f.selected)
-            .col(Column::new("name", "Lock").priority(3.).grow(1.))
-            .col(Column::new("run", "Run ID").priority(2.).mono(true))
-            .col(Column::new("at", "Acquired").priority(1.))
-            .rows(rows)
-            .empty(if locks.is_empty() {
-                "No locks held"
-            } else {
-                "No matching locks"
-            }),
+    let shown = rows.len();
+    let bar = f.bar("Search locks, run IDs", shown, locks.len()).child(
+        ui::select()
+            .key("status")
+            .label("Holder")
+            .value(&f.status)
+            .options(options),
+    );
+    let page = layout::list(page, stats, bar);
+    let table = ui::table()
+        .key("locks")
+        .selectable(true)
+        .selected(&f.selected)
+        .col(Column::new("name", "Lock").priority(3.).grow(1.))
+        .col(Column::new("run", "Run ID").priority(2.).mono(true))
+        .col(Column::new("at", "Acquired").priority(1.))
+        .rows(rows);
+    layout::results(
+        page,
+        table,
+        shown,
+        locks.len(),
+        "No locks held",
+        "No matching locks",
+        Icon::Lock,
     )
 }
 
@@ -548,10 +604,17 @@ mod tests {
             ("attention", &["merge", "reply", "closed", "unsure"]),
         ];
         let mut filters = Filters::default();
-        for (status, expected) in cases {
-            filters.status = status.into();
-            assert_eq!(ids(&runs, &filters), expected, "{status}");
+        for (key, expected) in cases {
+            filters.status.clear();
+            filters.action = ActionFilter::from_key(key).unwrap_or_else(|| {
+                filters.status = key.into();
+                ActionFilter::All
+            });
+            assert_eq!(ids(&runs, &filters), expected, "{key}");
         }
+        filters.status = "failed".into();
+        filters.action = ActionFilter::NeedsAction;
+        assert_eq!(ids(&runs, &filters), ["broken"]);
     }
 
     #[test]
@@ -586,33 +649,26 @@ mod tests {
             {"status": "failed"},
         ]);
         let mut filters = Filters::default();
-        filters.status = "released".into();
-        let values = status_options(items(&runs), &filters)
-            .into_iter()
-            .map(|option| option.value)
-            .collect::<Vec<_>>();
+        filters.action = ActionFilter::Category(Category::Released);
+        filters.status = "queued".into();
+        let (statuses, actions) = run_options(Some(items(&runs)), &filters);
+        let values = |options: Vec<SelectOption>| {
+            options
+                .into_iter()
+                .map(|option| option.value)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
-            values,
+            values(actions),
             [
                 "",
                 "needs_action",
                 "waiting_for_merge",
                 "needs_recovery",
-                "released",
-                "attention",
-                "failed"
+                "released"
             ]
         );
-
-        // A status whose last run left is kept the same way, as a status.
-        filters.status = "queued".into();
-        let options = status_options(items(&runs), &filters);
-        let queued = options
-            .iter()
-            .find(|option| option.value == "queued")
-            .unwrap();
-        assert_eq!(queued.group.as_deref(), Some("Status"));
-        assert!(!options.iter().any(|option| option.value == "released"));
+        assert_eq!(values(statuses), ["", "queued", "attention", "failed"]);
     }
 
     #[test]
@@ -725,7 +781,7 @@ mod tests {
             {"status":"failed"}, {"status":"attention"}, {"status":"unknown"}
         ]);
         let mut filters = Filters::default();
-        filters.status = "needs_action".into();
+        filters.action = ActionFilter::NeedsAction;
         let visible = visible_runs(items(&rows), &filters)
             .map(|run| text(run, "status"))
             .collect::<Vec<_>>();

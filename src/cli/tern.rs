@@ -4,6 +4,7 @@ pub(super) mod dashboard;
 pub(super) mod detail;
 mod filters;
 pub(super) mod insights;
+mod layout;
 mod lists;
 mod overview;
 mod resources;

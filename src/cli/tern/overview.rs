@@ -1,7 +1,7 @@
 use super::{
     EMPTY, Filters,
     attention::{self, Category},
-    items, lists, model_label,
+    items, layout, lists, model_label,
     resources::{self, Constraints},
     run_tone, status_label, time_cell, timestamp,
     upcoming::{Occurrence, Upcoming},
@@ -68,21 +68,21 @@ impl Group {
         }
     }
 
-    fn card(self) -> ui::Card<()> {
+    fn label(self) -> &'static str {
         match self {
-            Self::Attention => ui::card()
-                .key("overview-attention")
-                .head("Needs action")
-                .icon(Icon::Bell),
-            Self::Active => ui::card()
-                .key("overview-active")
-                .head("Running & queued")
-                .icon(Icon::Activity),
-            Self::Merging => ui::card()
-                .key("overview-merging")
-                .head("Waiting for merge")
-                .icon(Icon::Merge),
+            Self::Attention => "Needs action",
+            Self::Active => "Running & queued",
+            Self::Merging => "Waiting for merge",
         }
+    }
+
+    fn card(self) -> ui::Card<()> {
+        let (key, icon) = match self {
+            Self::Attention => ("overview-attention", Icon::Bell),
+            Self::Active => ("overview-active", Icon::Activity),
+            Self::Merging => ("overview-merging", Icon::Merge),
+        };
+        layout::card(self.label(), icon).key(key)
     }
 
     fn table_key(self) -> &'static str {
@@ -90,17 +90,6 @@ impl Group {
             Self::Attention => "attention",
             Self::Active => "active",
             Self::Merging => "merging",
-        }
-    }
-
-    fn empty(self, filtered: bool) -> ui::Empty<()> {
-        if filtered {
-            return ui::empty("No matching runs").icon(Icon::Search);
-        }
-        match self {
-            Self::Attention => ui::empty("Nothing needs attention").icon(Icon::Check),
-            Self::Active => ui::empty("No active runs").icon(Icon::Activity),
-            Self::Merging => ui::empty("No pending merges").icon(Icon::Merge),
         }
     }
 }
@@ -275,19 +264,15 @@ impl Overview {
         runs: &[&Value],
         f: &Filters,
         now: DateTime<Utc>,
-        filtered: bool,
     ) -> ui::Card<()> {
         let mut card = group.card();
         if group == Group::Attention {
             card = card.end(
-                ui::button("View all")
+                ui::button("View in Runs")
                     .key("all-attention")
                     .icon(Icon::ArrowRight)
                     .on_click(()),
             );
-        }
-        if runs.is_empty() {
-            return card.child(group.empty(filtered).variant("inline"));
         }
         let table = if group == Group::Active {
             ui::table()
@@ -313,25 +298,19 @@ impl Overview {
     }
 
     fn outcomes(&self) -> ui::Card<()> {
-        let card = ui::card()
+        let card = layout::card("Recent outcomes", Icon::Chart)
             .key("overview-outcomes")
-            .head("Recent outcomes")
-            .meta("Created in the last 24 hours")
-            .icon(Icon::Chart);
+            .meta("Created in the last 24 hours");
         if let Some(error) = &self.history_error {
-            return card.child(
-                ui::empty("History unavailable")
-                    .variant("inline")
-                    .icon(Icon::Warn)
-                    .text(error),
-            );
+            return card
+                .child(layout::empty("History unavailable", Icon::Warn, error).tone(Tone::Error));
         }
         if self.counts.is_empty() {
-            return card.child(
-                ui::empty("No runs created in the last 24 hours")
-                    .variant("inline")
-                    .icon(Icon::History),
-            );
+            return card.child(layout::empty(
+                "No runs created in the last 24 hours",
+                Icon::History,
+                "",
+            ));
         }
         let count = |key: &str| self.counts.get(key).copied().unwrap_or_default();
         let failed = count("failed") + count("timed_out");
@@ -377,7 +356,7 @@ impl Overview {
                     .cell("configuration", self.config_label(task))
                     .cell("constraint", constraints.cell());
                 if self.settings.contains_key(*task) {
-                    row
+                    row.menu("Open details")
                 } else {
                     row.disabled("Task configuration unavailable")
                 }
@@ -399,55 +378,59 @@ impl Overview {
             bar = bar.child(
                 ui::select()
                     .key("status")
+                    .label("Constraints")
                     .value(&f.status)
-                    .options(Constraints::options("All overview rows")),
+                    .options(Constraints::options("All")),
             );
         }
-        if self.config_error.is_none() {
-            bar = bar.child(ui::text(format!(
-                "Enabled tasks {} / {}",
-                self.enabled, self.total
-            )));
+        let online = !status.is_null();
+        let summary = Group::ALL.into_iter().map(|group| {
+            let count = totals[group as usize];
+            let value = if online {
+                count.to_string()
+            } else {
+                EMPTY.to_owned()
+            };
+            let stat = StatItem::new(group.label(), value);
+            if online && group == Group::Attention && count > 0 {
+                stat.tone(Tone::Warning)
+            } else {
+                stat
+            }
+        });
+        let enabled = self.config_error.is_none().then(|| {
+            StatItem::new(
+                "Enabled tasks",
+                format!("{} / {}", self.enabled, self.total),
+            )
+        });
+        page = layout::list(page, ui::stats(summary.chain(enabled)), bar);
+        if !online {
+            page = page.child(layout::empty(
+                "Live runs and constraints unavailable while offline",
+                Icon::Server,
+                if focused {
+                    "Choose All under Constraints to see scheduled runs."
+                } else {
+                    "Start the daemon, then refresh to load live data."
+                },
+            ));
         }
-        page = page.child(bar);
-        if status.is_null() {
-            let mut empty =
-                ui::empty("Live runs and constraints unavailable while offline").icon(Icon::Info);
-            if focused {
-                empty = empty.text("Select All overview rows to see planned times.");
+        let searching = !f.text().trim().is_empty();
+        if (online || !focused) && shown == 0 && (focused || searching) {
+            page = page.child(layout::no_matches("No matching runs or tasks").frame(true));
+        }
+        for group in Group::ALL {
+            let rows = &groups[group as usize];
+            if !rows.is_empty() {
+                page = page.child(self.live_group(group, status, rows, f, now));
             }
-            page = page.child(empty.variant("inline"));
-        } else if focused && shown == 0 {
-            page = page
-                .child(ui::empty("No matching live runs or task constraints").icon(Icon::Search));
-        } else {
-            for group in Group::ALL {
-                let total = totals[group as usize];
-                let rows = &groups[group as usize];
-                if if focused {
-                    !rows.is_empty()
-                } else {
-                    group != Group::Merging || total > 0
-                } {
-                    page = page.child(self.live_group(group, status, rows, f, now, total > 0));
-                }
-            }
-            let reports_schedule_constraints =
-                status["budgets"].is_object() || status["overrides"].is_array();
-            if reports_schedule_constraints && (!focused || !constraint_rows.is_empty()) {
-                let card = ui::card()
+        }
+        if !constraint_rows.is_empty() {
+            page = page.child(
+                layout::card("Task schedule constraints", Icon::Gauge)
                     .key("overview-schedule-constraints")
-                    .head("Task schedule constraints")
-                    .icon(Icon::Gauge);
-                page = page.child(if constraint_rows.is_empty() {
-                    let empty = if scheduled_constraints.is_empty() {
-                        ui::empty("No budget pauses or usage deferrals reported").icon(Icon::Check)
-                    } else {
-                        ui::empty("No matching task schedule constraints").icon(Icon::Search)
-                    };
-                    card.child(empty.variant("inline"))
-                } else {
-                    card.child(
+                    .child(
                         ui::table()
                             .key("overview-tasks")
                             .selectable(true)
@@ -456,31 +439,24 @@ impl Overview {
                             .col(Column::new("configuration", "Configuration").priority(3.))
                             .col(Column::new("constraint", "Current constraints").priority(4.))
                             .rows(constraint_rows),
-                    )
-                });
-            }
+                    ),
+            );
         }
         for error in self.config_error.iter().chain(&self.schedule.errors) {
             page = page.child(ui::text(error).tone(Tone::Error));
         }
-        if self.config_error.is_none() && !focused {
-            let card = ui::card()
+        if self.config_error.is_none() && !focused && (!searching || !plans.is_empty()) {
+            let card = layout::card("Upcoming", Icon::Clock)
                 .key("overview-upcoming")
-                .head("Upcoming · planned")
-                .icon(Icon::Clock)
+                .meta("Local time")
                 .end(
-                    ui::button("Schedule")
+                    ui::button("View in Schedule")
                         .key("all-schedule")
                         .icon(Icon::ArrowRight)
                         .on_click(()),
                 );
             page = page.child(if plans.is_empty() {
-                let empty = if self.schedule.rows.is_empty() {
-                    ui::empty("No upcoming occurrences").icon(Icon::Clock)
-                } else {
-                    ui::empty("No matching planned occurrences").icon(Icon::Search)
-                };
-                card.child(empty.variant("inline"))
+                card.child(layout::empty("No upcoming runs", Icon::Clock, ""))
             } else {
                 card.child(
                     ui::table()
@@ -488,13 +464,14 @@ impl Overview {
                         .selectable(true)
                         .selected(&f.selected)
                         .col(Column::new("task", "Task").grow(1.).priority(3.))
-                        .col(Column::new("at", "Planned time").priority(2.))
+                        .col(Column::new("at", "Scheduled").priority(2.))
                         .col(Column::new("model", "Model · effort").priority(1.))
                         .rows(
                             plans
                                 .into_iter()
                                 .map(|r| {
                                     TableRow::new(&r.id)
+                                        .menu("Open details")
                                         .cell("task", r.task.as_str())
                                         .cell("at", time_cell(r.at, now))
                                         .cell("model", r.model.as_str())

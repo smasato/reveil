@@ -122,7 +122,11 @@ impl Picker {
             .query(self.filter.text())
             .cursor(self.filter.caret())
             .placeholder("Search task, repository, status or run ID")
-            .empty("No matching tasks or runs")
+            .empty(if self.entries.is_empty() {
+                "No tasks or runs available"
+            } else {
+                "No matching tasks or runs"
+            })
             .items(rows)
             .selected(&self.filter.selected)
     }

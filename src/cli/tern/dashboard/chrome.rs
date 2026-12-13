@@ -2,7 +2,7 @@ use super::{
     Action, Dashboard, EMPTY, TABS, Tab, actions, button, detail, feedback, field, items, lists,
     needs_action, resources, run_detail,
 };
-use crate::cli::tern::model_name;
+use crate::cli::tern::{layout, model_name};
 use chrono::Utc;
 use serde_json::Value;
 use tern_sdk::{
@@ -97,13 +97,14 @@ impl Dashboard {
 
     fn header(&self, cols: u32) -> ui::Col<()> {
         let label = TABS[self.tab as usize].1;
-        let mut nav = ui::row().gap("sm").wrap(true).align("center").key("nav");
+        let mut nav = layout::toolbar().key("nav");
         if self.browsing() && self.insight_task.is_none() {
             nav = nav.child(ui::icon(self.tab.icon()).aria(label));
             if cols < 92 {
                 nav = nav.child(
                     ui::select()
                         .key("switch-tab")
+                        .aria("Dashboard tab")
                         .value(label)
                         .options(TABS.map(|(_, s)| ui::SelectOption::new(s, s)).to_vec()),
                 );
@@ -151,7 +152,7 @@ impl Dashboard {
             }
             nav = nav.child(control);
         }
-        let mut page = ui::col().child(nav);
+        let mut page = ui::col().gap("md").child(nav);
         let status = &self.status;
         if let Some(message) = &self.status_error {
             page = page.child(ui::text(message).tone(Tone::Error));
@@ -171,7 +172,7 @@ impl Dashboard {
     }
 
     fn hints(&self, cols: u32) -> ui::Row<()> {
-        let mut row = ui::row().gap("sm").align("center").wrap(true);
+        let mut row = layout::toolbar();
         let hint = |key: &str, label: &str| {
             ui::row()
                 .align("center")
@@ -182,8 +183,10 @@ impl Dashboard {
         if self.searching {
             return row
                 .child(hint("enter", "Finish search"))
-                .child(hint("ctrl+u", "Clear"));
+                .child(hint("ctrl+u", "Clear"))
+                .child(hint("esc", "Back"));
         } else if let Some(run) = &self.run {
+            row = row.child(hint("tab", "Section"));
             if run_detail::has_tab(&run["run"]) {
                 row = row.child(hint("o", "Open tab"));
             }
@@ -211,6 +214,9 @@ impl Dashboard {
                 .child(hint("enter", "Compare"))
                 .child(hint("esc", "Finish editing"));
         } else {
+            if self.reports_open() {
+                row = row.child(hint("1–4", "View"));
+            }
             if self.tab == Tab::Schedule {
                 row = row.child(hint("v", "View")).child(hint("t", "Range"));
                 if self.upcoming.bucketed() {
@@ -222,17 +228,19 @@ impl Dashboard {
             }
             if self.searchable() {
                 row = row.child(hint("/", "Search"));
-                if cols >= 92 {
-                    row = row.child(hint("↑↓", "Select"));
+                if !self.selected().is_empty() {
+                    if cols >= 92 {
+                        row = row.child(hint("↑↓", "Select"));
+                    }
+                    row = row.child(hint(
+                        "enter",
+                        if self.reports_open() {
+                            "View history"
+                        } else {
+                            "Open details"
+                        },
+                    ));
                 }
-                row = row.child(hint(
-                    "enter",
-                    if self.reports_open() {
-                        "View history"
-                    } else {
-                        "Details"
-                    },
-                ));
             }
             row = row.child(if self.insight_task.is_some() {
                 hint("esc", "Insights")
@@ -276,25 +284,22 @@ impl Dashboard {
             } else {
                 self.reports.view(page)
             }
-        } else if self.tab == Tab::Schedule {
-            self.upcoming.view(page, f, now)
         } else {
             let list = ui::col().gap("md");
             let list = match self.tab {
                 Tab::Overview => self.overview.view(list, &self.status, f, now),
                 Tab::Tasks => self.tasks.view(list, f, now, self.list_cols(cols)),
-                Tab::Runs if online => lists::runs(
-                    resources::panel(list, &self.status),
-                    &self.status,
-                    Some(f),
-                    now,
-                ),
+                Tab::Schedule => self.upcoming.view(list, f, now),
+                Tab::Runs if online => lists::runs(list, &self.status, Some(f), now),
                 Tab::History | Tab::Insights => self.history_view(list, now),
                 Tab::Locks if !self.locks.is_null() => lists::locks(list, self.locks(), f, now),
                 _ => list.child(
-                    ui::empty("Live data unavailable")
-                        .icon(Icon::Server)
-                        .text("Refresh after the daemon is online."),
+                    layout::empty(
+                        "Live data unavailable",
+                        Icon::Server,
+                        "Start the daemon, then refresh to load live data.",
+                    )
+                    .frame(true),
                 ),
             };
             self.list_view(page, list, cols, now)
@@ -349,9 +354,7 @@ impl Dashboard {
             sheet = sheet.child(preview_details(preview));
         }
         sheet.foot(
-            ui::row()
-                .gap("sm")
-                .wrap(true)
+            layout::toolbar()
                 .child(button("Cancel", "cancel").keys(["esc"]))
                 .child(
                     button(action.label(), "confirm")

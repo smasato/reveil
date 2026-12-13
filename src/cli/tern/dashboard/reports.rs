@@ -9,13 +9,13 @@ use std::{
 use chrono::Local;
 use serde_json::Value;
 use tern_sdk::{
-    Event, Input, Node, View,
+    Event, Input, View,
     ui::{self, Icon, Tone},
 };
 use tokio::runtime::Handle;
 
 use self::{comparison::Compare, periodic::Period};
-use super::super::timestamp;
+use super::super::{layout, timestamp};
 use crate::paths::Paths;
 
 type Outcome<T> = Result<T, String>;
@@ -125,13 +125,14 @@ enum Pane {
     Compare,
 }
 
-const PANES: [(Pane, &str, &str, Icon, &str); 4] = [
-    (Pane::Analytics, "analytics", "Analytics", Icon::Chart, "1"),
-    (Pane::Daily, "daily", "Daily", Icon::Clock, "2"),
-    (Pane::Weekly, "weekly", "Weekly", Icon::History, "3"),
-    (Pane::Compare, "compare", "Compare", Icon::Diff, "4"),
+const PANES: [(Pane, &str, &str, &str); 4] = [
+    (Pane::Analytics, "analytics", "Analytics", "1"),
+    (Pane::Daily, "daily", "Daily", "2"),
+    (Pane::Weekly, "weekly", "Weekly", "3"),
+    (Pane::Compare, "compare", "Compare", "4"),
 ];
 
+const REPORT_VIEWS: &str = "report-views";
 const MARKDOWN: &str = "main.report-summary.report-markdown";
 
 #[derive(Default)]
@@ -148,20 +149,13 @@ impl Reports {
         self.pane == Pane::Analytics
     }
 
-    pub(super) fn toolbar(&self) -> Node<()> {
-        ui::row()
-            .key("report-views")
-            .gap("sm")
-            .wrap(true)
-            .children(PANES.into_iter().map(|(pane, key, label, icon, chord)| {
-                ui::button(label)
-                    .key(key)
-                    .icon(icon)
-                    .on(self.pane == pane)
-                    .keys([chord])
-                    .on_click(())
-            }))
-            .into()
+    pub(super) fn toolbar(&self) -> ui::Row<()> {
+        layout::modes(
+            REPORT_VIEWS,
+            "Report views",
+            PANES[self.pane as usize].1,
+            PANES.map(|(_, id, label, _)| (id, label)),
+        )
     }
 
     pub(super) fn view(&self, page: ui::Col<()>) -> View {
@@ -198,12 +192,13 @@ impl Reports {
         };
         let pane = match (input, event) {
             (Input::Key(key), _) if self.focus().is_none() => {
-                PANES.iter().find(|(_, _, _, _, chord)| key.is(chord))
+                PANES.iter().find(|(_, _, _, chord)| key.is(chord))
             }
-            (_, Some(Event::Action(action))) if action.act == "click" => action
-                .id
-                .strip_prefix("main.report-views.")
-                .and_then(|id| PANES.iter().find(|(_, key, _, _, _)| id == *key)),
+            (_, Some(Event::Select(select)))
+                if select.id.rsplit('.').next() == Some(REPORT_VIEWS) =>
+            {
+                PANES.iter().find(|(_, id, _, _)| select.item == *id)
+            }
             _ => None,
         };
         if let Some((pane, ..)) = pane {
@@ -249,10 +244,12 @@ impl Reports {
     }
 }
 
+fn summary() -> ui::Card<()> {
+    layout::card("Summary", Icon::Chart).key("summary")
+}
+
 fn heading(icon: Icon, text: impl Into<ui::Text>) -> ui::Row<()> {
-    ui::row()
-        .gap("sm")
-        .align("center")
+    layout::toolbar()
         .child(ui::icon(icon))
         .child(ui::text(text))
 }
@@ -269,16 +266,12 @@ fn warning(text: impl Into<ui::Text>) -> ui::Row<()> {
     heading(Icon::Warn, text).tone(Tone::Warning)
 }
 
-fn error(text: impl Into<ui::Text>) -> ui::Row<()> {
-    heading(Icon::Warn, text).tone(Tone::Error)
+fn unavailable(title: &str, message: &str, hint: &str) -> ui::Empty<()> {
+    layout::empty(title, Icon::Warn, &format!("{message} · {hint}")).tone(Tone::Error)
 }
 
-fn loading(label: &str) -> ui::Row<()> {
-    ui::row()
-        .gap("sm")
-        .align("center")
-        .child(ui::spinner())
-        .child(ui::text(label))
+fn loading(label: &str) -> ui::Spinner<()> {
+    ui::spinner().label(label)
 }
 
 fn task_button(id: &str) -> ui::Button<()> {
@@ -384,4 +377,41 @@ fn labeled_ids(label: &str, ids: &Value) -> Option<String> {
         line.push_str(id);
     }
     Some(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tern_sdk::{Key, wire::Select};
+
+    #[test]
+    fn a_report_shortcut_does_not_interrupt_candidate_path_editing() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(
+            Some(dir.path().join("config.toml")),
+            Some(dir.path().into()),
+        )
+        .unwrap();
+        let mut reports = Reports::default();
+        let compare = Input::Event(Event::Select(Select {
+            id: "main.views.report-views".into(),
+            item: "compare".into(),
+            ..Select::default()
+        }));
+        let analytics = || {
+            Input::Key(Key {
+                text: Some("1".into()),
+                ..Key::named("1")
+            })
+        };
+
+        assert!(reports.handle(&paths, &compare));
+        assert!(reports.handle(&paths, &analytics()));
+        assert!(reports.focus().is_some());
+        assert!(!reports.analytics());
+
+        assert!(reports.handle(&paths, &Input::Key(Key::named("escape"))));
+        assert!(reports.handle(&paths, &analytics()));
+        assert!(reports.analytics());
+    }
 }
