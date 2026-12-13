@@ -466,7 +466,11 @@ impl Dashboard {
         if let Some(dialog) = &self.dialog {
             dialog.focus()
         } else if let Some(action) = &self.pending {
-            action.accepts_reason().then_some(mutations::REASON)
+            if action.editing_model() {
+                Some(actions::MODEL_INPUT)
+            } else {
+                action.accepts_reason().then_some(mutations::REASON)
+            }
         } else if self.picker.is_some() {
             None
         } else if self.reports_open() && !self.reports.analytics() {
@@ -585,6 +589,9 @@ impl Dashboard {
                     .unwrap_or_default()
             }
             Input::Key(k) if k.is("r") && self.run.is_none() => "Run-now",
+            Input::Key(k) if k.is("m") && self.task.is_some() && self.run.is_none() => {
+                actions::EDIT_MODELS
+            }
             Input::Key(k) if k.is("e") => {
                 if self
                     .task
@@ -1023,6 +1030,7 @@ impl Dashboard {
                 "open-selected" => self.open_row(paths, None),
                 "run-selected" => self.run_selected(paths, None)?,
                 "open-tab" => self.open_tab(paths),
+                actions::EDIT_MODELS if self.run.is_none() => self.begin_model_edit(paths),
                 "" | "back" | cleanup::BACK => (),
                 act => {
                     let task = self.task.as_ref().filter(|_| self.run.is_none());

@@ -366,13 +366,35 @@ impl Dashboard {
         }
     }
 
-    pub(super) fn begin_action(&mut self, paths: &Paths, action: Action) {
+    fn start_confirmation(&mut self) -> bool {
         if self.mutation.is_some() || self.conflict.is_some() {
-            return;
+            return false;
         }
         self.reads.cancel();
         self.clear_feedback();
         self.reason.clear();
+        self.more_menu_open = false;
+        true
+    }
+
+    pub(super) fn begin_model_edit(&mut self, paths: &Paths) {
+        let Some(task) = self.task.as_ref() else {
+            return;
+        };
+        let id = field(&task.value["task"], "id");
+        if self.start_confirmation() {
+            self.reads
+                .start(paths, Kind::Preview, move |paths| async move {
+                    let action = Action::edit_models(&paths, id)?;
+                    Ok(Update::Preview(Preview::Ready(action)))
+                });
+        }
+    }
+
+    pub(super) fn begin_action(&mut self, paths: &Paths, action: Action) {
+        if !self.start_confirmation() {
+            return;
+        }
         let Some(request) = action.preview_request() else {
             self.pending = Some(action);
             return;

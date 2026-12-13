@@ -2,6 +2,45 @@ use super::{CommandError, ErrorCode, Settings, Task, digest};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Both fields describe a single layer. An absent value inherits from the next
+/// layer: task defaults for a saved edit, omp itself for a one-run selection.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelSettings {
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+}
+
+impl ModelSettings {
+    pub(crate) fn model_error(model: &str) -> Option<&'static str> {
+        (model.is_empty()
+            || model.starts_with('-')
+            || model.chars().any(|c| c.is_whitespace() || c.is_control()))
+        .then_some("Use a model ID without spaces or a leading dash, or clear the field.")
+    }
+
+    /// Changing just the effort must also work with legacy model spellings.
+    pub(crate) fn validate(&self, previous_model: Option<&str>) -> Result<(), CommandError> {
+        if self.model.as_deref() != previous_model
+            && let Some(error) = self.model.as_deref().and_then(Self::model_error)
+        {
+            return Err(CommandError::new(ErrorCode::InvalidArguments, error));
+        }
+        if let Some(thinking) = &self.thinking
+            && !crate::config::THINKING_VALUES.contains(&thinking.as_str())
+        {
+            return Err(CommandError::new(
+                ErrorCode::InvalidArguments,
+                format!(
+                    "Unknown effort. Choose one of: {}.",
+                    crate::config::THINKING_VALUES.join(", ")
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Compare resolved settings by field without recording prompts or commands in history.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]

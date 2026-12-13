@@ -436,7 +436,7 @@ impl NextRun {
     }
 }
 
-fn effort_label(model: &str, thinking: Option<&str>) -> String {
+pub(super) fn effort_label(model: &str, thinking: Option<&str>) -> String {
     if let Some(level) = thinking {
         return level.to_owned();
     }

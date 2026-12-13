@@ -152,6 +152,19 @@ fn trigger_label(run: &Value, trigger: Option<RunTrigger>) -> &'static str {
     }
 }
 
+fn run_settings(origin: Option<&Value>, info: ui::Kv<()>) -> ui::Kv<()> {
+    let Some(settings) = origin
+        .map(|event| &event["settings"])
+        .filter(|s| s.is_object())
+    else {
+        return info;
+    };
+    let model = super::model_name(settings["model"].as_str());
+    let effort = super::detail::effort_label(model, settings["thinking"].as_str());
+    info.item("Model (this run)", model)
+        .item("Effort (this run)", effort)
+}
+
 fn execution_details(run: &Value, info: ui::Kv<()>) -> ui::Kv<()> {
     facts(run, EXECUTION_DETAILS)
         .chain(facts(&run["target"], TARGET_DETAILS))
@@ -489,8 +502,12 @@ pub(super) fn view(value: &Value) -> View {
             info = info.item(label, run_field(run, key));
         }
     }
-    page = page.child(ui::card().head("Run details").child(info));
     let events = items(&value["events"]);
+    page = page.child(
+        ui::card()
+            .head("Run details")
+            .child(run_settings(events.first(), info)),
+    );
     if !events.is_empty() {
         let tree = ui::tree().nodes(
             events
@@ -958,7 +975,10 @@ impl Timeline {
             .origin
             .as_ref()
             .and_then(RunEvent::trigger_from_snapshot);
-        let mut info = ui::kv().item("Trigger", trigger_label(run, trigger));
+        let mut info = run_settings(
+            self.origin.as_ref(),
+            ui::kv().item("Trigger", trigger_label(run, trigger)),
+        );
         if let Some(reason) = self
             .origin
             .as_ref()
@@ -1678,6 +1698,27 @@ mod tests {
         let (tone, message) = open_tab(&paths, shown["id"].as_str().unwrap()).await;
         assert_eq!(tone, Tone::Error);
         assert!(message.contains("no open Tern tab"), "{message}");
+    }
+
+    #[test]
+    fn one_off_settings_remain_visible_even_when_omp_chooses_the_effort() {
+        let event =
+            json!({"kind":"manual_queued", "settings":{"model":"provider/once","thinking":null}});
+        let shown =
+            json!({"run":{"status":"success","manual":true}, "events":[event, {"reason":"done"}]});
+        let timeline = Timeline {
+            origin: Some(event),
+            ..Default::default()
+        };
+        for rendered in [view(&shown), timeline.page(ui::col(), &shown, &Value::Null)] {
+            let text = rendered.plain(180);
+            assert!(text.lines().any(|line| line.contains("Model (this run)") && line.contains("provider/once")), "{text}");
+            assert!(
+                text.lines()
+                    .any(|line| line.contains("Effort (this run)") && line.contains("omp default")),
+                "{text}"
+            );
+        }
     }
 
     #[test]

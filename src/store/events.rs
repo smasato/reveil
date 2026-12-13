@@ -2,7 +2,7 @@
 //! Only events written before `kind` existed are identified by their old text.
 
 use super::{Store, encode_time, json_string, run_from_row};
-use crate::model::{ManualGuard, RunRecord, RunStatus, RunTrigger};
+use crate::model::{ManualGuard, ModelSettings, RunRecord, RunStatus, RunTrigger};
 use crate::usage;
 use chrono::{DateTime, Utc};
 use eyre::{Context, Result};
@@ -16,6 +16,8 @@ pub(crate) enum RunEvent<'a> {
     State,
     ManualQueued {
         guard: &'a ManualGuard,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        settings: Option<&'a ModelSettings>,
     },
     MissedInterval {
         last_due: DateTime<Utc>,
@@ -213,8 +215,8 @@ pub(crate) struct Baseline {
 }
 
 impl Store {
-    /// Only the original queue event owns the reviewed settings. Waiting
-    /// for a resource may append later snapshots to this run.
+    /// Only the original queue event owns the reviewed guard. Waiting for a
+    /// resource may append later snapshots to this run.
     pub(crate) fn manual_guard(&self, id: &str) -> Result<Option<ManualGuard>> {
         let raw: Option<String> = self.conn.prepare_cached(
             "SELECT json_extract(data, '$.guard') FROM events WHERE run_id=?1 ORDER BY id LIMIT 1"
@@ -224,9 +226,20 @@ impl Store {
             .transpose()
     }
 
+    /// The queue's requested launch values, if it did not use task defaults.
+    pub(crate) fn manual_settings(&self, id: &str) -> Result<Option<ModelSettings>> {
+        let raw: Option<String> = self.conn.prepare_cached(
+            "SELECT json_extract(data, '$.settings') FROM events WHERE run_id=?1 ORDER BY id LIMIT 1"
+        )?.query_row([id], |row| row.get(0))?;
+        raw.as_deref()
+            .map(|json| super::decode_json(json, "manual run model settings"))
+            .transpose()
+    }
+
     /// Compare the latest attempt, not the latest *matching* attempt. A failed
     /// run or a new task definition must not reveal an older cached decision.
     /// Key-only tasks keep their original last-keyed-run semantics.
+    /// A one-off model's result cannot stand in for the configured model.
     pub(crate) fn baseline(
         &self,
         run: &RunRecord,
@@ -241,13 +254,15 @@ impl Store {
                 EXISTS (SELECT 1 FROM events WHERE run_id = r.id \
                      AND json_extract(data, '$.version') = 1 \
                      AND json_extract(data, '$.kind') = 'preflight_unchanged') \
-             FROM (SELECT id, status, preflight_key, summary FROM runs \
+             FROM (SELECT id, status, preflight_key, summary, manual FROM runs \
                 WHERE task_id = ?1 AND id != ?2 AND \
                     CASE WHEN ?3 THEN first_started_at IS NOT NULL ELSE preflight_key IS NOT NULL END \
                 ORDER BY created_at DESC, rowid DESC LIMIT 1) r \
              JOIN events e ON e.run_id = r.id \
              WHERE (r.status = 'no_changes' OR (?3 AND ?4 IS NULL AND r.status = 'success')) \
                  AND r.preflight_key IS ?4 AND json_extract(e.data, '$.version') = 1 \
+                 AND (NOT r.manual OR (SELECT json_type(data, '$.settings') FROM events \
+                                       WHERE run_id = r.id ORDER BY id LIMIT 1) IS NULL) \
                  AND json_extract(e.data, '$.kind') = 'inputs' \
                 AND json_extract(e.data, '$.fingerprint') = ?5 \
                 AND (json_extract(e.data, '$.base_sha') IS NOT NULL) = ?3",
@@ -377,7 +392,10 @@ mod tests {
         };
         let guard = serde_json::from_value(serde_json::json!({"repo": "digest"})).unwrap();
         let events = [
-            RunEvent::ManualQueued { guard: &guard },
+            RunEvent::ManualQueued {
+                guard: &guard,
+                settings: None,
+            },
             RunEvent::MissedInterval { last_due: at },
             RunEvent::StartDeadlineExceeded,
             RunEvent::FollowUpQueued {

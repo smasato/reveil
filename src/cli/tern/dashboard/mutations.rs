@@ -52,7 +52,7 @@ impl Dashboard {
             }
             return true;
         }
-        let Some(action) = &self.pending else {
+        let Some(action) = &mut self.pending else {
             return false;
         };
         if escape || clicked == "layer.confirm-sheet.foot.cancel" {
@@ -61,6 +61,9 @@ impl Dashboard {
         } else if clicked == "layer.confirm-sheet.foot.confirm"
             || matches!(input, Input::Key(k) if k.is("ctrl+enter"))
         {
+            if action.model_issue().is_some() {
+                return true;
+            }
             let action = self.pending.take().expect("confirmation open");
             let reason = self.reason.text().trim();
             let reason = (action.accepts_reason() && !reason.is_empty()).then(|| reason.to_owned());
@@ -95,6 +98,8 @@ impl Dashboard {
                 }
                 _ => (),
             }
+        } else {
+            action.model_input(input);
         }
         true
     }

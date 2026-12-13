@@ -1752,6 +1752,11 @@ impl Engine {
         let hold = self.store.task_hold(task)?;
         let pulled =
             check.is_none() && !run.manual && !run.rescheduled && self.store.was_pulled(&run.id)?;
+        let settings = if run.manual {
+            self.store.manual_settings(&run.id)?
+        } else {
+            None
+        };
         let overlay = self.prepare_files(&run, task.advisor_model.as_deref())?;
         let directory = self.paths.run_dir(&run.id);
         let tern = self.tern()?;
@@ -1880,7 +1885,7 @@ impl Engine {
                     let target = tern.create_tab(&run)?;
                     persist_target(&sender, &id, target.clone()).await?;
                     let observation = tern
-                        .start_agent(&target, task, &prepared.path, &overlay)
+                        .start_agent(&target, task, &prepared.path, &overlay, settings.as_ref())
                         .await?;
                     persist_ready(&sender, &id, observation).await?;
                     persist_fence(&sender, &id).await?;
@@ -2858,8 +2863,15 @@ impl Engine {
                 };
                 self.resume_dispatch(scope, &key)
             }
-            Command::Run { task_id } => self.request_manual(&task_id, None),
-            Command::RunIfCurrent { task_id, guard } => self.request_manual(&task_id, Some(&guard)),
+            Command::Run { task_id } => self.request_manual(&task_id, None, None),
+            Command::RunIfCurrent { task_id, guard } => {
+                self.request_manual(&task_id, Some(&guard), None)
+            }
+            Command::RunWithSettings {
+                task_id,
+                guard,
+                settings,
+            } => self.request_manual(&task_id, Some(&guard), Some(settings)),
             Command::Resume { run_id, expected } => {
                 let run = self
                     .checked_run(&run_id, RunAction::Resume, expected)

@@ -1,4 +1,5 @@
 //! The same list drives buttons, keyboard shortcuts and eligibility checks.
+mod models;
 mod review;
 
 use super::operations::{self, Recovery};
@@ -12,6 +13,7 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use eyre::Result;
+pub(super) use models::{EDIT_MODELS, MODEL_INPUT};
 use review::Review;
 pub(super) use review::{Change, Conflict, Outcome};
 use serde::Deserialize;
@@ -109,6 +111,10 @@ enum Operation {
         id: String,
         expected: Option<RunGuard>,
         review: Option<Box<Review>>,
+    },
+    SaveModels {
+        task_id: String,
+        edit: Box<models::TaskEdit>,
     },
     ClearMemory {
         task_id: String,
@@ -229,8 +235,17 @@ pub(super) fn task_buttons(
         .gap("sm")
         .wrap(true)
         .child(button(primary, Primary, online));
+    let settings = ui::button("Model & effort")
+        .key(EDIT_MODELS)
+        .keys(["m"])
+        .icon(ui::Icon::Sliders)
+        .title("Edit the settings for future runs of this task")
+        .on_click(());
     if primary == Kind::Enable {
-        return row.child(button(Kind::Run, Default, online)).into();
+        return row
+            .child(button(Kind::Run, Default, online))
+            .child(settings)
+            .into();
     }
 
     let mut items = Vec::with_capacity(others.len() + 2);
@@ -249,15 +264,16 @@ pub(super) fn task_buttons(
         }
         items.push(item.into());
     }
-    row.child(
-        ui::menu()
-            .key("more-actions")
-            .text("More actions")
-            .icon(ui::Icon::More)
-            .open(menu_open)
-            .items(items),
-    )
-    .into()
+    row.child(settings)
+        .child(
+            ui::menu()
+                .key("more-actions")
+                .text("More actions")
+                .icon(ui::Icon::More)
+                .open(menu_open)
+                .items(items),
+        )
+        .into()
 }
 
 pub(super) fn run_buttons(run: &Value, online: bool, _menu_open: bool) -> Node<()> {
@@ -394,6 +410,7 @@ impl Action {
                 ..
             } => "Set next run",
             Operation::Control { kind, .. } => kind.label(),
+            Operation::SaveModels { .. } => "Save model & effort",
             Operation::ClearMemory { .. } => "Clear memory",
             Operation::CancelFollowUp { .. } => "Cancel follow-up",
             Operation::ResumeDispatch(recovery) => recovery.label(),
@@ -414,6 +431,7 @@ impl Action {
                 Kind::Interrupt => "Keep running",
                 Kind::Unblock => "Keep blocked",
             },
+            Operation::SaveModels { .. } => "Discard changes",
             Operation::ClearMemory { .. } => "Keep memory",
             Operation::CancelFollowUp { .. } => "Keep follow-up",
             Operation::ResumeDispatch(_) => "Keep suspended",
@@ -425,7 +443,9 @@ impl Action {
     pub(super) fn target(&self) -> Option<&str> {
         match &self.0 {
             Operation::Control { id, .. } | Operation::RetryCleanup { run_id: id, .. } => Some(id),
-            Operation::ClearMemory { task_id, .. } => Some(task_id),
+            Operation::ClearMemory { task_id, .. } | Operation::SaveModels { task_id, .. } => {
+                Some(task_id)
+            }
             Operation::CancelFollowUp { check, .. } => Some(&check.task_id),
             Operation::TestNotification | Operation::ResumeDispatch(_) => None,
         }
@@ -437,6 +457,7 @@ impl Action {
             Operation::ClearMemory { .. }
             | Operation::CancelFollowUp { .. }
             | Operation::RetryCleanup { .. } => true,
+            Operation::SaveModels { ref edit, .. } => edit.changes_execution(),
             Operation::ResumeDispatch(_) | Operation::TestNotification => false,
         }
     }
@@ -471,6 +492,12 @@ impl Action {
     pub(super) fn prompt(&self, task_detail: Option<&Value>) -> String {
         let (kind, id) = match &self.0 {
             Operation::Control { kind, id, .. } => (*kind, id),
+            Operation::SaveModels { task_id, edit } => {
+                return format!(
+                    "Save settings for future runs of {task_id} in {}. This does not start a run.",
+                    edit.source,
+                );
+            }
             Operation::ClearMemory {
                 task_id, expected, ..
             } => {
@@ -546,6 +573,10 @@ impl Action {
                 expected,
                 review,
             } => (*kind, id, *expected, review.as_deref()),
+            Operation::SaveModels { task_id, edit } => {
+                edit.save(paths, task_id).await?;
+                return Ok(after_save(paths, format!("Saved model & effort for {task_id}")).await);
+            }
             Operation::ClearMemory {
                 task_id, expected, ..
             } => {
@@ -657,30 +688,27 @@ impl Action {
                 let enabled = kind == Kind::Enable;
                 cli::write_enabled(id, enabled, paths)?;
                 let state = if enabled { "enabled" } else { "disabled" };
-                return Ok(match ipc::call_opt(paths, Command::Reload).await {
-                    Ok(Some(_)) => (
-                        Success,
-                        format!("Schedule for {id} {state}; daemon reloaded"),
-                    ),
-                    Ok(None) => (
-                        Success,
-                        format!("Schedule for {id} {state} on disk; applies at next daemon start"),
-                    ),
-                    Err(e) => (
-                        Warning,
-                        format!(
-                            "Schedule for {id} {state} on disk, but daemon reload failed: {e:#}"
-                        ),
-                    ),
-                });
+                return Ok(after_save(paths, format!("Schedule for {id} {state}")).await);
             }
             Kind::Run => {
-                let Some(Review::Run { guard, .. }) = review else {
+                let Some(Review::Run {
+                    guard,
+                    details,
+                    editor,
+                }) = review
+                else {
                     eyre::bail!("Review the task before running it.");
                 };
-                Command::RunIfCurrent {
-                    task_id: id.clone(),
-                    guard: guard.clone(),
+                match editor.as_ref().and_then(|form| form.for_run(details)) {
+                    Some(settings) => Command::RunWithSettings {
+                        task_id: id.clone(),
+                        guard: guard.clone(),
+                        settings,
+                    },
+                    None => Command::RunIfCurrent {
+                        task_id: id.clone(),
+                        guard: guard.clone(),
+                    },
                 }
             }
             Kind::Delay(_) | Kind::At(_) | Kind::Restore => {
@@ -756,6 +784,20 @@ impl Action {
     }
 }
 
+async fn after_save(paths: &Paths, message: String) -> (ui::Tone, String) {
+    match ipc::call_opt(paths, Command::Reload).await {
+        Ok(Some(_)) => (ui::Tone::Success, format!("{message}; daemon reloaded")),
+        Ok(None) => (
+            ui::Tone::Success,
+            format!("{message} on disk; applies at next daemon start"),
+        ),
+        Err(error) => (
+            ui::Tone::Warning,
+            format!("{message} on disk, but daemon reload failed: {error:#}"),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -799,7 +841,7 @@ mod tests {
     fn a_disabled_task_offers_enable_first_and_manual_run_alongside_it() {
         let task = json!({"id": "job", "enabled": false});
         let row = task_buttons(&task, false, false, false);
-        let [enable, run] = row.child_nodes() else {
+        let [enable, run, ..] = row.child_nodes() else {
             panic!("both actions must be visible without opening a menu");
         };
         assert_eq!(enable.kind(), "button");
@@ -820,9 +862,12 @@ mod tests {
     fn task_menu_separates_disable_from_rescheduling() {
         let task = json!({"id": "job", "enabled": true});
         let row = task_buttons(&task, true, true, true);
-        let [run, menu] = row.child_nodes() else {
-            panic!("an enabled task has one primary action and a menu");
-        };
+        let run = &row.child_nodes()[0];
+        let menu = row
+            .child_nodes()
+            .iter()
+            .find(|node| node.kind() == "menu")
+            .unwrap();
         assert_eq!(run.props()["text"], "Run now");
         assert_eq!(run.props()["variant"], "primary");
         assert_eq!(menu.kind(), "menu");

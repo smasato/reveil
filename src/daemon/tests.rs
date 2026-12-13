@@ -18,7 +18,10 @@ fn fixed_time() -> DateTime<Utc> {
 impl Engine {
     fn enqueue(&mut self, task: &Task, at: DateTime<Utc>, manual: bool) -> Result<RunRecord> {
         let source = if manual {
-            queue::Source::Manual(task.manual_guard(&self.config.settings))
+            queue::Source::Manual {
+                guard: task.manual_guard(&self.config.settings),
+                settings: None,
+            }
         } else {
             queue::Source::Scheduled
         };

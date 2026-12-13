@@ -11,7 +11,7 @@ use crate::store::{Store, decode_json, events::KIND};
 
 /// Every field an event has at its top level: those all events share, those
 /// a kind adds, and the `data` of a note.
-const FIELDS: [&str; 17] = [
+const FIELDS: [&str; 18] = [
     "version",
     "kind",
     "at",
@@ -23,6 +23,7 @@ const FIELDS: [&str; 17] = [
     "resets_at",
     "follow_up",
     "guard",
+    "settings",
     "last_due",
     "fingerprint",
     "due_at",
@@ -181,7 +182,8 @@ impl Store {
                         "SELECT json_object('version', 1, 'kind', {KIND}, \
                                             'reason', reason, 'source_run', \
                                             COALESCE(data ->> '$.follow_up.source_run', \
-                                                     data ->> '$.source_run')) \
+                                                     data ->> '$.source_run'), \
+                                            'settings', data -> '$.settings') \
                          FROM events WHERE run_id = ?1 ORDER BY id LIMIT 1",
                     ),
                     [run_id],
@@ -298,7 +300,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{ErrorCode, FOLLOW_UP_LIFETIME, FollowUp, RunStatus};
+    use crate::model::{ErrorCode, FOLLOW_UP_LIFETIME, FollowUp, ModelSettings, RunStatus};
     use crate::store::RunEvent;
     use crate::store::events::KINDS;
     use crate::store::timeline::testing::run;
@@ -656,9 +658,13 @@ mod tests {
             attempt: 1,
         };
         let guard = serde_json::from_value(json!({"repo":"digest"})).unwrap();
+        let settings = ModelSettings::default();
         let events = [
             RunEvent::State,
-            RunEvent::ManualQueued { guard: &guard },
+            RunEvent::ManualQueued {
+                guard: &guard,
+                settings: Some(&settings),
+            },
             RunEvent::MissedInterval { last_due: at },
             RunEvent::StartDeadlineExceeded,
             RunEvent::UsagePulledForward {

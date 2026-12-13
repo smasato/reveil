@@ -1230,6 +1230,35 @@ mod tests {
             .save_event(&attempt, "attempt failed", inputs())
             .unwrap();
         assert!(store.baseline(&current, "fp", true).unwrap().is_none());
+
+        // The same sources and key are insufficient if a different model decided.
+        let mut manual = run_with(
+            "d",
+            "job",
+            RunStatus::Queued,
+            base() + ChronoDuration::seconds(2),
+        );
+        manual.manual = true;
+        let guard = serde_json::from_value(serde_json::json!({"model":"digest"})).unwrap();
+        let settings = crate::model::ModelSettings {
+            model: Some("provider/once".into()),
+            thinking: None,
+        };
+        store
+            .save_event(
+                &manual,
+                "manual run queued",
+                RunEvent::ManualQueued {
+                    guard: &guard,
+                    settings: Some(&settings),
+                },
+            )
+            .unwrap();
+        manual.first_started_at = Some(manual.created_at);
+        manual.preflight_key = current.preflight_key.clone();
+        manual.status = RunStatus::NoChanges;
+        store.save_event(&manual, "inputs", inputs()).unwrap();
+        assert!(store.baseline(&current, "fp", true).unwrap().is_none());
     }
 
     #[test]

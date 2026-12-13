@@ -2,7 +2,9 @@
 //! whose panes really run their command: the real launch guard, then a
 //! stand-in omp (`tests/tern/fake-omp.sh`).
 
-use reveil::model::{Approval, NativeSession, Observation, RunRecord, RunStatus, Task, TernTarget};
+use reveil::model::{
+    Approval, ModelSettings, NativeSession, Observation, RunRecord, RunStatus, Task, TernTarget,
+};
 use reveil::tern::{Programs, Tern};
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
@@ -125,10 +127,18 @@ impl World {
 
     /// Start a fresh agent for `run` and return its target and conversation.
     async fn start(&self, run: &RunRecord) -> (TernTarget, NativeSession) {
+        self.start_with_settings(run, None).await
+    }
+
+    async fn start_with_settings(
+        &self,
+        run: &RunRecord,
+        settings: Option<&ModelSettings>,
+    ) -> (TernTarget, NativeSession) {
         let target = self.tern.create_tab(run).unwrap();
         let agent = self
             .tern
-            .start_agent(&target, &task(), &self.work(), &self.overlay())
+            .start_agent(&target, &task(), &self.work(), &self.overlay(), settings)
             .await
             .unwrap();
         (target, agent.native_session.unwrap())
@@ -195,7 +205,7 @@ fn task() -> Task {
         max_unchecked_secs: None,
         max_start_delay_secs: None,
         model: Some("provider/model:high".into()),
-        thinking: None,
+        thinking: Some("medium".into()),
         advisor_model: None,
         rrule: "FREQ=DAILY".into(),
         dtstart: "2026-01-01T00:00:00".into(),
@@ -291,6 +301,52 @@ async fn a_run_goes_from_a_new_tab_to_a_closed_one() {
 }
 
 #[tokio::test]
+async fn one_run_model_and_effort_replace_task_flags_without_leaking() {
+    let world = World::new();
+    let selections = [
+        (
+            Some(ModelSettings {
+                model: Some("provider/once".into()),
+                thinking: Some("xhigh".into()),
+            }),
+            (Some("provider/once"), Some("xhigh")),
+        ),
+        (
+            Some(ModelSettings {
+                model: Some("provider/once".into()),
+                thinking: None,
+            }),
+            (Some("provider/once"), None),
+        ),
+        (
+            Some(ModelSettings {
+                model: None,
+                thinking: Some("low".into()),
+            }),
+            (None, Some("low")),
+        ),
+        (Some(ModelSettings::default()), (None, None)),
+        (None, (Some("provider/model:high"), Some("medium"))),
+    ];
+    for (index, (settings, (model, thinking))) in selections.iter().enumerate() {
+        let (target, native) = world
+            .start_with_settings(&run(&format!("run-{index}")), settings.as_ref())
+            .await;
+        let starts = world.read("omp-starts.log");
+        let args: Vec<_> = starts.lines().last().unwrap().split_whitespace().collect();
+        let option = |flag| {
+            args.windows(2)
+                .find_map(|pair| (pair[0] == flag).then_some(pair[1]))
+        };
+        assert_eq!(
+            (option("--model"), option("--thinking")),
+            (*model, *thinking)
+        );
+        world.tern.close_tab(&target, Some(&native)).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn enter_is_repeated_until_the_composer_can_send() {
     let world = World::new();
     let (target, native) = world.start(&run("run-1")).await;
@@ -328,7 +384,11 @@ async fn enter_is_not_repeated_once_omp_started_during_the_pane_check() {
 async fn a_tern_restart_leaves_the_run_exited_until_reveil_resumes_it() {
     let world = World::new();
     let mut record = run("run-1");
-    let (target, native) = world.start(&record).await;
+    let settings = ModelSettings {
+        model: Some("provider/once".into()),
+        thinking: Some("high".into()),
+    };
+    let (target, native) = world.start_with_settings(&record, Some(&settings)).await;
     world.tern.prompt(&target, "work").await.unwrap();
     let old_pane = world.pane(&target);
 
@@ -353,13 +413,14 @@ async fn a_tern_restart_leaves_the_run_exited_until_reveil_resumes_it() {
         .unwrap();
     assert_eq!(agent.native_session.as_ref(), Some(&native));
     let starts = world.read("omp-starts.log");
+    let resumed_args = starts.lines().nth(1).unwrap();
     assert!(
-        starts
-            .lines()
-            .nth(1)
-            .unwrap()
-            .ends_with(&format!("--resume {}", native.value)),
+        resumed_args.ends_with(&format!("--resume {}", native.value)),
         "{starts}"
+    );
+    assert!(
+        !resumed_args.contains(" --model ") && !resumed_args.contains(" --thinking "),
+        "{resumed_args}"
     );
     assert_eq!(world.status(&resumed, Some(&native)).await, "idle");
 }
@@ -464,7 +525,7 @@ async fn omp_without_the_extension_never_receives_the_prompt() {
     let target = world.tern.create_tab(&run("run-1")).unwrap();
     let error = world
         .tern
-        .start_agent(&target, &task(), &world.work(), &world.overlay())
+        .start_agent(&target, &task(), &world.work(), &world.overlay(), None)
         .await
         .unwrap_err();
     assert!(
@@ -596,7 +657,7 @@ async fn an_unreachable_tern_is_an_error_not_a_lost_run() {
     assert!(
         world
             .tern
-            .start_agent(&late, &task(), &world.work(), &world.overlay())
+            .start_agent(&late, &task(), &world.work(), &world.overlay(), None)
             .await
             .is_err()
     );

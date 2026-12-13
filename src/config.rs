@@ -83,7 +83,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use crate::model::{Budget, CommandError, ErrorCode, Reschedule, Settings, Task};
+use crate::model::{Budget, CommandError, ErrorCode, ModelSettings, Reschedule, Settings, Task};
 use crate::usage::{Pull, UsagePolicy, WindowPolicy};
 use explain::{IncludedSnippet, PromptPartKind, Scope, Trace};
 
@@ -1423,11 +1423,15 @@ fn edit(
     mutate: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>,
 ) -> Result<()> {
     let target = resolve(file)?;
-    let lock = open_edit_lock(&target)?;
+    with_edit_lock(&target, || edit_locked(config, &target, mutate))
+}
+
+fn with_edit_lock(target: &Path, edit: impl FnOnce() -> Result<()>) -> Result<()> {
+    let lock = open_edit_lock(target)?;
     lock.lock_exclusive()
         .wrap_err_with(|| format!("lock config {}", target.display()))?;
 
-    let result = edit_locked(config, &target, mutate);
+    let result = edit();
 
     let _ = lock.unlock();
     result
@@ -1459,6 +1463,20 @@ fn edit_locked(
     atomic_write(target, out.as_bytes())
 }
 
+fn edit_document(target: &Path) -> Result<(String, toml_edit::DocumentMut)> {
+    // A writer opens the file only after acquiring the sidecar lock: a
+    // waiting editor must not retain the inode that the preceding editor
+    // replaces.
+    let mut text = String::new();
+    std::fs::File::open(target)
+        .and_then(|mut file| file.read_to_string(&mut text))
+        .wrap_err_with(|| format!("read config {}", target.display()))?;
+    let doc = text
+        .parse::<toml_edit::DocumentMut>()
+        .wrap_err_with(|| format!("config {} is not valid TOML", target.display()))?;
+    Ok((text, doc))
+}
+
 /// Apply `mutate` to the text of `target` in memory. Returns the text before
 /// and after, and the valid config that the new text gives with every other
 /// file.
@@ -1467,18 +1485,7 @@ fn edited(
     target: &Path,
     mutate: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>,
 ) -> Result<(String, String, Config)> {
-    // A writer opens the file only here, after acquiring the sidecar lock: a
-    // waiting editor must not retain the inode that the preceding editor
-    // replaces.
-    let mut text = String::new();
-    std::fs::File::open(target)
-        .and_then(|mut file| file.read_to_string(&mut text))
-        .wrap_err_with(|| format!("read config {}", target.display()))?;
-
-    let mut doc = text
-        .parse::<toml_edit::DocumentMut>()
-        .wrap_err_with(|| format!("config {} is not valid TOML", target.display()))?;
-
+    let (text, mut doc) = edit_document(target)?;
     mutate(&mut doc)?;
 
     // The mutated file must still load, with every other file, as a fully
@@ -1626,7 +1633,7 @@ fn scalar_item(scope_label: &str, field: &str, value: &str) -> Result<Option<tom
 
 /// Remove `key` from `table`, moving any leading comment/blank-line decor to
 /// the following key so comments above the removed entry are not dropped.
-fn remove_value(table: &mut toml_edit::Table, key: &str) {
+fn remove_value(table: &mut dyn toml_edit::TableLike, key: &str) {
     let prefix = table
         .key_mut(key)
         .and_then(|mut k| k.leaf_decor_mut().prefix().cloned());
@@ -1653,24 +1660,25 @@ fn remove_value(table: &mut toml_edit::Table, key: &str) {
 
 /// Put `item` under `key` inside `table`, preserving the previous value's
 /// inline comment/whitespace decor; `None` removes the key entirely.
-fn put_value(table: &mut toml_edit::Table, key: &str, item: Option<toml_edit::Item>) {
+fn put_value(table: &mut dyn toml_edit::TableLike, key: &str, item: Option<toml_edit::Item>) {
     match item {
         Some(mut new_item) => {
-            if let Some(old) = table.get(key)
-                && let (Some(old_value), Some(new_value)) =
+            if let Some(old) = table.get_mut(key) {
+                if let (Some(old_value), Some(new_value)) =
                     (old.as_value(), new_item.as_value_mut())
-            {
-                let old_decor = old_value.decor();
-                let prefix = old_decor.prefix().cloned();
-                let suffix = old_decor.suffix().cloned();
-                if let Some(prefix) = prefix {
-                    new_value.decor_mut().set_prefix(prefix);
+                {
+                    let old_decor = old_value.decor();
+                    if let Some(prefix) = old_decor.prefix() {
+                        new_value.decor_mut().set_prefix(prefix.clone());
+                    }
+                    if let Some(suffix) = old_decor.suffix() {
+                        new_value.decor_mut().set_suffix(suffix.clone());
+                    }
                 }
-                if let Some(suffix) = suffix {
-                    new_value.decor_mut().set_suffix(suffix);
-                }
+                *old = new_item;
+            } else {
+                table.insert(key, new_item);
             }
-            table[key] = new_item;
         }
         None => {
             remove_value(table, key);
@@ -1856,6 +1864,161 @@ fn find_task_file(path: &Path, id: &str) -> Result<Option<PathBuf>> {
         }
     }
     Ok(None)
+}
+
+/// Task-local values and the defaults they override, from the defining file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskModelSettings {
+    pub file: PathBuf,
+    pub local: ModelSettings,
+    pub defaults: ModelSettings,
+}
+
+fn task_model_entries<'a>(
+    path: &'a Path,
+    raw: &'a RawFile,
+    files: &'a [(PathBuf, RawTaskFile)],
+    id: &'a str,
+) -> impl Iterator<Item = (&'a Path, &'a TaskEntry, Option<&'a RawDefaults>)> {
+    std::iter::once((path, &raw.tasks, None))
+        .chain(
+            files
+                .iter()
+                .map(|(file, data)| (file.as_path(), &data.tasks, Some(&data.defaults))),
+        )
+        .filter_map(move |(file, tasks, defaults)| Some((file, tasks.get(id)?, defaults)))
+}
+
+fn inherited_model_values<'a>(
+    main: &'a RawDefaults,
+    file: Option<&'a RawDefaults>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    (
+        file.and_then(|d| d.model.as_deref())
+            .or(main.model.as_deref()),
+        file.and_then(|d| d.thinking.as_deref())
+            .or(main.thinking.as_deref()),
+    )
+}
+
+pub(crate) fn task_model_settings(path: &Path, id: &str) -> Result<TaskModelSettings> {
+    let (raw, files) = read_files(path, None, None)?;
+    let mut entries = task_model_entries(path, &raw, &files, id);
+    let (file, task, defaults) = entries
+        .next()
+        .ok_or_else(|| CommandError::task_not_found(id))?;
+    if let Some((other, ..)) = entries.next() {
+        return Err(eyre!(
+            "task '{id}' is defined in both {} and {}",
+            file.display(),
+            other.display()
+        ));
+    }
+    let task = task
+        .0
+        .as_ref()
+        .map_err(|error| eyre!("task '{id}': {error}"))?;
+    let (model, thinking) = inherited_model_values(&raw.defaults, defaults);
+    Ok(TaskModelSettings {
+        file: file.to_path_buf(),
+        local: ModelSettings {
+            model: task.model.clone(),
+            thinking: task.thinking.clone(),
+        },
+        defaults: ModelSettings {
+            model: model.map(str::to_owned),
+            thinking: thinking.map(str::to_owned),
+        },
+    })
+}
+
+pub(crate) fn save_task_model_settings(
+    path: &Path,
+    id: &str,
+    expected: &TaskModelSettings,
+    values: &ModelSettings,
+) -> Result<()> {
+    let model_changed = values.model != expected.local.model;
+    let thinking_changed = values.thinking != expected.local.thinking;
+
+    values.validate(expected.local.model.as_deref())?;
+
+    let changed = || {
+        CommandError::new(
+            ErrorCode::StateChanged,
+            format!("Model settings for task '{id}' changed. Reopen the editor and try again."),
+        )
+    };
+    let missing_is_changed = |error: eyre::Report| {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound)
+        {
+            changed().into()
+        } else {
+            error
+        }
+    };
+
+    let target = resolve(&expected.file).map_err(missing_is_changed)?;
+    with_edit_lock(&target, || {
+        let (_, mut doc) = edit_document(&target).map_err(missing_is_changed)?;
+        let task = doc
+            .get_mut("tasks")
+            .and_then(toml_edit::Item::as_table_like_mut)
+            .and_then(|tasks| tasks.get_mut(id))
+            .and_then(toml_edit::Item::as_table_like_mut)
+            .ok_or_else(changed)?;
+        let matches = |field, value: Option<&str>| {
+            task.get(field).map(toml_edit::Item::as_str) == value.map(Some)
+        };
+        if !matches("model", expected.local.model.as_deref())
+            || !matches("thinking", expected.local.thinking.as_deref())
+        {
+            return Err(changed().into());
+        }
+
+        let label = scope_label("tasks", Some(id));
+        for (field, is_changed, value) in [
+            ("model", model_changed, values.model.as_deref()),
+            ("thinking", thinking_changed, values.thinking.as_deref()),
+        ] {
+            if is_changed {
+                put_value(
+                    task,
+                    field,
+                    scalar_item(&label, field, value.unwrap_or_default())?,
+                );
+            }
+        }
+
+        // Check inherited settings on the same files used for merged
+        // validation; the locked document contains the new local values.
+        let out = doc.to_string();
+        let (raw, files) = read_files(path, Some((&target, &out)), None)
+            .map_err(missing_is_changed)
+            .wrap_err("refusing to write: resulting config is invalid")?;
+        let mut entries = task_model_entries(path, &raw, &files, id);
+        let (file, _, defaults) = entries.next().ok_or_else(changed)?;
+        if file != expected.file
+            || entries.next().is_some()
+            || resolve(file).map_err(missing_is_changed)? != target
+            || inherited_model_values(&raw.defaults, defaults)
+                != (
+                    expected.defaults.model.as_deref(),
+                    expected.defaults.thinking.as_deref(),
+                )
+        {
+            return Err(changed().into());
+        }
+        if !model_changed && !thinking_changed {
+            return Ok(());
+        }
+        let mut snippets = Snippets::new(Some(snippets_dir(path)));
+        build_config(path, &raw, &files, &mut snippets, None, None)
+            .wrap_err("refusing to write: resulting config is invalid")?;
+        atomic_write(&target, out.as_bytes())
+    })
 }
 
 pub(crate) fn valid_task_file_stem(stem: &str) -> bool {
@@ -2380,6 +2543,208 @@ max_start_delay = "1m"
         let config = load(&path).unwrap();
         assert_eq!(config.tasks["a"].model, None);
         assert_eq!(config.tasks["a"].timeout_secs, 7200);
+    }
+
+    #[test]
+    fn saves_explicit_model_and_thinking_without_replacing_main_config_symlink() {
+        let dir = dir();
+        let target = base_file(dir.path());
+        let path = dir.path().join("settings.toml");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let before = std::fs::read_to_string(&target).unwrap().replace(
+            "rrule = \"FREQ=DAILY\"",
+            "model = 'old' # model comment\nthinking = 'low' # effort comment\nrrule = \"FREQ=DAILY\"",
+        ).replace("[defaults]", "[defaults]\nmodel = 'default'");
+        std::fs::write(&target, before).unwrap();
+
+        let original = task_model_settings(&path, "a").unwrap();
+        assert_eq!(original.file, path);
+        assert_eq!(original.defaults.model.as_deref(), Some("default"));
+        assert_eq!(original.defaults.thinking, None);
+        set_value(&path, "task", Some("a"), "description", "edited elsewhere").unwrap();
+
+        let values = ModelSettings {
+            model: Some("default".into()),
+            thinking: Some("high".into()),
+        };
+        save_task_model_settings(&path, "a", &original, &values).unwrap();
+        let after = task_model_settings(&path, "a").unwrap();
+        assert_eq!(after.local, values);
+        assert!(path.symlink_metadata().unwrap().is_symlink());
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(text.contains("model = \"default\" # model comment"));
+        assert!(text.contains("thinking = \"high\" # effort comment"));
+        assert!(text.contains("timeout = '2h'"));
+        assert_eq!(
+            load(&path).unwrap().tasks["a"].description,
+            "edited elsewhere"
+        );
+
+        save_task_model_settings(&path, "a", &after, &ModelSettings::default()).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.tasks["a"].model.as_deref(), Some("default"));
+        assert_eq!(loaded.tasks["a"].thinking, None);
+        assert_eq!(
+            task_model_settings(&path, "a").unwrap().local,
+            ModelSettings::default()
+        );
+    }
+
+    #[test]
+    fn removes_each_split_file_override_without_materializing_its_default() {
+        let dir = dir();
+        let path = base_file(dir.path());
+        set_value(&path, "defaults", None, "model", "base").unwrap();
+        set_value(&path, "defaults", None, "thinking", "medium").unwrap();
+        let main = std::fs::read_to_string(&path).unwrap();
+        let tasks = tasks_dir(&path);
+        std::fs::create_dir(&tasks).unwrap();
+        let target = dir.path().join("actual.toml");
+        let file = tasks.join("workers.toml");
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+        std::fs::write(
+            &target,
+            r#"[defaults]
+thinking = 'low'
+
+[tasks.worker]
+# Model note
+model = 'custom'
+# Effort note
+thinking = 'max'
+prompt = 'Work'
+rrule = 'FREQ=DAILY'
+dtstart = '2025-01-01T08:00:00'
+"#,
+        )
+        .unwrap();
+        let original = task_model_settings(&path, "worker").unwrap();
+        assert_eq!(original.file, file);
+        assert_eq!(original.defaults.model.as_deref(), Some("base"));
+        assert_eq!(original.defaults.thinking.as_deref(), Some("low"));
+
+        let mut values = original.local.clone();
+        values.model = None;
+        save_task_model_settings(&path, "worker", &original, &values).unwrap();
+        let after = task_model_settings(&path, "worker").unwrap();
+        assert_eq!(after.local, values);
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.tasks["worker"].model.as_deref(), Some("base"));
+        assert_eq!(loaded.tasks["worker"].thinking.as_deref(), Some("max"));
+
+        values.thinking = None;
+        values.model = Some("override".into());
+        save_task_model_settings(&path, "worker", &after, &values).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.tasks["worker"].model.as_deref(), Some("override"));
+        assert_eq!(loaded.tasks["worker"].thinking.as_deref(), Some("low"));
+        assert_eq!(loaded.tasks["a"].thinking.as_deref(), Some("medium"));
+        assert_eq!(task_model_settings(&path, "worker").unwrap().local, values);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), main);
+        assert!(file.symlink_metadata().unwrap().is_symlink());
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(text.contains("# Model note\n# Effort note\nprompt = 'Work'"));
+    }
+
+    #[test]
+    fn rejects_stale_local_settings_defaults_and_task_moves() {
+        let dir = dir();
+        let path = base_file(dir.path());
+        let source = std::fs::read_to_string(&path).unwrap();
+        let (main, task) = source.split_once("[tasks.a]").unwrap();
+        std::fs::write(&path, main).unwrap();
+        let tasks = tasks_dir(&path);
+        std::fs::create_dir(&tasks).unwrap();
+        let file = tasks.join("original.toml");
+        let source = format!("[defaults]\nthinking = 'medium'\n\n[tasks.a]{task}");
+        std::fs::write(&file, &source).unwrap();
+
+        let values = ModelSettings {
+            model: Some("chosen".into()),
+            thinking: Some("max".into()),
+        };
+        let guard = task_model_settings(&path, "a").unwrap();
+        let assert_conflict = |guard: &TaskModelSettings| {
+            let error = save_task_model_settings(&path, "a", guard, &values).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<CommandError>().map(|error| error.code),
+                Some(ErrorCode::StateChanged)
+            ));
+        };
+        set_value(&path, "task", Some("a"), "thinking", "medium").unwrap();
+        assert_conflict(&guard);
+        assert_eq!(
+            task_model_settings(&path, "a")
+                .unwrap()
+                .local
+                .thinking
+                .as_deref(),
+            Some("medium")
+        );
+
+        let guard = task_model_settings(&path, "a").unwrap();
+        std::fs::write(
+            &file,
+            source.replace("'medium'", "'low'") + "thinking = 'medium'\n",
+        )
+        .unwrap();
+        assert_conflict(&guard);
+        assert_eq!(
+            task_model_settings(&path, "a")
+                .unwrap()
+                .defaults
+                .thinking
+                .as_deref(),
+            Some("low")
+        );
+
+        let guard = task_model_settings(&path, "a").unwrap();
+        set_value(&path, "defaults", None, "model", "new-default").unwrap();
+        let before = std::fs::read_to_string(&file).unwrap();
+        assert_conflict(&guard);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+
+        let guard = task_model_settings(&path, "a").unwrap();
+        let moved = tasks.join("moved.toml");
+        std::fs::write(&moved, &before).unwrap();
+        std::fs::write(&file, "").unwrap();
+        assert_conflict(&guard);
+        std::fs::remove_file(&file).unwrap();
+        assert_conflict(&guard);
+        assert_eq!(std::fs::read_to_string(moved).unwrap(), before);
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn invalid_model_or_thinking_leaves_both_fields_unchanged() {
+        let dir = dir();
+        let path = base_file(dir.path());
+        let before = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("[defaults]", "[defaults]\nthinking = 'invalid-default'")
+            + "model = 'legacy model'\nthinking = 'low'\n";
+        std::fs::write(&path, &before).unwrap();
+        let original = task_model_settings(&path, "a").unwrap();
+
+        for (model, thinking) in [
+            (Some("other"), Some("invalid")),
+            (Some("invalid model"), Some("high")),
+            (Some("other"), None), // Clearing effort would expose an invalid default.
+        ] {
+            let values = ModelSettings {
+                model: model.map(str::to_owned),
+                thinking: thinking.map(str::to_owned),
+            };
+            assert!(save_task_model_settings(&path, "a", &original, &values).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        }
+
+        let mut values = original.local.clone();
+        values.thinking = Some("high".into());
+        save_task_model_settings(&path, "a", &original, &values).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.tasks["a"].model.as_deref(), Some("legacy model"));
+        assert_eq!(loaded.tasks["a"].thinking.as_deref(), Some("high"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Build confirmations from guarded reads. A rejected write can only produce a new review.
 use super::{
-    Action, Command, CommandError, ErrorCode, Kind, MemoryGuard, Operation, Paths, cli, ipc,
+    Action, Command, CommandError, ErrorCode, Kind, MemoryGuard, Operation, Paths, cli, ipc, models,
 };
 use crate::{
     cli::tern::{
@@ -15,7 +15,11 @@ use tern_sdk::ui::Tone;
 
 #[derive(PartialEq)]
 pub(super) enum Review {
-    Run { guard: ManualGuard, details: Value },
+    Run {
+        guard: ManualGuard,
+        details: Value,
+        editor: Option<models::Editor>,
+    },
     Schedule(ReschedulePreview),
 }
 
@@ -38,7 +42,11 @@ pub(in crate::cli::tern) struct Change {
 }
 
 impl Change {
-    fn new(label: impl Into<String>, before: impl Into<String>, after: impl Into<String>) -> Self {
+    pub(super) fn new(
+        label: impl Into<String>,
+        before: impl Into<String>,
+        after: impl Into<String>,
+    ) -> Self {
         Self {
             label: label.into(),
             before: before.into(),
@@ -85,6 +93,7 @@ impl Action {
                 Review::Run {
                     guard,
                     details: value,
+                    editor: None,
                 }
             }
             Kind::Delay(_) | Kind::At(_) | Kind::Restore => {
@@ -110,9 +119,16 @@ impl Action {
         Ok(self)
     }
 
-    fn review(&self) -> Option<&Review> {
+    pub(super) fn review(&self) -> Option<&Review> {
         match &self.0 {
             Operation::Control { review, .. } => review.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn review_mut(&mut self) -> Option<&mut Review> {
+        match &mut self.0 {
+            Operation::Control { review, .. } => review.as_deref_mut(),
             _ => None,
         }
     }
@@ -200,18 +216,21 @@ impl Action {
                         time(timestamp(&snapshot["next_run"]["at"])),
                     ));
                 }
-                let next = action.reviewed(result?)?;
-                match (before.as_ref(), next.review().unwrap()) {
+                let mut next = action.reviewed(result?)?;
+                match (*before, next.review_mut().unwrap()) {
                     (
                         Review::Run {
                             guard: old,
                             details: a,
+                            editor,
                         },
                         Review::Run {
                             guard: new,
                             details: b,
+                            editor: updated,
                         },
                     ) => {
+                        *updated = editor.map(|form| form.rebase_run(&a, b));
                         for (name, first, last) in old.changes(new) {
                             let key = if name == "timeout" {
                                 "timeout_secs"
@@ -223,7 +242,7 @@ impl Action {
                                     ("timeout_secs", Some(seconds)) => format_duration(seconds),
                                     _ => field(row, key),
                                 };
-                                changes.push(Change::new(name, value(a), value(b)));
+                                changes.push(Change::new(name, value(&a), value(b)));
                             } else {
                                 // Prompts and shell commands never travel with a preview.
                                 let version =
@@ -237,7 +256,7 @@ impl Action {
                         }
                     }
                     (Review::Schedule(old), Review::Schedule(new)) => {
-                        compare_schedule(old, new, changes)
+                        compare_schedule(&old, new, changes)
                     }
                     _ => unreachable!("the action kind selects its review"),
                 }
@@ -371,6 +390,10 @@ impl Action {
                     check: Box::new(next),
                     reservation: current,
                 })))
+            }
+            Operation::SaveModels { task_id, edit } => {
+                let edit = edit.rebase(paths, &task_id, changes)?;
+                Ok(Some(Self(Operation::SaveModels { task_id, edit })))
             }
             Operation::ResumeDispatch(recovery) => {
                 let status = ipc::call(paths, Command::Status).await?;

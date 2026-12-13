@@ -326,6 +326,14 @@ impl Dashboard {
             row = row
                 .child(hint("ctrl+enter", action.label()))
                 .child(hint("esc", action.dismiss_label()));
+            if action.editing_model() {
+                return row
+                    .child(hint("↑↓", "Effort"))
+                    .child(hint("ctrl+u", "Clear model"));
+            }
+            if action.manual_preview().is_some() {
+                row = row.child(hint("m", "Change for this run"));
+            }
             return if action.accepts_reason() {
                 row
             } else {
@@ -373,7 +381,7 @@ impl Dashboard {
                 if self.online() {
                     row = row.child(hint("r", "Run now"));
                 }
-                row = row.child(hint(
+                row = row.child(hint("m", "Model & effort")).child(hint(
                     "e",
                     if task.value["task"]["enabled"] == true {
                         "Disable"
@@ -674,8 +682,9 @@ impl Dashboard {
             sheet = sheet.child(details);
         }
         if let Some(preview) = action.manual_preview() {
-            sheet = sheet.child(preview_details(preview));
+            sheet = sheet.size("lg").child(preview_details(preview));
         }
+        sheet = action.model_controls(sheet);
         if let Some(plan) = action.schedule() {
             sheet = sheet.child(schedule_details(plan));
             if action.accepts_reason() {
@@ -691,15 +700,18 @@ impl Dashboard {
                 );
             }
         }
+        let mut submit = button(action.label(), "confirm")
+            .icon(if danger { Icon::Warn } else { Icon::Check })
+            .variant(if danger { "danger" } else { "primary" })
+            .keys(["ctrl+enter"]);
+        if let Some(reason) = action.model_issue() {
+            sheet = sheet.child(ui::text(reason).tone(Tone::Muted));
+            submit = submit.disabled(reason);
+        }
         sheet.foot(
             layout::toolbar()
                 .child(button(action.dismiss_label(), "cancel").keys(["esc"]))
-                .child(
-                    button(action.label(), "confirm")
-                        .icon(if danger { Icon::Warn } else { Icon::Check })
-                        .variant(if danger { "danger" } else { "primary" })
-                        .keys(["ctrl+enter"]),
-                ),
+                .child(submit),
         )
     }
 }
@@ -832,7 +844,14 @@ fn preview_details(preview: &Value) -> ui::Col<()> {
     let mut info = ui::kv()
         .item("Repository", field(preview, "repo"))
         .item("Branch", branch)
-        .item("Model", model_name(preview["model"].as_str()))
+        .item("Task model", model_name(preview["model"].as_str()))
+        .item(
+            "Task effort",
+            detail::effort_label(
+                model_name(preview["model"].as_str()),
+                preview["thinking"].as_str(),
+            ),
+        )
         .item(
             "Timeout",
             preview["timeout_secs"].as_u64().map_or_else(

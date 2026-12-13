@@ -8,6 +8,230 @@ fn confirm() -> Input<()> {
     })
 }
 
+fn paste(text: &str) -> Input<()> {
+    Input::Key(Key {
+        text: Some(text.to_owned()),
+        ..Key::named("paste")
+    })
+}
+
+fn clear_model() -> Input<()> {
+    Input::Key(Key {
+        ctrl: true,
+        ..Key::named("u")
+    })
+}
+
+fn effort(level: &str) -> Input<()> {
+    click(&format!("layer.confirm-sheet.effort.{level}"))
+}
+
+#[tokio::test]
+async fn offline_task_edits_reconfirm_conflicts_and_can_restore_inheritance() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = dashboard_paths(&dir);
+    let original = r#"[defaults]
+repo = "/tmp"
+base_branch = "main"
+model = "provider/base"
+thinking = "medium"
+[tasks."qa.bot"]
+prompt = "Check dependencies"
+dtstart = "2026-01-01T00:00:00"
+rrule = "FREQ=DAILY"
+"#;
+    std::fs::write(&paths.config, original).unwrap();
+    let mut app = Dashboard::default();
+    app.show_task(&paths, "qa.bot", None);
+    app.finish_read(&paths).await;
+    app.handle(&paths, Input::Key(Key::named("m")))
+        .await
+        .unwrap();
+    app.finish_read(&paths).await;
+    assert_eq!(app.focus(), Some(actions::MODEL_INPUT));
+    app.handle(&paths, confirm()).await.unwrap();
+    assert!(app.mutation.is_none(), "no changes");
+    app.handle(&paths, paste("invalid model")).await.unwrap();
+    app.handle(&paths, confirm()).await.unwrap();
+    assert!(app.mutation.is_none());
+    assert!(app.view(180).plain(180).contains("without spaces"));
+    app.handle(&paths, Input::Key(Key::named("escape")))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&paths.config).unwrap(), original);
+
+    app.handle(&paths, click_control(actions::EDIT_MODELS))
+        .await
+        .unwrap();
+    app.finish_read(&paths).await;
+    app.handle(&paths, paste("provider/chosen")).await.unwrap();
+    let text = app.view(180).plain(180);
+    assert!(
+        text.contains("clears task memory") && text.contains("config.toml"),
+        "{text}"
+    );
+    crate::config::set_value(&paths.config, "task", Some("qa.bot"), "thinking", "max").unwrap();
+    app.handle(&paths, confirm()).await.unwrap();
+    app.finish_write(&paths).await;
+    let text = app.view(180).plain(180);
+    assert!(
+        text.contains("State changed") && text.contains("max"),
+        "{text}"
+    );
+    let current = || {
+        crate::config::task_model_settings(&paths.config, "qa.bot")
+            .unwrap()
+            .local
+    };
+    assert_eq!(current().model, None);
+    app.handle(&paths, Input::Key(Key::named("enter")))
+        .await
+        .unwrap();
+    app.handle(&paths, confirm()).await.unwrap();
+    app.finish_write(&paths).await;
+    assert_eq!(current().model.as_deref(), Some("provider/chosen"));
+    assert_eq!(current().thinking.as_deref(), Some("max"));
+    assert_eq!(app.notice.as_ref().unwrap().0, Tone::Success);
+    app.finish_read(&paths).await;
+    app.handle(&paths, Input::Key(Key::named("m")))
+        .await
+        .unwrap();
+    app.finish_read(&paths).await;
+    app.handle(&paths, clear_model()).await.unwrap();
+    app.handle(&paths, effort("default")).await.unwrap();
+    app.handle(&paths, click("layer.confirm-sheet.foot.confirm"))
+        .await
+        .unwrap();
+    app.finish_write(&paths).await;
+    assert_eq!(current(), crate::model::ModelSettings::default());
+    let saved = crate::config::load(&paths.config).unwrap();
+    assert_eq!(
+        saved.tasks["qa.bot"].model.as_deref(),
+        Some("provider/base")
+    );
+    assert_eq!(saved.tasks["qa.bot"].thinking.as_deref(), Some("medium"));
+}
+
+#[tokio::test]
+async fn one_run_edits_keep_the_latest_untouched_effort_and_never_write_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = dashboard_paths(&dir);
+    let listener = UnixListener::bind(&paths.socket).unwrap();
+    let mut app = Dashboard {
+        task: Some(TaskDetail {
+            value: json!({"task":{"id":"daily","enabled":false}}),
+            next_run: Default::default(),
+            occurrence: None,
+            selected: String::new(),
+        }),
+        status: json!({"runs":[]}),
+        ..Default::default()
+    };
+    let preview = json!({"method":"run_preview","task_id":"daily"});
+    let review = |level: &str| {
+        json!({"result":{
+            "would_enqueue":true, "guard":{"thinking":level}, "model":"provider/saved", "thinking":level,
+        }})
+    };
+    let command = |level: &str| {
+        json!({
+            "method":"run_with_settings", "task_id":"daily", "guard":{"thinking":level},
+            "settings":{"model":"provider/once", "thinking":level},
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        app.handle(&paths, Input::Key(Key::named("r")))
+            .await
+            .unwrap();
+        reply(&listener, preview.clone(), review("high")).await;
+        app.finish_read(&paths).await;
+        app.handle(&paths, Input::Key(Key::named("m")))
+            .await
+            .unwrap();
+        assert_eq!(app.focus(), Some(actions::MODEL_INPUT));
+        assert!(
+            app.handle(&paths, Input::Key(Key::named("q")))
+                .await
+                .unwrap()
+        );
+        app.handle(&paths, effort("max")).await.unwrap();
+        app.handle(&paths, click("layer.confirm-sheet.customize"))
+            .await
+            .unwrap();
+        assert!(app.focus().is_none());
+        app.handle(&paths, click("layer.confirm-sheet.customize"))
+            .await
+            .unwrap();
+        assert!(app.view(180).plain(180).contains("This run only"));
+        app.handle(&paths, clear_model()).await.unwrap();
+        app.handle(&paths, paste("provider/once")).await.unwrap();
+        app.handle(&paths, confirm()).await.unwrap();
+        reply(
+            &listener,
+            command("high"),
+            json!({"error":"Task changed", "error_code":"state_changed"}),
+        )
+        .await;
+        reply(&listener, preview, review("low")).await;
+        app.finish_write(&paths).await;
+        assert!(app.conflict.is_some() && app.mutation.is_none());
+        let (refresh, status) = read_request(&listener).await;
+        assert_eq!(status["command"]["method"], "status");
+        app.handle(&paths, Input::Key(Key::named("enter")))
+            .await
+            .unwrap();
+        app.handle(&paths, confirm()).await.unwrap();
+        reply(
+            &listener,
+            command("low"),
+            json!({"result":{"id":"daily.123"}}),
+        )
+        .await;
+        app.finish_write(&paths).await;
+        assert!(app.notice.as_ref().unwrap().1.contains("daily.123"));
+        assert!(!paths.config.exists());
+        drop(refresh);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn clearing_a_one_run_model_does_not_restore_the_saved_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = dashboard_paths(&dir);
+    let listener = UnixListener::bind(&paths.socket).unwrap();
+    let action = Action::from_event("Run-now", Some(&json!({"id":"weekly","enabled":true})), None, false, true).unwrap()
+        .reviewed(json!({"would_enqueue":true,"guard":{"repo":"a"},"model":"provider/saved","thinking":"high"})).unwrap();
+    let mut app = Dashboard {
+        pending: Some(action),
+        ..Default::default()
+    };
+    app.handle(&paths, Input::Key(Key::named("m")))
+        .await
+        .unwrap();
+    app.handle(&paths, clear_model()).await.unwrap();
+    app.handle(&paths, Input::Key(Key::named("down")))
+        .await
+        .unwrap();
+    app.handle(&paths, confirm()).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        reply(
+            &listener,
+            json!({
+                "method":"run_with_settings", "task_id":"weekly", "guard":{"repo":"a"},
+                "settings":{"model":null, "thinking":"xhigh"},
+            }),
+            json!({"result":{"id":"weekly.123"}}),
+        ),
+    )
+    .await
+    .unwrap();
+    app.finish_write(&paths).await;
+    assert_eq!(app.notice.unwrap().0, Tone::Success);
+}
+
 #[tokio::test]
 async fn a_preset_uses_the_reviewed_instant_and_preserves_its_reason_on_conflict() {
     let dir = tempfile::tempdir().unwrap();

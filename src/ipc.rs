@@ -142,7 +142,9 @@ fn method(command: &Command) -> &'static str {
         Command::CleanupList => "cleanup list",
         Command::CleanupInspect { .. } => "cleanup inspect",
         Command::CleanupRetry { .. } => "cleanup retry",
-        Command::Run { .. } | Command::RunIfCurrent { .. } => "run",
+        Command::Run { .. } | Command::RunIfCurrent { .. } | Command::RunWithSettings { .. } => {
+            "run"
+        }
         Command::RunPreview { .. } => "run --dry-run",
         Command::RunState { .. } => "wait",
         Command::Resume { .. } => "resume",

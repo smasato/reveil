@@ -4,7 +4,10 @@ use super::*;
 pub(super) enum Source {
     Scheduled,
     Rescheduled,
-    Manual(ManualGuard),
+    Manual {
+        guard: ManualGuard,
+        settings: Option<ModelSettings>,
+    },
 }
 
 pub(super) struct Batch {
@@ -54,6 +57,7 @@ impl Engine {
         &mut self,
         id: &str,
         expected: Option<&ManualGuard>,
+        settings: Option<ModelSettings>,
     ) -> Result<Value> {
         self.reload_checked()?;
         let config = Arc::clone(&self.config);
@@ -62,10 +66,13 @@ impl Engine {
         if let Some(expected) = expected {
             expected.check(&guard)?;
         }
+        if let Some(settings) = &settings {
+            settings.validate(task.model.as_deref())?;
+        }
         Ok(serde_json::to_value(self.queue(
             task,
             Utc::now(),
-            Source::Manual(guard),
+            Source::Manual { guard, settings },
         )?)?)
     }
 
@@ -80,10 +87,16 @@ impl Engine {
             task,
             &self.paths,
             scheduled_at,
-            matches!(source, Source::Manual(_)),
+            matches!(source, Source::Manual { .. }),
         );
         let (reason, event) = match &source {
-            Source::Manual(guard) => ("manual run queued", RunEvent::ManualQueued { guard }),
+            Source::Manual { guard, settings } => (
+                "manual run queued",
+                RunEvent::ManualQueued {
+                    guard,
+                    settings: settings.as_ref(),
+                },
+            ),
             Source::Rescheduled => {
                 run.rescheduled = true;
                 ("rescheduled run queued", RunEvent::State)

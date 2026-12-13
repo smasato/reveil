@@ -30,7 +30,9 @@ use eyre::{Context, Result, bail, eyre};
 use serde::Deserialize;
 
 use crate::launch::{self, Phase, State};
-use crate::model::{AgentObservation, NativeSession, Observation, RunRecord, Task, TernTarget};
+use crate::model::{
+    AgentObservation, ModelSettings, NativeSession, Observation, RunRecord, Task, TernTarget,
+};
 use crate::paths::private_dir;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -317,13 +319,15 @@ impl Tern {
     }
 
     /// Start a fresh interactive omp conversation for `target` in a new tab,
-    /// working in `cwd`, and wait until omp reports it.
+    /// working in `cwd`, and wait until omp reports it. When supplied, `settings`
+    /// replace both task values; absent values are left to omp.
     pub async fn start_agent(
         &self,
         target: &TernTarget,
         task: &Task,
         cwd: &Path,
         overlay_path: &Path,
+        settings: Option<&ModelSettings>,
     ) -> Result<AgentObservation> {
         let mut args = vec![
             "--cwd".to_string(),
@@ -336,10 +340,14 @@ impl Tern {
             "--session-dir".to_string(),
             text(&sessions_dir(target)?)?,
         ];
-        if let Some(model) = &task.model {
+        let (model, thinking) = match settings {
+            Some(settings) => (&settings.model, &settings.thinking),
+            None => (&task.model, &task.thinking),
+        };
+        if let Some(model) = model {
             args.extend(["--model".to_string(), model.clone()]);
         }
-        if let Some(thinking) = &task.thinking {
+        if let Some(thinking) = thinking {
             args.extend(["--thinking".to_string(), thinking.clone()]);
         }
         let pane = self.launch(target, cwd, args, &task.id, None).await?;

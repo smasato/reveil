@@ -127,10 +127,19 @@ impl Filters {
 }
 
 /// A single-line Tern field. The native editor counts UTF-16 units, Rust slices bytes.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct LineInput {
     text: String,
     cursor: usize,
+}
+
+impl From<&str> for LineInput {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            cursor: text.len(),
+        }
+    }
 }
 
 fn byte_at(text: &str, units: usize) -> Option<usize> {

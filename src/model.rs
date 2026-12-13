@@ -7,7 +7,7 @@ mod error;
 mod manual;
 pub(crate) use error::CommandError;
 pub use error::ErrorCode;
-pub use manual::ManualGuard;
+pub use manual::{ManualGuard, ModelSettings};
 
 struct HashWriter(Sha256);
 
@@ -607,6 +607,12 @@ pub enum Command {
     RunIfCurrent {
         task_id: String,
         guard: ManualGuard,
+    },
+    /// A separate method keeps older daemons from ignoring one-run settings.
+    RunWithSettings {
+        task_id: String,
+        guard: ManualGuard,
+        settings: ModelSettings,
     },
     RunPreview {
         task_id: String,
