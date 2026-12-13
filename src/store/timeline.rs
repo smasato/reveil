@@ -1,5 +1,4 @@
-//! Run history and pending checks behind the Schedule timeline's load
-//! estimate.
+//! Run history and pending checks behind the Schedule timeline and calendar.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -10,7 +9,21 @@ use rusqlite::{Statement, params};
 
 use super::events::{FOLLOW_UP_KIND, KIND, PULLED_KIND};
 use super::{AGENT_STARTED, Store, decode_json, decode_time, encode_time};
-use crate::model::{FollowUp, NativeSession};
+use crate::model::{FollowUp, NativeSession, RunStatus};
+
+mod calendar;
+
+/// One occupied interval of a run, or a skipped/missed occurrence marker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CalendarRun {
+    pub id: String,
+    pub task: String,
+    pub repo: PathBuf,
+    pub status: RunStatus,
+    pub segment: u32,
+    pub start: DateTime<Utc>,
+    pub end: Option<DateTime<Utc>>,
+}
 
 /// How a task's recent runs of one kind turned out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -85,43 +98,108 @@ fn instant(text: Option<&str>) -> Result<Option<i64>> {
     .transpose()
 }
 
-/// Microseconds the run held an execution slot, over all its segments. A
-/// segment holds its slot from its start until the first snapshot that is
-/// neither starting nor working: omp reported, was stopped, or began to
-/// wait for a person. `None` when the snapshots time no segment.
-fn slot_time(segments: &mut Statement<'_>, run_id: &str) -> Result<Option<i64>> {
+#[derive(Default)]
+struct SegmentState {
+    number: Option<i64>,
+    released: bool,
+    was_stopping: bool,
+    reacquired_at: Option<i64>,
+}
+
+impl SegmentState {
+    fn open_start(&self, number: u32, started_at: Option<i64>) -> Option<i64> {
+        if self.number == Some(i64::from(number)) && self.released {
+            self.reacquired_at
+        } else {
+            started_at
+        }
+    }
+}
+
+struct ClosedSlot<'a> {
+    segment: Option<i64>,
+    status: &'a str,
+    start: i64,
+    end: i64,
+    // The launch sample uses the recorded finish and does not count a stop
+    // requested after the segment had already given up its slot.
+    sample_end: Option<i64>,
+}
+
+/// Read slot releases in event order. A segment gives up its slot when it
+/// reports, waits for a person, or actually stops after an interruption.
+fn closed_slots(
+    segments: &mut Statement<'_>,
+    run_id: &str,
+    mut visit: impl FnMut(ClosedSlot<'_>) -> Result<()>,
+) -> Result<SegmentState> {
     let mut rows = segments.query([run_id])?;
-    let (mut total, mut current, mut measured) = (None::<i64>, None::<i64>, false);
+    let mut state = SegmentState::default();
     while let Some(row) = rows.next()? {
         // A note records no state.
         let Some(status) = row.get_ref(1)?.as_str_or_null()? else {
             continue;
         };
-        let segment: Option<i64> = row.get(2)?;
-        if segment < current {
+        let segment = row.get(2)?;
+        if segment < state.number {
             continue;
         }
-        if segment > current {
-            (current, measured) = (segment, false);
+        if segment > state.number {
+            state = SegmentState {
+                number: segment,
+                ..Default::default()
+            };
         }
-        let holds = matches!(status, "starting" | "working")
-            || row.get::<_, Option<bool>>(5)?.unwrap_or(false);
-        if measured || holds {
+        let awaiting_stop = row.get::<_, Option<bool>>(5)?.unwrap_or(false);
+        if state.released {
+            // Interrupting a waiting tab reserves a slot again, but there
+            // is no new execution segment or change to its original start.
+            if awaiting_stop {
+                if state.reacquired_at.is_none() {
+                    state.reacquired_at = Some(row.get(0)?);
+                }
+            } else if let Some(start) = state.reacquired_at.take() {
+                visit(ClosedSlot {
+                    segment,
+                    status,
+                    start,
+                    end: row.get(0)?,
+                    sample_end: None,
+                })?;
+            }
+            continue;
+        }
+        state.was_stopping |= awaiting_stop;
+        if awaiting_stop || matches!(status, "starting" | "working") {
             continue;
         }
         // A snapshot from before the segment took its slot has no start.
-        let Some(started) = instant(row.get_ref(3)?.as_str_or_null()?)? else {
+        let Some(start) = instant(row.get_ref(3)?.as_str_or_null()?)? else {
             continue;
         };
-        let ended = match instant(row.get_ref(4)?.as_str_or_null()?)? {
-            Some(finished) => finished,
-            None => row.get(0)?,
-        };
-        if ended >= started {
-            total = Some(total.unwrap_or(0) + ended - started);
-        }
-        measured = true;
+        let at = row.get(0)?;
+        let sample_end = instant(row.get_ref(4)?.as_str_or_null()?)?.unwrap_or(at);
+        visit(ClosedSlot {
+            segment,
+            status,
+            start,
+            end: if state.was_stopping { at } else { sample_end },
+            sample_end: Some(sample_end),
+        })?;
+        state.released = true;
     }
+    Ok(state)
+}
+
+/// Microseconds the sample counted over every segment, if any was timed.
+fn slot_time(segments: &mut Statement<'_>, run_id: &str) -> Result<Option<i64>> {
+    let mut total = None;
+    closed_slots(segments, run_id, |slot| {
+        if let Some(end) = slot.sample_end.filter(|&end| end >= slot.start) {
+            total = Some(total.unwrap_or(0) + end - slot.start);
+        }
+        Ok(())
+    })?;
     Ok(total)
 }
 
@@ -332,7 +410,7 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::{launched, run};
     use super::*;
-    use crate::model::{FOLLOW_UP_LIFETIME, RunStatus};
+    use crate::model::FOLLOW_UP_LIFETIME;
     use crate::store::RunEvent;
 
     fn base() -> DateTime<Utc> {
@@ -551,6 +629,224 @@ mod tests {
                 timed: 2,
                 busy: TimeDelta::seconds(15 * 60 + 2 * 60),
             }
+        );
+    }
+
+    #[test]
+    fn calendar_separates_resumed_work_from_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let mut resumed = run("resumed", "job", minute(0), RunStatus::Working);
+        resumed.started_at = Some(minute(0));
+        resumed.first_started_at = resumed.started_at;
+        store.save(&resumed, "working").unwrap();
+        resumed.status = RunStatus::Attention;
+        resumed.updated_at = minute(10);
+        store
+            .save_event(&resumed, "asked", RunEvent::HumanWait)
+            .unwrap();
+        store
+            .note(&resumed.id, minute(20), "audit", serde_json::Value::Null)
+            .unwrap();
+        resumed.segment += 1;
+        resumed.status = RunStatus::Working;
+        resumed.started_at = Some(minute(70));
+        resumed.updated_at = minute(70);
+        store.save(&resumed, "answered").unwrap();
+        resumed.status = RunStatus::Success;
+        resumed.updated_at = minute(75);
+        resumed.finished_at = Some(minute(75));
+        store.save(&resumed, "finished").unwrap();
+
+        let span = |segment, status, start, end| CalendarRun {
+            id: resumed.id.clone(),
+            task: resumed.task_id.clone(),
+            repo: resumed.repo.clone(),
+            status,
+            segment,
+            start: minute(start),
+            end: Some(minute(end)),
+        };
+        assert_eq!(
+            store.calendar_runs(minute(5), minute(73)).unwrap(),
+            [
+                span(0, RunStatus::Attention, 0, 10),
+                span(1, RunStatus::Success, 70, 75),
+            ]
+        );
+        assert!(
+            store
+                .calendar_runs(minute(10), minute(70))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn calendar_keeps_cross_midnight_bounds_and_excludes_touching_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let mut crossing = launched("crossing", "old-task", minute(-10), 30 * 60);
+        crossing.manual = true;
+        crossing.repo = PathBuf::from("/old-repo");
+        store.save(&crossing, "finished").unwrap();
+        for other in [
+            launched("ends-at-midnight", "job", minute(-15), 15 * 60),
+            launched("starts-at-window-end", "job", minute(15), 15 * 60),
+            launched("empty", "job", minute(5), 0),
+        ] {
+            store.save(&other, "finished").unwrap();
+        }
+
+        assert_eq!(
+            store.calendar_runs(base(), minute(15)).unwrap(),
+            [CalendarRun {
+                id: crossing.id,
+                task: crossing.task_id,
+                repo: crossing.repo,
+                status: RunStatus::Success,
+                segment: 0,
+                start: minute(-10),
+                end: Some(minute(20)),
+            }]
+        );
+        assert!(
+            store
+                .calendar_runs(minute(5), minute(5))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn calendar_shows_active_slots_and_markers_but_not_queued_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let mut live = run("live", "job", minute(-10), RunStatus::Starting);
+        live.started_at = Some(minute(-8));
+        store.save(&live, "reserved slot").unwrap();
+
+        let mut skipped = run("skip", "job", minute(4), RunStatus::Skipped);
+        skipped.started_at = Some(minute(6));
+        skipped.finished_at = Some(minute(40));
+        skipped.updated_at = minute(40);
+        store.save(&skipped, "preflight failed").unwrap();
+        let mut missed = run("missed", "job", minute(50), RunStatus::Missed);
+        missed.scheduled_at = base();
+        missed.finished_at = Some(minute(50));
+        store.save(&missed, "gap").unwrap();
+        for other in [
+            run("queued", "job", minute(2), RunStatus::Queued),
+            run("at-end", "job", minute(15), RunStatus::Skipped),
+        ] {
+            store.save(&other, "saved").unwrap();
+        }
+
+        let mut spans = store.calendar_runs(base(), minute(15)).unwrap();
+        spans.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(
+            spans
+                .iter()
+                .map(|run| (run.id.as_str(), run.status, run.start, run.end))
+                .collect::<Vec<_>>(),
+            [
+                ("live", RunStatus::Starting, minute(-8), None),
+                ("missed", RunStatus::Missed, base(), Some(base())),
+                ("skip", RunStatus::Skipped, minute(4), Some(minute(4))),
+            ]
+        );
+    }
+
+    #[test]
+    fn calendar_keeps_an_interrupted_slot_until_it_is_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let mut stopped = launched("stopped", "job", base(), 0);
+        stopped.status = RunStatus::Working;
+        stopped.finished_at = None;
+        store.save(&stopped, "working").unwrap();
+        stopped.status = RunStatus::Interrupted;
+        stopped.awaiting_stop = true;
+        stopped.finished_at = Some(minute(10));
+        stopped.updated_at = minute(10);
+        store.save(&stopped, "stop requested").unwrap();
+
+        let mut span = CalendarRun {
+            id: stopped.id.clone(),
+            task: stopped.task_id.clone(),
+            repo: stopped.repo.clone(),
+            status: RunStatus::Interrupted,
+            segment: 0,
+            start: base(),
+            end: None,
+        };
+        assert_eq!(
+            store.calendar_runs(minute(15), minute(20)).unwrap(),
+            [span.clone()]
+        );
+        stopped.awaiting_stop = false;
+        stopped.updated_at = minute(30);
+        store.save(&stopped, "stopped").unwrap();
+        span.end = Some(minute(30));
+        assert_eq!(store.calendar_runs(minute(15), minute(20)).unwrap(), [span]);
+        assert_eq!(
+            history(&store, "job", base(), 50).busy,
+            TimeDelta::minutes(10)
+        );
+    }
+
+    #[test]
+    fn calendar_does_not_join_a_later_stop_across_a_human_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let mut stopped = run("stopped", "job", base(), RunStatus::Working);
+        stopped.started_at = Some(base());
+        store.save(&stopped, "working").unwrap();
+        stopped.status = RunStatus::Attention;
+        stopped.updated_at = minute(10);
+        store.save(&stopped, "waiting").unwrap();
+        stopped.status = RunStatus::Interrupted;
+        stopped.awaiting_stop = true;
+        stopped.updated_at = minute(20);
+        stopped.finished_at = Some(minute(20));
+        store.save(&stopped, "stop requested").unwrap();
+
+        assert!(
+            store
+                .calendar_runs(minute(10), minute(20))
+                .unwrap()
+                .is_empty()
+        );
+        let stopping = CalendarRun {
+            id: stopped.id.clone(),
+            task: stopped.task_id.clone(),
+            repo: stopped.repo.clone(),
+            status: RunStatus::Interrupted,
+            segment: 0,
+            start: minute(20),
+            end: None,
+        };
+        assert_eq!(
+            store.calendar_runs(minute(20), minute(30)).unwrap(),
+            [stopping.clone()]
+        );
+
+        stopped.awaiting_stop = false;
+        stopped.updated_at = minute(25);
+        store.save(&stopped, "stopped").unwrap();
+        assert_eq!(
+            store.calendar_runs(base(), minute(30)).unwrap(),
+            [
+                CalendarRun {
+                    start: base(),
+                    end: Some(minute(10)),
+                    ..stopping.clone()
+                },
+                CalendarRun {
+                    end: Some(minute(25)),
+                    ..stopping
+                },
+            ]
         );
     }
 

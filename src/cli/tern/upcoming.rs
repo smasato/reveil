@@ -1,16 +1,18 @@
 //! A chronological preview of scheduled occurrences, not a dispatch queue.
 
 mod buckets;
+mod calendar;
 mod estimate;
 mod forecast;
 mod scenario;
 
 use super::{EMPTY, Filters, calendar_time, layout, local_time, model_label, relative, time_cell};
 use crate::cli::{plural, task_data};
-use crate::model::{CommandError, ErrorCode, Override};
+use crate::model::{CommandError, ErrorCode, Override, Task};
 use crate::store::timeline::LaunchHistory;
 use crate::{config::Config, paths::Paths, schedule};
 use buckets::Buckets;
+use calendar::Calendar;
 use chrono::{DateTime, Local, SecondsFormat, TimeDelta, Utc};
 use estimate::{Estimate, Estimates, SAMPLE, WINDOW_DAYS, missing, span};
 use eyre::{Context, Result};
@@ -80,21 +82,23 @@ impl Range {
     }
 }
 
-/// The chronological list or one of the two views of the same projection.
+/// The schedule as a list or calendar, or a view of the capacity forecast.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Mode {
     #[default]
     Schedule,
+    Calendar,
     Capacity,
     Waits,
 }
 
 impl Mode {
-    const ALL: [Self; 3] = [Self::Schedule, Self::Capacity, Self::Waits];
+    const ALL: [Self; 4] = [Self::Schedule, Self::Calendar, Self::Capacity, Self::Waits];
 
     fn id(self) -> &'static str {
         match self {
             Self::Schedule => "schedule",
+            Self::Calendar => "calendar",
             Self::Capacity => "capacity",
             Self::Waits => "waits",
         }
@@ -102,7 +106,8 @@ impl Mode {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Schedule => "Schedule",
+            Self::Schedule => "List",
+            Self::Calendar => "Calendar",
             Self::Capacity => "Capacity",
             Self::Waits => "Waits",
         }
@@ -197,6 +202,8 @@ pub(super) enum Effect {
     Redraw,
     /// The range changed: the occurrences must be read again.
     Reload,
+    /// A calendar entry selected by the pointer.
+    Open,
 }
 
 pub(super) struct Occurrence {
@@ -363,6 +370,7 @@ pub(super) struct Upcoming {
     pub rows: Vec<Occurrence>,
     pub errors: Vec<String>,
     mode: Mode,
+    calendar: Option<Box<Calendar>>,
     range: Range,
     metric: Metric,
     /// Id of the time bucket the list is narrowed to; empty for all.
@@ -379,13 +387,65 @@ pub(super) struct Upcoming {
     slots: usize,
 }
 
+/// A future replacement suppresses every regular date through its due time.
+/// `after` can also be just before the first date of a later calendar week.
+fn scan_task(
+    task: &Task,
+    replacement: Option<&Override>,
+    after: DateTime<Utc>,
+    mut visit: impl FnMut(DateTime<Utc>, bool) -> ControlFlow<()>,
+) -> Result<()> {
+    let after = if let Some(change) = replacement.filter(|value| value.is_future_at(after)) {
+        if visit(change.due_at, true).is_break() {
+            return Ok(());
+        }
+        change.due_at
+    } else {
+        after
+    };
+    schedule::scan_after(task, after, |at| visit(at, false))?;
+    Ok(())
+}
+
 impl Upcoming {
     pub(super) fn bucketed(&self) -> bool {
         !self.buckets.list.is_empty()
     }
 
     pub(super) fn searchable(&self) -> bool {
-        self.mode == Mode::Schedule
+        matches!(self.mode, Mode::Schedule | Mode::Calendar)
+    }
+
+    pub(super) fn enable_calendar(&mut self) {
+        self.calendar = Some(Box::default());
+    }
+
+    /// Older renderers may advertise styles but reject a particular sheet.
+    pub(super) fn disable_calendar(&mut self) -> bool {
+        self.calendar = None;
+        if self.mode != Mode::Calendar {
+            return false;
+        }
+        self.mode = Mode::Schedule;
+        true
+    }
+
+    pub(super) fn calendar(&self) -> Option<&Calendar> {
+        self.calendar
+            .as_deref()
+            .filter(|_| self.mode == Mode::Calendar)
+    }
+
+    pub(super) fn calendar_mut(&mut self) -> Option<&mut Calendar> {
+        self.calendar
+            .as_deref_mut()
+            .filter(|_| self.mode == Mode::Calendar)
+    }
+
+    fn modes(&self) -> impl Iterator<Item = Mode> {
+        Mode::ALL
+            .into_iter()
+            .filter(|mode| *mode != Mode::Calendar || self.calendar.is_some())
     }
 
     fn active_range(&self) -> Range {
@@ -420,7 +480,19 @@ impl Upcoming {
         let history = self
             .estimates
             .refresh(paths, config.tasks.keys().map(String::as_str), now);
-        self.fill(config, overrides, now);
+        if self.mode == Mode::Calendar {
+            self.forecast = None;
+            self.rows.clear();
+            self.errors = self.calendar.as_mut().unwrap().reload(
+                paths,
+                config,
+                overrides,
+                &self.estimates,
+                now,
+            );
+        } else {
+            self.fill(config, overrides, now);
+        }
         if let Err(error) = history {
             self.errors
                 .push(format!("Load estimates unavailable: {error:#}"));
@@ -474,7 +546,7 @@ impl Upcoming {
             // Keep the earliest `limit` slots across all tasks. Once this
             // task reaches the cutoff or leaves the range, none of its later
             // dates can enter.
-            let mut insert = |at: DateTime<Utc>, rescheduled: bool| {
+            let insert = |at: DateTime<Utc>, rescheduled: bool| {
                 if until.is_some_and(|until| at > until) {
                     return ControlFlow::Break(());
                 }
@@ -489,20 +561,7 @@ impl Upcoming {
                     ControlFlow::Continue(())
                 }
             };
-            let after = if let Some(replacement) = overrides
-                .get(&task.id)
-                .filter(|value| value.is_future_at(now))
-            {
-                if insert(replacement.due_at, true).is_break() {
-                    continue;
-                }
-                // A future override replaces all regular occurrences through
-                // its due time.
-                replacement.due_at
-            } else {
-                now
-            };
-            if let Err(error) = schedule::scan_after(task, after, |at| insert(at, false)) {
+            if let Err(error) = scan_task(task, overrides.get(&task.id), now, insert) {
                 failed.push((task.id.as_str(), format!("{error:#}")));
             }
         }
@@ -827,15 +886,28 @@ impl Upcoming {
             .rows(rows)
     }
 
-    pub fn view(&self, page: ui::Col<()>, f: &Filters, now: DateTime<Utc>) -> ui::Col<()> {
-        let mut page = page
-            .child(layout::modes(
-                "schedule-modes",
-                "Schedule views",
-                self.mode.id(),
-                Mode::ALL.map(|mode| (mode.id(), mode.label())),
-            ))
-            .child(self.range_toolbar());
+    pub fn view(
+        &self,
+        page: ui::Col<()>,
+        f: &Filters,
+        now: DateTime<Utc>,
+        cols: u32,
+    ) -> ui::Col<()> {
+        let mut modes = layout::modes(
+            "schedule-modes",
+            "Schedule views",
+            self.mode.id(),
+            self.modes().map(|mode| (mode.id(), mode.label())),
+        );
+        if let Some(calendar) = self.calendar() {
+            modes = modes
+                .child(ui::spacer().grow(1.))
+                .child(calendar.toolbar(cols));
+        }
+        let mut page = page.child(modes);
+        if self.mode != Mode::Calendar {
+            page = page.child(self.range_toolbar());
+        }
         if !self.errors.is_empty() {
             let mut issues = layout::card("Schedule data issues", ui::Icon::Warn).key("issues");
             for error in &self.errors {
@@ -845,6 +917,7 @@ impl Upcoming {
         }
         match (self.mode, &self.forecast) {
             (Mode::Schedule, _) => self.schedule_view(page, f, now),
+            (Mode::Calendar, _) => self.calendar().unwrap().view(page, cols, now),
             (Mode::Capacity, Some(forecast)) => forecast.capacity(self, page),
             (Mode::Waits, Some(forecast)) => forecast.waits(self, page),
             (mode, None) => page.child(layout::empty(
@@ -976,8 +1049,12 @@ impl Upcoming {
     }
 
     fn set_mode(&mut self, mode: Mode) -> Effect {
-        if self.mode == mode {
+        if self.mode == mode || (mode == Mode::Calendar && self.calendar.is_none()) {
             return Effect::None;
+        }
+        if mode == Mode::Calendar || self.mode == Mode::Calendar {
+            self.mode = mode;
+            return Effect::Reload;
         }
         let previous_range = self.active_range();
         let was_schedule = self.searchable();
@@ -1056,12 +1133,19 @@ impl Upcoming {
     /// Take a pointer event of the timeline's own controls. The dashboard
     /// handles the occurrence list and the links to runs and tasks.
     pub fn event(&mut self, event: &Event) -> Effect {
+        if let Event::Select(select) = event
+            && select.id.rsplit('.').next() == Some("schedule-modes")
+        {
+            return Mode::ALL
+                .into_iter()
+                .find(|mode| mode.id() == select.item)
+                .map_or(Effect::None, |mode| self.set_mode(mode));
+        }
+        if let Some(calendar) = self.calendar_mut() {
+            return calendar.event(event);
+        }
         match event {
             Event::Select(select) => match select.id.rsplit('.').next() {
-                Some("schedule-modes") => Mode::ALL
-                    .into_iter()
-                    .find(|mode| mode.id() == select.item)
-                    .map_or(Effect::None, |mode| self.set_mode(mode)),
                 Some("range") => match Range::ALL
                     .into_iter()
                     .find(|range| range.id() == select.item)
@@ -1107,11 +1191,15 @@ impl Upcoming {
     /// Switch view or range, change the Schedule metric, or step in time.
     pub fn key(&mut self, key: &Key) -> Effect {
         if key.is("v") {
-            return self.set_mode(match self.mode {
-                Mode::Schedule => Mode::Capacity,
-                Mode::Capacity => Mode::Waits,
-                Mode::Waits => Mode::Schedule,
-            });
+            let next = self
+                .modes()
+                .skip_while(|mode| *mode != self.mode)
+                .nth(1)
+                .unwrap_or_default();
+            return self.set_mode(next);
+        }
+        if let Some(calendar) = self.calendar_mut() {
+            return calendar.key(key);
         }
         if key.is("t") {
             self.range = match self.active_range() {
@@ -1480,8 +1568,73 @@ mod tests {
 
     fn plain(schedule: &Upcoming, f: &Filters, now: DateTime<Utc>) -> String {
         View::new()
-            .main(schedule.view(ui::col(), f, now))
+            .main(schedule.view(ui::col(), f, now, 200))
             .plain(200)
+    }
+
+    #[test]
+    fn calendar_keeps_replacements_and_reaches_occurrences_past_the_list_cutoff() {
+        use chrono::TimeZone;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 7, 0, 0, 0)
+            .unwrap()
+            .to_utc();
+        let config = config(&[
+            ("minute", "2026-12-01T00:00:00", "FREQ=MINUTELY"),
+            ("moved", "2026-12-01T00:00:00", "FREQ=HOURLY"),
+        ]);
+        let due = now + TimeDelta::hours(6);
+        let changes = BTreeMap::from([replacement(&config, "moved", due, None, Some("review"))]);
+        let mut schedule = Upcoming::default();
+        assert_eq!(
+            schedule.event(&select("schedule-modes", "calendar")),
+            Effect::None
+        );
+        schedule.enable_calendar();
+        assert_eq!(schedule.key(&Key::named("v")), Effect::Reload);
+        schedule.reload(&paths, &config, &changes, now);
+        assert!(schedule.errors.is_empty(), "{:?}", schedule.errors);
+        let calendar = schedule.calendar_mut().unwrap();
+        calendar.filters = search("minute");
+        calendar.move_by(0);
+        calendar.move_by(320);
+        let id = calendar.filters.selected.clone();
+        assert_eq!(
+            calendar.task_row(&id),
+            Some(("minute", Some(now + TimeDelta::minutes(321))))
+        );
+        let anchor = calendar.anchor(160);
+        assert_ne!(anchor, calendar.anchor(80));
+        schedule.reload(&paths, &config, &changes, now + TimeDelta::minutes(1));
+        let calendar = schedule.calendar_mut().unwrap();
+        calendar.move_by(0);
+        assert_eq!(calendar.filters.selected, id);
+        assert_eq!(calendar.anchor(160), anchor);
+        calendar.filters = search("moved");
+        calendar.move_by(0);
+        assert_eq!(
+            calendar.task_row(&calendar.filters.selected),
+            Some(("moved", Some(due)))
+        );
+        assert!(plain(&schedule, &Filters::default(), now).contains("Manual change"));
+        assert_eq!(schedule.key(&Key::named("]")), Effect::Reload);
+        schedule.reload(&paths, &config, &changes, now);
+        let calendar = schedule.calendar_mut().unwrap();
+        calendar.move_by(0);
+        let next = calendar
+            .task_row(&calendar.filters.selected)
+            .unwrap()
+            .1
+            .unwrap();
+        assert!(next >= now + TimeDelta::days(7));
+        assert!(schedule.disable_calendar());
+        schedule.reload(&paths, &config, &changes, now);
+        assert_eq!(
+            tasks(&schedule, &Filters::default()).first(),
+            Some(&"minute")
+        );
     }
 
     #[test]

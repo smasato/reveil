@@ -34,7 +34,7 @@ impl Dashboard {
                 Tab::Runs => !self.status.is_null(),
                 Tab::Locks => !self.locks.is_null(),
                 Tab::Insights => self.insight_task.is_some(),
-                Tab::Schedule => self.upcoming.searchable(),
+                Tab::Schedule => self.upcoming.searchable() && self.upcoming.calendar().is_none(),
             }
     }
 

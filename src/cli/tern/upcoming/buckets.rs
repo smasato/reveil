@@ -190,29 +190,35 @@ impl Buckets {
     }
 }
 
-/// First offset change between two instants at most an hour apart. A
-/// transition need not fall on a clock hour (for example, Lord Howe's DST).
-fn clock_change<Tz: TimeZone>(
+/// First offset change in `(start, end]`. Probe by the hour, then locate
+/// the exact second: a transition need not fall on a clock hour.
+pub(super) fn clock_change<Tz: TimeZone>(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     tz: &Tz,
 ) -> Option<DateTime<Utc>> {
     let offset = |at: DateTime<Utc>| tz.offset_from_utc_datetime(&at.naive_utc()).fix();
     let original = offset(start);
-    if offset(end) == original {
-        return None;
-    }
-    let (mut before, mut after) = (start.timestamp(), end.timestamp());
-    while after - before > 1 {
-        let middle = before + (after - before) / 2;
-        let at = DateTime::from_timestamp(middle, 0).unwrap();
-        if offset(at) == original {
-            before = middle;
-        } else {
-            after = middle;
+    let mut before = start;
+    while before < end {
+        let after = (before + TimeDelta::hours(1)).min(end);
+        if offset(after) == original {
+            before = after;
+            continue;
         }
+        let (mut before, mut after) = (before.timestamp(), after.timestamp());
+        while after - before > 1 {
+            let middle = before + (after - before) / 2;
+            let at = DateTime::from_timestamp(middle, 0).unwrap();
+            if offset(at) == original {
+                before = middle;
+            } else {
+                after = middle;
+            }
+        }
+        return DateTime::from_timestamp(after, 0);
     }
-    DateTime::from_timestamp(after, 0)
+    None
 }
 
 #[cfg(test)]

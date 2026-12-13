@@ -1,0 +1,262 @@
+//! A local calendar week partitioned at midnights and offset changes.
+
+use super::super::buckets::clock_change;
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
+
+const DAY: TimeDelta = TimeDelta::days(1);
+
+pub(super) struct Week {
+    pub first: NaiveDate,
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+    spans: Vec<Span>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Slice {
+    pub date: NaiveDate,
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+    pub top: f64,
+    pub bottom: f64,
+}
+
+struct Span {
+    date: NaiveDate,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    /// Midnight projected using this span's offset, even if it was skipped.
+    midnight: DateTime<Utc>,
+}
+
+impl Span {
+    fn position(&self, at: DateTime<Utc>) -> f64 {
+        ((at - self.midnight).as_seconds_f64() / DAY.as_seconds_f64()).clamp(0.0, 1.0)
+    }
+}
+
+impl Week {
+    pub fn new<Tz: TimeZone>(day: NaiveDate, tz: &Tz) -> Self {
+        let first = day - TimeDelta::days(i64::from(day.weekday().num_days_from_monday()));
+        let next = first + TimeDelta::days(7);
+        let mut spans = Vec::with_capacity(8);
+        // Start before Monday at any UTC offset. Walking in UTC finds the
+        // first instant of each boundary even if its midnight is missing.
+        let mut at = first.and_time(NaiveTime::MIN).and_utc() - DAY;
+        let end = loop {
+            let local = at.with_timezone(tz).naive_local();
+            let date = local.date();
+            if date >= next {
+                break at;
+            }
+            let midnight = at - (local - date.and_time(NaiveTime::MIN));
+            let next_midnight = midnight + DAY;
+            let until = clock_change(at, next_midnight, tz).unwrap_or(next_midnight);
+            if date >= first || !spans.is_empty() {
+                spans.push(Span {
+                    date,
+                    start: at,
+                    end: until,
+                    midnight,
+                });
+            }
+            at = until;
+        };
+        Self {
+            first,
+            start: spans[0].start,
+            end,
+            spans,
+        }
+    }
+
+    pub fn slices(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> impl Iterator<Item = Slice> + '_ {
+        let marker = start == end;
+        let start = start.max(self.start);
+        let end = end.min(self.end);
+        let first = self.spans.partition_point(|span| span.end <= start);
+        self.spans[first..].iter().map_while(move |span| {
+            let start = start.max(span.start);
+            let end = end.min(span.end);
+            (start < end || marker && start == end).then(|| Slice {
+                date: span.date,
+                start,
+                end,
+                top: span.position(start),
+                bottom: span.position(end),
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono_tz::{
+        America::{New_York, St_Johns},
+        Asia::{Tehran, Tokyo},
+        Australia::Lord_Howe,
+        Pacific::Apia,
+        Tz,
+    };
+
+    fn at(text: &str) -> DateTime<Utc> {
+        text.parse().unwrap()
+    }
+
+    fn date(text: &str) -> NaiveDate {
+        text.parse().unwrap()
+    }
+
+    /// The expected slices specify each date, UTC end, and local clock minutes.
+    fn assert_slices(tz: Tz, start: &str, end: &str, expected: &[(&str, &str, u32, u32)]) {
+        let (start, end) = (at(start), at(end));
+        let week = Week::new(start.with_timezone(&tz).date_naive(), &tz);
+        let mut slices = week.slices(start, end);
+        let mut from = start;
+        for &(day, until, top, bottom) in expected {
+            let slice = slices.next().unwrap();
+            let until = at(until);
+            assert_eq!(slice.date, date(day));
+            assert_eq!((slice.start, slice.end), (from, until));
+            assert_eq!(slice.top, f64::from(top) / 1440.0);
+            assert_eq!(slice.bottom, f64::from(bottom) / 1440.0);
+            from = until;
+        }
+        assert!(slices.next().is_none());
+        assert_eq!(from, end);
+    }
+
+    #[test]
+    fn monday_boundaries_clip_the_week_and_exclude_the_next_one() {
+        let week = Week::new(date("2026-12-13"), &Tokyo);
+        assert_eq!(week.first, date("2026-12-07"));
+        assert_eq!(week.start, at("2026-12-06T15:00:00Z"));
+        assert_eq!(week.end, at("2026-12-13T15:00:00Z"));
+
+        let before = week.start - TimeDelta::hours(1);
+        let after = week.end + TimeDelta::hours(1);
+        let mut slices = week.slices(before, after);
+        let first = slices.next().unwrap();
+        let last = slices.last().unwrap();
+        assert_eq!(
+            (first.date, first.start, first.top),
+            (week.first, week.start, 0.0)
+        );
+        assert_eq!(
+            (last.date, last.end, last.bottom),
+            (date("2026-12-13"), week.end, 1.0)
+        );
+        assert!(week.slices(before, week.start).next().is_none());
+        assert!(week.slices(week.end, after).next().is_none());
+        assert!(week.slices(before, before).next().is_none());
+        assert!(week.slices(week.end, week.end).next().is_none());
+
+        let noon = week.start + TimeDelta::hours(12);
+        for (point, position) in [(week.start, 0.0), (noon, 0.5)] {
+            let mut slices = week.slices(point, point);
+            let marker = slices.next().unwrap();
+            assert_eq!(marker.date, week.first);
+            assert_eq!((marker.start, marker.end), (point, point));
+            assert_eq!((marker.top, marker.bottom), (position, position));
+            assert!(slices.next().is_none());
+        }
+    }
+
+    #[test]
+    fn intervals_split_at_local_midnight() {
+        assert_slices(
+            Tokyo,
+            "2026-12-07T14:30:00Z",
+            "2026-12-07T15:15:00Z",
+            &[
+                ("2026-12-07", "2026-12-07T15:00:00Z", 1410, 1440),
+                ("2026-12-08", "2026-12-07T15:15:00Z", 0, 15),
+            ],
+        );
+    }
+
+    #[test]
+    fn spring_forward_leaves_a_gap_on_the_clock() {
+        assert_slices(
+            New_York,
+            "2026-03-08T06:30:00Z",
+            "2026-03-08T07:30:00Z",
+            &[
+                ("2026-03-08", "2026-03-08T07:00:00Z", 90, 120),
+                ("2026-03-08", "2026-03-08T07:30:00Z", 180, 210),
+            ],
+        );
+    }
+
+    #[test]
+    fn repeated_clock_times_have_distinct_utc_intervals() {
+        assert_slices(
+            New_York,
+            "2026-11-01T05:00:00Z",
+            "2026-11-01T07:00:00Z",
+            &[
+                ("2026-11-01", "2026-11-01T06:00:00Z", 60, 120),
+                ("2026-11-01", "2026-11-01T07:00:00Z", 60, 120),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_half_hour_change_splits_at_the_transition() {
+        assert_slices(
+            Lord_Howe,
+            "2026-04-04T14:45:00Z",
+            "2026-04-04T15:45:00Z",
+            &[
+                ("2026-04-05", "2026-04-04T15:00:00Z", 105, 120),
+                ("2026-04-05", "2026-04-04T15:45:00Z", 90, 135),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_skipped_date_has_no_slice() {
+        assert_slices(
+            Apia,
+            "2011-12-30T09:30:00Z",
+            "2011-12-30T10:30:00Z",
+            &[
+                ("2011-12-29", "2011-12-30T10:00:00Z", 1410, 1440),
+                ("2011-12-31", "2011-12-30T10:30:00Z", 0, 30),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_midnight_rollback_revisits_the_previous_date() {
+        assert_slices(
+            St_Johns,
+            "2009-11-01T02:29:00Z",
+            "2009-11-01T03:31:00Z",
+            &[
+                ("2009-10-31", "2009-11-01T02:30:00Z", 1439, 1440),
+                ("2009-11-01", "2009-11-01T02:31:00Z", 0, 1),
+                ("2009-10-31", "2009-11-01T03:30:00Z", 1381, 1440),
+                ("2009-11-01", "2009-11-01T03:31:00Z", 0, 1),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_missing_monday_midnight_starts_the_week_at_its_first_valid_time() {
+        let week = Week::new(date("2021-03-22"), &Tehran);
+        let preceding = Week::new(date("2021-03-21"), &Tehran);
+        let start = at("2021-03-21T20:30:00Z");
+        assert_eq!(week.start, start);
+        assert_eq!(preceding.end, start);
+        assert!(preceding.slices(start, start).next().is_none());
+        let marker = week.slices(start, start).next().unwrap();
+        assert_eq!(marker.date, date("2021-03-22"));
+        assert_eq!(marker.top, 1.0 / 24.0);
+    }
+}

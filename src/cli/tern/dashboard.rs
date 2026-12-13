@@ -125,6 +125,10 @@ impl Dashboard {
     fn filter(&self) -> &Filters {
         if self.insight_task.is_some() {
             &self.insight_filter
+        } else if self.tab == Tab::Schedule
+            && let Some(calendar) = self.upcoming.calendar()
+        {
+            &calendar.filters
         } else {
             &self.filters[self.tab as usize]
         }
@@ -133,6 +137,10 @@ impl Dashboard {
     fn filter_mut(&mut self) -> &mut Filters {
         if self.insight_task.is_some() {
             &mut self.insight_filter
+        } else if self.tab == Tab::Schedule
+            && let Some(calendar) = self.upcoming.calendar_mut()
+        {
+            &mut calendar.filters
         } else {
             &mut self.filters[self.tab as usize]
         }
@@ -204,9 +212,15 @@ impl Dashboard {
         {
             return;
         }
-        if self.tab == Tab::Schedule && self.browsing() && step == 0 {
-            self.upcoming
-                .sync_filters(&self.filters[Tab::Schedule as usize]);
+        if self.tab == Tab::Schedule && self.browsing() {
+            if let Some(calendar) = self.upcoming.calendar_mut() {
+                calendar.move_by(step);
+                return;
+            }
+            if step == 0 {
+                self.upcoming
+                    .sync_filters(&self.filters[Tab::Schedule as usize]);
+            }
         }
         let f = self.filter();
         fn ids(r: &Value) -> Option<&str> {
@@ -409,11 +423,15 @@ impl Dashboard {
                 .upcoming(f)
                 .find(|r| r.id == id)
                 .map(|r| (r.task.as_str(), Some(r.at))),
-            Tab::Schedule => self
-                .upcoming
-                .visible(f)
-                .find(|r| r.id == id)
-                .map(|r| (r.task.as_str(), Some(r.at))),
+            Tab::Schedule => {
+                if let Some(calendar) = self.upcoming.calendar() {
+                    return calendar.task_row(id);
+                }
+                self.upcoming
+                    .visible(f)
+                    .find(|r| r.id == id)
+                    .map(|r| (r.task.as_str(), Some(r.at)))
+            }
             _ => None,
         }
     }
@@ -429,6 +447,7 @@ impl Dashboard {
                 .find(|lock| lock["name"] == id)
                 .and_then(|lock| lock["run_id"].as_str()),
             Tab::Overview => self.overview.ids(&self.status, f).find(|row| *row == id),
+            Tab::Schedule => self.upcoming.calendar()?.run_row(id),
             Tab::Runs | Tab::History | Tab::Insights => lists::visible_runs(self.runs(), f)
                 .any(|r| r["id"] == id)
                 .then_some(id),
@@ -740,6 +759,11 @@ impl Dashboard {
             };
             match effect {
                 Effect::None => (),
+                Effect::Open => {
+                    self.searching = false;
+                    self.open_row(paths, None).await?;
+                    return Ok(true);
+                }
                 Effect::Redraw => {
                     self.searching = false;
                     self.move_by(0);
@@ -1005,7 +1029,13 @@ pub(in crate::cli) async fn open(paths: &Paths, start: Start) -> Result<()> {
     )?
     .ok_or_else(|| eyre!("interactive mode requires a Tern terminal"))?;
     let surface = session.open(SurfaceOptions::screen().title("reveil").font(Font::Sans))?;
-    if session.caps().has_feature(tern_sdk::wire::feature::STYLES) {
+    let styles = session.caps().has_feature(tern_sdk::wire::feature::STYLES);
+    if styles {
+        session.stylesheet(
+            surface,
+            "calendar",
+            Some(include_str!("upcoming/calendar/calendar.css")),
+        )?;
         // Tern's invisible column measurement row can widen the enclosing scroll pane.
         session.stylesheet(
             surface,
@@ -1026,13 +1056,37 @@ pub(in crate::cli) async fn open(paths: &Paths, start: Start) -> Result<()> {
         history_filter,
         ..Default::default()
     };
+    if styles {
+        app.upcoming.enable_calendar();
+    }
     app.reload(paths).await;
     let mut refresh = Instant::now() + REFRESH;
     let mut focused = None;
+    let mut anchor = None;
     loop {
         let cols = session.caps().cols;
         app.prepare_inspector(paths, cols);
         session.render(surface, app.view(cols))?;
+        let target = if app.tab == Tab::Schedule && app.browsing() {
+            app.upcoming.calendar_mut().and_then(|calendar| {
+                if calendar.take_recenter() {
+                    anchor = None;
+                }
+                calendar.anchor(cols)
+            })
+        } else {
+            None
+        };
+        if target != anchor {
+            anchor = target;
+            if let Some((_, _, _, tick)) = target {
+                session.reveal(
+                    surface,
+                    &format!("main.body.cal.scroll.grid.axis.t{tick}"),
+                    tern_sdk::wire::RevealAt::Start,
+                )?;
+            }
+        }
         let focus = app.focus();
         if focused != focus {
             focused = focus;
@@ -1060,6 +1114,11 @@ pub(in crate::cli) async fn open(paths: &Paths, start: Start) -> Result<()> {
         match input {
             None => (),
             Some(Input::Event(Event::Gone(_))) => break,
+            Some(Input::Event(Event::Error(e))) if e.sheet.as_deref() == Some("calendar") => {
+                if app.upcoming.disable_calendar() && app.tab == Tab::Schedule && app.browsing() {
+                    app.reload(paths).await;
+                }
+            }
             Some(input) => match app.handle(paths, input).await {
                 Ok(false) => break,
                 Err(e) => app.error = Some(format!("{e:#}")),
@@ -1601,6 +1660,83 @@ rrule = "FREQ=DAILY"
         let detail = app.task.unwrap();
         assert_eq!(detail.value["task"]["id"], "daily");
         assert_eq!(detail.occurrence, Some(occurrence));
+    }
+
+    #[tokio::test]
+    async fn calendar_opens_the_original_run_or_occurrence_and_returns_to_the_selection() {
+        use crate::store::{Store, timeline::testing::launched};
+        use chrono::{TimeDelta, TimeZone};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(
+            Some(dir.path().join("config.toml")),
+            Some(dir.path().into()),
+        )
+        .unwrap();
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 9, 10, 0, 0)
+            .unwrap()
+            .to_utc();
+        std::fs::write(
+            &paths.config,
+            format!(
+                r#"
+[tasks.daily]
+repo = "/tmp"
+base_branch = "main"
+enabled = true
+timezone = "UTC"
+prompt = "Check"
+dtstart = "{}"
+rrule = "FREQ=DAILY"
+"#,
+                (now + TimeDelta::hours(1)).format("%Y-%m-%dT%H:%M:%S")
+            ),
+        )
+        .unwrap();
+        let run = launched("earlier", "daily", now - TimeDelta::hours(2), 1800);
+        Store::open(&paths.database)
+            .unwrap()
+            .save(&run, "finished")
+            .unwrap();
+        let mut app = Dashboard {
+            tab: Tab::Schedule,
+            ..Default::default()
+        };
+        app.upcoming.enable_calendar();
+        let (config, overrides) = cli::task_data(&paths).unwrap();
+        app.upcoming.key(&Key::named("v"));
+        app.upcoming.reload(&paths, &config, &overrides, now);
+        app.move_by(0);
+        assert!(!app.split(200));
+        let plan = app.selected().to_owned();
+        app.handle(&paths, Input::Key(Key::named("enter")))
+            .await
+            .unwrap();
+        assert_eq!(
+            app.task.as_ref().unwrap().occurrence,
+            Some(now + TimeDelta::hours(1))
+        );
+        app.handle(&paths, Input::Key(Key::named("escape")))
+            .await
+            .unwrap();
+        // Reapply the fixed clock after navigating back from the live dashboard.
+        app.upcoming.reload(&paths, &config, &overrides, now);
+        app.move_by(0);
+        assert_eq!(app.selected(), plan);
+        app.move_by(-1);
+        let saved = app.selected().to_owned();
+        app.move_by(1);
+        app.handle(
+            &paths,
+            Input::Event(Event::Action(tern_sdk::wire::Action {
+                act: format!("calendar-open:{saved}"),
+                ..Default::default()
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.run.as_ref().unwrap()["run"]["id"], "earlier");
+        assert_eq!(app.selected(), saved);
     }
 
     #[tokio::test]

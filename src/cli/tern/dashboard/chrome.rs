@@ -240,11 +240,26 @@ impl Dashboard {
                 row = row.child(hint("1–4", "View"));
             }
             if self.tab == Tab::Schedule {
-                row = row.child(hint("v", "View")).child(hint("t", "Range"));
-                if self.upcoming.bucketed() {
-                    row = row.child(hint("←→", "Time bucket"));
-                    if self.upcoming.searchable() {
-                        row = row.child(hint("m", "Count / Load"));
+                row = row.child(hint("v", "View"));
+                if let Some(calendar) = self.upcoming.calendar() {
+                    row = row
+                        .child(hint("←→", "Day"))
+                        .child(hint("[ ]", "Week"))
+                        .child(hint("g", "Today"));
+                    if calendar.in_agenda() {
+                        row = row.child(hint("esc", "Grid"));
+                    } else if calendar.week_fits(cols) {
+                        row = row
+                            .child(hint("t", "Week / day"))
+                            .child(hint("+ -", "Zoom"));
+                    }
+                } else {
+                    row = row.child(hint("t", "Range"));
+                    if self.upcoming.bucketed() {
+                        row = row.child(hint("←→", "Time bucket"));
+                        if self.upcoming.searchable() {
+                            row = row.child(hint("m", "Count / Load"));
+                        }
                     }
                 }
             }
@@ -269,7 +284,10 @@ impl Dashboard {
             } else {
                 hint("tab", "Switch")
             });
-            if can_clear_filters {
+            if can_clear_filters
+                && !(self.tab == Tab::Schedule
+                    && self.upcoming.calendar().is_some_and(|c| c.in_agenda()))
+            {
                 row = row.child(hint("esc", "Clear filters"));
             }
         }
@@ -323,7 +341,7 @@ impl Dashboard {
             let list = match self.tab {
                 Tab::Overview => self.overview.view(list, &self.status, f, now),
                 Tab::Tasks => self.tasks.view(list, f, now, self.list_cols(cols)),
-                Tab::Schedule => self.upcoming.view(list, f, now),
+                Tab::Schedule => self.upcoming.view(list, f, now, cols),
                 Tab::Runs if online => lists::runs(list, &self.status, Some(f), now),
                 Tab::History | Tab::Insights => self.history_view(list, now),
                 Tab::Locks if !self.locks.is_null() => {
