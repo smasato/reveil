@@ -79,7 +79,9 @@ impl Dashboard {
             page.child(
                 ui::split()
                     .key("browser")
+                    .role("dashboard-body")
                     .grow(1.)
+                    .shrink(1.)
                     .sizes(vec![share, 1. - share])
                     .min(vec![Some(ui::Extent::Ch(58.)), Some(ui::Extent::Ch(33.))])
                     .child(list.key("list"))
