@@ -53,10 +53,19 @@ impl Kind {
 }
 
 #[derive(PartialEq)]
-pub(super) struct Action {
-    kind: Kind,
-    id: String,
-    segment: Option<u64>,
+pub(super) struct Action(Operation);
+
+#[derive(PartialEq)]
+enum Operation {
+    Control {
+        kind: Kind,
+        id: String,
+        segment: Option<u64>,
+    },
+    ClearMemory {
+        task_id: String,
+        source_run: String,
+    },
 }
 
 fn task_kinds(task: &Value, rescheduled: bool) -> &'static [Kind] {
@@ -139,11 +148,21 @@ impl Action {
         if !delayable || !kind.available(online) {
             return None;
         }
-        Some(Self {
+        Some(Self(Operation::Control {
             kind,
             id: task["id"].as_str()?.into(),
             segment: None,
-        })
+        }))
+    }
+
+    pub(super) fn clear_memory(value: &Value, online: bool) -> Option<Self> {
+        if !online {
+            return None;
+        }
+        Some(Self(Operation::ClearMemory {
+            task_id: value["task"]["id"].as_str()?.into(),
+            source_run: value["memory"]["source_run"].as_str()?.into(),
+        }))
     }
 
     pub(super) fn from_event(
@@ -163,20 +182,30 @@ impl Action {
             .iter()
             .copied()
             .find(|kind| kind.available(online) && key.split('-').eq(kind.label().split(' ')))?;
-        Some(Self {
+        Some(Self(Operation::Control {
             kind,
             id: target["id"].as_str()?.into(),
             segment: target["segment"].as_u64(),
-        })
+        }))
     }
 
     pub(super) fn dangerous(&self) -> bool {
-        self.kind.dangerous()
+        match self.0 {
+            Operation::Control { kind, .. } => kind.dangerous(),
+            Operation::ClearMemory { .. } => true,
+        }
     }
 
     pub(super) fn prompt(&self) -> String {
-        let id = &self.id;
-        match self.kind {
+        let (kind, id) = match &self.0 {
+            Operation::Control { kind, id, .. } => (*kind, id),
+            Operation::ClearMemory { task_id, .. } => {
+                return format!(
+                    "Clear task memory for {task_id}? Future runs won't receive this saved context. Run history is kept."
+                );
+            }
+        };
+        match kind {
             Kind::Run => format!("Queue a manual run of {id} now?"),
             Kind::Enable => format!("Enable the schedule for {id}?"),
             Kind::Disable => format!(
@@ -202,10 +231,36 @@ impl Action {
     pub(super) async fn execute(self, paths: &Paths) -> Result<(ui::Tone, String)> {
         use ui::Tone::{Success, Warning};
 
-        let id = self.id;
-        let command = match self.kind {
+        let (kind, id, segment) = match self.0 {
+            Operation::Control { kind, id, segment } => (kind, id, segment),
+            Operation::ClearMemory {
+                task_id,
+                source_run,
+            } => {
+                let result = ipc::call(
+                    paths,
+                    Command::ClearMemory {
+                        task_id,
+                        expected_source: Some(source_run),
+                    },
+                )
+                .await?;
+                let task = super::field(&result, "task_id");
+                return Ok(if result["cleared"] == true {
+                    (Success, format!("Cleared task memory for {task}"))
+                } else {
+                    (
+                        Warning,
+                        format!(
+                            "Task memory for {task} changed or is already gone; no memory was cleared"
+                        ),
+                    )
+                });
+            }
+        };
+        let command = match kind {
             Kind::Enable | Kind::Disable => {
-                let enabled = self.kind == Kind::Enable;
+                let enabled = kind == Kind::Enable;
                 cli::write_enabled(&id, enabled, paths)?;
                 let state = if enabled { "enabled" } else { "disabled" };
                 return Ok(match ipc::call_opt(paths, Command::Reload).await {
@@ -229,7 +284,7 @@ impl Action {
             Kind::Delay(_) | Kind::At(_) | Kind::Restore => Command::Reschedule {
                 task_id: id,
                 reason: None,
-                due_at: match self.kind {
+                due_at: match kind {
                     Kind::Delay(minutes) => Some(Utc::now() + TimeDelta::minutes(minutes)),
                     Kind::At(at) => Some(at),
                     _ => None,
@@ -239,7 +294,7 @@ impl Action {
                 // A queued cancellation must not become an interrupt if the run started while confirming.
                 let shown = ipc::call(paths, Command::Show { run_id: id.clone() }).await?;
                 let run = &shown["run"];
-                if run["segment"].as_u64() != self.segment || !run_kinds(run).contains(&kind) {
+                if run["segment"].as_u64() != segment || !run_kinds(run).contains(&kind) {
                     bail!("Run {id} changed; action cancelled");
                 }
                 match kind {
@@ -256,7 +311,7 @@ impl Action {
             }
         };
         let result = ipc::call(paths, command).await?;
-        let message = match self.kind {
+        let message = match kind {
             Kind::Run => format!("Queued run {}", super::field(&result, "id")),
             Kind::Delay(_) => format!("Rescheduled next run for {}", super::field(&result, "task")),
             Kind::At(at) => format!(

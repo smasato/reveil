@@ -2,6 +2,15 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Command;
 
+fn reveil(config: &Path, state: &Path) -> Command {
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_reveil"));
+    cli.arg("--config")
+        .arg(config)
+        .arg("--state-dir")
+        .arg(state);
+    cli
+}
+
 #[test]
 fn inspect_disabled_task_before_first_daemon_start() {
     let dir = tempfile::tempdir().unwrap();
@@ -24,13 +33,10 @@ dtstart = "2026-01-01T00:00:00"
 "#,
     )
     .unwrap();
-    let mut cli = Command::new(env!("CARGO_BIN_EXE_reveil"));
-    cli.arg("--config")
-        .arg(config)
-        .arg("--state-dir")
-        .arg(&state)
-        .args(["--json", "task", "show"]);
-    let out = cli.arg("report").output().unwrap();
+    let out = reveil(&config, &state)
+        .args(["--json", "task", "show", "report"])
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
         "{}",
@@ -40,17 +46,60 @@ dtstart = "2026-01-01T00:00:00"
     assert_eq!(data["task"]["source"], "tasks/report.toml");
     assert_eq!(data["task"]["base_branch"], "main");
     assert_eq!(data["next_run"]["label"], "disabled");
-    assert_eq!(data["history"], serde_json::json!([]));
+    assert_eq!(data["history"], json!([]));
     assert!(data.get("history_error").is_none());
+    assert_eq!(data["task"]["follow_up"], false);
+    assert_eq!(data.get("memory"), Some(&Value::Null));
+    assert_eq!(data["follow_ups"], json!([]));
+
+    for (args, expected_json, expected_text) in [
+        (
+            ["task", "memory", "show", "report"],
+            Value::Null,
+            "No task memory saved.",
+        ),
+        (
+            ["task", "follow-up", "list", "report"],
+            json!([]),
+            "No pending follow-ups.",
+        ),
+    ] {
+        let out = reveil(&config, &state)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+            expected_json
+        );
+
+        let out = reveil(&config, &state).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains(expected_text));
+    }
+    for args in [
+        &["task", "memory", "clear", "report"][..],
+        &["task", "follow-up", "cancel", "report", "ci"][..],
+    ] {
+        let out = reveil(&config, &state).args(args).output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("daemon is not running"));
+    }
     assert!(!state.exists());
 }
 
 fn explain(config: &Path, state: &Path, task: &str, json: bool) -> Vec<u8> {
-    let mut cli = Command::new(env!("CARGO_BIN_EXE_reveil"));
-    cli.arg("--config")
-        .arg(config)
-        .arg("--state-dir")
-        .arg(state);
+    let mut cli = reveil(config, state);
     if json {
         cli.arg("--json");
     }

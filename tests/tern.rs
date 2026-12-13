@@ -200,6 +200,7 @@ fn task() -> Task {
         worktree_preflight: Vec::new(),
         sources: Vec::new(),
         reschedule: None,
+        follow_up: false,
         usage_defer: true,
         pull: true,
         resources: Vec::new(),

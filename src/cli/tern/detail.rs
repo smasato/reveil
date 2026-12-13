@@ -4,10 +4,13 @@ use super::{
     EMPTY, OMP_DEFAULT, actions::Action, field, items, local_time, model_name, relative, run_table,
     run_tone, status_label, timestamp, upcoming::Origin,
 };
-use crate::cli::{load_history, plural, task_data, task_json, task_next};
+use crate::cli::{
+    configured_task, load_history, plural, saved_overrides, task_config, task_json, task_next,
+    task_store,
+};
 use crate::paths::Paths;
 use chrono::{DateTime, Local, NaiveDate, TimeZone, Timelike, Utc};
-use eyre::{Result, bail};
+use eyre::Result;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tern_sdk::ui::{self, SelectOption, StatItem, Tone};
@@ -16,15 +19,26 @@ use tern_sdk::{Event, View};
 /// Runs listed under a task.
 const HISTORY_LIMIT: usize = 10;
 
-/// `{task, next_run, history}` for task `id`, plus `history_error` when the
-/// runs could not be read: the config half stays useful without them.
+pub(super) const CLEAR_MEMORY: &str = "Clear-memory";
+
+/// The task detail remains useful even when saved state or runs cannot be read.
 pub(crate) async fn load(paths: &Paths, id: &str) -> Result<Value> {
-    let (config, overrides) = task_data(paths)?;
-    let Some(task) = config.tasks.get(id) else {
-        bail!("no task {id} in {}", paths.config.display());
-    };
-    let scheduled = overrides.get(id);
-    let (next, label) = task_next(task, scheduled, Utc::now());
+    let mut value = task_snapshot(paths, id)?;
+    match load_history(paths, Some(id), HISTORY_LIMIT).await {
+        Ok(history) => value["history"] = history,
+        Err(error) => value["history_error"] = format!("{error:#}").into(),
+    }
+    Ok(value)
+}
+
+fn task_snapshot(paths: &Paths, id: &str) -> Result<Value> {
+    let config = task_config(paths)?;
+    let task = configured_task(&config, id, paths)?;
+    let store = task_store(paths);
+    let scheduled = saved_overrides(&store)
+        .into_iter()
+        .find(|value| value.task_id == id && value.invalid_for(Some(task)).is_none());
+    let (next, label) = task_next(task, scheduled.as_ref(), Utc::now());
     let mut value = json!({
         "task": task_json(task, &config, paths),
         "next_run": {
@@ -34,10 +48,22 @@ pub(crate) async fn load(paths: &Paths, id: &str) -> Result<Value> {
             "override": scheduled,
         },
         "history": [],
+        "memory": null,
+        "follow_ups": [],
     });
-    match load_history(paths, Some(id), HISTORY_LIMIT).await {
-        Ok(history) => value["history"] = history,
-        Err(error) => value["history_error"] = format!("{error:#}").into(),
+    match store {
+        Ok(Some(store)) => {
+            match store.task_memory(task) {
+                Ok(memory) => value["memory"] = serde_json::to_value(memory)?,
+                Err(error) => value["memory_error"] = format!("{error:#}").into(),
+            }
+            match store.follow_ups(task) {
+                Ok(follow_ups) => value["follow_ups"] = serde_json::to_value(follow_ups)?,
+                Err(error) => value["follow_ups_error"] = format!("{error:#}").into(),
+            }
+        }
+        Ok(None) => (),
+        Err(error) => value["task_state_error"] = format!("{error:#}").into(),
     }
     Ok(value)
 }
@@ -346,6 +372,68 @@ fn schedule(task: &Value, next: &Value) -> ui::Kv<()> {
                 _ => "Off".to_owned(),
             },
         )
+        .item(
+            "Agent follow-ups",
+            if task["follow_up"] == true {
+                "On"
+            } else {
+                "Off"
+            },
+        )
+}
+
+fn memory_card(value: &Value, online: Option<bool>) -> ui::Card<()> {
+    let mut card = ui::card().head("Task memory").key("memory");
+    if let Some(error) = value["memory_error"].as_str() {
+        return card.child(ui::text(format!("Task memory unavailable: {error}")).tone(Tone::Error));
+    }
+    let memory = &value["memory"];
+    if memory.is_null() {
+        return card.child(ui::text("No task memory saved.").tone(Tone::Muted));
+    }
+    let mut info = ui::kv();
+    for (key, label) in [("decision", "Decision"), ("next_check", "Next check")] {
+        if let Some(text) = memory[key].as_str().filter(|text| !text.is_empty()) {
+            info = info.item(label, text);
+        }
+    }
+    for url in items(&memory["watch"]).iter().filter_map(Value::as_str) {
+        info = info.item("Watch", url);
+    }
+    card = card.child(
+        info.item("Source run", field(memory, "source_run"))
+            .item("Updated", super::run_field(memory, "updated_at")),
+    );
+    if let Some(online) = online {
+        let button = ui::button("Clear memory")
+            .key(CLEAR_MEMORY)
+            .variant("danger");
+        card = card.child(if online {
+            button.on_click(())
+        } else {
+            button.disabled("Start the daemon to clear saved memory.")
+        });
+    }
+    card
+}
+
+fn follow_ups_card(value: &Value) -> ui::Card<()> {
+    let card = ui::card().head("Pending follow-ups");
+    if let Some(error) = value["follow_ups_error"].as_str() {
+        return card.child(ui::text(format!("Follow-ups unavailable: {error}")).tone(Tone::Error));
+    }
+    let pending = items(&value["follow_ups"]);
+    if pending.is_empty() {
+        return card.child(ui::text("No pending follow-ups.").tone(Tone::Muted));
+    }
+    card.children(pending.iter().map(|item| {
+        ui::kv()
+            .item("Key", field(item, "key"))
+            .item("Due", super::run_field(item, "due_at"))
+            .item("Attempt", field(item, "attempt"))
+            .item("Reason", field(item, "reason"))
+            .item("Ref", field(item, "ref"))
+    }))
 }
 
 fn settings(task: &Value) -> ui::Kv<()> {
@@ -444,8 +532,8 @@ fn render(
         prompt_card.child(ui::code(prompt).lang("markdown").wrap(true))
     };
 
-    View::new().main(
-        page.child(overview(
+    let page = page
+        .child(overview(
             task,
             next,
             last_stat(runs, history_error.is_some(), now),
@@ -459,8 +547,17 @@ fn render(
                 .head("Schedule")
                 .child(schedule(task, next))
                 .children(form.map(|(form, online)| form.form(task, next, online, now))),
+        );
+    let page = if let Some(error) = value["task_state_error"].as_str() {
+        page.child(
+            ui::text(format!("Task memory and follow-ups unavailable: {error}")).tone(Tone::Error),
         )
-        .child(
+    } else {
+        page.child(memory_card(value, form.map(|(_, online)| online)))
+            .child(follow_ups_card(value))
+    };
+    View::new().main(
+        page.child(
             ui::card()
                 .head("Config")
                 .collapsible(interactive)

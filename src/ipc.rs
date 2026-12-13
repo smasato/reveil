@@ -145,6 +145,8 @@ fn method(command: &Command) -> &'static str {
         Command::LockAcquire { .. } => "lock acquire",
         Command::LockRelease { .. } => "lock release",
         Command::LockList => "lock list",
+        Command::ClearMemory { .. } => "task memory clear",
+        Command::CancelFollowUp { .. } => "task follow-up cancel",
         Command::Reschedule { .. } => "task reschedule",
     }
 }

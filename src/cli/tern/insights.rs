@@ -15,12 +15,12 @@ use crate::cli::plural;
 use crate::paths::Paths;
 use crate::store::{
     Store,
-    insights::{OutcomeReason, RunFacts},
+    insights::{OutcomeReason, RunFacts, WaitKind},
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use eyre::Result;
 use ledger::{Ledger, Reading, Want};
-use metrics::{Report, Tally};
+use metrics::{NoChangeSpend, Report, Tally};
 use std::cmp::Ordering;
 use std::time::Duration;
 use tern_sdk::View;
@@ -271,6 +271,116 @@ fn task_row(task: &str, tally: &Tally) -> TableRow {
         )
 }
 
+fn no_change_cost(spend: &NoChangeSpend) -> Option<String> {
+    spend
+        .cost()
+        .map(|cost| at_least(money(cost), spend.partial()))
+}
+
+fn wait_cell(tally: &Tally, kind: WaitKind) -> TextCell {
+    let wait = tally.wait(kind);
+    let unclassified = tally.wait(WaitKind::Unclassified).present();
+    let text = if wait.present() {
+        at_least(span(wait.seconds), unclassified)
+    } else {
+        EMPTY.to_owned()
+    };
+    let note = if unclassified {
+        "; some PR wait time is unclassified"
+    } else {
+        ""
+    };
+    TextCell::new(text).title(format!(
+        "Total in the selected period, including {} open wait{}{note}",
+        wait.open,
+        plural(wait.open as usize),
+    ))
+}
+
+fn diagnostics(rows: &[(&str, &Tally)]) -> ui::Card<()> {
+    let figure = |id: &str, head: &str, priority: f64| {
+        Column::new(id, head)
+            .priority(priority)
+            .align(TextAlign::End)
+    };
+    let mut card = ui::card()
+        .key("task-outcomes")
+        .head("Task outcomes and waits");
+    if rows
+        .iter()
+        .any(|(_, tally)| tally.wait(WaitKind::Unclassified).present())
+    {
+        card = card.child(
+            ui::text("Some older PR waits cannot be classified as human or merge waits.")
+                .tone(Tone::Muted),
+        );
+    }
+    card.child(
+        ui::table()
+            .key("task-diagnostics")
+            .col(Column::new("task", "Task").priority(7.).grow(1.))
+            .col(figure("streak", "Agent no-change streak", 6.))
+            .col(figure("cost", "No-change cost", 5.))
+            .col(figure("human_wait", "Human wait", 4.))
+            .col(figure("merge_wait", "Merge wait", 3.))
+            .col(figure("lock_skips", "Lock skips", 2.))
+            .col(figure("resolved", "Follow-up resolved", 1.))
+            .rows(rows.iter().map(|&(task, tally)| {
+                let cost = &tally.no_change_spend;
+                TableRow::new(task)
+                    .cell("task", task)
+                    .cell("streak", tally.no_change_streak.to_string())
+                    .cell(
+                        "cost",
+                        TextCell::new(no_change_cost(cost).unwrap_or_else(|| EMPTY.to_owned()))
+                            .title(format!(
+                                "Usage read for {} of {} agent no-change runs; {} requests without a price",
+                                cost.read, cost.runs, cost.spend.unpriced,
+                            )),
+                    )
+                    .cell("human_wait", wait_cell(tally, WaitKind::Human))
+                    .cell("merge_wait", wait_cell(tally, WaitKind::Merge))
+                    .cell("lock_skips", tally.lock_skips.to_string())
+                    .cell("resolved", share_cell(tally.follow_up_rate(), tally.resolved, tally.followed_up, None))
+            }).collect::<Vec<_>>()),
+    )
+}
+
+fn recommendations(rows: &[(&str, &Tally)], now: DateTime<Utc>) -> Option<ui::Card<()>> {
+    let mut card = None;
+    for &(task, tally) in rows {
+        let mut suggest = |text: String| {
+            let current: ui::Card<()> = card
+                .take()
+                .unwrap_or_else(|| ui::card().key("recommendations").head("Recommendations"));
+            card = Some(current.child(ui::text(text)));
+        };
+        if tally.no_change_streak >= 3 {
+            let spending = no_change_cost(&tally.no_change_spend).map_or_else(
+                || "cost unavailable for agent no-change runs this period".to_owned(),
+                |cost| format!("{cost} spent on agent no-change runs this period"),
+            );
+            suggest(format!(
+                "{task}: {} consecutive agent no-change runs; {spending}. Consider adding a preflight check.",
+                tally.no_change_streak,
+            ));
+        }
+        if let Some(block) = &tally.review_block
+            && now - block.since >= TimeDelta::hours(24)
+            && tally.last_lock_skip.is_some_and(|skip| skip >= block.since)
+        {
+            suggest(format!(
+                "{task}: blocked for {}; {} same-task lock skip{} this period. Review run {}.",
+                span((now - block.since).as_seconds_f64()),
+                tally.lock_skips,
+                plural(tally.lock_skips as usize),
+                block.run_id,
+            ));
+        }
+    }
+    card
+}
+
 /// What a column sorts the tasks by.
 fn sort_key(column: &str, tally: &Tally) -> Option<f64> {
     match column {
@@ -413,7 +523,7 @@ impl Insights {
         let asked = if paths.database.try_exists()? {
             let since = now - TimeDelta::days(2 * i64::from(PERIODS[2]));
             self.runs = Store::open_readonly(&paths.database)?.run_facts(since)?;
-            self.ask(paths)
+            self.ask(paths, since)
         } else {
             // Nothing ran yet: there is nothing to read, and nothing is written.
             self.runs.clear();
@@ -427,10 +537,11 @@ impl Insights {
 
     /// Ask for the usage of the runs' conversations, starting the reader
     /// with the first of them.
-    fn ask(&mut self, paths: &Paths) -> Result<()> {
+    fn ask(&mut self, paths: &Paths, since: DateTime<Utc>) -> Result<()> {
         let wanted: Vec<_> = self
             .runs
             .iter()
+            .filter(|run| run.created_at >= since)
             .filter_map(|run| {
                 Some(Want {
                     transcript: run.transcript.clone()?,
@@ -467,10 +578,10 @@ impl Insights {
 
     pub fn view(&self, page: ui::Col<()>, f: &Filters, _now: DateTime<Utc>) -> View {
         // Figures of a history that could not be read would all read as zero.
-        if self.read_at.is_none() {
+        let Some(read_at) = self.read_at else {
             let unread = ui::text("The run history is not read yet").tone(Tone::Muted);
             return View::new().main(page.child(unread).child(f.bar("Search tasks", 0, 0)));
-        }
+        };
         let [current, previous] = &self.report.periods;
         // An earlier period without a run is nothing to compare with.
         let earlier = (previous.occurrences > 0).then_some(previous);
@@ -489,7 +600,14 @@ impl Insights {
             page = page.child(self.costs());
         }
         let bar = f.bar("Search tasks", rows.len(), self.report.tasks.len());
-        View::new().main(page.child(bar).child(self.table(rows, f)))
+        page = page.child(bar).child(self.table(&rows, f));
+        if !rows.is_empty() {
+            page = page.child(diagnostics(&rows));
+        }
+        if let Some(recommendations) = recommendations(&rows, read_at) {
+            page = page.child(recommendations);
+        }
+        View::new().main(page)
     }
 
     fn summarize(&mut self, now: DateTime<Utc>) {
@@ -590,10 +708,18 @@ impl Insights {
                 OutcomeReason::SourcesUnchanged => "Sources unchanged",
                 OutcomeReason::UsageDeferred => "Deferred for usage",
                 OutcomeReason::EarlyCovered => "Covered by an early run",
+                OutcomeReason::TaskLocked => "Skipped because the task was locked",
                 OutcomeReason::AgentNoChanges => "Agent reported no changes",
                 OutcomeReason::UnclassifiedNoChanges => "Unclassified no changes",
             };
-            row.child(ui::text(format!("{label}: {count}")))
+            let figure = if reason == OutcomeReason::AgentNoChanges {
+                let spend = &self.report.periods[0].no_change_spend;
+                let cost = no_change_cost(spend).unwrap_or_else(|| "cost unavailable".to_owned());
+                format!("{label}: {count} ({cost})")
+            } else {
+                format!("{label}: {count}")
+            };
+            row.child(ui::text(figure))
         }))
     }
 
@@ -715,7 +841,7 @@ impl Insights {
             )
     }
 
-    fn table(&self, rows: Vec<(&str, &Tally)>, f: &Filters) -> ui::Table<()> {
+    fn table(&self, rows: &[(&str, &Tally)], f: &Filters) -> ui::Table<()> {
         let (column, descending) = self.order();
         let figure = |id: &str, head: &str, priority: f64| {
             Column::new(id, head)
@@ -752,8 +878,8 @@ impl Insights {
                 "No matching tasks".to_owned()
             })
             .rows(
-                rows.into_iter()
-                    .map(|(task, tally)| task_row(task, tally))
+                rows.iter()
+                    .map(|&(task, tally)| task_row(task, tally))
                     .collect::<Vec<_>>(),
             )
     }
@@ -763,7 +889,7 @@ impl Insights {
 mod tests {
     use super::usage::fixtures::{reply, side_request};
     use super::*;
-    use crate::model::{NativeSession, RunRecord, RunStatus};
+    use crate::model::{FollowUp, NativeSession, RunRecord, RunStatus};
     use crate::store::RunEvent;
     use std::path::{Path, PathBuf};
     use tern_sdk::Key;
@@ -1054,6 +1180,228 @@ mod tests {
         insights.change("period", "14");
         let text = shown(&insights, &f);
         assert!(text.contains("Deferred for usage: 2"), "{text}");
+    }
+
+    #[test]
+    fn no_change_streak_and_cost_distinguish_agent_reports_from_preflight() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let mut store = Store::open(&paths.database).unwrap();
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        // Save out of order: the streak follows when runs were recorded.
+        for (id, task, age, text) in [
+            ("last", "deps", 1, Some(reply("anthropic/main", 100, 2.0))),
+            ("older", "deps", 9, Some(reply("anthropic/main", 100, 4.0))),
+            ("missing", "deps", 4, None),
+            ("middle", "deps", 3, Some(reply("anthropic/main", 100, 1.0))),
+            ("unknown", "docs", 1, Some(reply("openai/new", 4000, 0.0))),
+        ] {
+            let run = executed(
+                started(record(id, task, age, RunStatus::NoChanges), 1),
+                &sessions,
+            );
+            store
+                .save_event(&run, "agent report", RunEvent::AgentNoChanges)
+                .unwrap();
+            if let Some(text) = text {
+                std::fs::write(sessions.join(format!("{id}.jsonl")), text).unwrap();
+            }
+        }
+        store
+            .save_event(
+                &started(record("preflight", "deps", 5, RunStatus::NoChanges), 0),
+                "unchanged input",
+                RunEvent::PreflightUnchanged,
+            )
+            .unwrap();
+
+        let mut insights = Insights::default();
+        settle(&mut insights, &paths);
+        let text = shown(&insights, &Filters::default());
+        assert!(
+            text.contains("3 consecutive agent no-change runs; ≥ $3.00 spent"),
+            "{text}"
+        );
+        assert_eq!(insights.report.tasks["docs"].no_change_spend.cost(), None);
+        insights.change("period", "14");
+        let text = shown(&insights, &Filters::default());
+        assert!(
+            text.contains("3 consecutive agent no-change runs; ≥ $7.00 spent"),
+            "{text}"
+        );
+        assert_eq!(insights.report.periods[0].no_change_spend.cost(), Some(7.0));
+
+        store
+            .save_event(
+                &started(record("change", "deps", 0, RunStatus::Success), 0),
+                "changed something",
+                RunEvent::AgentResult,
+            )
+            .unwrap();
+        insights.refresh(&paths, at()).unwrap();
+        assert_eq!(insights.report.tasks["deps"].no_change_streak, 0);
+        assert!(
+            !shown(&insights, &Filters::default()).contains("Consider adding a preflight check")
+        );
+    }
+
+    #[test]
+    fn old_open_waits_are_clipped_and_only_current_blocks_prompt_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let mut store = Store::open(&paths.database).unwrap();
+        let mut pull = started(record("pull", "review", 70, RunStatus::Attention), 0);
+        pull.released = false;
+        pull.report_stamp = Some("report".into());
+        pull.artifacts = vec!["https://github.com/example/repo/pull/1".into()];
+        store
+            .save_event(&pull, "eligible for merge release", RunEvent::MergeWait)
+            .unwrap();
+        for (id, age, reason, kind) in [
+            ("overlap", 1, "same-task overlap skipped", RunEvent::State),
+            (
+                "resumed",
+                2,
+                "queued occurrence skipped after native resume acquired task lock",
+                RunEvent::State,
+            ),
+            (
+                "typed",
+                3,
+                "another run holds the task",
+                RunEvent::TaskLocked,
+            ),
+            (
+                "suspended",
+                4,
+                "occurrence skipped while dispatch is suspended",
+                RunEvent::State,
+            ),
+        ] {
+            let mut skipped = record(id, "review", age, RunStatus::Skipped);
+            skipped.finished_at = Some(skipped.created_at);
+            store.save_event(&skipped, reason, kind).unwrap();
+        }
+
+        let mut insights = Insights::default();
+        insights.refresh(&paths, at()).unwrap();
+        let task = &insights.report.tasks["review"];
+        assert_eq!(task.lock_skips, 3);
+        assert_eq!(
+            (
+                task.wait(WaitKind::Merge).seconds,
+                task.wait(WaitKind::Merge).open
+            ),
+            (604800.0, 1)
+        );
+        assert!(!task.wait(WaitKind::Human).present());
+        assert!(shown(&insights, &Filters::default()).contains("Review run pull."));
+
+        insights.change("period", "14");
+        pull.released = true;
+        pull.updated_at = at() - TimeDelta::hours(1);
+        store
+            .save(&pull, "verified merge released the task")
+            .unwrap();
+        insights.refresh(&paths, at()).unwrap();
+        let task = &insights.report.tasks["review"];
+        assert_eq!(
+            (
+                task.wait(WaitKind::Merge).seconds,
+                task.wait(WaitKind::Merge).open
+            ),
+            (1206000.0, 0)
+        );
+        assert!(!shown(&insights, &Filters::default()).contains("Review run pull."));
+    }
+
+    #[test]
+    fn only_a_finished_follow_up_with_a_resolution_for_its_latest_result_is_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let mut store = Store::open(&paths.database).unwrap();
+        let follow_up = FollowUp {
+            task_id: "review".into(),
+            key: "ci".into(),
+            reason: "Check CI".into(),
+            reference: None,
+            due_at: at() - TimeDelta::days(2),
+            expires_at: at() + TimeDelta::days(4),
+            source_run: "source".into(),
+            attempt: 1,
+        };
+        for (id, status, resolve) in [
+            ("resolved", RunStatus::Success, true),
+            ("re-requested", RunStatus::NoChanges, false),
+            ("failed", RunStatus::Failed, true),
+            ("cancelled", RunStatus::Cancelled, false),
+            ("pending", RunStatus::Queued, false),
+            ("resumed", RunStatus::NoChanges, true),
+        ] {
+            let mut run = record(id, "review", 1, RunStatus::Queued);
+            store
+                .save_event(
+                    &run,
+                    "follow-up queued",
+                    RunEvent::FollowUpQueued {
+                        follow_up: &follow_up,
+                    },
+                )
+                .unwrap();
+            if status == RunStatus::Queued {
+                continue;
+            }
+            run.status = status;
+            run.finished_at = Some(run.created_at + TimeDelta::minutes(1));
+            run.updated_at = run.finished_at.unwrap();
+            let event = match status {
+                RunStatus::Success => RunEvent::AgentResult,
+                RunStatus::NoChanges => RunEvent::AgentNoChanges,
+                _ => RunEvent::State,
+            };
+            store.save_event(&run, "done", event).unwrap();
+            if resolve {
+                store
+                    .note(
+                        &run.id,
+                        run.updated_at,
+                        "resolved",
+                        serde_json::json!({"follow_up_resolved": true}),
+                    )
+                    .unwrap();
+            }
+            if id == "resumed" {
+                run.segment += 1;
+                run.status = RunStatus::Success;
+                run.updated_at += TimeDelta::minutes(1);
+                run.finished_at = Some(run.updated_at);
+                store
+                    .save_event(&run, "new report", RunEvent::AgentResult)
+                    .unwrap();
+            }
+        }
+        // A note alone cannot count a regular run as a resolved follow-up.
+        let regular = started(record("regular", "review", 1, RunStatus::Success), 1);
+        store
+            .save_event(&regular, "done", RunEvent::AgentResult)
+            .unwrap();
+        store
+            .note(
+                &regular.id,
+                regular.finished_at.unwrap(),
+                "resolved",
+                serde_json::json!({"follow_up_resolved": true}),
+            )
+            .unwrap();
+
+        let mut insights = Insights::default();
+        insights.refresh(&paths, at()).unwrap();
+        let task = &insights.report.tasks["review"];
+        assert_eq!((task.resolved, task.followed_up), (1, 4));
+        let text = shown(&insights, &Filters::default());
+        let (_, diagnostics) = text.split_once("Task outcomes and waits").unwrap();
+        assert_eq!(row(diagnostics, "review").last(), Some(&"25%"));
     }
 
     #[test]

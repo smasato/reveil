@@ -22,6 +22,7 @@
 //! # for the run (file-only, like preflight)
 //! # reschedule = true lets the agent choose the next run, within
 //! # reschedule_min (default 15m) and reschedule_max (default 7d)
+//! # follow_up = true permits up to 3 extra checks per chain within 7 days
 //! # usage_defer = false keeps scheduled runs from waiting on [usage]
 //! # pull = false keeps [usage] from starting the task early
 //! # resources = ["browser"] names the [settings.resource_limits] entries a
@@ -117,6 +118,7 @@ pub(crate) const COMMON_FIELDS: &[&str] = &[
     "reschedule",
     "reschedule_min",
     "reschedule_max",
+    "follow_up",
 ];
 
 /// Default bounds on an agent's `next_run` request: 15 minutes and 7 days.
@@ -143,6 +145,7 @@ pub(crate) const TASK_FIELDS: &[&str] = &[
     "reschedule",
     "reschedule_min",
     "reschedule_max",
+    "follow_up",
     "rrule",
     "dtstart",
 ];
@@ -236,6 +239,7 @@ struct RawDefaults {
     reschedule: Option<bool>,
     reschedule_min: Option<RawDuration>,
     reschedule_max: Option<RawDuration>,
+    follow_up: Option<bool>,
     usage_defer: Option<bool>,
     pull: Option<bool>,
     resources: Option<Vec<String>>,
@@ -264,6 +268,7 @@ struct RawTask {
     reschedule: Option<bool>,
     reschedule_min: Option<RawDuration>,
     reschedule_max: Option<RawDuration>,
+    follow_up: Option<bool>,
     usage_defer: Option<bool>,
     pull: Option<bool>,
     resources: Option<Vec<String>>,
@@ -1020,6 +1025,7 @@ fn build_task(
         preflight,
         worktree_preflight,
         reschedule,
+        follow_up: pick!(follow_up).copied().unwrap_or(false),
         usage_defer: pick!(usage_defer).copied().unwrap_or(true),
         pull: pick!(pull).copied().unwrap_or(true),
         resources,
@@ -1187,7 +1193,7 @@ tern_session = "reveil"
 
 # Shared task defaults. Only these fields may live here:
 # repo / base_remote / base_branch / timezone / timeout / model / thinking /
-# reschedule / reschedule_min / reschedule_max
+# reschedule / reschedule_min / reschedule_max / follow_up
 [defaults]
 # repo = "~/src/example"
 # base_branch = "main"          # required per task, here or in the task
@@ -1346,7 +1352,7 @@ fn scalar_item(scope_label: &str, field: &str, value: &str) -> Result<Option<tom
     }
 
     let item = match field {
-        "enabled" | "reschedule" => {
+        "enabled" | "reschedule" | "follow_up" => {
             let b = match value {
                 "true" => true,
                 "false" => false,
@@ -2713,13 +2719,16 @@ dtstart = "2025-01-01T08:00:00"
     fn resources_and_auto_clear_layer_like_other_defaults() {
         let dir = dir();
         let path = dir.path().join("config.toml");
-        let defaults = "resources = ['db']\nauto_clear_merged_pr = true\n";
+        let defaults = "resources = ['db']\nauto_clear_merged_pr = true\nfollow_up = true\n";
         std::fs::write(
             &path,
             format!(
                 "{RESOURCE_LIMITS}{TASK_DEFAULTS}{defaults}{}{}",
                 task_text("a", ""),
-                task_text("b", "resources = []\nauto_clear_merged_pr = false\n")
+                task_text(
+                    "b",
+                    "resources = []\nauto_clear_merged_pr = false\nfollow_up = false\n"
+                )
             ),
         )
         .unwrap();
@@ -2735,6 +2744,8 @@ dtstart = "2025-01-01T08:00:00"
         let tasks = load(&path).unwrap().tasks;
         assert_eq!(tasks["a"].resources, ["db"], "inherited");
         assert!(tasks["a"].auto_clear_merged_pr, "inherited");
+        assert!(tasks["a"].follow_up);
+        assert!(!tasks["b"].follow_up);
         assert!(tasks["b"].resources.is_empty(), "[] opts out");
         assert!(!tasks["b"].auto_clear_merged_pr, "the task wins");
         assert_eq!(tasks["c"].resources, ["browser"], "its file's list");

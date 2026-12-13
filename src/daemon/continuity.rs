@@ -1,0 +1,191 @@
+//! A successful report can leave context or arrange a separate check. Neither
+//! modifies the recurrence cursor, a next-run override or a live conversation.
+
+use super::report::FollowUpRequest;
+use super::*;
+
+const MAX_CHECKS: u32 = 3;
+
+impl Engine {
+    /// Called inside the same transaction as the business result. A rejected
+    /// optional field is auditable, not a reason to lose a valid report.
+    pub(super) fn apply_context(
+        &mut self,
+        run: &RunRecord,
+        next_run: Option<Result<NextRun, String>>,
+        memory: Option<Result<Memory, String>>,
+        request: Option<Result<FollowUpRequest, String>>,
+    ) -> Result<()> {
+        let at = run.finished_at.expect("committed report has a timestamp");
+        let origin = self.store.run_follow_up(&run.id)?;
+        self.apply_next_run(run, next_run, origin.is_some())?;
+        if origin.is_some() && run.status.is_success() && request.is_none() {
+            self.store.note(
+                &run.id,
+                at,
+                "follow-up resolved",
+                json!({"follow_up_resolved":true}),
+            )?;
+        }
+        if memory.is_none() && request.is_none() {
+            return Ok(());
+        }
+        let config = Arc::clone(&self.config);
+        let task = config.tasks.get(&run.task_id);
+        let current = match task {
+            Some(task) if self.config_error.is_none() && run.status.is_success() => self
+                .store
+                .launched_with(&run.id, &task.execution_fingerprint())?,
+            _ => false,
+        };
+        let task = task.filter(|_| current).ok_or_else(|| {
+            if run.status.is_success() {
+                "task definition changed or is unavailable".to_string()
+            } else {
+                "only success and no_changes may update task state".to_string()
+            }
+        });
+        if let Some(memory) = memory {
+            match task
+                .clone()
+                .and_then(|task| memory.map(|memory| (task, memory)))
+            {
+                Ok((task, memory)) => {
+                    self.store.put_memory(
+                        task,
+                        &TaskMemory {
+                            memory,
+                            source_run: run.id.clone(),
+                            updated_at: at,
+                        },
+                    )?;
+                    self.store
+                        .note(&run.id, at, "task memory updated", json!({}))?;
+                }
+                Err(why) => {
+                    self.store
+                        .note(&run.id, at, &format!("memory ignored: {why}"), json!({}))?
+                }
+            }
+        }
+        let Some(request) = request else {
+            return Ok(());
+        };
+        let pulled = self.store.was_pulled(&run.id)?;
+        let planned = (|| {
+            let task = task?;
+            if !task.follow_up || !task.enabled {
+                return Err("task must be enabled with follow_up = true".into());
+            }
+            if pulled {
+                return Err("an early run cannot schedule extra checks".into());
+            }
+            let request = request?;
+            let (attempt, expires_at) = match origin {
+                Some(previous) => {
+                    if request.key != previous.key {
+                        return Err("a follow-up cannot start another key".to_owned());
+                    }
+                    if previous.attempt >= MAX_CHECKS {
+                        return Err("the limit of three consecutive checks was reached".to_owned());
+                    }
+                    (previous.attempt + 1, previous.expires_at)
+                }
+                None => (1, at + FOLLOW_UP_LIFETIME),
+            };
+            let due_at = at + request.after;
+            if due_at >= expires_at {
+                return Err("the check would fall outside its seven-day lifetime".into());
+            }
+            Ok((
+                task,
+                FollowUp {
+                    task_id: task.id.clone(),
+                    source_run: run.id.clone(),
+                    attempt,
+                    due_at,
+                    expires_at,
+                    key: request.key,
+                    reason: request.reason,
+                    reference: request.reference,
+                },
+            ))
+        })();
+        let why = match planned {
+            Ok((task, check)) => {
+                if self.store.put_follow_up(task, &check)? {
+                    return self.store.note(
+                        &run.id,
+                        at,
+                        "follow-up scheduled",
+                        json!({"follow_up":check}),
+                    );
+                }
+                format!("a check for {} is already pending", check.key)
+            }
+            Err(why) => why,
+        };
+        self.store
+            .note(&run.id, at, &format!("follow_up ignored: {why}"), json!({}))
+    }
+
+    /// Keep due checks in their durable store until they actually get a slot.
+    /// Waiting on usage, a human or a previous run never changes the schedule.
+    pub(super) fn ready_checks(&mut self, now: DateTime<Utc>) -> Result<Vec<FollowUp>> {
+        let mut ready = Vec::new();
+        for check in self.store.due_follow_ups(now)? {
+            if check.expires_at <= now {
+                self.atomically(|engine| {
+                    engine.store.delete_follow_up(&check.task_id, &check.key)?;
+                    engine.store.note(
+                        &check.source_run,
+                        now,
+                        "follow-up expired",
+                        json!({"key":check.key}),
+                    )
+                })?;
+                continue;
+            }
+            let Some(task) = self.config.tasks.get(&check.task_id) else {
+                continue;
+            };
+            if task.enabled
+                && task.follow_up
+                && self.manual_due(&task.id).is_none()
+                && (!task.usage_defer || self.usage_block(task, now).is_none())
+                && self.store.blocking(&task.id, None)?.is_none()
+            {
+                ready.push(check);
+            }
+        }
+        Ok(ready)
+    }
+
+    /// Bind the origin and remove the timer together with the slot reservation.
+    /// Recovery sees either a pending timer or a normal tracked run, never both.
+    /// In particular no timer survives the later PromptSubmissionIntent fence.
+    pub(super) fn start_check(
+        &mut self,
+        task: &Task,
+        check: &FollowUp,
+        now: DateTime<Utc>,
+    ) -> Result<RunRecord> {
+        self.atomically(|engine| {
+            if !engine.store.delete_follow_up(&task.id, &check.key)? {
+                bail!("follow-up {} is no longer pending", check.key);
+            }
+            let mut run = new_record(task, &engine.paths, check.due_at, false);
+            let reason = format!(
+                "follow-up {} ({}/{}), from {}: {}",
+                check.key, check.attempt, MAX_CHECKS, check.source_run, check.reason
+            );
+            engine.persist_event(
+                &mut run,
+                &reason,
+                RunEvent::FollowUpQueued { follow_up: check },
+            )?;
+            engine.reserve_slot(&mut run, task, now)?;
+            Ok(run)
+        })
+    }
+}

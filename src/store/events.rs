@@ -18,6 +18,15 @@ pub(crate) enum RunEvent<'a> {
         remaining: f64,
         resets_at: DateTime<Utc>,
     },
+    FollowUpQueued {
+        follow_up: &'a crate::model::FollowUp,
+    },
+    Launch {
+        fingerprint: &'a str,
+    },
+    TaskLocked,
+    MergeWait,
+    HumanWait,
     PromptSubmissionIntent,
     UsageDeferred {
         due_at: DateTime<Utc>,
@@ -104,7 +113,7 @@ impl Store {
             .prepare_cached(
                 "SELECT json_extract(data, '$.kind') = 'pr_closed' FROM events \
                  WHERE run_id = ?1 AND json_extract(data, '$.version') = 1 \
-                   AND json_extract(data, '$.kind') IN ('pr_closed', 'pr_reopened', 'agent_result') \
+                   AND json_extract(data, '$.kind') IN ('pr_closed', 'pr_reopened', 'agent_result', 'merge_wait', 'human_wait') \
                    AND json_extract(data, '$.run.report_stamp') = ?2 \
                  ORDER BY id DESC LIMIT 1",
             )?

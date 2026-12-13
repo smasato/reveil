@@ -1,6 +1,6 @@
 //! Shell completion reads the config and the store independently, never the daemon.
 
-use super::Cli;
+use super::{Cli, read_task_state};
 use crate::config;
 use crate::model::{LockRecord, Task};
 use crate::paths::Paths;
@@ -92,6 +92,7 @@ struct Input<'a> {
     value_pending: bool,
     scope: &'a str,
     field: &'a str,
+    task: &'a str,
     lock: &'a str,
     run: Option<&'a str>,
     clear: bool,
@@ -124,6 +125,8 @@ impl<'a> Input<'a> {
                         input.scope = value;
                     } else if arg.name.eq_ignore_ascii_case("field") {
                         input.field = value;
+                    } else if arg.name.eq_ignore_ascii_case("task") {
+                        input.task = value;
                     } else if arg.name.eq_ignore_ascii_case("name") {
                         input.lock = value;
                     }
@@ -233,6 +236,19 @@ pub(super) fn tasks<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
     choices
 }
 
+pub(super) fn follow_up_keys<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
+    let input = Input::at(ctx);
+    let Some(paths) = input.paths() else {
+        return Vec::new();
+    };
+    read_task_state(&paths, input.task, Store::follow_ups)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|pending| pending.key.starts_with(ctx.prefix))
+        .map(|pending| Candidate::described(pending.key, pending.reason))
+        .collect()
+}
+
 pub(super) fn runs<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
     let selection = match command(ctx) {
         "show" => RunSelection::History,
@@ -319,6 +335,7 @@ pub(super) fn fields<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
                 "reschedule" => "Allow agent rescheduling",
                 "reschedule_min" => "Minimum reschedule delay",
                 "reschedule_max" => "Maximum reschedule delay",
+                "follow_up" => "Allow agent follow-up checks",
                 "rrule" => "Recurrence rule",
                 "dtstart" => "First occurrence in local time",
                 _ => return Candidate::new(field),
@@ -338,7 +355,7 @@ pub(super) fn values<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
             .iter()
             .map(|&v| Candidate::described(v, "omp thinking level"))
             .collect(),
-        "enabled" | "reschedule" => vec![
+        "enabled" | "reschedule" | "follow_up" => vec![
             Candidate::described("true", "Enable"),
             Candidate::described("false", "Disable"),
         ],

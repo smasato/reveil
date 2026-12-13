@@ -1,6 +1,8 @@
 use super::*;
 use std::collections::BTreeMap;
 
+mod continuity;
+
 fn fixed_time() -> DateTime<Utc> {
     "2026-10-01T23:00:04Z".parse().unwrap()
 }
@@ -34,6 +36,7 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         worktree_preflight: Vec::new(),
         sources: Vec::new(),
         reschedule: None,
+        follow_up: false,
         usage_defer: true,
         pull: true,
         resources: Vec::new(),
@@ -144,7 +147,11 @@ fn stand_in_tern(engine: &mut Engine, root: &Path, state: &Path) {
 
 fn active_run(engine: &mut Engine, task: &Task) -> RunRecord {
     let mut run = engine.enqueue(task, fixed_time(), true).unwrap();
-    begin_segment(&mut run, Utc::now()).unwrap();
+    engine.reserve_slot(&mut run, task, Utc::now()).unwrap();
+    working_run(engine, run)
+}
+
+fn working_run(engine: &mut Engine, mut run: RunRecord) -> RunRecord {
     run.status = RunStatus::Working;
     run.prompt_submitted = true;
     run.saw_activity = true;
@@ -689,7 +696,7 @@ fn result_boundary_rejects_partial_or_misleading_outcomes() {
     assert!(read_result(&result).is_err());
     std::fs::write(&result, r#"{"outcome":"needs_attention","summary":"PR requires review","artifacts":["https://example.test/pull/1"]}"#).unwrap();
     assert!(matches!(
-        read_result(&result).unwrap().0.outcome,
+        read_result(&result).unwrap().result.outcome,
         Outcome::NeedsAttention
     ));
 }
@@ -1036,7 +1043,7 @@ async fn unchanged_sources_stop_before_a_worktree_but_an_edited_snippet_requires
     let (tx, mut rx) = mpsc::channel(8);
     engine.worker_tx = tx;
     engine
-        .launch(next.clone(), engine.config.clone())
+        .launch(next.clone(), engine.config.clone(), None)
         .await
         .unwrap();
     // Reload between dispatch and the comparison. The in-flight run still
@@ -2294,7 +2301,7 @@ async fn an_early_run_cannot_move_the_regular_schedule_with_next_run() {
             reason: None,
         }))
     };
-    engine.apply_next_run(&early, request()).unwrap();
+    engine.apply_next_run(&early, request(), false).unwrap();
     assert!(engine.overrides.is_empty());
     assert_eq!(
         engine.next_due[&task.id],
@@ -2316,7 +2323,7 @@ async fn an_early_run_cannot_move_the_regular_schedule_with_next_run() {
     scheduled.released = true;
     scheduled.finished_at = Some(now);
     engine.persist(&mut scheduled, "test run finished").unwrap();
-    engine.apply_next_run(&scheduled, request()).unwrap();
+    engine.apply_next_run(&scheduled, request(), false).unwrap();
     assert_eq!(engine.overrides[&task.id].due_at, now + TimeDelta::hours(2));
 }
 

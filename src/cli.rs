@@ -11,6 +11,7 @@ mod completion;
 mod explain;
 mod tern;
 
+use crate::model::Task;
 use crate::paths::Paths;
 use crate::{config, daemon, ipc, schedule, service, store::Store};
 use eyre::{Context, Result, bail, eyre};
@@ -155,9 +156,10 @@ enum ConfigSub {
     ///
     /// FIELD is the TOML key: settings accepts max_concurrent and
     /// tern_session; defaults accepts repo, base_remote, base_branch,
-    /// timezone, timeout, model, thinking, reschedule, reschedule_min and
-    /// reschedule_max. Durations take humantime ("2h") or seconds ("7200");
-    /// an empty VALUE removes optional fields like model or thinking.
+    /// timezone, timeout, model, thinking, reschedule, reschedule_min,
+    /// reschedule_max and follow_up. Durations take humantime ("2h") or
+    /// seconds ("7200"); an empty VALUE removes optional fields like model
+    /// or thinking.
     Set(ConfigSet),
     /// Open the config file in $VISUAL or $EDITOR, then validate it.
     Edit,
@@ -187,13 +189,13 @@ struct TaskCmd {
 enum TaskSub {
     /// List configured tasks with their next scheduled run.
     List(ListCmd),
-    /// Inspect effective settings, prompt and recent runs for a task.
+    /// Inspect effective settings, prompt, memory, follow-ups and recent runs for a task.
     Show(TaskShow),
     /// Add a disabled task; enable it separately with `task enable`.
     Add(Box<TaskAdd>),
     /// Set one field on a task: description, prompt, enabled, repo,
     /// base_remote, base_branch, timezone, timeout, model, thinking,
-    /// reschedule, reschedule_min, reschedule_max, rrule or dtstart.
+    /// reschedule, reschedule_min, reschedule_max, follow_up, rrule or dtstart.
     Set(TaskSet),
     /// Remove a task from the config; its history is kept.
     Remove(TaskRemove),
@@ -201,6 +203,10 @@ enum TaskSub {
     Enable(TaskRef),
     /// Disable a task's schedule without deleting it.
     Disable(TaskRef),
+    /// Inspect or clear the context saved for the task's future runs.
+    Memory(TaskMemoryCmd),
+    /// Inspect or cancel extra checks requested by a task's agent.
+    FollowUp(TaskFollowUpCmd),
     /// Replace a task's next run once, or clear that replacement.
     ///
     /// reveil skips the regular occurrences until the given time, starts
@@ -208,6 +214,46 @@ enum TaskSub {
     /// enabled task without reschedule bounds; a schedule change, disabling
     /// or removing the task discards it. Needs the running daemon.
     Reschedule(TaskReschedule),
+}
+
+#[derive(Debug, Args)]
+#[usage(arg_required_else_help)]
+struct TaskMemoryCmd {
+    #[usage(subcommand)]
+    command: Option<TaskMemorySub>,
+}
+
+#[derive(Debug, Subcommands)]
+enum TaskMemorySub {
+    /// Show a task's saved context, even when the daemon is stopped.
+    Show(TaskRef),
+    /// Clear a task's saved context without deleting run history. Needs the running daemon.
+    Clear(TaskRef),
+}
+
+#[derive(Debug, Args)]
+#[usage(arg_required_else_help)]
+struct TaskFollowUpCmd {
+    #[usage(subcommand)]
+    command: Option<TaskFollowUpSub>,
+}
+
+#[derive(Debug, Subcommands)]
+enum TaskFollowUpSub {
+    /// List pending follow-ups for a task, even when the daemon is stopped.
+    List(TaskRef),
+    /// Cancel one pending follow-up without changing the regular schedule. Needs the running daemon.
+    Cancel(FollowUpRef),
+}
+
+#[derive(Debug, Args)]
+struct FollowUpRef {
+    /// Task key.
+    #[usage(value_name = "TASK", complete = completion::tasks)]
+    task: String,
+    /// Key shown by `task follow-up list`.
+    #[usage(value_name = "KEY", complete = completion::follow_up_keys)]
+    key: String,
 }
 
 #[derive(Debug, Args)]
@@ -802,6 +848,20 @@ async fn task_command(command: TaskCmd, paths: &Paths, json: bool) -> Result<()>
             emit(json, &value, || {
                 print_value(&value["task"]);
                 outln!("next run: {}", field(&value["next_run"], "label"));
+                if let Some(error) = value["task_state_error"].as_str() {
+                    outln!("Task memory and follow-ups unavailable: {error}");
+                } else {
+                    if let Some(error) = value["memory_error"].as_str() {
+                        outln!("Task memory unavailable: {error}");
+                    } else {
+                        print_task_memory(&value["memory"]);
+                    }
+                    if let Some(error) = value["follow_ups_error"].as_str() {
+                        outln!("Follow-ups unavailable: {error}");
+                    } else {
+                        print_follow_ups(&value["follow_ups"]);
+                    }
+                }
                 if let Some(error) = value["history_error"].as_str() {
                     outln!("History unavailable: {error}");
                 } else {
@@ -881,7 +941,121 @@ async fn task_command(command: TaskCmd, paths: &Paths, json: bool) -> Result<()>
         }
         Some(TaskSub::Enable(TaskRef { task })) => set_enabled(&task, true, paths, json).await,
         Some(TaskSub::Disable(TaskRef { task })) => set_enabled(&task, false, paths, json).await,
+        Some(TaskSub::Memory(memory)) => task_memory_command(memory, paths, json).await,
+        Some(TaskSub::FollowUp(follow_up)) => task_follow_up_command(follow_up, paths, json).await,
         Some(TaskSub::Reschedule(reschedule)) => task_reschedule(reschedule, paths, json).await,
+    }
+}
+
+async fn task_memory_command(command: TaskMemoryCmd, paths: &Paths, json: bool) -> Result<()> {
+    match command.command {
+        None => Ok(()),
+        Some(TaskMemorySub::Show(TaskRef { task })) => {
+            let memory = serde_json::to_value(read_task_state(paths, &task, Store::task_memory)?)?;
+            emit(json, &memory, || print_task_memory(&memory))
+        }
+        Some(TaskMemorySub::Clear(TaskRef { task })) => {
+            let result = ipc::call(
+                paths,
+                crate::model::Command::ClearMemory {
+                    task_id: task,
+                    expected_source: None,
+                },
+            )
+            .await?;
+            emit(json, &result, || {
+                let task = field(&result, "task_id");
+                if result["cleared"] == true {
+                    outln!("cleared memory for task {task}");
+                } else {
+                    outln!("no saved memory to clear for task {task}");
+                }
+            })
+        }
+    }
+}
+
+async fn task_follow_up_command(command: TaskFollowUpCmd, paths: &Paths, json: bool) -> Result<()> {
+    match command.command {
+        None => Ok(()),
+        Some(TaskFollowUpSub::List(TaskRef { task })) => {
+            let follow_ups =
+                serde_json::to_value(read_task_state(paths, &task, Store::follow_ups)?)?;
+            emit(json, &follow_ups, || print_follow_ups(&follow_ups))
+        }
+        Some(TaskFollowUpSub::Cancel(FollowUpRef { task, key })) => {
+            let result = ipc::call(
+                paths,
+                crate::model::Command::CancelFollowUp { task_id: task, key },
+            )
+            .await?;
+            emit(json, &result, || {
+                let task = field(&result, "task_id");
+                let key = field(&result, "key");
+                if result["cancelled"] == true {
+                    outln!("cancelled follow-up {key} for task {task}");
+                } else {
+                    outln!("no pending follow-up {key} for task {task}");
+                }
+            })
+        }
+    }
+}
+
+fn read_task_state<T: Default>(
+    paths: &Paths,
+    id: &str,
+    read: impl FnOnce(&Store, &Task) -> Result<T>,
+) -> Result<T> {
+    let config = task_config(paths)?;
+    let task = configured_task(&config, id, paths)?;
+    match task_store(paths)? {
+        Some(store) => read(&store, task),
+        None => Ok(T::default()),
+    }
+}
+
+fn print_task_memory(memory: &Value) {
+    outln!("Task memory:");
+    if memory.is_null() {
+        outln!("  No task memory saved.");
+        return;
+    }
+    for (key, label) in [("decision", "Decision"), ("next_check", "Next check")] {
+        if let Some(text) = memory[key].as_str().filter(|text| !text.is_empty()) {
+            outln!("  {label}: {text}");
+        }
+    }
+    if let Some(watch) = memory["watch"].as_array() {
+        for url in watch.iter().filter_map(Value::as_str) {
+            outln!("  Watch: {url}");
+        }
+    }
+    outln!("  Source run: {}", field(memory, "source_run"));
+    outln!("  Updated: {}", local_time(&field(memory, "updated_at")));
+}
+
+fn print_follow_ups(follow_ups: &Value) {
+    outln!("Pending follow-ups:");
+    let Some(pending) = follow_ups.as_array().filter(|pending| !pending.is_empty()) else {
+        outln!("  No pending follow-ups.");
+        return;
+    };
+    for item in pending {
+        outln!(
+            "  {} — {} (attempt {})",
+            field(item, "key"),
+            local_time(&field(item, "due_at")),
+            field(item, "attempt"),
+        );
+        if let Some(reason) = item["reason"].as_str() {
+            outln!("    Reason: {reason}");
+        }
+        if let Some(reference) = item["ref"].as_str() {
+            outln!("    Ref: {reference}");
+        }
+        outln!("    Source run: {}", field(item, "source_run"));
+        outln!("    Expires: {}", local_time(&field(item, "expires_at")));
     }
 }
 
@@ -1010,11 +1184,32 @@ struct TaskRow {
     timeout: String,
 }
 
+fn task_config(paths: &Paths) -> Result<config::Config> {
+    config::load(&paths.config)
+        .wrap_err_with(|| format!("cannot load config {}", paths.config.display()))
+}
+
+fn configured_task<'a>(config: &'a config::Config, id: &str, paths: &Paths) -> Result<&'a Task> {
+    config
+        .tasks
+        .get(id)
+        .ok_or_else(|| eyre!("no task {id} in {}", paths.config.display()))
+}
+
+/// A missing database is normal before the daemon first runs.
+fn task_store(paths: &Paths) -> Result<Option<Store>> {
+    if !paths.database.try_exists()? {
+        return Ok(None);
+    }
+    Store::open_readonly(&paths.database)
+        .map(Some)
+        .wrap_err_with(|| format!("cannot read store {}", paths.database.display()))
+}
+
 fn task_data(paths: &Paths) -> Result<(config::Config, BTreeMap<String, crate::model::Override>)> {
-    let config = config::load(&paths.config)
-        .wrap_err_with(|| format!("cannot load config {}", paths.config.display()))?;
+    let config = task_config(paths)?;
     // Only overrides the daemon would still honor; it discards the rest.
-    let overrides: BTreeMap<String, crate::model::Override> = saved_overrides(paths)
+    let overrides: BTreeMap<String, crate::model::Override> = saved_overrides(&task_store(paths))
         .into_iter()
         .filter(|value| {
             value
@@ -1150,17 +1345,15 @@ fn task_next(
 
 /// Next-run overrides saved by the daemon. The task list works without a
 /// store, so an unreadable one only produces a warning.
-fn saved_overrides(paths: &Paths) -> Vec<crate::model::Override> {
-    match paths.database.try_exists() {
-        Ok(true) => {}
-        _ => return Vec::new(),
-    }
-    match Store::open_readonly(&paths.database).and_then(|store| store.overrides()) {
-        Ok(overrides) => overrides,
-        Err(error) => {
-            eprintln!("reveil: rescheduled next runs unavailable: {error:#}");
-            Vec::new()
-        }
+fn saved_overrides(store: &Result<Option<Store>>) -> Vec<crate::model::Override> {
+    let warn = |error: &eyre::Report| {
+        eprintln!("reveil: rescheduled next runs unavailable: {error:#}");
+        Vec::new()
+    };
+    match store {
+        Ok(Some(store)) => store.overrides().unwrap_or_else(|error| warn(&error)),
+        Ok(None) => Vec::new(),
+        Err(error) => warn(error),
     }
 }
 
@@ -1573,4 +1766,158 @@ fn truncate(text: &str, max: usize) -> String {
         .take(max - 1)
         .chain(std::iter::once('…'))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{FOLLOW_UP_LIFETIME, FollowUp, Memory, RunRecord, TaskMemory};
+    use chrono::{DateTime, TimeDelta, Utc};
+    use std::ffi::OsString;
+
+    #[tokio::test]
+    async fn task_detail_and_cancel_completion_read_current_task_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(
+            Some(dir.path().join("config.toml")),
+            Some(dir.path().to_owned()),
+        )
+        .unwrap();
+        std::fs::write(
+            &paths.config,
+            r#"[defaults]
+repo = "/tmp"
+base_branch = "main"
+follow_up = true
+
+[tasks.report]
+enabled = true
+prompt = "Review the report"
+rrule = "FREQ=DAILY"
+dtstart = "2026-01-01T00:00:00"
+
+[tasks.other]
+enabled = true
+prompt = "Review other checks"
+rrule = "FREQ=DAILY"
+dtstart = "2026-01-01T00:00:00"
+"#,
+        )
+        .unwrap();
+        let config = task_config(&paths).unwrap();
+        let mut store = Store::open(&paths.database).unwrap();
+        let at = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+        let url = "https://example.test/checks/report";
+        for id in ["report", "other"] {
+            let run_id = format!("{id}-run");
+            let task = &config.tasks[id];
+            let run: RunRecord = serde_json::from_value(json!({
+                "id": run_id, "task_id": id, "status": "no_changes",
+                "scheduled_at": at, "created_at": at, "updated_at": at, "finished_at": at,
+                "repo": task.repo, "timeout_secs": 60, "branch": "",
+                "result_path": dir.path().join("result.json"),
+                "artifacts": [], "released": true, "prompt_submitted": true,
+                "saw_activity": true, "tab_closed": true, "segment": 0,
+                "awaiting_stop": false, "interrupt_sent": false, "manual": false,
+            }))
+            .unwrap();
+            store.save(&run, "checks pending").unwrap();
+            if id == "report" {
+                store
+                    .put_memory(
+                        task,
+                        &TaskMemory {
+                            memory: Memory {
+                                decision: "Wait for CI".into(),
+                                watch: vec![url.into()],
+                                next_check: "Review the report after CI".into(),
+                            },
+                            source_run: run_id.clone(),
+                            updated_at: at,
+                        },
+                    )
+                    .unwrap();
+            }
+            assert!(
+                store
+                    .put_follow_up(
+                        task,
+                        &FollowUp {
+                            task_id: id.into(),
+                            key: format!("ci-{id}"),
+                            reason: "Checks still running".into(),
+                            reference: Some(url.into()),
+                            due_at: at + TimeDelta::hours(1),
+                            expires_at: at + FOLLOW_UP_LIFETIME,
+                            source_run: run_id,
+                            attempt: 1,
+                        },
+                    )
+                    .unwrap()
+            );
+        }
+
+        let value = tern::detail::load(&paths, "report").await.unwrap();
+        assert_eq!(
+            value["memory"],
+            json!({
+                "decision": "Wait for CI",
+                "watch": [url],
+                "next_check": "Review the report after CI",
+                "source_run": "report-run",
+                "updated_at": at,
+            })
+        );
+        assert_eq!(
+            value["follow_ups"],
+            json!([{
+                "task_id": "report",
+                "key": "ci-report",
+                "reason": "Checks still running",
+                "ref": url,
+                "due_at": at + TimeDelta::hours(1),
+                "expires_at": at + FOLLOW_UP_LIFETIME,
+                "source_run": "report-run",
+                "attempt": 1,
+            }])
+        );
+        assert_eq!(value["next_run"]["rescheduled"], false);
+        let text = tern::detail::view(&value, None).plain(180);
+        for phrase in [
+            "Task memory",
+            "Wait for CI",
+            "Review the report after CI",
+            "Pending follow-ups",
+            "ci-report",
+            "Checks still running",
+            url,
+            "Attempt",
+        ] {
+            assert!(text.contains(phrase), "{text}");
+        }
+        assert!(
+            text.lines()
+                .any(|line| line.contains("Agent follow-ups") && line.ends_with("On"))
+        );
+
+        let complete = |prefix: &str| {
+            let line = format!(
+                "reveil task follow-up cancel report --config \"{}\" --state-dir \"{}\" {prefix}",
+                paths.config.display(),
+                paths.state_dir.display(),
+            );
+            let argv =
+                ["__complete_word__", "--shell", "fish", "--line", &line].map(OsString::from);
+            completion::answer(&argv).unwrap()
+        };
+        assert_eq!(complete("ci-"), "ci-report\tChecks still running\n");
+        assert_eq!(complete("ci-o"), "");
+
+        // Editing execution inputs hides stale context even before a daemon reload.
+        config::set_value(&paths.config, "task", Some("report"), "prompt", "New task").unwrap();
+        let changed = tern::detail::load(&paths, "report").await.unwrap();
+        assert!(changed["memory"].is_null());
+        assert_eq!(changed["follow_ups"], json!([]));
+        assert_eq!(complete("ci-"), "");
+    }
 }

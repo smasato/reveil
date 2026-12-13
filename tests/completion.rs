@@ -291,7 +291,17 @@ fn task_choices_follow_the_action_without_excluding_disabled_manual_runs() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
     write_sample_config(path);
-    for command in ["run", "task show", "task set", "task remove", "history"] {
+    for command in [
+        "run",
+        "task show",
+        "task set",
+        "task remove",
+        "history",
+        "task memory show",
+        "task memory clear",
+        "task follow-up list",
+        "task follow-up cancel",
+    ] {
         assert_choices(
             path,
             &format!("reveil {command} "),
@@ -303,6 +313,7 @@ fn task_choices_follow_the_action_without_excluding_disabled_manual_runs() {
     assert_choices(path, "reveil task disable ", &["bare", "nightly"]);
     assert_choices(path, "reveil task reschedule ", &["bare", "nightly"]);
     assert_choices(path, "reveil task reschedule --clear ", &[]);
+    assert_choices(path, "reveil task follow-up cancel nightly ", &[]);
     assert_eq!(
         complete(path, "zsh", "reveil task disable ni"),
         "nightly\tRun nightly maintenance\tnightly\n"
@@ -364,6 +375,7 @@ fn set_suggests_editable_fields_and_only_values_of_the_selected_field() {
         &[
             "base_branch",
             "base_remote",
+            "follow_up",
             "model",
             "repo",
             "reschedule",
@@ -383,6 +395,7 @@ fn set_suggests_editable_fields_and_only_values_of_the_selected_field() {
             "description",
             "dtstart",
             "enabled",
+            "follow_up",
             "model",
             "prompt",
             "repo",
@@ -401,6 +414,8 @@ fn set_suggests_editable_fields_and_only_values_of_the_selected_field() {
         &["base_branch", "base_remote"],
     );
     assert_choices(path, "reveil task set x enabled ", &["false", "true"]);
+    assert_choices(path, "reveil task set x follow_up ", &["false", "true"]);
+    assert_choices(path, "reveil config set defaults follow_up t", &["true"]);
     assert_choices(path, "reveil config set defaults reschedule t", &["true"]);
     assert_choices(path, "reveil config set settings enabled ", &[]);
     assert_choices(path, "reveil task set x prompt ", &[]);

@@ -51,6 +51,9 @@ pub struct Task {
     /// Present when the agent may choose when the task runs next.
     #[serde(default)]
     pub reschedule: Option<Reschedule>,
+    /// Permit an extra, keyed check without moving a regular occurrence.
+    #[serde(default)]
+    pub follow_up: bool,
     /// Whether a usage window below its `defer_below` may delay scheduled
     /// runs. Only meaningful with `[usage]`.
     #[serde(default = "usage_defer_default")]
@@ -84,6 +87,39 @@ fn pull_default() -> bool {
 pub struct Reschedule {
     pub min_secs: u64,
     pub max_secs: u64,
+}
+
+/// A task's last useful decisions, not instructions for the next session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Memory {
+    pub decision: String,
+    pub watch: Vec<String>,
+    pub next_check: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TaskMemory {
+    #[serde(flatten)]
+    pub memory: Memory,
+    pub source_run: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+pub(crate) const FOLLOW_UP_LIFETIME: chrono::TimeDelta = chrono::TimeDelta::days(7);
+
+/// The deadline is shared by every check in a chain, not reset on each report.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FollowUp {
+    pub task_id: String,
+    pub key: String,
+    pub reason: String,
+    #[serde(rename = "ref")]
+    pub reference: Option<String>,
+    pub due_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub source_run: String,
+    pub attempt: u32,
 }
 
 /// A one-time replacement for a task's next scheduled run: reveil skips the
@@ -165,6 +201,10 @@ impl Task {
             ),
         )
         .expect("writing task inputs into a digest cannot fail");
+        // Preserve existing input keys for tasks that have not opted in.
+        if self.follow_up {
+            hash.0.update(b"follow_up");
+        }
         let mut fingerprint = String::with_capacity(64);
         for byte in hash.0.finalize() {
             write!(fingerprint, "{byte:02x}").unwrap();
@@ -389,6 +429,14 @@ pub enum Command {
         force: bool,
     },
     LockList,
+    ClearMemory {
+        task_id: String,
+        expected_source: Option<String>,
+    },
+    CancelFollowUp {
+        task_id: String,
+        key: String,
+    },
     /// Replace the task's next run with `due_at`, or with `None` remove the
     /// override so the regular schedule applies.
     Reschedule {

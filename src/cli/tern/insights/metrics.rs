@@ -8,7 +8,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use super::ledger::Reading;
 use super::usage::Spend;
 use crate::model::RunStatus;
-use crate::store::insights::{OutcomeReason, RunFacts};
+use crate::store::insights::{OutcomeReason, ReviewBlock, RunFacts, WaitKind};
 
 /// What became of a run.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -24,7 +24,7 @@ enum Fate {
 }
 
 fn fate_of(run: &RunFacts) -> Fate {
-    if run.agent {
+    if run.agent || run.reason == Some(OutcomeReason::AgentNoChanges) {
         return Fate::Executed;
     }
     if run.first_started_at.is_none() {
@@ -45,6 +45,36 @@ fn fate_of(run: &RunFacts) -> Fate {
         | RunStatus::TimedOut
         | RunStatus::Interrupted
         | RunStatus::Unknown => Fate::Executed,
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct NoChangeSpend {
+    pub runs: u32,
+    pub read: u32,
+    pub spend: Spend,
+}
+
+impl NoChangeSpend {
+    pub fn partial(&self) -> bool {
+        self.read < self.runs || self.spend.unpriced > 0
+    }
+
+    pub fn cost(&self) -> Option<f64> {
+        // A known free check is zero; missing or entirely unpriced usage is not.
+        (!self.partial() || self.spend.cost > 0.0).then_some(self.spend.cost)
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct WaitTime {
+    pub seconds: f64,
+    pub open: u32,
+}
+
+impl WaitTime {
+    pub fn present(&self) -> bool {
+        self.seconds > 0.0 || self.open > 0
     }
 }
 
@@ -79,6 +109,15 @@ pub(super) struct Tally {
     read_changes: u32,
     /// What the read sessions spent.
     pub spend: Spend,
+    pub no_change_spend: NoChangeSpend,
+    /// The latest consecutive agent no-change runs recorded in the period.
+    pub no_change_streak: u32,
+    pub waits: [WaitTime; 3],
+    pub lock_skips: u32,
+    pub last_lock_skip: Option<DateTime<Utc>>,
+    pub review_block: Option<ReviewBlock>,
+    pub followed_up: u32,
+    pub resolved: u32,
 }
 
 /// `part` of `whole`, when there is a whole.
@@ -102,6 +141,21 @@ impl Tally {
         self.pending += other.pending;
         self.read_changes += other.read_changes;
         self.spend += other.spend;
+        self.no_change_spend.runs += other.no_change_spend.runs;
+        self.no_change_spend.read += other.no_change_spend.read;
+        self.no_change_spend.spend += other.no_change_spend.spend;
+        self.lock_skips += other.lock_skips;
+        self.last_lock_skip = self.last_lock_skip.max(other.last_lock_skip);
+        self.followed_up += other.followed_up;
+        self.resolved += other.resolved;
+    }
+
+    pub fn follow_up_rate(&self) -> Option<f64> {
+        ratio(self.resolved, self.followed_up)
+    }
+
+    pub fn wait(&self, kind: WaitKind) -> &WaitTime {
+        &self.waits[kind as usize]
     }
 
     /// Mean seconds of an execution's last segment.
@@ -157,16 +211,16 @@ pub(super) struct Report {
     pub periods: [Tally; 2],
     /// Why runs in the current period ended without changes or were skipped.
     pub reasons: [u32; OutcomeReason::ALL.len()],
-    /// The period by task, for the tasks with a run that got as far as
-    /// a pre-run check's verdict.
+    /// Tasks with runs in the period or waits or active blocks that overlap it.
     pub tasks: BTreeMap<String, Tally>,
     /// What each model was paid, by period and then by [`super::usage::Role`].
     pub models: BTreeMap<String, [[Spend; 4]; 2]>,
 }
 
 impl Report {
-    /// Sum `runs` over the `days` before `now` and over the `days` before
-    /// those. `reading` tells what is known of a transcript's session.
+    /// Sum runs in creation order over the `days` before `now` and over the
+    /// `days` before those. Waits can carry into the period from older runs.
+    /// `reading` tells what is known of a transcript's session.
     pub fn new<'a>(
         runs: &[RunFacts],
         reading: impl Fn(&Path) -> Reading<'a>,
@@ -180,6 +234,25 @@ impl Report {
         let mut tasks: BTreeMap<&str, Tally> = BTreeMap::new();
         let mut models: BTreeMap<&'a str, [[Spend; 4]; 2]> = BTreeMap::new();
         for run in runs {
+            if run.created_at > now {
+                continue;
+            }
+            for wait in &run.waits {
+                let from = wait.since.max(start);
+                let to = wait.until.unwrap_or(now).min(now);
+                if to > from || (to == from && wait.until.is_none()) {
+                    let time = &mut tasks.entry(run.task_id.as_str()).or_default().waits
+                        [wait.kind as usize];
+                    time.seconds += (to - from).as_seconds_f64();
+                    time.open += u32::from(wait.until.is_none());
+                }
+            }
+            if let Some(block) = &run.review_block {
+                let current = &mut tasks.entry(run.task_id.as_str()).or_default().review_block;
+                if current.as_ref().is_none_or(|old| block.since < old.since) {
+                    *current = Some(block.clone());
+                }
+            }
             let period = if run.created_at >= start {
                 0
             } else if run.created_at >= before {
@@ -193,8 +266,14 @@ impl Report {
                 reasons[reason as usize] += 1;
             }
             let fate = fate_of(run);
+            let agent_no_changes = run.reason == Some(OutcomeReason::AgentNoChanges);
+            let lock_skip = run.reason == Some(OutcomeReason::TaskLocked);
             let mut one = Tally {
                 occurrences: 1,
+                lock_skips: lock_skip.into(),
+                last_lock_skip: lock_skip.then_some(run.finished_at.unwrap_or(run.created_at)),
+                followed_up: run.follow_up.is_some().into(),
+                resolved: (run.follow_up == Some(true)).into(),
                 ..Tally::default()
             };
             match fate {
@@ -206,7 +285,7 @@ impl Report {
                     one.changes = (run.status == RunStatus::Success).into();
                     one.failed =
                         matches!(run.status, RunStatus::Failed | RunStatus::TimedOut).into();
-                    one.asked = run.asked.into();
+                    one.asked = run.asked().into();
                     // A resume restarts the clock, so this is the last segment.
                     if let (Some(from), Some(to)) = (run.started_at, run.finished_at)
                         && to >= from
@@ -214,7 +293,7 @@ impl Report {
                         one.timed = 1;
                         one.busy_secs = (to - from).as_seconds_f64();
                     }
-                    if run.agent {
+                    if run.agent || agent_no_changes {
                         one.sessions = 1;
                         // A conversation that is no transcript file cannot be read.
                         match run
@@ -237,9 +316,22 @@ impl Report {
                     }
                 }
             }
+            if agent_no_changes {
+                one.no_change_spend = NoChangeSpend {
+                    runs: 1,
+                    read: (one.spend.requests > 0).into(),
+                    spend: one.spend,
+                };
+            }
             periods[period].absorb(&one);
-            if period == 0 && fate != Fate::Idle {
-                tasks.entry(run.task_id.as_str()).or_default().absorb(&one);
+            if period == 0 {
+                let task = tasks.entry(run.task_id.as_str()).or_default();
+                task.absorb(&one);
+                task.no_change_streak = if agent_no_changes {
+                    task.no_change_streak + 1
+                } else {
+                    0
+                };
             }
         }
         Self {
@@ -261,6 +353,7 @@ impl Report {
 mod tests {
     use super::super::usage::{Line, Role};
     use super::*;
+    use crate::store::insights::Wait;
     use std::collections::HashMap;
     use std::path::PathBuf;
 
@@ -280,7 +373,9 @@ mod tests {
             reason: None,
             agent: false,
             transcript: None,
-            asked: false,
+            waits: Vec::new(),
+            review_block: None,
+            follow_up: None,
         }
     }
 
@@ -523,13 +618,21 @@ mod tests {
     #[test]
     fn a_resumed_run_is_timed_by_its_last_segment_and_counts_as_having_asked() {
         let mut resumed = executed("a", day(), RunStatus::Success, 0, "/s");
-        resumed.asked = true;
         // The human answered six hours later; omp then worked five minutes.
         let answered = resumed.created_at + TimeDelta::hours(6);
+        resumed.waits.push(Wait {
+            kind: WaitKind::Human,
+            since: resumed.created_at,
+            until: Some(answered),
+        });
         resumed.started_at = Some(answered);
         resumed.finished_at = Some(answered + TimeDelta::minutes(5));
         let mut waiting = executed("a", day(), RunStatus::Attention, 0, "/w");
-        waiting.asked = true;
+        waiting.waits.push(Wait {
+            kind: WaitKind::Human,
+            since: waiting.created_at,
+            until: None,
+        });
         waiting.finished_at = None;
         let runs = [
             resumed,

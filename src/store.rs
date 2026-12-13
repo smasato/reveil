@@ -3,6 +3,7 @@
 //! Run state, its audit event and scheduler cursors are stored durably.
 //! Unsupported schemas and corruption are errors, never empty history.
 
+mod continuity;
 mod events;
 pub(crate) use events::{Baseline, RunEvent};
 pub(crate) mod insights;
@@ -323,6 +324,8 @@ fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
 /// allows read-only CLI readers alongside it.
 pub struct Store {
     conn: Connection,
+    /// A reader may open an older v8 database before the first new daemon start.
+    has_continuity: bool,
 }
 
 impl Store {
@@ -365,7 +368,11 @@ impl Store {
             .wrap_err("enable foreign keys")?;
         conn.pragma_update(None, "synchronous", "FULL")
             .wrap_err("set synchronous")?;
-        Ok(Store { conn })
+        continuity::initialize(&conn)?;
+        Ok(Store {
+            conn,
+            has_continuity: true,
+        })
     }
 
     /// Read committed history without creating or repairing a missing database.
@@ -405,7 +412,11 @@ impl Store {
             .wrap_err("set busy timeout")?;
         check_version(path, user_version(&conn)?)?;
         check_required_schema(&conn)?;
-        Ok(Store { conn })
+        let has_continuity = continuity::available(&conn)?;
+        Ok(Store {
+            conn,
+            has_continuity,
+        })
     }
 
     /// Persist the full run record and append an audit event for this state
@@ -508,6 +519,18 @@ impl Store {
             params![run.id, encode_time(run.updated_at), reason, event],
         )
         .wrap_err("insert run event")?;
+        // A resumed run can withdraw an earlier success. Never delete context
+        // from a different, newer run of the same task.
+        if run.segment > 0 && !run.status.is_success() {
+            tx.execute(
+                "DELETE FROM task_memory WHERE task_id=?1 AND source_run=?2",
+                params![run.task_id, run.id],
+            )?;
+            tx.execute(
+                "DELETE FROM follow_ups WHERE task_id=?1 AND source_run=?2",
+                params![run.task_id, run.id],
+            )?;
+        }
         tx.commit().wrap_err("commit save transaction")
     }
 
@@ -1416,6 +1439,29 @@ mod tests {
             store.save(&second, "duplicate").is_err(),
             "the index rejects a second owner even if a caller skips branch_taken"
         );
+    }
+
+    #[test]
+    fn previous_v8_history_stays_readable_before_and_after_opening_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut db, path) = store(&dir);
+        db.save(&fixture("legacy"), "preserved").unwrap();
+        db.conn
+            .execute_batch("DROP TABLE follow_ups; DROP TABLE task_memory")
+            .unwrap();
+        drop(db);
+        let reader = Store::open_readonly(&path).unwrap();
+        assert_eq!(reader.events("legacy").unwrap()[0]["reason"], "preserved");
+        assert!(!continuity::available(&reader.conn).unwrap());
+        drop(reader);
+
+        let writer = Store::open(&path).unwrap();
+        assert_eq!(writer.events("legacy").unwrap()[0]["reason"], "preserved");
+        assert!(writer.due_follow_ups(Utc::now()).unwrap().is_empty());
+        writer.conn.execute_batch("DROP TABLE task_memory").unwrap();
+        // A missing half of the extension is damage, not a fresh database.
+        assert!(Store::open(&path).is_err());
+        assert!(Store::open_readonly(&path).is_err());
     }
 
     #[test]

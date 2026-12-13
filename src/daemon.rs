@@ -28,7 +28,10 @@ use tokio::{
 };
 
 mod capacity;
+mod continuity;
 mod merged_pr;
+mod report;
+use report::{Report, read_result};
 
 const MAX_FRAME: u64 = 1024 * 1024;
 /// What a stopping daemon answers to requests it accepted but will not handle.
@@ -569,6 +572,7 @@ impl Engine {
         &mut self,
         run: &RunRecord,
         request: Option<Result<NextRun, String>>,
+        is_follow_up: bool,
     ) -> Result<()> {
         let Some(request) = request else {
             return Ok(());
@@ -583,6 +587,9 @@ impl Engine {
                 return Err(
                     "the run was pulled forward for usage; the task keeps its schedule".to_owned(),
                 );
+            }
+            if is_follow_up {
+                return Err("a follow-up cannot replace the regular schedule".into());
             }
             if !run.status.is_success() {
                 return Err(format!(
@@ -674,6 +681,7 @@ impl Engine {
                 let previous_config = std::mem::replace(&mut self.config, Arc::new(next));
                 let was_invalid = self.config_error.take().is_some();
                 self.validate_overrides()?;
+                self.store.reconcile_context(&self.config.tasks)?;
                 let config = Arc::clone(&self.config);
                 for (id, task) in &config.tasks {
                     let previous = previous_config.tasks.get(id);
@@ -724,6 +732,7 @@ impl Engine {
             .collect();
         // The configuration may have changed while the daemon was stopped.
         self.validate_overrides()?;
+        self.store.reconcile_context(&self.config.tasks)?;
         self.restore_pulled(Utc::now())?;
         self.store.release_inactive_locks()?;
         self.cancel_queue("pending queue discarded after scheduler restart")?;
@@ -911,7 +920,7 @@ impl Engine {
             Some((
                 "task already queued, running, awaiting attention or manually blocked".to_string(),
                 "same-task overlap skipped",
-                RunEvent::State,
+                RunEvent::TaskLocked,
             ))
         } else {
             None
@@ -1278,13 +1287,15 @@ impl Engine {
             .tracked()?
             .into_iter()
             .partition(|run| run.status == RunStatus::Queued && !run.released);
-        if queue.is_empty() {
+        let checks = self.ready_checks(Utc::now())?;
+        let waiting = queue.len() + checks.len();
+        if waiting == 0 {
             self.queue_waiting = false;
             return Ok(());
         }
         // A tracked run could not be observed: nothing new starts.
         if self.backend_uncertain {
-            self.announce_wait(queue.len());
+            self.announce_wait(waiting);
             return Ok(());
         }
         let mut available = self
@@ -1301,7 +1312,7 @@ impl Engine {
         if let Err(error) = self.tern()?.reachable().await {
             tracing::debug!(%error, "Tern probe failed");
             self.backend_uncertain = true;
-            self.announce_wait(queue.len());
+            self.announce_wait(waiting);
             return Ok(());
         }
         self.queue_waiting = false;
@@ -1332,9 +1343,10 @@ impl Engine {
                     run.summary = Some(format!(
                         "another run acquired the task lock while queued: {blocker}"
                     ));
-                    self.persist(
+                    self.persist_event(
                         &mut run,
                         "queued occurrence skipped after native resume acquired task lock",
+                        RunEvent::TaskLocked,
                     )?;
                     continue;
                 }
@@ -1363,23 +1375,58 @@ impl Engine {
             };
             run.repo = task.repo.clone();
             run.timeout_secs = task.timeout_secs;
-            // Whatever the run waited for in the queue is over.
             run.summary = None;
-            begin_segment(&mut run, Utc::now())?;
-            self.persist(&mut run, "execution slot reserved before the tab exists")?;
+            self.reserve_slot(&mut run, task, Utc::now())?;
             available -= 1;
             resources.hold(task);
-            if let Err(error) = self.launch(run.clone(), Arc::clone(&config)).await {
-                run.status = RunStatus::Failed;
-                run.summary = Some(format!("unable to prepare run: {error:#}"));
-                run.finished_at = Some(Utc::now());
-                run.deadline = None;
-                // Nothing outside reveil's state exists yet.
-                run.released = true;
-                self.persist(&mut run, "run preparation failed")?;
-                self.notify(&run);
-                self.startup_failed(&run)?;
+            self.start_reserved(run, None).await?;
+        }
+        // A follow-up uses spare capacity only after the ordinary queue.
+        for check in checks {
+            if available == 0 || self.dispatch_suspended.is_some() {
+                break;
             }
+            let task = &config.tasks[&check.task_id];
+            let now = Utc::now();
+            if now >= check.expires_at
+                || resources.full(task).is_some()
+                || self.store.blocking(&task.id, None)?.is_some()
+            {
+                continue;
+            }
+            let run = self.start_check(task, &check, now)?;
+            available -= 1;
+            resources.hold(task);
+            self.start_reserved(run, Some(check)).await?;
+        }
+        Ok(())
+    }
+
+    fn reserve_slot(&mut self, run: &mut RunRecord, task: &Task, now: DateTime<Utc>) -> Result<()> {
+        begin_segment(run, now)?;
+        self.persist_event(
+            run,
+            "execution slot reserved before the tab exists",
+            RunEvent::Launch {
+                fingerprint: &task.execution_fingerprint(),
+            },
+        )
+    }
+
+    async fn start_reserved(&mut self, mut run: RunRecord, check: Option<FollowUp>) -> Result<()> {
+        if let Err(error) = self
+            .launch(run.clone(), Arc::clone(&self.config), check)
+            .await
+        {
+            run.status = RunStatus::Failed;
+            run.summary = Some(format!("unable to prepare run: {error:#}"));
+            run.finished_at = Some(Utc::now());
+            run.deadline = None;
+            // Nothing outside reveil's state exists yet.
+            run.released = true;
+            self.persist(&mut run, "run preparation failed")?;
+            self.notify(&run);
+            self.startup_failed(&run)?;
         }
         Ok(())
     }
@@ -1442,12 +1489,15 @@ impl Engine {
         Ok(overlay)
     }
 
-    async fn launch(&mut self, run: RunRecord, config: Arc<Config>) -> Result<()> {
-        let advisor_model = config
-            .tasks
-            .get(&run.task_id)
-            .and_then(|task| task.advisor_model.clone());
-        let overlay = self.prepare_files(&run, advisor_model.as_deref())?;
+    async fn launch(
+        &mut self,
+        run: RunRecord,
+        config: Arc<Config>,
+        check: Option<FollowUp>,
+    ) -> Result<()> {
+        let task = &config.tasks[&run.task_id];
+        let memory = self.store.task_memory(task)?;
+        let overlay = self.prepare_files(&run, task.advisor_model.as_deref())?;
         let directory = self.paths.run_dir(&run.id);
         let tern = self.tern()?;
         let tools = self.tools.clone();
@@ -1482,6 +1532,10 @@ impl Engine {
                     // A worktree check can overwrite the key. Only compare
                     // once every declared input is available.
                     let compare = async |revision: Option<&str>| {
+                        // External state can change without a commit or preflight key change.
+                        if check.is_some() {
+                            return Ok(None);
+                        }
                         compare_inputs(&sender, &id, task, &key, revision, &tools, &log).await
                     };
                     if task.worktree_preflight.is_empty()
@@ -1541,7 +1595,13 @@ impl Engine {
                             return Ok(Some(stop));
                         }
                     }
-                    let text = prompt::initial(task, &run, &prepared.path);
+                    let text = prompt::initial(
+                        task,
+                        &run,
+                        &prepared.path,
+                        memory.as_ref(),
+                        check.as_ref(),
+                    );
                     let instructions = directory.join("initial-prompt.txt");
                     let mut payload = OpenOptions::new()
                         .write(true)
@@ -2109,7 +2169,11 @@ impl Engine {
                     run.status = RunStatus::Attention;
                     run.deadline = None;
                     run.summary = Some("human input required in the run's Tern tab".into());
-                    self.persist(&mut run, "native lifecycle reconciled")?;
+                    self.persist_event(
+                        &mut run,
+                        "native lifecycle reconciled",
+                        RunEvent::HumanWait,
+                    )?;
                     // Nothing in Tern says that a tab waits for an answer.
                     self.notify(&run);
                     return Ok(());
@@ -2127,7 +2191,12 @@ impl Engine {
                             return Ok(());
                         }
                         match read_result(&run.result_path) {
-                            Ok((result, next_run)) => {
+                            Ok(Report {
+                                result,
+                                next_run,
+                                memory,
+                                follow_up,
+                            }) => {
                                 run.status = match result.outcome {
                                     Outcome::Success => RunStatus::Success,
                                     Outcome::NoChanges => RunStatus::NoChanges,
@@ -2139,17 +2208,16 @@ impl Engine {
                                 run.report_stamp = fresh;
                                 run.finished_at = Some(Utc::now());
                                 run.deadline = None;
-                                // The report and the next run it requests
-                                // commit together, so a crash cannot keep one
-                                // without the other.
+                                // Commit all effects of one report before closing its tab.
                                 self.atomically(|engine| {
-                                     let event = if run.status == RunStatus::NoChanges {
-                                         RunEvent::AgentNoChanges
-                                     } else {
-                                         RunEvent::AgentResult
-                                     };
-                                     engine.persist_event(&mut run, "business result and native session committed before tab cleanup", event)?;
-                                    engine.apply_next_run(&run, next_run)
+                                    let event = match run.status {
+                                        RunStatus::NoChanges => RunEvent::AgentNoChanges,
+                                        RunStatus::Attention if engine.pending_pr(&run).is_some() => RunEvent::MergeWait,
+                                        RunStatus::Attention => RunEvent::HumanWait,
+                                        _ => RunEvent::AgentResult,
+                                    };
+                                    engine.persist_event(&mut run, "business result and native session committed before tab cleanup", event)?;
+                                    engine.apply_context(&run, next_run, memory, follow_up)
                                 })?;
                                 if run.status.is_success() {
                                     self.close_success(&mut run).await?;
@@ -2593,6 +2661,25 @@ impl Engine {
                 self.store.release_inactive_locks()?;
                 Ok(json!({"locks": self.store.locks()?}))
             }
+            Command::ClearMemory {
+                task_id,
+                expected_source,
+            } => {
+                if !self.config.tasks.contains_key(&task_id) {
+                    bail!("unknown task {task_id}");
+                }
+                let cleared = self
+                    .store
+                    .clear_memory(&task_id, expected_source.as_deref())?;
+                Ok(json!({"task_id":task_id, "cleared":cleared}))
+            }
+            Command::CancelFollowUp { task_id, key } => {
+                if !self.config.tasks.contains_key(&task_id) {
+                    bail!("unknown task {task_id}");
+                }
+                let cancelled = self.store.delete_follow_up(&task_id, &key)?;
+                Ok(json!({"task_id":task_id, "key":key, "cancelled":cancelled}))
+            }
             Command::Reschedule {
                 task_id,
                 due_at,
@@ -3034,48 +3121,6 @@ fn file_stamp(path: &Path) -> Result<Option<String>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).wrap_err_with(|| format!("inspect {}", path.display())),
     }
-}
-
-/// The business result of `result.json` and, when present, its `next_run`
-/// request. A malformed request is returned as an error string instead of
-/// failing the whole report.
-fn read_result(path: &Path) -> Result<(RunResult, Option<Result<NextRun, String>>)> {
-    let file = File::open(path)?;
-    if file.metadata()?.len() > MAX_FRAME {
-        bail!("result.json exceeds 1 MiB");
-    }
-    let mut reader = std::io::Read::take(file, MAX_FRAME + 1);
-    let mut content = String::new();
-    std::io::Read::read_to_string(&mut reader, &mut content)?;
-    if content.len() as u64 > MAX_FRAME {
-        bail!("result.json exceeds 1 MiB");
-    }
-    let mut value: Value = serde_json::from_str(&content)?;
-    let next_run = value
-        .as_object_mut()
-        .and_then(|fields| fields.remove("next_run"))
-        .filter(|next_run| !next_run.is_null())
-        .map(|next_run| serde_json::from_value::<NextRun>(next_run).map_err(|e| e.to_string()));
-    let result: RunResult = serde_json::from_value(value)?;
-    if result.summary.trim().is_empty() {
-        bail!("summary must not be empty");
-    }
-    for artifact in &result.artifacts {
-        let Some((scheme, remainder)) = artifact.split_once(':') else {
-            bail!("artifact must be an absolute URL: {artifact}");
-        };
-        if scheme.is_empty()
-            || !scheme.starts_with(|character: char| character.is_ascii_alphabetic())
-            || !scheme.chars().all(|character| {
-                character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.')
-            })
-            || remainder.is_empty()
-            || artifact.chars().any(char::is_whitespace)
-        {
-            bail!("invalid artifact URL: {artifact}");
-        }
-    }
-    Ok((result, next_run))
 }
 
 /// omp config overlay for one run: never auto-resume, never wait on `ask`,

@@ -724,16 +724,19 @@ impl Dashboard {
                 }
                 "" | "back" => (),
                 act => {
-                    self.pending = Action::from_event(
-                        act,
-                        self.task
-                            .as_ref()
-                            .filter(|_| self.run.is_none())
-                            .map(|v| &v.value["task"]),
-                        self.run.as_ref().map(|v| &v["run"]),
-                        self.rescheduled(),
-                        !self.status.is_null(),
-                    );
+                    let task = self.task.as_ref().filter(|_| self.run.is_none());
+                    let online = !self.status.is_null();
+                    self.pending = if act == detail::CLEAR_MEMORY {
+                        task.and_then(|task| Action::clear_memory(&task.value, online))
+                    } else {
+                        Action::from_event(
+                            act,
+                            task.map(|task| &task.value["task"]),
+                            self.run.as_ref().map(|v| &v["run"]),
+                            self.rescheduled(),
+                            online,
+                        )
+                    };
                     if self.pending.is_some() {
                         self.notice = None;
                     }
@@ -880,6 +883,63 @@ rrule = "FREQ=DAILY"
         let detail = app.task.unwrap();
         assert_eq!(detail.value["task"]["id"], "daily");
         assert_eq!(detail.occurrence, Some(occurrence));
+    }
+
+    #[tokio::test]
+    async fn clearing_task_memory_requires_confirmation_and_can_be_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(
+            Some(dir.path().join("config.toml")),
+            Some(dir.path().to_owned()),
+        )
+        .unwrap();
+        let mut app = Dashboard {
+            status: json!({"runs": []}),
+            task: Some(TaskDetail {
+                value: json!({
+                    "task": {"id": "report", "enabled": true},
+                    "memory": {"source_run": "report-1", "decision": "Wait for CI"},
+                }),
+                next_run: detail::NextRun::default(),
+                occurrence: None,
+                selected: String::new(),
+            }),
+            ..Default::default()
+        };
+        let doc = tern_sdk::reconcile::Doc::from_view(app.view(180)).unwrap();
+        let button = doc.regions()[0]
+            .as_ref()
+            .unwrap()
+            .children()
+            .iter()
+            .find(|node| node.id() == "main.memory")
+            .unwrap()
+            .children()
+            .iter()
+            .find(|node| node.props().get("text").and_then(Value::as_str) == Some("Clear memory"))
+            .unwrap();
+        let clear = || {
+            Input::Event(Event::Action(tern_sdk::wire::Action {
+                id: button.id().into(),
+                act: "click".into(),
+                ..Default::default()
+            }))
+        };
+
+        app.handle(&paths, clear()).await.unwrap();
+        let text = app.view(180).plain(180);
+        assert!(text.contains("Clear task memory for report?") && text.contains("[Confirm]"));
+
+        app.handle(&paths, Input::Key(Key::named("escape")))
+            .await
+            .unwrap();
+        let text = app.view(180).plain(180);
+        assert!(!text.contains("[Confirm]") && text.contains("Wait for CI"));
+
+        app.status = Value::Null;
+        app.handle(&paths, clear()).await.unwrap();
+        let text = app.view(180).plain(180);
+        assert!(!text.contains("[Confirm]") && text.contains("Wait for CI"));
     }
 
     #[test]
