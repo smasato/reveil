@@ -1,28 +1,64 @@
-# reveil
+<h1 align="center">
+  <img src="docs/public/reveil.svg" alt="reveil のロゴ" width="160" height="160">
+  <br>
+  reveil
+</h1>
 
-reveil は、手元の Mac でプロンプトを定期的に omp に実行させる CLI スケジューラです。対象リポジトリ、実行時刻、プロンプトを TOML に書きます。デーモンが予定に合わせてリモートブランチを fetch し、実行ごとに専用の worktree と Tern のタブを作ります。
+<p align="center">
+  <a href="#必要なもの"><img alt="macOS" src="https://img.shields.io/badge/platform-macOS-416B78?style=for-the-badge"></a>
+  <a href="Cargo.toml"><img alt="Rust 1.95 以上" src="https://img.shields.io/badge/Rust-1.95%2B-A44C30?style=for-the-badge"></a>
+</p>
 
-作業内容はプロンプトで決めます。たとえば「平日の朝に依存関係を調べ、更新があるときだけ PR を作る」と指示できます。reveil は実行結果と会話を記録し、承認や確認が必要なときはタブを残して通知します。Web UI や専用の PR・CI ワークフローはありません。
+<p align="center"><strong>手元の Mac で omp の定期実行を管理する CLI</strong></p>
 
-- 初めて使う：[インストール](#インストール)・[クイックスタート](#クイックスタート)・[launchd による常駐](#launchd-による常駐)
-- 日々の操作：[操作コマンド](#操作コマンド)・[シェル補完](#シェル補完)・[Tern のダッシュボード](#tern-のダッシュボード)
-- タスクを設計する：[設定](#設定)・[スケジュール](#スケジュール)・[引き継ぎと追加確認](#引き継ぎと追加確認)・[同時実行とロック](#同時実行とロック)・[起動前チェック](#起動前チェック)・[使用量に合わせた先送りと先取り](#使用量に合わせた先送りと先取り)
-- 実行を調べる：[Tern での実行](#tern-での実行)・[結果と復旧](#結果と復旧)・[トラブルシューティング](#トラブルシューティング)・[保存先と通知](#保存先と通知)・[開発](#開発)
+<p align="center">
+  <a href="#インストール">インストール</a> ·
+  <a href="#クイックスタート">クイックスタート</a> ·
+  <a href="#操作コマンド">操作コマンド</a> ·
+  <a href="#tern-のダッシュボード">ダッシュボード</a> ·
+  <a href="#リファレンス">リファレンス</a>
+</p>
+
+## reveil とは
+
+reveil は、指定した時刻にリポジトリごとのプロンプトを omp に渡すスケジューラです。
+たとえば、平日の朝 9 時に README と `Cargo.toml` の Rust 要件を照合するタスクを、`~/.config/reveil/config.toml` にこう書けます。
+
+```toml
+[tasks.rust-version]
+repo = "~/src/example"
+base_branch = "main"
+enabled = true
+timezone = "Asia/Tokyo"
+rrule = "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"
+dtstart = "2026-01-05T09:00:00"
+sources = ["Cargo.toml", "README.md"]
+prompt = """
+Cargo.toml の rust-version と README.md の Rust 要件を比べてください。
+異なる場合は両方の値と該当箇所を報告してください。ファイルは変更しないでください。
+"""
+```
+
+- [変更があるときだけ実行する](#対象ファイルに変更があるときだけ実行する)。前回の確認後に対象ファイルもタスクの内容も変わっていなければ、`sources` の指定により omp の起動を省きます。
+- [専用の worktree で作業する](#作業場所とブランチ)。この例では `origin/main` を fetch し、取得したコミットから作業を始めます。手元の未コミットの変更は含みません。
+- [Tern で結果を確認する](#tern-のダッシュボード)。reveil は実行ごとにタブを開き、結果と会話を保存します。承認や返答が必要なときはタブを残し、macOS に通知します。
+
+依存関係の更新や PR の作成もプロンプトで指示できます。専用の PR・CI ワークフローや Web UI はありません。
 
 ## インストール
 
 ### 必要なもの
 
-- macOS と開発ツール。ビルドには Rust 1.95 以上が必要です。以下の手順では [mise.toml](mise.toml) で指定した Rust を使います。
-- 起動済みの Tern。reveil は `PATH` 上の `tern`、なければ `/Applications/Tern.app/Contents/MacOS/tern` を使います。Tern 自体の起動・停止・再起動は行いません。
-- 同じユーザーのログインシェルで認証済みの `omp`。対象リポジトリのリモートから `git fetch` できることも確認してください。
-- worktree の配置とフックを設定した Worktrunk（`wt`）。プロジェクトフックを使う場合は、対象リポジトリで内容を確認して `wt config approvals add` で承認しておきます。デーモンは端末なしで `wt` を実行し、`--yes` は渡しません。
+- macOS、開発ツール、Rust 1.95 以上。以下の手順では [mise](https://mise.jdx.dev/) で [mise.toml](mise.toml) に指定した Rust をインストールします。
+- 起動済みの Tern。reveil は `PATH` 上の `tern`、なければ `/Applications/Tern.app/Contents/MacOS/tern` を使います。Tern 自体は起動・停止しません。
+- 同じユーザーのログインシェルで認証済みの `omp` と、対象リポジトリで `git fetch` できる環境。
+- worktree の配置とフックを設定した Worktrunk（`wt`）。プロジェクトフックを使う場合は、対象リポジトリで内容を確認し、`wt config approvals add` で承認してください。
 
-reveil は `wt` に `REVEIL_RUN=1` を渡します。エディタを開くなど、人が使うときだけ必要なフックはこの変数で判別できます。
+デーモンは端末なしで `wt` を実行し、`--yes` は渡しません。エディタを開くなど、手動操作のときだけ必要なフックは、reveil が `wt` に渡す `REVEIL_RUN=1` で判別できます。
 
 ### ソースからビルドする
 
-このリポジトリで実行します。`~/.local/bin` を `PATH` に含めてください。
+`~/.local/bin` を `PATH` に含め、reveil のリポジトリのルートで実行します。
 
 ```sh
 mise trust
@@ -37,47 +73,37 @@ reveil --version
 
 ## クイックスタート
 
-最初は定期実行を無効にしたまま、リポジトリの `README.md` を読むタスクを手動で試します。
+まず、README のセットアップ手順を要約するタスクを手動で 1 回だけ試します。定期実行は最後に有効にします。
 
 ### 1. タスクを作る
 
+`README.md` がある**対象リポジトリのルート**で実行します。`origin/main` 以外を使う場合は `--base-remote` と `--base-branch` を変更してください。
+
 ```sh
 reveil config init
-reveil config edit
 ```
 
-`config init` は `~/.config/reveil/config.toml` を作成します。既にある場合は `init` を省いてください。`config edit` は `$VISUAL`、未設定なら `$EDITOR` で開きます。
-
-次のブロックをファイルの末尾に追加します。`repo` は手元のリポジトリ、`base_branch` はリモートにあるブランチに変更してください。例では `origin/main` を使います。
-
-```toml
-[tasks.readme-check]
-description = "README のセットアップ手順を確認する"
-repo = "~/src/example"
-base_branch = "main"
-enabled = false
-timezone = "Asia/Tokyo"
-rrule = "FREQ=DAILY"
-dtstart = "2026-01-01T09:00:17"
-timeout = "10m"
-prompt = """
-worktree の README.md だけを読み、セットアップ手順を日本語で短く要約してください。
-リポジトリの変更、スクリプトの実行、インストール、コミット、push はしないでください。
-確認できたら no_changes で報告し、summary に要約を入れてください。
-確認できなければ、成功扱いにせず理由を報告してください。
-"""
-```
+`~/.config/reveil/config.toml` が既にある場合は `init` を省きます。`task add` は定期実行を無効にした状態で、このファイルにタスクを追加します。
 
 ```sh
+reveil task add readme-check \
+  --repo "$PWD" --base-remote origin --base-branch main \
+  --timezone Asia/Tokyo --rrule "FREQ=DAILY" --dtstart "2026-01-01T09:00:00" \
+  --timeout 10m \
+  --prompt "README.md だけを読み、セットアップ手順を日本語で短く要約してください。
+ファイルの変更、スクリプトの実行、インストール、コミット、push はしないでください。
+確認できたら no_changes で報告し、summary に要約を入れてください。
+確認できなければ成功扱いにせず、理由を報告してください。"
+
 reveil config check
 reveil task show readme-check
 ```
 
-`config check` は設定全体を検証します。リモートへの接続や `wt` のフック、omp の起動は次の手動実行で確認します。
+`config check` は設定全体を検証します。リモートへの接続、`wt` のフック、omp の起動は手動実行で確認します。
 
 ### 2. デーモンを起動する
 
-別のターミナルで次を実行し、そのままにします。既に常駐させている場合は不要です。同じ設定ファイルまたは同じ状態ディレクトリを使うデーモンは多重起動できません。
+別のターミナルで次のコマンドを実行し、起動したままにします。既に常駐している場合は次に進んでください。同じ設定ファイルまたは状態ディレクトリを使うデーモンは多重起動できません。
 
 ```sh
 reveil daemon run
@@ -92,61 +118,85 @@ reveil daemon status
 reveil run readme-check
 ```
 
-`run` はキューに追加した実行の `id` を表示し、完了を待たずに戻ります。次の `RUN_ID` をその値に置き換えます。
+`run` は実行をキューに追加し、完了を待たずに戻ります。表示された `id` で次の `RUN_ID` を置き換えてください。
 
 ```sh
-reveil history readme-check
+reveil wait RUN_ID
 reveil show RUN_ID
 ```
 
-Tern では `reveil history readme-check -i` で行を選んでも詳細を開けます。`status` が `no_changes` になり、`summary` に要約があれば確認完了です。タブが閉じた後も結果は残ります。進まない場合は[結果と復旧](#結果と復旧)を参照してください。
+`status` が `no_changes` で、`summary` に要約があれば成功です。タブが閉じた後も `reveil history readme-check` で履歴を確認できます。進まない場合は[結果と復旧](#結果と復旧)を参照してください。
 
-### 4. 定期実行を有効にする
+### 4. 定期実行を有効にする（任意）
+
+試すだけなら `reveil daemon stop` で手順 2 のデーモンを終了します。毎朝 9 時（日本時間）に実行するには、次のコマンドで予定を有効にします。
 
 ```sh
 reveil task enable readme-check
 reveil task list
 ```
 
-この例では毎日 09:00:17 JST に実行します。`NEXT RUN` は表示端末の現地時刻です。試すだけなら有効にする必要はありません。
+`NEXT RUN` は端末の現地時刻です。ログイン時にデーモンを自動起動するには、[launchd による常駐](#launchd-による常駐)に進んでください。
 
-定期実行を止めるには `reveil task disable readme-check` を使います。既に始まった作業は止まりません。フォアグラウンド起動から常駐に切り替える場合は、[launchd による常駐](#launchd-による常駐)に進んでください。
+定期実行だけを止めるには `reveil task disable readme-check` を使います。既に始まった作業は止まりません。
 
 ## 操作コマンド
 
 `TASK` は設定のタスクキー、`RUN_ID` は 1 回の実行の ID です。同じタスクでも実行ごとに ID が変わります。`resume` は同じ ID のまま作業を続けます。
 
-| 目的 | コマンド |
+| コマンド | 目的 |
 | --- | --- |
-| タスクと次回の予定を時刻順に見る | `reveil task list` |
-| 設定、展開後のプロンプト、次回の予定、直近 10 件の履歴を見る | `reveil task show TASK` |
-| 設定値の継承元とプロンプトの組み立て順を調べる | `reveil task show TASK --explain` |
-| 設定、常駐環境、ツール、Tern の接続を[診断する](#トラブルシューティング) | `reveil doctor` |
-| 実行をキューに入れられるか、何も起動せず調べる | `reveil run TASK --dry-run` |
-| 有効・無効を問わず 1 回実行する | `reveil run TASK` |
-| 実行枠、キュー、追跡中の実行、設定エラーを調べる | `reveil status` |
-| 人の対応が必要な実行と、可能な操作を見る | `reveil attention` |
-| 実行の結果または人の対応待ちになるまで待つ | `reveil wait RUN_ID --timeout 30m` |
-| 直近 7 日間の実績と費用を前の 7 日間と比べる | `reveil insights --days 7 --compare previous` |
-| 今後 24 時間の予定と時間帯ごとの負荷を見る | `reveil schedule --next 24h --group-by hour --estimate-load` |
-| 新しい順に履歴を見る。既定は 20 件 | `reveil history [TASK] [--limit N]` |
-| 結果、作業場所、成果物、時系列のイベントを見る | `reveil show RUN_ID` |
-| 未開始なら取り消し、開始後なら中断する | `reveil interrupt RUN_ID` |
-| 同じ worktree と会話で作業を再開する | `reveil resume RUN_ID` |
-| 作業を再開せず、同じタスクの次の実行を許可する | `reveil clear RUN_ID` |
-| 定期実行を有効・無効にする | `reveil task enable TASK` / `reveil task disable TASK` |
-| [次回だけ予定を変える](#次回実行の変更) | `reveil task reschedule TASK --after 2h` |
-| [次の実行への引き継ぎ](#引き継ぎと追加確認)を見る | `reveil task memory show TASK` |
-| 実行履歴を残して引き継ぎを削除する | `reveil task memory clear TASK` |
-| 予約済みの追加確認とそのキーを見る | `reveil task follow-up list TASK` |
-| 指定したキーの追加確認だけを取り消す | `reveil task follow-up cancel TASK KEY` |
-| デーモンの稼働を確認する。停止中は終了コード 1 | `reveil daemon status` |
-| デーモンを正常終了する。実行中の omp は止めない | `reveil daemon stop` |
-| 起動の連続失敗で停止した自動実行を再開する | `reveil daemon resume` |
+| `reveil task list` | タスクを次回の実行時刻順に見る |
+| `reveil task show TASK` | 設定、展開後のプロンプト、次回の予定、直近 10 件の履歴を見る |
+| `reveil run TASK --dry-run` | 何も起動せずにキューに追加できるか調べる |
+| `reveil run TASK` | 定期実行の有効・無効を問わず 1 回実行する |
+| `reveil status` | 実行枠、キュー、追跡中の実行、設定エラーを調べる |
+| `reveil attention` | 人の対応が必要な実行と、可能な操作を見る |
+| `reveil history [TASK] [--limit N]` | 新しい順に履歴を見る。既定は 20 件 |
+| `reveil show RUN_ID` | 結果、作業場所、成果物、時系列のイベントを見る |
+| `reveil interrupt RUN_ID` | 未開始なら取り消し、開始後なら中断する |
+| `reveil resume RUN_ID` | 同じ worktree と会話で作業を再開する |
+| `reveil clear RUN_ID` | 作業を再開せず、同じタスクの次の実行を許可する |
+| `reveil ui` | [Tern のダッシュボード](#tern-のダッシュボード)を開く |
+| `reveil doctor` | 設定、常駐環境、ツール、Tern への接続を[診断する](#トラブルシューティング) |
+
+<details>
+<summary>設定の編集、予定の変更、引き継ぎ、集計、デーモンの操作</summary>
+
+| コマンド | 目的 |
+| --- | --- |
+| `reveil config edit` | 設定ファイルを `$VISUAL`、未設定なら `$EDITOR` で開く |
+| `reveil task show TASK --explain` | 設定値の継承元とプロンプトの組み立て順を調べる |
+| `reveil task enable TASK` / `reveil task disable TASK` | 定期実行を有効・無効にする |
+| `reveil task reschedule TASK --after 2h` | [次回だけ予定を変える](#次回実行の変更) |
+| `reveil task memory show TASK` | [次の実行への引き継ぎ](#引き継ぎと追加確認)を見る |
+| `reveil task memory clear TASK` | 実行履歴を残して引き継ぎを削除する |
+| `reveil task follow-up list TASK` | 予約済みの追加確認とそのキーを見る |
+| `reveil task follow-up cancel TASK KEY` | 指定したキーの追加確認だけを取り消す |
+| `reveil wait RUN_ID --timeout 30m` | 実行が完了するか、人の対応待ちになるまで待つ |
+| `reveil insights --days 7 --compare previous` | 直近 7 日間の実績と費用を前の 7 日間と比べる |
+| `reveil schedule --next 24h --group-by hour --estimate-load` | 今後 24 時間の予定と時間帯ごとの負荷を見る |
+| `reveil daemon status` | デーモンの稼働を確認する。停止中は終了コード 1 |
+| `reveil daemon stop` | デーモンを正常終了する。実行中の omp は止めない |
+| `reveil daemon resume` | 起動の連続失敗で停止した自動実行を再開する |
+
+</details>
 
 CLI はデーモンを暗黙に起動しません。停止中も設定の確認・編集、保存済みの履歴、`schedule`、`insights`、`task memory show`、`task follow-up list` を使えます。実行操作、`run --dry-run`、`status`、次回の変更、引き継ぎの削除、追加確認の取り消し、名前付きロックの操作にはデーモンが必要です。CLI の更新後は、新しい操作を使う前に[常駐版も更新](#常駐版の更新)してください。
 
-### テキストと JSON
+## リファレンス
+
+| 目的 | 関連する項目 |
+| --- | --- |
+| 日々の作業を確認する | [Tern のダッシュボード](#tern-のダッシュボード) · [対応待ち](#対応が必要な実行を調べる) · [履歴の絞り込み](#履歴を絞り込む) · [実績と予定の分析](#実績と予定を分析する) |
+| タスクを書く | [設定](#設定) · [設定項目](#設定項目) · [タスクファイルとスニペット](#タスクファイルとスニペット) · [検証と編集](#検証と編集) |
+| 実行時刻を決める | [スケジュール](#スケジュール) · [次回だけの変更](#次回実行の変更) · [引き継ぎと追加確認](#引き継ぎと追加確認) |
+| 実行回数や負荷を抑える | [起動前チェック](#起動前チェック) · [同時実行とロック](#同時実行とロック) · [使用量に合わせた先送りと先取り](#使用量に合わせた先送りと先取り) |
+| 実行を追跡・復旧する | [Tern での実行](#tern-での実行) · [結果と復旧](#結果と復旧) · [マージ後の自動解除](#マージ後の自動解除) · [トラブルシューティング](#トラブルシューティング) |
+| CLI をスクリプトから使う | [テキストと JSON](#テキストと-json) · [条件付き操作](#実行前の確認と条件付き操作) · [エラーと保存結果](#json-のエラーと保存結果) |
+| 環境を整える | [シェル補完](#シェル補完) · [launchd による常駐](#launchd-による常駐) · [保存先と通知](#保存先と通知) · [開発](#開発) |
+
+## テキストと JSON
 
 Tern では `task list`、`task show`、`status`、`history`、`show` を表やカードで表示し、すぐにシェルへ戻ります。通常の端末やパイプではテキストになります。Tern でテキストに固定するには `TERN_TSP=0 reveil task list` を使います。
 
