@@ -97,6 +97,7 @@ pub(crate) struct ReviewBlock {
 /// What Insights reads of one run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RunFacts {
+    pub id: String,
     pub task_id: String,
     pub created_at: DateTime<Utc>,
     pub first_started_at: Option<DateTime<Utc>>,
@@ -360,6 +361,7 @@ impl Store {
             };
 
             facts.push(RunFacts {
+                id: id.to_owned(),
                 task_id: row.get(1)?,
                 created_at: decode_time(row.get(2)?)?,
                 first_started_at: decode_opt_time(row.get(3)?)?,

@@ -1824,12 +1824,6 @@ async fn show(command: ShowCmd, paths: &Paths, json: bool) -> Result<()> {
     tern::emit(json, &value, tern::show)
 }
 
-/// A run with all of its events as `{"run", "events"}`, read in as many
-/// daemon replies as its size takes.
-async fn load_run(run_id: &str, paths: &Paths) -> Result<Value> {
-    history::show::run(run_id, paths).await
-}
-
 fn offline_store(paths: &Paths) -> Result<Store> {
     if !paths.database.try_exists()? {
         return Err(CommandError::new(ErrorCode::DaemonUnavailable, format!(

@@ -69,6 +69,15 @@ pub(super) struct Holder {
     pub until: DateTime<Utc>,
 }
 
+/// Occupancy and contention inside one time bucket.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct BucketUse {
+    pub busy: f64,
+    pub peak: f64,
+    pub full: f64,
+    pub waiting: f64,
+}
+
 /// The use of the slots or of one resource over the window.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct PoolUse {
@@ -82,8 +91,7 @@ pub(super) struct PoolUse {
     pub full: f64,
     /// Expected run-seconds that runs waited for room here.
     pub waiting: f64,
-    /// The holder-seconds and the most holders inside each bucket.
-    pub buckets: Vec<(f64, f64)>,
+    pub buckets: Vec<BucketUse>,
 }
 
 /// How long a run is expected to wait for its start.
@@ -105,8 +113,10 @@ pub(super) struct Projection {
     pub waiting: Vec<f64>,
     /// Expected number of runs that start late.
     pub delayed: f64,
-    /// The runs that wait longest, longest first.
+    /// The starts that waited longest, longest first.
     pub longest: Vec<Delay>,
+    /// The longest wait that had not ended when the window closed.
+    pub oldest_waiter: Option<Delay>,
     /// Expected launches lost because an earlier run of the task still
     /// waited when its next occurrence came due.
     pub skipped: f64,
@@ -207,18 +217,21 @@ impl Sim<'_> {
             let secs = (stop - self.clock) as f64 / 1e6;
             let since = DateTime::from_timestamp_micros(self.clock);
             for (pool, used) in self.out.pools.iter_mut().enumerate() {
-                let (held, kept) = (self.held[pool], self.kept[pool]);
-                used.busy += held * secs;
-                used.waiting += kept * secs;
-                self.out.waiting[self.bucket] += kept * secs;
-                let (spent, most) = &mut used.buckets[self.bucket];
-                *spent += held * secs;
-                *most = most.max(held);
+                let held = self.held[pool];
+                let (busy, waiting) = (held * secs, self.kept[pool] * secs);
+                used.busy += busy;
+                used.waiting += waiting;
+                self.out.waiting[self.bucket] += waiting;
+                let bucket = &mut used.buckets[self.bucket];
+                bucket.busy += busy;
+                bucket.peak = bucket.peak.max(held);
+                bucket.waiting += waiting;
                 if held > used.peak + EPS {
                     (used.peak, used.peak_at) = (held, since);
                 }
                 if held > used.limit as f64 - EPS {
                     used.full += secs;
+                    bucket.full += secs;
                 }
             }
             self.clock = stop;
@@ -347,6 +360,20 @@ impl Sim<'_> {
         longest.sort_by(|a, b| b.secs.total_cmp(&a.secs).then(a.job.cmp(&b.job)));
         longest.truncate(LONGEST);
         self.out.longest = longest;
+        self.out.oldest_waiter = self
+            .lines
+            .iter()
+            .filter_map(|line| {
+                let job = line.entries.front()?.job;
+                let arrived = self.jobs[job].due.timestamp_micros().max(self.edges[0]);
+                (arrived < end).then_some((arrived, job, line.kept_by))
+            })
+            .min()
+            .map(|(arrived, job, pool)| Delay {
+                job,
+                pool,
+                secs: (end - arrived) as f64 / 1e6,
+            });
         self.out
     }
 }
@@ -368,7 +395,7 @@ pub(super) fn project(
     let pools: Vec<PoolUse> = limits
         .map(|limit| PoolUse {
             limit,
-            buckets: vec![(0.0, 0.0); buckets],
+            buckets: vec![BucketUse::default(); buckets],
             ..PoolUse::default()
         })
         .collect();
@@ -474,7 +501,23 @@ mod tests {
         assert_eq!((slots.limit, slots.busy, slots.full), (1, 1800.0, 1800.0));
         assert_eq!((slots.peak, slots.peak_at), (1.0, Some(at(3000))));
         // The second run starts in the next hour, where most of the work is.
-        assert_eq!(slots.buckets, [(600.0, 1.0), (1200.0, 1.0)]);
+        assert_eq!(
+            slots.buckets,
+            [
+                BucketUse {
+                    busy: 600.0,
+                    peak: 1.0,
+                    full: 600.0,
+                    waiting: 600.0,
+                },
+                BucketUse {
+                    busy: 1200.0,
+                    peak: 1.0,
+                    full: 1200.0,
+                    waiting: 600.0,
+                },
+            ]
+        );
         assert_eq!(slots.waiting, 1200.0);
         assert_eq!(projection.waiting, [600.0, 600.0]);
         assert_eq!(projection.delayed, 1.0);
@@ -581,5 +624,6 @@ mod tests {
         assert_eq!((cut.pools[0].busy, cut.pools[0].waiting), (400.0, 700.0));
         assert_eq!((cut.beyond, cut.unstarted), (100.0, 1.0));
         assert_eq!(cut.longest, [delay(1, 300.0, 0)]);
+        assert_eq!(cut.oldest_waiter, Some(delay(0, 400.0, 0)));
     }
 }

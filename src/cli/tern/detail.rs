@@ -1,48 +1,95 @@
-//! One task: schedule, recent runs and effective configuration.
+//! Task detail, with sectioned controls for the dashboard and a full printout.
 
 use super::{
     EMPTY, OMP_DEFAULT, actions::Action, field, items, local_time, model_name, relative, run_table,
     run_tone, status_label, timestamp, upcoming::Origin,
 };
-use crate::cli::{
-    configured_task, load_history, plural, saved_overrides, task_config, task_json, task_next,
-    task_store,
+use crate::{
+    cli::{
+        config_error, configured_task, load_history, plural, saved_overrides, source_label,
+        task_config, task_json, task_next, task_store,
+    },
+    config::explain::{self, Scope},
+    model::Task,
+    paths::Paths,
 };
-use crate::paths::Paths;
 use chrono::{DateTime, Local, NaiveDate, TimeZone, Timelike, Utc};
-use eyre::Result;
+use chrono_tz::Tz;
+use eyre::{Context, Result};
 use serde_json::{Value, json};
 use std::time::Duration;
-use tern_sdk::ui::{self, SelectOption, StatItem, Tone};
-use tern_sdk::{Event, View};
+use tern_sdk::ui::{self, Icon, SelectOption, Span, StatItem, Text, Tone};
+use tern_sdk::{Event, Node, View};
 
 /// Runs listed under a task.
 const HISTORY_LIMIT: usize = 10;
 
 pub(super) const CLEAR_MEMORY: &str = "Clear-memory";
+const SECTION: &str = "detail-section";
+const CANCEL_FOLLOW_UP: &str = "cancel-follow-up-";
 
 /// The task detail remains useful even when saved state or runs cannot be read.
 pub(crate) async fn load(paths: &Paths, id: &str) -> Result<Value> {
-    let mut value = task_snapshot(paths, id)?;
+    Ok(with_history(paths, id, task_snapshot(paths, id)?).await)
+}
+
+pub(super) fn task_snapshot(paths: &Paths, id: &str) -> Result<Value> {
+    let config = task_config(paths)?;
+    let task = configured_task(&config, id)?;
+    snapshot(paths, task, task_json(task, &config, paths), false)
+}
+
+/// Explain the same config resolution used by the daemon, without adding
+/// UI-only provenance or cancellation tokens to `task show --json`.
+pub(super) async fn load_dashboard(paths: &Paths, id: &str) -> Result<Value> {
+    let explanation = explain::load(&paths.config, id)
+        .wrap_err_with(|| format!("cannot explain task {id} from {}", paths.config.display()))
+        .map_err(config_error)?;
+    let task = &explanation.task;
+    let task_file = source_label(paths, &explanation.task_file);
+    let main_file = source_label(paths, &paths.config);
+    let mut task_value = serde_json::to_value(task)?;
+    let sources = explanation
+        .fields
+        .into_iter()
+        .map(|(key, source)| {
+            let (scope, file) = match source.scope {
+                Scope::Task => ("task", &task_file),
+                Scope::TaskFileDefaults => ("task-file defaults", &task_file),
+                Scope::MainDefaults => ("main defaults", &main_file),
+                Scope::BuiltIn => return (key.into(), "reveil built-in".into()),
+                Scope::Omp => return (key.into(), "omp settings".into()),
+            };
+            let line = source.line.expect("declared setting has a source line");
+            (key.into(), format!("{file}:{line} ({scope})").into())
+        })
+        .collect::<serde_json::Map<String, Value>>();
+    task_value["source"] = task_file.into();
+    let mut value = snapshot(paths, task, task_value, true)?;
+    value["configuration_sources"] = Value::Object(sources);
+    Ok(with_history(paths, id, value).await)
+}
+
+async fn with_history(paths: &Paths, id: &str, mut value: Value) -> Value {
     match load_history(paths, Some(id), HISTORY_LIMIT).await {
         Ok(history) => value["history"] = history,
         Err(error) => value["history_error"] = format!("{error:#}").into(),
     }
-    Ok(value)
+    value
 }
 
-fn task_snapshot(paths: &Paths, id: &str) -> Result<Value> {
-    let config = task_config(paths)?;
-    let task = configured_task(&config, id)?;
+fn snapshot(paths: &Paths, task: &Task, task_value: Value, guarded: bool) -> Result<Value> {
     let store = task_store(paths);
     let overrides = saved_overrides(&store);
     let now = Utc::now();
     let scheduled = overrides.into_iter().find(|value| {
-        value.task_id == id && value.is_future_at(now) && value.invalid_for(Some(task)).is_none()
+        value.task_id == task.id
+            && value.is_future_at(now)
+            && value.invalid_for(Some(task)).is_none()
     });
     let (next, label) = task_next(task, scheduled.as_ref(), now);
     let mut value = json!({
-        "task": task_json(task, &config, paths),
+        "task": task_value,
         "next_run": {
             "at": next,
             "label": label,
@@ -64,8 +111,17 @@ fn task_snapshot(paths: &Paths, id: &str) -> Result<Value> {
                 Ok(hold) => value["hold"] = serde_json::to_value(hold)?,
                 Err(error) => value["hold_error"] = format!("{error:#}").into(),
             }
-            match store.follow_ups(task) {
-                Ok(follow_ups) => value["follow_ups"] = serde_json::to_value(follow_ups)?,
+            let follow_ups = if guarded {
+                store
+                    .follow_up_reservations(task)
+                    .and_then(|checks| Ok(serde_json::to_value(checks)?))
+            } else {
+                store
+                    .follow_ups(task)
+                    .and_then(|checks| Ok(serde_json::to_value(checks)?))
+            };
+            match follow_ups {
+                Ok(follow_ups) => value["follow_ups"] = follow_ups,
                 Err(error) => value["follow_ups_error"] = format!("{error:#}").into(),
             }
         }
@@ -79,6 +135,14 @@ fn duration(secs: u64) -> String {
     humantime::format_duration(Duration::from_secs(secs)).to_string()
 }
 
+pub(super) fn task_time(task: &Value, at: DateTime<Utc>) -> Option<String> {
+    let zone = task["timezone"].as_str()?.parse::<Tz>().ok()?;
+    Some(format!(
+        "{} ({zone})",
+        at.with_timezone(&zone).format("%Y-%m-%d %H:%M:%S %:z")
+    ))
+}
+
 /// Who set the override `value`, the `override` of a `next_run`.
 fn origin(value: &Value) -> Origin {
     Origin::of(
@@ -87,24 +151,51 @@ fn origin(value: &Value) -> Origin {
     )
 }
 
-/// What the dashboard does after the next-run form took an event.
+/// What the dashboard does after a detail control took an event.
 pub(super) enum Step {
-    /// Not the form's event.
     Ignored,
-    /// A field or the form's error changed.
     Edited,
-    /// A time that lies ahead was submitted: confirm, then run this.
     Confirm(Action),
 }
 
-/// The fields that set a task's next run to any minute. A part nobody
-/// picked follows the task's current next run.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Section {
+    #[default]
+    Overview,
+    Runs,
+    Schedule,
+    Context,
+    Configuration,
+}
+
+impl Section {
+    const ALL: [Self; 5] = [
+        Self::Overview,
+        Self::Runs,
+        Self::Schedule,
+        Self::Context,
+        Self::Configuration,
+    ];
+
+    fn tab(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Overview => ("overview", "Overview"),
+            Self::Runs => ("runs", "Runs"),
+            Self::Schedule => ("schedule", "Schedule"),
+            Self::Context => ("context", "Context"),
+            Self::Configuration => ("configuration", "Configuration"),
+        }
+    }
+}
+
+/// Detail controls, including the next-run form. A field nobody picked
+/// follows the task's current next run.
 #[derive(Default)]
 pub(super) struct NextRun {
+    section: Section,
     day: Option<NaiveDate>,
     hour: Option<u32>,
     minute: Option<u32>,
-    /// Why the last submission was refused.
     error: Option<&'static str>,
 }
 
@@ -122,6 +213,27 @@ fn clock(key: &str, placeholder: &str, value: Option<u32>, count: u32) -> ui::Se
 }
 
 impl NextRun {
+    pub(super) fn switch(&mut self, backwards: bool) {
+        let count = Section::ALL.len();
+        let step = if backwards { count - 1 } else { 1 };
+        self.section = Section::ALL[(self.section as usize + step) % count];
+    }
+
+    pub(super) fn shows_runs(&self) -> bool {
+        matches!(self.section, Section::Overview | Section::Runs)
+    }
+
+    fn tabs(&self) -> ui::Tabs<()> {
+        let mut tabs = ui::tabs()
+            .key(SECTION)
+            .active(self.section.tab().0)
+            .on_select(|_| ());
+        for (id, label) in Section::ALL.map(Section::tab) {
+            tabs = tabs.tab(id, label);
+        }
+        tabs
+    }
+
     /// The fields as shown on `tz`'s clock.
     fn parts<Tz: TimeZone>(
         &self,
@@ -168,7 +280,9 @@ impl NextRun {
         if let Some(day) = day {
             date = date.value(day.to_string());
         }
-        let button = ui::button("Set next run").key("Set-next-run");
+        let button = ui::button("Set next run")
+            .key("Set-next-run")
+            .icon(Icon::Clock);
         let button = if task["enabled"] != true {
             button.disabled("Enable the task to set its next run.")
         } else if online {
@@ -193,14 +307,21 @@ impl NextRun {
                     .child(clock("next-minute", "Minute", minute, 60))
                     .child(button),
             );
+        let form = match self
+            .due(next, now, &Local)
+            .ok()
+            .and_then(|at| task_time(task, at))
+        {
+            Some(at) => form.child(ui::text(format!("Task time: {at}")).tone(Tone::Muted)),
+            None => form,
+        };
         match self.error {
             Some(error) => form.error(error),
             None => form,
         }
     }
 
-    /// Take an event of the form's controls. Only a submitted time that lies
-    /// ahead, for a task and a daemon that can take it, asks to be confirmed.
+    /// Take native tab and schedule control events before global shortcuts.
     pub fn event(
         &mut self,
         event: &Event,
@@ -209,6 +330,19 @@ impl NextRun {
         now: DateTime<Utc>,
     ) -> Step {
         match event {
+            Event::Select(tab) if tab.id.rsplit('.').next() == Some(SECTION) => {
+                if let Some(section) = Section::ALL
+                    .into_iter()
+                    .find(|section| section.tab().0 == tab.item)
+                    && self.section != section
+                {
+                    self.section = section;
+                    Step::Edited
+                } else {
+                    Step::Ignored
+                }
+            }
+            _ if self.section != Section::Schedule => Step::Ignored,
             Event::Change(change) => {
                 let Some(text) = change.value.as_str() else {
                     return Step::Ignored;
@@ -242,6 +376,21 @@ impl NextRun {
                         Step::Edited
                     }
                 }
+            }
+            Event::Action(click) if online && click.act == "click" => {
+                let Some(reservation) = click
+                    .id
+                    .rsplit('.')
+                    .next()
+                    .and_then(|key| key.strip_prefix(CANCEL_FOLLOW_UP))
+                else {
+                    return Step::Ignored;
+                };
+                items(&value["follow_ups"])
+                    .iter()
+                    .find(|check| check["reservation"].as_str() == Some(reservation))
+                    .and_then(|check| Action::cancel_follow_up(&value["task"], check))
+                    .map_or(Step::Ignored, Step::Confirm)
             }
             _ => Step::Ignored,
         }
@@ -345,6 +494,12 @@ fn overview(
 
 fn schedule(task: &Value, next: &Value) -> ui::Kv<()> {
     let mut schedule = ui::kv();
+    if let Some(at) = timestamp(&next["at"]) {
+        schedule = schedule.item("Next run (local)", local_time(at));
+        if let Some(at) = task_time(task, at) {
+            schedule = schedule.item("Next run (task)", at);
+        }
+    }
     let rescheduled = &next["override"];
     if rescheduled.is_object() {
         let by = origin(rescheduled);
@@ -364,7 +519,10 @@ fn schedule(task: &Value, next: &Value) -> ui::Kv<()> {
             schedule = schedule.item("Reason", why);
         }
         if let Some(at) = timestamp(&rescheduled["created_at"]) {
-            schedule = schedule.item("Rescheduled at", local_time(at));
+            schedule = schedule.item("Rescheduled at (local)", local_time(at));
+            if let Some(at) = task_time(task, at) {
+                schedule = schedule.item("Rescheduled at (task)", at);
+            }
         }
     }
     let bounds = &task["reschedule"];
@@ -389,9 +547,35 @@ fn schedule(task: &Value, next: &Value) -> ui::Kv<()> {
         )
 }
 
+fn state_error<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value[key]
+        .as_str()
+        .or_else(|| value["task_state_error"].as_str())
+}
+
+fn source_run_button(record: &Value) -> Option<ui::Button<()>> {
+    let id = record["source_run"].as_str()?;
+    Some(
+        ui::button("Open source run")
+            .key(format!("jump-run-{id}"))
+            .icon(Icon::History)
+            .on_click(()),
+    )
+}
+
+fn reference(value: &str) -> Text {
+    if value.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    }) {
+        Span::new(value).href(value).into()
+    } else {
+        value.into()
+    }
+}
+
 fn memory_card(value: &Value, online: Option<bool>) -> ui::Card<()> {
     let mut card = ui::card().head("Task memory").key("memory");
-    if let Some(error) = value["memory_error"].as_str() {
+    if let Some(error) = state_error(value, "memory_error") {
         return card.child(ui::text(format!("Task memory unavailable: {error}")).tone(Tone::Error));
     }
     let memory = &value["memory"];
@@ -405,7 +589,7 @@ fn memory_card(value: &Value, online: Option<bool>) -> ui::Card<()> {
         }
     }
     for url in items(&memory["watch"]).iter().filter_map(Value::as_str) {
-        info = info.item("Watch", url);
+        info = info.item("Watch", reference(url));
     }
     card = card.child(
         info.item("Source run", field(memory, "source_run"))
@@ -414,77 +598,191 @@ fn memory_card(value: &Value, online: Option<bool>) -> ui::Card<()> {
     if let Some(online) = online {
         let button = ui::button("Clear memory")
             .key(CLEAR_MEMORY)
+            .icon(Icon::X)
             .variant("danger");
-        card = card.child(if online {
-            button.on_click(())
-        } else {
-            button.disabled("Start the daemon to clear saved memory.")
-        });
+        card = card.child(
+            ui::row()
+                .gap("sm")
+                .wrap(true)
+                .children(source_run_button(memory))
+                .child(if online {
+                    button.on_click(())
+                } else {
+                    button.disabled("Start the daemon to clear saved memory.")
+                }),
+        );
     }
     card
 }
 
-fn hold_card(value: &Value) -> Option<ui::Card<()>> {
+fn hold_card(value: &Value, interactive: bool) -> ui::Card<()> {
     let card = ui::card().key("hold").head("Held pull request");
-    if let Some(error) = value["hold_error"].as_str() {
-        return Some(card.child(ui::text(format!("Hold unavailable: {error}")).tone(Tone::Error)));
+    if let Some(error) = state_error(value, "hold_error") {
+        return card.child(ui::text(format!("Hold unavailable: {error}")).tone(Tone::Error));
     }
     let hold = &value["hold"];
-    hold.is_object().then(|| {
-        card.child(
+    if hold.is_null() {
+        return card.child(ui::text("No held pull request recorded.").tone(Tone::Muted));
+    }
+    card.meta("As reported by the source run")
+        .child(
             ui::kv()
-                .item("PR", field(hold, "pr"))
+                .item("PR", reference(hold["pr"].as_str().unwrap_or(EMPTY)))
                 .item("Head", field(hold, "head"))
                 .item("Reason", field(hold, "reason"))
                 .item("Source run", field(hold, "source_run"))
                 .item("Updated", super::run_field(hold, "updated_at")),
         )
-    })
+        .children(interactive.then(|| source_run_button(hold)).flatten())
 }
 
-fn follow_ups_card(value: &Value) -> ui::Card<()> {
-    let card = ui::card().head("Pending follow-ups");
-    if let Some(error) = value["follow_ups_error"].as_str() {
+fn follow_ups_card(value: &Value, online: Option<bool>) -> ui::Card<()> {
+    let card = ui::card().key("follow-ups").head("Pending follow-ups");
+    if let Some(error) = state_error(value, "follow_ups_error") {
         return card.child(ui::text(format!("Follow-ups unavailable: {error}")).tone(Tone::Error));
     }
     let pending = items(&value["follow_ups"]);
     if pending.is_empty() {
         return card.child(ui::text("No pending follow-ups.").tone(Tone::Muted));
     }
-    card.children(pending.iter().map(|item| {
-        ui::kv()
-            .item("Key", field(item, "key"))
-            .item("Due", super::run_field(item, "due_at"))
-            .item("Attempt", field(item, "attempt"))
-            .item("Reason", field(item, "reason"))
-            .item("Ref", field(item, "ref"))
-    }))
+    card.meta(pending.len().to_string())
+        .children(pending.iter().map(|item| {
+            let reservation = item["reservation"].as_str();
+            let check = ui::col();
+            let check = match reservation {
+                Some(id) => check.key(format!("follow-up-{id}")),
+                None => check,
+            };
+            let mut check = check.child(
+                ui::kv()
+                    .item("Key", field(item, "key"))
+                    .item("Due", super::run_field(item, "due_at"))
+                    .item("Expires", super::run_field(item, "expires_at"))
+                    .item("Source run", field(item, "source_run"))
+                    .item("Attempt", field(item, "attempt"))
+                    .item("Reason", field(item, "reason"))
+                    .item("Ref", reference(item["ref"].as_str().unwrap_or(EMPTY))),
+            );
+            if let Some(online) = online {
+                let button = ui::button("Cancel follow-up")
+                    .icon(Icon::X)
+                    .variant("danger");
+                let button = match (online, reservation) {
+                    (true, Some(id)) => button.key(format!("{CANCEL_FOLLOW_UP}{id}")).on_click(()),
+                    (true, None) => {
+                        button.disabled("Restart the daemon to enable guarded cancellation.")
+                    }
+                    (false, _) => button.disabled("Start the daemon to cancel follow-ups."),
+                };
+                check = check.child(
+                    ui::row()
+                        .gap("sm")
+                        .wrap(true)
+                        .children(source_run_button(item))
+                        .child(button),
+                );
+            }
+            check
+        }))
 }
 
-fn settings(task: &Value) -> ui::Kv<()> {
-    let switch = |key: &str| match task[key].as_bool() {
-        Some(true) => "On",
-        Some(false) => "Off",
-        None => EMPTY,
+fn sourced_value(text: String, source: Option<&str>) -> Text {
+    match source {
+        Some(source) => [
+            Span::new(text),
+            Span::new(format!(" · {source}")).style(ui::Token::Muted),
+        ]
+        .into(),
+        None => text.into(),
+    }
+}
+
+fn settings(value: &Value) -> ui::Kv<()> {
+    let task = &value["task"];
+    let sources = &value["configuration_sources"];
+    let mut settings = ui::kv();
+    let sourced = |key: &str, text: String| sourced_value(text, sources[key].as_str());
+    for (key, label) in [
+        ("repo", "Repo"),
+        ("base_remote", "Base remote"),
+        ("base_branch", "Base branch"),
+        ("rrule", "Recurrence"),
+        ("dtstart", "Start"),
+        ("timezone", "Timezone"),
+    ] {
+        settings = settings.item(label, sourced(key, field(task, key)));
+    }
+    for (key, label) in [
+        ("enabled", "Schedule enabled"),
+        ("usage_defer", "Usage defer"),
+        ("pull", "Pull forward"),
+        ("follow_up", "Agent follow-ups"),
+        ("auto_clear_merged_pr", "Auto-clear merged PR"),
+    ] {
+        let text = match task[key].as_bool() {
+            Some(true) => "On",
+            Some(false) => "Off",
+            None => EMPTY,
+        };
+        settings = settings.item(label, sourced(key, text.into()));
+    }
+    let model = model_name(task["model"].as_str());
+    let advisor = model_name(task["advisor_model"].as_str());
+    let thinking = task["thinking"].as_str();
+    let effort = effort_label(model, thinking);
+    let effort_key = if thinking.is_none() && effort != OMP_DEFAULT {
+        "model"
+    } else {
+        "thinking"
     };
-    let base = task["base_remote"]
-        .as_str()
-        .zip(task["base_branch"].as_str())
-        .map_or_else(
-            || EMPTY.to_owned(),
-            |(remote, branch)| format!("{remote}/{branch}"),
+    let advisor_effort = effort_label(advisor, None);
+    let advisor_effort_source = if advisor_effort == OMP_DEFAULT {
+        sources.is_object().then_some("omp settings")
+    } else {
+        sources["advisor_model"].as_str()
+    };
+    settings = settings
+        .item(
+            "Timeout",
+            sourced(
+                "timeout",
+                task["timeout_secs"]
+                    .as_u64()
+                    .map_or_else(|| EMPTY.to_owned(), duration),
+            ),
+        )
+        .item("Model", sourced("model", model.to_owned()))
+        .item("Effort", sourced(effort_key, effort))
+        .item(
+            "Advisor model",
+            sourced("advisor_model", advisor.to_owned()),
+        )
+        .item(
+            "Advisor effort",
+            sourced_value(advisor_effort, advisor_effort_source),
         );
-    let mut settings = ui::kv()
-        .item("Repo", field(task, "repo"))
-        .item("Base", base)
-        .item("Usage defer", switch("usage_defer"))
-        .item("Pull forward", switch("pull"));
+
+    let reschedule = &task["reschedule"];
+    let label = if reschedule.is_object() { "On" } else { "Off" };
+    settings = settings.item("Agent reschedule", sourced("reschedule", label.into()));
+    for (key, origin, label) in [
+        ("min_secs", "reschedule_min", "Reschedule minimum"),
+        ("max_secs", "reschedule_max", "Reschedule maximum"),
+    ] {
+        if let Some(seconds) = reschedule[key].as_u64() {
+            settings = settings.item(label, sourced(origin, duration(seconds)));
+        }
+    }
+    let budget = &task["budget"];
+    if budget.is_null() {
+        settings = settings.item("Budget", sourced("budget", "Off".into()));
+    }
     for (key, label) in [
         ("daily_usd", "Daily budget"),
         ("weekly_usd", "Weekly budget"),
     ] {
-        if let Some(limit) = task["budget"][key].as_f64() {
-            settings = settings.item(label, format!("${limit}"));
+        if let Some(limit) = budget[key].as_f64() {
+            settings = settings.item(label, sourced("budget", format!("${limit}")));
         }
     }
     for (key, label) in [
@@ -492,9 +790,17 @@ fn settings(task: &Value) -> ui::Kv<()> {
         ("sources", "Sources"),
         ("inputs", "Inputs"),
         ("worktree_preflight", "Worktree preflight"),
+        ("resources", "Resources"),
     ] {
-        for command in items(&task[key]).iter().filter_map(Value::as_str) {
-            settings = settings.item(label, command);
+        let mut entries = items(&task[key])
+            .iter()
+            .filter_map(Value::as_str)
+            .peekable();
+        if entries.peek().is_none() {
+            settings = settings.item(label, sourced(key, "None".into()));
+        }
+        for entry in entries {
+            settings = settings.item(label, sourced(key, entry.to_owned()));
         }
     }
     settings
@@ -523,7 +829,7 @@ fn recent_runs(
 }
 
 pub(crate) fn view(value: &Value, selected: Option<&str>) -> View {
-    render(ui::col(), value, selected, None, None)
+    render(ui::col(), value, selected, None, None, None)
 }
 
 pub(super) fn page(
@@ -533,77 +839,102 @@ pub(super) fn page(
     occurrence: Option<DateTime<Utc>>,
     next_run: &NextRun,
     online: bool,
+    state: Option<Node<()>>,
 ) -> View {
-    render(page, value, selected, occurrence, Some((next_run, online)))
+    render(
+        page,
+        value,
+        selected,
+        occurrence,
+        Some((next_run, online)),
+        state,
+    )
 }
 
-/// `form` is the next-run form and whether the daemon is online; a page
-/// without one is a printout that takes no input.
+/// Without controls, print all sections without input or collapsible cards.
 fn render(
-    page: ui::Col<()>,
+    mut page: ui::Col<()>,
     value: &Value,
     selected: Option<&str>,
     occurrence: Option<DateTime<Utc>>,
-    form: Option<(&NextRun, bool)>,
+    controls: Option<(&NextRun, bool)>,
+    state: Option<Node<()>>,
 ) -> View {
-    let interactive = form.is_some();
+    let shown = |section| controls.is_none_or(|(form, _)| form.section == section);
+    let interactive = controls.is_some();
+    let online = controls.map(|(_, online)| online);
     let task = &value["task"];
     let next = &value["next_run"];
     let runs = items(&value["history"]);
     let history_error = value["history_error"].as_str();
     let now = Utc::now();
 
-    let prompt = task["prompt"].as_str().unwrap_or_default();
-    let lines = prompt.lines().count();
-    let prompt_card = ui::card()
-        .head("Prompt")
-        .meta(format!("{lines} line{}", plural(lines)))
-        .collapsible(interactive)
-        .collapsed(interactive);
-    let prompt_card = if prompt.is_empty() {
-        prompt_card.child(ui::text(EMPTY).tone(Tone::Muted))
-    } else {
-        prompt_card.child(ui::code(prompt).lang("markdown").wrap(true))
-    };
-
-    let page = page
-        .child(overview(
-            task,
-            next,
-            last_stat(runs, history_error.is_some(), now),
-            occurrence,
-            now,
-        ))
-        .child(recent_runs(runs, history_error, selected, interactive))
-        .child(
-            ui::card()
-                .key("schedule")
-                .head("Schedule")
-                .child(schedule(task, next))
-                .children(form.map(|(form, online)| form.form(task, next, online, now))),
-        );
-    let page = if let Some(error) = value["task_state_error"].as_str() {
-        page.child(
-            ui::text(format!(
-                "Task memory, held pull request and follow-ups unavailable: {error}"
+    if let Some((form, _)) = controls {
+        page = page.child(form.tabs());
+    }
+    if shown(Section::Overview) {
+        page = page
+            .child(overview(
+                task,
+                next,
+                last_stat(runs, history_error.is_some(), now),
+                occurrence,
+                now,
             ))
-            .tone(Tone::Error),
-        )
-    } else {
-        page.child(memory_card(value, form.map(|(_, online)| online)))
-            .children(hold_card(value))
-            .child(follow_ups_card(value))
-    };
-    View::new().main(
-        page.child(
-            ui::card()
-                .head("Config")
-                .collapsible(interactive)
-                .collapsed(interactive)
-                .child(settings(task)),
-        )
-        .child(prompt_card),
-    )
+            .children(state);
+    }
+    if shown(Section::Overview) || shown(Section::Runs) {
+        page = page.child(recent_runs(runs, history_error, selected, interactive));
+    }
+    if shown(Section::Schedule) {
+        page = page
+            .child(
+                ui::card()
+                    .key("schedule")
+                    .head("Schedule")
+                    .child(schedule(task, next))
+                    .children(
+                        interactive
+                            .then(|| source_run_button(&next["override"]))
+                            .flatten(),
+                    )
+                    .children(controls.map(|(form, online)| form.form(task, next, online, now))),
+            )
+            .child(follow_ups_card(value, online));
+    }
+    if shown(Section::Overview) || shown(Section::Context) {
+        page = page.child(memory_card(value, online));
+    }
+    if shown(Section::Context) {
+        page = page.child(hold_card(value, interactive));
+    }
+    if shown(Section::Configuration) {
+        let prompt = task["prompt"].as_str().unwrap_or_default();
+        let lines = prompt.lines().count();
+        let count = format!("{lines} line{}", plural(lines));
+        let meta = match value["configuration_sources"]["prompt"].as_str() {
+            Some(source) => format!("{count} · {source}"),
+            None => count,
+        };
+        let prompt_card = ui::card()
+            .head("Prompt")
+            .meta(meta)
+            .collapsible(interactive)
+            .collapsed(interactive);
+        let prompt_card = if prompt.is_empty() {
+            prompt_card.child(ui::text(EMPTY).tone(Tone::Muted))
+        } else {
+            prompt_card.child(ui::code(prompt).lang("markdown").wrap(true))
+        };
+        page = page
+            .child(
+                ui::card()
+                    .head("Effective configuration")
+                    .child(settings(value)),
+            )
+            .child(prompt_card);
+    }
+    View::new().main(page)
 }
 
 #[cfg(test)]
@@ -611,7 +942,7 @@ mod tests {
     use super::*;
     use chrono::TimeDelta;
     use chrono_tz::{America::New_York, Asia::Tokyo};
-    use tern_sdk::wire::Change;
+    use tern_sdk::wire::{Change, Select};
 
     fn at(text: &str) -> DateTime<Utc> {
         text.parse().unwrap()
@@ -629,10 +960,22 @@ mod tests {
         })
     }
 
-    fn submit() -> Event {
+    fn click(id: impl Into<String>) -> Event {
         Event::Action(tern_sdk::wire::Action {
-            id: "main.schedule.next-run.0.Set-next-run".to_owned(),
+            id: id.into(),
             act: "click".to_owned(),
+            ..Default::default()
+        })
+    }
+
+    fn submit() -> Event {
+        click("main.schedule.next-run.0.Set-next-run")
+    }
+
+    fn pick_section(section: Section) -> Event {
+        Event::Select(Select {
+            id: "main.detail-section".into(),
+            item: section.tab().0.into(),
             ..Default::default()
         })
     }
@@ -678,7 +1021,7 @@ mod tests {
             },
         });
         let form = NextRun::default();
-        let text = page(ui::col(), &value, None, Some(selected), &form, true).plain(240);
+        let text = page(ui::col(), &value, None, Some(selected), &form, true, None).plain(240);
 
         assert!(text.contains("[Enabled]"));
         assert!(!text.contains("[Rescheduled]"));
@@ -686,7 +1029,8 @@ mod tests {
         let next_stat = text.split_once("Next run: ").unwrap().1;
         assert!(next_stat.starts_with(&local_time(next)));
         assert!(next_stat.contains(" · Manual change)"));
-        assert!(text.find("Recent runs").unwrap() < text.find("Schedule\n").unwrap());
+        assert!(text.contains("Recent runs"));
+        assert!(!text.contains("Agent reschedule"));
     }
 
     #[test]
@@ -783,7 +1127,7 @@ mod tests {
             day: day(2026, 3, 8),
             hour: Some(2),
             minute: Some(30),
-            error: None,
+            ..NextRun::default()
         };
         assert_eq!(
             form.due(&none, now, &New_York),
@@ -811,6 +1155,14 @@ mod tests {
             "next_run": {"at": now + TimeDelta::days(3)},
         });
         let mut form = NextRun::default();
+        assert!(matches!(
+            form.event(&submit(), &value, true, now),
+            Step::Ignored
+        ));
+        assert!(matches!(
+            form.event(&pick_section(Section::Schedule), &value, true, now),
+            Step::Edited
+        ));
 
         // Other controls' events, and values no field can hold, are not taken.
         for event in [
@@ -854,7 +1206,7 @@ mod tests {
             form.event(&submit(), &value, true, now),
             Step::Edited
         ));
-        let text = page(ui::col(), &value, None, None, &form, true).plain(240);
+        let text = page(ui::col(), &value, None, None, &form, true, None).plain(240);
         assert!(text.contains("Pick a time in the future."));
         assert!(text.contains("2001-06-15"));
         assert!(matches!(
@@ -862,7 +1214,7 @@ mod tests {
             Step::Edited
         ));
         assert_eq!(form.hour, Some(7));
-        let text = page(ui::col(), &value, None, None, &form, true).plain(240);
+        let text = page(ui::col(), &value, None, None, &form, true, None).plain(240);
         assert!(!text.contains("Pick a time in the future."));
     }
 
@@ -895,7 +1247,7 @@ mod tests {
     fn the_form_belongs_to_the_interactive_page_and_starts_at_the_next_run() {
         let next = at("2030-04-07T09:03:12Z");
         let value = json!({
-            "task": {"id": "report", "enabled": true},
+            "task": {"id": "report", "enabled": true, "timezone": "Asia/Tokyo"},
             "next_run": {"at": next},
         });
         let shown = next.with_timezone(&Local);
@@ -905,10 +1257,14 @@ mod tests {
             shown.format("%H"),
             shown.format("%M")
         );
-        let form = NextRun::default();
-        let text = page(ui::col(), &value, None, None, &form, true).plain(240);
+        let form = NextRun {
+            section: Section::Schedule,
+            ..NextRun::default()
+        };
+        let text = page(ui::col(), &value, None, None, &form, true, None).plain(240);
         assert!(text.contains("Next run at"));
         assert!(text.lines().any(|line| line.trim() == fields));
+        assert!(text.contains("2030-04-07 18:03:12 +09:00 (Asia/Tokyo)"));
 
         // A printed task takes no input.
         let printed = view(&value, None).plain(240);
@@ -919,11 +1275,99 @@ mod tests {
             "task": {"id": "report", "enabled": true},
             "next_run": {"at": null, "label": "never"},
         });
-        let text = page(ui::col(), &never, None, None, &form, true).plain(240);
+        let text = page(ui::col(), &never, None, None, &form, true, None).plain(240);
         assert!(
             text.lines()
                 .any(|line| line.trim() == "Date Hour : Minute [Set next run]")
         );
+    }
+
+    #[test]
+    fn follow_up_controls_do_not_retarget_a_replacement_before_confirmation() {
+        let value = json!({
+            "task": {"id": "report", "enabled": true},
+            "follow_ups": [{
+                "key": "ci:build.v2",
+                "reservation": "replacement",
+                "source_run": "2026-12-13T09:05:43.123Z.report",
+                "due_at": "2030-04-07T09:03:12Z",
+                "expires_at": "2030-04-08T09:03:12Z"
+            }]
+        });
+        let now = at("2030-04-06T00:00:00Z");
+        let mut form = NextRun::default();
+        assert!(form.shows_runs());
+        assert!(matches!(
+            form.event(&pick_section(Section::Schedule), &value, true, now),
+            Step::Edited
+        ));
+        assert!(!form.shows_runs());
+
+        let old = click("main.follow-ups.follow-up-original.1.cancel-follow-up-original");
+        let current = click("main.follow-ups.follow-up-replacement.1.cancel-follow-up-replacement");
+        assert!(matches!(form.event(&old, &value, true, now), Step::Ignored));
+        assert!(matches!(
+            form.event(&current, &value, false, now),
+            Step::Ignored
+        ));
+        let Step::Confirm(action) = form.event(&current, &value, true, now) else {
+            panic!("the current reservation should prompt for its cancellation");
+        };
+        assert_eq!(action.label(), "Cancel follow-up");
+        assert!(
+            action
+                .prompt(None)
+                .starts_with("Cancel follow-up ci:build.v2 for report")
+        );
+        let text = page(ui::col(), &value, None, None, &form, true, None).plain(240);
+        assert!(text.contains("2026-12-13T09:05:43.123Z.report"));
+        assert!(text.contains("Expires"));
+
+        assert!(matches!(
+            form.event(&pick_section(Section::Runs), &value, true, now),
+            Step::Edited
+        ));
+        assert!(form.shows_runs());
+        assert!(matches!(
+            form.event(&current, &value, true, now),
+            Step::Ignored
+        ));
+    }
+
+    #[tokio::test]
+    async fn configuration_names_the_origin_of_inherited_and_overridden_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            &config,
+            "[defaults]\nrepo = '/tmp'\nbase_branch = 'main'\ntimeout = '2h'\n",
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join("tasks")).unwrap();
+        std::fs::write(
+            dir.path().join("tasks/reviews.toml"),
+            "[defaults]\ntimeout = '30m'\n[tasks.review]\nbase_branch = 'stable'\nprompt = 'Check reports'\nrrule = 'FREQ=DAILY'\ndtstart = '2030-04-07T09:00:00'\n",
+        ).unwrap();
+        let paths = Paths::new(Some(config), Some(dir.path().to_owned())).unwrap();
+        let value = load_dashboard(&paths, "review").await.unwrap();
+        let form = NextRun {
+            section: Section::Configuration,
+            ..NextRun::default()
+        };
+        let text = page(ui::col(), &value, None, None, &form, false, None).plain(240);
+        for (value, origin) in [
+            ("/tmp", "config.toml:2 (main defaults)"),
+            ("30m", "tasks/reviews.toml:2 (task-file defaults)"),
+            ("stable", "tasks/reviews.toml:4 (task)"),
+            ("Asia/Tokyo", "reveil built-in"),
+            ("omp default", "omp settings"),
+        ] {
+            assert!(
+                text.lines()
+                    .any(|line| line.contains(value) && line.contains(origin)),
+                "{text}"
+            );
+        }
     }
 
     #[test]

@@ -4,11 +4,12 @@
 //! at a time from the daemon, or from the store when no daemon runs.
 
 use eyre::{Result, bail};
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::{Source, invalid, names, read_page};
 use crate::cli::ShowCmd;
-use crate::model::Command;
+use crate::model::{Command, CommandError};
 use crate::paths::Paths;
 use crate::store::history::{ShowQuery, check_event_fields};
 
@@ -25,15 +26,23 @@ struct Page {
     run: Option<Value>,
 }
 
-/// The next page of `query`, from where its first page came.
-async fn read(paths: &Paths, query: &ShowQuery, source: &mut Option<Source>) -> Result<Page> {
-    let mut page = read_page(
+async fn read_reply(
+    paths: &Paths,
+    query: &ShowQuery,
+    source: &mut Option<Source>,
+) -> Result<Value> {
+    read_page(
         paths,
         source,
         || Command::ShowPage(query.clone()),
         |store| store.show_page(query, |run| Ok(serde_json::to_value(run)?)),
     )
-    .await?;
+    .await
+}
+
+/// The next page of `query`, from where its first page came.
+async fn read(paths: &Paths, query: &ShowQuery, source: &mut Option<Source>) -> Result<Page> {
+    let mut page = read_reply(paths, query, source).await?;
     let Some(Value::Array(events)) = page.get_mut("events").map(Value::take) else {
         bail!("show page without events");
     };
@@ -46,6 +55,62 @@ async fn read(paths: &Paths, query: &ShowQuery, source: &mut Option<Source>) -> 
         next_cursor,
         run: page.get_mut("run").map(Value::take),
     })
+}
+
+#[derive(Deserialize)]
+pub(in crate::cli) struct RunSnapshot {
+    pub run: Value,
+    pub origin: Option<Value>,
+    pub update: Option<Value>,
+    pub cursor: Option<String>,
+}
+
+/// The current run plus any new state update and the cursor of any new event.
+pub(in crate::cli) async fn snapshot(
+    paths: &Paths,
+    run_id: &str,
+    after: Option<&str>,
+) -> Result<RunSnapshot> {
+    let reply = read_reply(paths, &ShowQuery::snapshot(run_id, after), &mut None).await?;
+    Ok(serde_json::from_value(reply)?)
+}
+
+#[derive(Deserialize)]
+pub(in crate::cli) struct EventPage {
+    pub events: Vec<Value>,
+    pub first_cursor: Option<String>,
+    pub next_cursor: Option<String>,
+}
+
+/// An explicitly requested page of audit records, newest first.
+pub(in crate::cli) async fn event_page(
+    paths: &Paths,
+    run_id: &str,
+    before: Option<&str>,
+    limit: usize,
+) -> Result<EventPage> {
+    let query = ShowQuery::newest_events(run_id, before, limit);
+    Ok(serde_json::from_value(
+        read_reply(paths, &query, &mut None).await?,
+    )?)
+}
+
+/// A fresh run for actions that must never act on a stale target.
+pub(in crate::cli) async fn state(paths: &Paths, run_id: &str) -> Result<Value> {
+    read_page(
+        paths,
+        &mut None,
+        || Command::RunState {
+            run_id: run_id.to_owned(),
+        },
+        |store| {
+            let run = store
+                .get(run_id)?
+                .ok_or_else(|| CommandError::run_not_found(run_id))?;
+            Ok(serde_json::to_value(run)?)
+        },
+    )
+    .await
 }
 
 /// Add the events of one more `page` to `all` that were read before it.
@@ -117,6 +182,7 @@ pub(in crate::cli) async fn events(command: &ShowCmd, paths: &Paths) -> Result<V
         fields,
         limit: None,
         cursor: command.cursor.clone(),
+        mode: None,
     };
     let mut events = Vec::new();
     let mut source = None;

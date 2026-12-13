@@ -6,9 +6,8 @@ pub(super) struct Filters {
     pub selected: String,
     pub status: String,
     pub repo: String,
-    query: String,
+    query: LineInput,
     needle: String,
-    cursor: usize,
 }
 
 impl Filters {
@@ -25,18 +24,28 @@ impl Filters {
             })
     }
 
+    pub fn text(&self) -> &str {
+        self.query.text()
+    }
+
+    pub fn caret(&self) -> usize {
+        self.query.caret()
+    }
+
     pub fn bar(&self, placeholder: &str, shown: usize, total: usize) -> ui::Row<()> {
         let search = ui::input()
             .key("search")
             .placeholder(placeholder)
             .clear(true)
-            .text(&self.query)
-            .cursor(self.query[..self.cursor].encode_utf16().count())
+            .icon(ui::Icon::Search)
+            .text(self.text())
+            .cursor(self.caret())
             .grow(1.);
         ui::row()
             .key("filters")
             .gap("sm")
             .wrap(true)
+            .align("center")
             .child(search)
             .child(ui::text(format!("{shown} / {total}")).tone(ui::Tone::Muted))
     }
@@ -44,59 +53,124 @@ impl Filters {
     pub fn clear(&mut self) {
         self.query.clear();
         self.needle.clear();
-        self.cursor = 0;
     }
 
     pub fn key(&mut self, key: &Key) {
-        let prev = self.query[..self.cursor]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(i, _)| i);
-        let next = self.query[self.cursor..]
-            .chars()
-            .next()
-            .map_or(self.cursor, |c| self.cursor + c.len_utf8());
-        match key.name.as_str() {
-            "home" => self.cursor = 0,
-            "end" => self.cursor = self.query.len(),
-            "left" => self.cursor = prev,
-            "right" => self.cursor = next,
-            "backspace" => {
-                self.query.replace_range(prev..self.cursor, "");
-                self.cursor = prev;
-            }
-            "delete" => self.query.replace_range(self.cursor..next, ""),
-            _ if key.is("ctrl+u") => return self.clear(),
-            _ => {
-                let text = if key.name == "paste" {
-                    key.text.as_deref()
-                } else {
-                    key.typed()
-                };
-                if let Some(text) = text {
-                    self.query.insert_str(self.cursor, text);
-                    self.cursor += text.len();
-                }
-            }
+        if self.query.key(key) {
+            self.needle = self.text().trim().to_lowercase();
         }
-        self.needle = self.query.trim().to_lowercase();
     }
 
     pub fn edit(&mut self, edit: &Edit) {
-        // Native IME edits address UTF-16 code units, unlike Rust string offsets.
-        let mut units: Vec<_> = self.query.encode_utf16().collect();
-        if edit.len != units.len() || edit.from > edit.to || edit.to > units.len() {
-            return;
+        if self.query.edit(edit) {
+            self.needle = self.text().trim().to_lowercase();
         }
-        units.splice(edit.from..edit.to, edit.text.encode_utf16());
-        if let Ok(query) = String::from_utf16(&units)
-            && let Some(prefix) = units.get(..edit.cursor)
-            && let Ok(prefix) = String::from_utf16(prefix)
-        {
-            self.cursor = prefix.len();
-            self.needle = query.trim().to_lowercase();
-            self.query = query;
+    }
+}
+
+/// A single-line Tern field. The native editor counts UTF-16 units, Rust slices bytes.
+#[derive(Default)]
+pub(super) struct LineInput {
+    text: String,
+    cursor: usize,
+}
+
+fn byte_at(text: &str, units: usize) -> Option<usize> {
+    let mut used = 0;
+    for (byte, ch) in text.char_indices() {
+        if used == units {
+            return Some(byte);
         }
+        used += ch.len_utf16();
+        if used > units {
+            return None;
+        }
+    }
+    (used == units).then_some(text.len())
+}
+
+impl LineInput {
+    pub(super) fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub(super) fn caret(&self) -> usize {
+        self.text[..self.cursor].encode_utf16().count()
+    }
+
+    pub(super) fn clear(&mut self) -> bool {
+        self.replace(0, self.text.len(), "")
+    }
+
+    fn replace(&mut self, start: usize, end: usize, text: &str) -> bool {
+        let changed = &self.text[start..end] != text;
+        if changed {
+            self.text.replace_range(start..end, text);
+        }
+        self.cursor = start + text.len();
+        changed
+    }
+
+    pub(super) fn edit(&mut self, edit: &Edit) -> bool {
+        if edit.len != self.text.encode_utf16().count() || edit.from > edit.to {
+            return false;
+        }
+        let Some((start, end)) = byte_at(&self.text, edit.from).zip(byte_at(&self.text, edit.to))
+        else {
+            return false;
+        };
+        let after = edit.from + edit.text.encode_utf16().count();
+        let cursor = if edit.cursor < edit.from {
+            byte_at(&self.text[..start], edit.cursor)
+        } else if edit.cursor <= after {
+            byte_at(&edit.text, edit.cursor - edit.from).map(|byte| start + byte)
+        } else {
+            byte_at(&self.text[end..], edit.cursor - after)
+                .map(|byte| start + edit.text.len() + byte)
+        };
+        let Some(cursor) = cursor else { return false };
+        let changed = self.replace(start, end, &edit.text);
+        self.cursor = cursor;
+        changed
+    }
+
+    pub(super) fn key(&mut self, key: &Key) -> bool {
+        let at = self.cursor;
+        match key.name.as_str() {
+            "left" | "backspace" => {
+                let before = self.text[..at]
+                    .char_indices()
+                    .next_back()
+                    .map_or(0, |(i, _)| i);
+                if key.name == "backspace" {
+                    return self.replace(before, at, "");
+                }
+                self.cursor = before;
+            }
+            "right" | "delete" => {
+                let after = at + self.text[at..].chars().next().map_or(0, char::len_utf8);
+                if key.name == "delete" {
+                    return self.replace(at, after, "");
+                }
+                self.cursor = after;
+            }
+            "home" => self.cursor = 0,
+            "end" => self.cursor = self.text.len(),
+            _ if key.is("ctrl+u") => return self.clear(),
+            _ => {
+                let typed = if key.name == "paste" {
+                    key.text
+                        .as_deref()
+                        .map(|text| text.trim_end_matches(['\r', '\n']))
+                } else {
+                    key.typed()
+                };
+                if let Some(text) = typed {
+                    return self.replace(at, at, text);
+                }
+            }
+        }
+        false
     }
 }
 

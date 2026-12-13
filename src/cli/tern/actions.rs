@@ -10,6 +10,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use tern_sdk::{Node, ui};
 
+const OFFLINE: &str = "Start the daemon to use this action.";
+
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Run,
@@ -43,6 +45,23 @@ impl Kind {
         }
     }
 
+    fn key(self) -> String {
+        self.label().replace(' ', "-")
+    }
+
+    fn icon(self) -> ui::Icon {
+        use ui::Icon;
+        match self {
+            Self::Run | Self::Resume => Icon::Play,
+            Self::Enable => Icon::Check,
+            Self::Disable | Self::Interrupt => Icon::Stop,
+            Self::Delay(_) | Self::At(_) => Icon::Clock,
+            Self::Restore => Icon::History,
+            Self::Cancel => Icon::X,
+            Self::Unblock => Icon::Lock,
+        }
+    }
+
     fn dangerous(self) -> bool {
         matches!(self, Self::Disable | Self::Cancel | Self::Interrupt)
     }
@@ -65,6 +84,12 @@ enum Operation {
     ClearMemory {
         task_id: String,
         source_run: String,
+    },
+    CancelFollowUp {
+        task_id: String,
+        key: String,
+        reservation: String,
+        due_at: DateTime<Utc>,
     },
 }
 
@@ -124,24 +149,50 @@ pub(super) fn commands(run: &Value, online: bool) -> Vec<&'static str> {
 }
 
 fn buttons(kinds: &[Kind], online: bool) -> Node<()> {
-    let mut row = ui::row().gap("sm").wrap(true);
-    for &kind in kinds {
-        let label = kind.label();
-        let button = ui::button(label).key(label.replace(' ', "-"));
-        let button = if kind.dangerous() {
-            button.variant("danger")
-        } else if matches!(kind, Kind::Run | Kind::Resume) {
-            button.variant("primary")
+    let row = ui::row().gap("sm").wrap(true);
+    let Some((&primary, others)) = kinds.split_first() else {
+        return row.into();
+    };
+    let button = ui::button(primary.label())
+        .key(primary.key())
+        .icon(primary.icon())
+        .variant(if primary.dangerous() {
+            "danger"
         } else {
-            button
-        };
-        row = row.child(if kind.available(online) {
-            button.on_click(())
-        } else {
-            button.disabled("Start the daemon to use this action.")
+            "primary"
         });
+    let row = row.child(if primary.available(online) {
+        button.on_click(())
+    } else {
+        button.disabled(OFFLINE)
+    });
+    if others.is_empty() {
+        return row.into();
     }
-    row.into()
+    let items = others
+        .iter()
+        .map(|&kind| {
+            let item = ui::MenuItem::new(kind.key(), kind.label()).icon(kind.icon());
+            let item = if kind.dangerous() {
+                item.danger(true)
+            } else {
+                item
+            };
+            if kind.available(online) {
+                item.into()
+            } else {
+                item.disabled(OFFLINE).into()
+            }
+        })
+        .collect::<Vec<ui::MenuEntry>>();
+    row.child(
+        ui::menu()
+            .key("more-actions")
+            .text("More actions")
+            .icon(ui::Icon::More)
+            .items(items),
+    )
+    .into()
 }
 
 pub(super) fn task_buttons(task: &Value, rescheduled: bool, online: bool) -> Node<()> {
@@ -179,6 +230,15 @@ impl Action {
         }))
     }
 
+    pub(super) fn cancel_follow_up(task: &Value, check: &Value) -> Option<Self> {
+        Some(Self(Operation::CancelFollowUp {
+            task_id: task["id"].as_str()?.into(),
+            key: check["key"].as_str()?.into(),
+            reservation: check["reservation"].as_str()?.into(),
+            due_at: super::timestamp(&check["due_at"])?,
+        }))
+    }
+
     pub(super) fn from_event(
         key: &str,
         task: Option<&Value>,
@@ -209,10 +269,41 @@ impl Action {
         }))
     }
 
+    pub(super) fn label(&self) -> &'static str {
+        match self.0 {
+            Operation::Control {
+                kind: Kind::Delay(30),
+                ..
+            } => "Reschedule in 30m",
+            Operation::Control {
+                kind: Kind::Delay(60),
+                ..
+            } => "Reschedule in 1h",
+            Operation::Control {
+                kind: Kind::Delay(_),
+                ..
+            } => "Reschedule in 1d",
+            Operation::Control { kind, .. } => kind.label(),
+            Operation::ClearMemory { .. } => "Clear memory",
+            Operation::CancelFollowUp { .. } => "Cancel follow-up",
+        }
+    }
+
+    pub(super) fn manual_task(&self) -> Option<&str> {
+        match &self.0 {
+            Operation::Control {
+                kind: Kind::Run,
+                id,
+                ..
+            } => Some(id),
+            _ => None,
+        }
+    }
+
     pub(super) fn dangerous(&self) -> bool {
         match self.0 {
             Operation::Control { kind, .. } => kind.dangerous(),
-            Operation::ClearMemory { .. } => true,
+            Operation::ClearMemory { .. } | Operation::CancelFollowUp { .. } => true,
         }
     }
 
@@ -222,6 +313,17 @@ impl Action {
             Operation::ClearMemory { task_id, .. } => {
                 return format!(
                     "Clear task memory for {task_id}? Future runs won't receive this saved context. Run history is kept."
+                );
+            }
+            Operation::CancelFollowUp {
+                task_id,
+                key,
+                due_at,
+                ..
+            } => {
+                return format!(
+                    "Cancel follow-up {key} for {task_id}, due {}? The regular schedule and other follow-ups are kept.",
+                    super::local_time(*due_at),
                 );
             }
         };
@@ -250,11 +352,20 @@ impl Action {
                 "Run {id} in {}? Earlier scheduled occurrences will be skipped.",
                 humantime::format_duration(std::time::Duration::from_secs(minutes as u64 * 60))
             ),
-            Kind::At(at) => format!(
-                "Run {id} next at {} ({})? Earlier scheduled occurrences will be skipped.",
-                super::local_time(at),
-                super::relative(at, Utc::now())
-            ),
+            Kind::At(at) => {
+                let when = format!(
+                    "{} ({})",
+                    super::local_time(at),
+                    super::relative(at, Utc::now())
+                );
+                let when = match task_detail
+                    .and_then(|detail| super::detail::task_time(&detail["task"], at))
+                {
+                    Some(task_at) => format!("{when} local / {task_at} task time"),
+                    None => when,
+                };
+                format!("Run {id} next at {when}? Earlier scheduled occurrences will be skipped.")
+            }
             Kind::Restore => format!("Remove the next-run override for {id}?"),
             Kind::Resume => format!("Resume {id} with a new time budget?"),
             Kind::Cancel => format!("Cancel queued run {id}?"),
@@ -291,6 +402,30 @@ impl Action {
                         ),
                     )
                 });
+            }
+            Operation::CancelFollowUp {
+                task_id,
+                key,
+                reservation,
+                ..
+            } => {
+                let result = ipc::call(
+                    paths,
+                    Command::CancelFollowUpIfCurrent {
+                        task_id,
+                        key,
+                        reservation,
+                    },
+                )
+                .await?;
+                return Ok((
+                    Success,
+                    format!(
+                        "Cancelled follow-up {} for {}",
+                        super::field(&result, "key"),
+                        super::field(&result, "task_id")
+                    ),
+                ));
             }
         };
         let command = match kind {

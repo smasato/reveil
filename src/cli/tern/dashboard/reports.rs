@@ -1,0 +1,387 @@
+mod comparison;
+mod periodic;
+
+use std::{
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
+};
+
+use chrono::Local;
+use serde_json::Value;
+use tern_sdk::{
+    Event, Input, Node, View,
+    ui::{self, Icon, Tone},
+};
+use tokio::runtime::Handle;
+
+use self::{comparison::Compare, periodic::Period};
+use super::super::timestamp;
+use crate::paths::Paths;
+
+type Outcome<T> = Result<T, String>;
+
+trait Request: Send + 'static {
+    type Snapshot: Send + 'static;
+
+    fn load(self, paths: &Paths, runtime: &Handle) -> Outcome<Self::Snapshot>;
+}
+
+struct Work<T> {
+    response: Receiver<Outcome<T>>,
+    superseded: bool,
+}
+
+/// One job per view, with at most the latest submission queued behind an obsolete job.
+struct Cache<R: Request> {
+    ready: Option<Outcome<R::Snapshot>>,
+    running: Option<Work<R::Snapshot>>,
+    queued: Option<(Paths, R)>,
+}
+
+impl<R: Request> Default for Cache<R> {
+    fn default() -> Self {
+        Self {
+            ready: None,
+            running: None,
+            queued: None,
+        }
+    }
+}
+
+impl<R: Request> Cache<R> {
+    fn loading(&self) -> bool {
+        self.queued.is_some() || self.running.as_ref().is_some_and(|work| !work.superseded)
+    }
+
+    fn invalidate(&mut self) {
+        self.ready = None;
+        self.queued = None;
+        if let Some(work) = &mut self.running {
+            work.superseded = true;
+        }
+    }
+
+    fn request(&mut self, paths: &Paths, request: R) {
+        if self.loading() {
+            return;
+        }
+        self.ready = None;
+        let job = (paths.clone(), request);
+        if self.running.is_some() {
+            self.queued = Some(job);
+        } else {
+            self.start(job);
+        }
+    }
+
+    fn start(&mut self, (paths, request): (Paths, R)) {
+        let (send, response) = mpsc::channel();
+        let runtime = Handle::current();
+        // Report calculation includes synchronous store and transcript reads. A detached
+        // worker also lets the dashboard quit without waiting for a slow report or RPC.
+        match thread::Builder::new()
+            .name("reveil-insights".into())
+            .spawn(move || {
+                let _ = send.send(request.load(&paths, &runtime));
+            }) {
+            Ok(_) => {
+                self.running = Some(Work {
+                    response,
+                    superseded: false,
+                });
+            }
+            Err(error) => {
+                self.ready = Some(Err(format!("Could not start background job: {error}")))
+            }
+        }
+    }
+
+    fn poll(&mut self) -> bool {
+        let Some(work) = &self.running else {
+            return false;
+        };
+        let result = match work.response.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err("Background job ended unexpectedly.".into()),
+        };
+        if !work.superseded {
+            self.ready = Some(result);
+        }
+        self.running = None;
+        if let Some(job) = self.queued.take() {
+            self.start(job);
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Pane {
+    #[default]
+    Analytics,
+    Daily,
+    Weekly,
+    Compare,
+}
+
+const PANES: [(Pane, &str, &str, Icon, &str); 4] = [
+    (Pane::Analytics, "analytics", "Analytics", Icon::Chart, "1"),
+    (Pane::Daily, "daily", "Daily", Icon::Clock, "2"),
+    (Pane::Weekly, "weekly", "Weekly", Icon::History, "3"),
+    (Pane::Compare, "compare", "Compare", Icon::Diff, "4"),
+];
+
+const MARKDOWN: &str = "main.report-summary.report-markdown";
+
+#[derive(Default)]
+pub(super) struct Reports {
+    pane: Pane,
+    daily: Cache<Period>,
+    weekly: Cache<Period>,
+    compare: Compare,
+    markdown: bool,
+}
+
+impl Reports {
+    pub(super) fn analytics(&self) -> bool {
+        self.pane == Pane::Analytics
+    }
+
+    pub(super) fn toolbar(&self) -> Node<()> {
+        ui::row()
+            .key("report-views")
+            .gap("sm")
+            .wrap(true)
+            .children(PANES.into_iter().map(|(pane, key, label, icon, chord)| {
+                ui::button(label)
+                    .key(key)
+                    .icon(icon)
+                    .on(self.pane == pane)
+                    .keys([chord])
+                    .on_click(())
+            }))
+            .into()
+    }
+
+    pub(super) fn view(&self, page: ui::Col<()>) -> View {
+        let page = match self.pane {
+            Pane::Analytics => page,
+            Pane::Daily => Period::Daily.view(page, &self.daily, self.markdown),
+            Pane::Weekly => Period::Weekly.view(page, &self.weekly, self.markdown),
+            Pane::Compare => self.compare.view(page),
+        };
+        View::new().main(page)
+    }
+
+    fn select(&mut self, pane: Pane, paths: &Paths) {
+        if pane == self.pane {
+            return;
+        }
+        self.pane = pane;
+        self.markdown = false;
+        self.compare
+            .focus_path(pane == Pane::Compare && self.compare.path_empty());
+        match pane {
+            Pane::Daily if self.daily.ready.is_none() => self.daily.request(paths, Period::Daily),
+            Pane::Weekly if self.weekly.ready.is_none() => {
+                self.weekly.request(paths, Period::Weekly)
+            }
+            _ => (),
+        }
+    }
+
+    pub(super) fn handle(&mut self, paths: &Paths, input: &Input<()>) -> bool {
+        let event = match input {
+            Input::Event(event) | Input::Msg(_, event) => Some(event),
+            _ => None,
+        };
+        let pane = match (input, event) {
+            (Input::Key(key), _) if self.focus().is_none() => {
+                PANES.iter().find(|(_, _, _, _, chord)| key.is(chord))
+            }
+            (_, Some(Event::Action(action))) if action.act == "click" => action
+                .id
+                .strip_prefix("main.report-views.")
+                .and_then(|id| PANES.iter().find(|(_, key, _, _, _)| id == *key)),
+            _ => None,
+        };
+        if let Some((pane, ..)) = pane {
+            self.select(*pane, paths);
+            return true;
+        }
+        if self.pane == Pane::Compare {
+            return self.compare.handle(paths, input, event);
+        }
+        if matches!(self.pane, Pane::Daily | Pane::Weekly)
+            && matches!(event, Some(Event::Action(a)) if a.act == "click" && a.id == MARKDOWN)
+        {
+            self.markdown = !self.markdown;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn refresh(&mut self, paths: &Paths) {
+        match self.pane {
+            Pane::Daily => self.daily.request(paths, Period::Daily),
+            Pane::Weekly => self.weekly.request(paths, Period::Weekly),
+            Pane::Compare => self.compare.refresh(paths),
+            Pane::Analytics => (),
+        }
+    }
+
+    pub(super) fn poll(&mut self) -> bool {
+        // Always drain all three jobs, even when a different view is showing.
+        self.daily.poll() | self.weekly.poll() | self.compare.poll()
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.daily.running.is_some() || self.weekly.running.is_some() || self.compare.busy()
+    }
+
+    pub(super) fn focus(&self) -> Option<&'static str> {
+        if self.pane == Pane::Compare {
+            self.compare.focus()
+        } else {
+            None
+        }
+    }
+}
+
+fn heading(icon: Icon, text: impl Into<ui::Text>) -> ui::Row<()> {
+    ui::row()
+        .gap("sm")
+        .align("center")
+        .child(ui::icon(icon))
+        .child(ui::text(text))
+}
+
+fn section(key: &str, icon: Icon, label: impl Into<ui::Text>) -> ui::Section<()> {
+    ui::section().key(key).head(heading(icon, label))
+}
+
+fn muted(text: impl Into<ui::Text>) -> ui::TextNode<()> {
+    ui::text(text).tone(Tone::Muted)
+}
+
+fn warning(text: impl Into<ui::Text>) -> ui::Row<()> {
+    heading(Icon::Warn, text).tone(Tone::Warning)
+}
+
+fn error(text: impl Into<ui::Text>) -> ui::Row<()> {
+    heading(Icon::Warn, text).tone(Tone::Error)
+}
+
+fn loading(label: &str) -> ui::Row<()> {
+    ui::row()
+        .gap("sm")
+        .align("center")
+        .child(ui::spinner())
+        .child(ui::text(label))
+}
+
+fn task_button(id: &str) -> ui::Button<()> {
+    ui::button(id)
+        .key(format!("jump-task-{id}"))
+        .icon(Icon::ListChecks)
+        .on_click(())
+}
+
+fn run_button(id: &str) -> ui::Button<()> {
+    ui::button(id)
+        .key(format!("jump-run-{id}"))
+        .icon(Icon::Play)
+        .on_click(())
+}
+
+fn link(text: &str) -> ui::TextNode<()> {
+    let span = ui::span(text);
+    let span = if text.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    }) {
+        span.href(text)
+    } else {
+        span
+    };
+    ui::text(span)
+}
+
+const UNKNOWN: &str = "Unknown";
+
+fn time(value: &Value) -> String {
+    timestamp(value).map_or_else(
+        || UNKNOWN.into(),
+        |at| {
+            at.with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M:%S %:z")
+                .to_string()
+        },
+    )
+}
+
+fn window(value: &Value, since: &str, until: &str) -> String {
+    format!("{} → {}", time(&value[since]), time(&value[until]))
+}
+
+fn count(value: &Value) -> u64 {
+    value.as_u64().unwrap_or_default()
+}
+
+fn dollars(value: f64) -> String {
+    let sign = if value < 0.0 { "-" } else { "" };
+    let amount = value.abs();
+    if amount > 0.0 && amount < 0.01 {
+        format!("{sign}${amount:.4}")
+    } else {
+        format!("{sign}${amount:.2}")
+    }
+}
+
+fn duration(secs: f64) -> String {
+    let secs = secs.round() as u64;
+    let (days, hours, minutes) = (secs / 86_400, secs % 86_400 / 3_600, secs % 3_600 / 60);
+    match (days, hours, minutes) {
+        (1.., _, _) => format!("{days}d {hours}h"),
+        (_, 1.., _) => format!("{hours}h {minutes}m"),
+        (_, _, 1..) => format!("{minutes}m {}s", secs % 60),
+        _ => format!("{secs}s"),
+    }
+}
+
+fn duration_value(value: &Value) -> String {
+    value.as_f64().map_or_else(|| UNKNOWN.into(), duration)
+}
+
+fn cost(value: &Value, partial: bool) -> String {
+    value.as_f64().map_or_else(
+        || UNKNOWN.into(),
+        |value| {
+            let amount = dollars(value);
+            if partial {
+                format!("≥ {amount}")
+            } else {
+                amount
+            }
+        },
+    )
+}
+
+fn strings(value: &Value) -> impl Iterator<Item = &str> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
+fn labeled_ids(label: &str, ids: &Value) -> Option<String> {
+    let mut ids = strings(ids);
+    let first = ids.next()?;
+    let mut line = format!("{label}: {first}");
+    for id in ids {
+        line.push_str(", ");
+        line.push_str(id);
+    }
+    Some(line)
+}

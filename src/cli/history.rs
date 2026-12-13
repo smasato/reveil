@@ -10,7 +10,7 @@ pub(super) mod show;
 use chrono::{DateTime, TimeDelta, Utc};
 use eyre::{Result, bail};
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{HistoryCmd, offline_store, select_fields, tern};
 use crate::ipc;
@@ -136,19 +136,81 @@ async fn read_page(
     request: impl Fn() -> Command,
     stored: impl FnOnce(&Store) -> Result<Value>,
 ) -> Result<Value> {
+    read_page_or(paths, source, request, stored, None).await
+}
+
+async fn read_page_or(
+    paths: &Paths,
+    source: &mut Option<Source>,
+    request: impl Fn() -> Command,
+    stored: impl FnOnce(&Store) -> Result<Value>,
+    empty: Option<fn() -> Value>,
+) -> Result<Value> {
     if source.is_none() {
         match ipc::call_opt(paths, request()).await? {
             Some(page) => {
                 *source = Some(Source::Daemon);
                 return Ok(page);
             }
-            None => *source = Some(Source::Store(offline_store(paths)?)),
+            None => {
+                if let Some(empty) = empty
+                    && !paths.database.try_exists()?
+                {
+                    return Ok(empty());
+                }
+                *source = Some(Source::Store(offline_store(paths)?));
+            }
         }
     }
     match source {
         Some(Source::Store(store)) => stored(store),
         _ => ipc::call(paths, request()).await,
     }
+}
+
+#[derive(Default)]
+pub(super) struct HistoryPage {
+    pub runs: Vec<Value>,
+    pub next_cursor: Option<String>,
+}
+
+/// A sequence of history pages read from the same daemon or store.
+#[derive(Default)]
+pub(super) struct HistoryReader(Option<Source>);
+
+impl HistoryReader {
+    /// An empty state directory has no dashboard history and needs no DB.
+    pub(super) async fn page(
+        &mut self,
+        paths: &Paths,
+        query: &HistoryQuery,
+    ) -> Result<HistoryPage> {
+        history_page(paths, &mut self.0, query, Some(|| json!({"runs": []}))).await
+    }
+}
+
+async fn history_page(
+    paths: &Paths,
+    source: &mut Option<Source>,
+    query: &HistoryQuery,
+    empty: Option<fn() -> Value>,
+) -> Result<HistoryPage> {
+    let mut page = read_page_or(
+        paths,
+        source,
+        || Command::HistoryPage(query.clone()),
+        |store| store.history_page(query, |run| Ok(serde_json::to_value(run)?)),
+        empty,
+    )
+    .await?;
+    let Some(Value::Array(runs)) = page.get_mut("runs").map(Value::take) else {
+        bail!("history page without runs");
+    };
+    let next_cursor = match page.get_mut("next_cursor").map(Value::take) {
+        Some(Value::String(cursor)) => Some(cursor),
+        _ => None,
+    };
+    Ok(HistoryPage { runs, next_cursor })
 }
 
 /// The runs `command` selects, newest first: an array, or with `--page` or
@@ -176,17 +238,8 @@ pub(super) async fn query(command: &HistoryCmd, paths: &Paths) -> Result<Value> 
     let mut source = None;
     while runs.len() < wanted {
         query.limit = wanted - runs.len();
-        let mut page = read_page(
-            paths,
-            &mut source,
-            || Command::HistoryPage(query.clone()),
-            |store| store.history_page(&query, |run| Ok(serde_json::to_value(run)?)),
-        )
-        .await?;
-        let Some(Value::Array(rows)) = page.get_mut("runs").map(Value::take) else {
-            bail!("history page without runs");
-        };
-        for mut run in rows {
+        let page = history_page(paths, &mut source, &query, None).await?;
+        for mut run in page.runs {
             if command.needs_action && !tern::needs_action(&run) {
                 continue;
             }
@@ -195,10 +248,7 @@ pub(super) async fn query(command: &HistoryCmd, paths: &Paths) -> Result<Value> 
             }
             runs.push(run);
         }
-        query.cursor = match page.get_mut("next_cursor").map(Value::take) {
-            Some(Value::String(cursor)) => Some(cursor),
-            _ => None,
-        };
+        query.cursor = page.next_cursor;
         if query.cursor.is_none() {
             break;
         }

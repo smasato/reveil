@@ -112,10 +112,6 @@ fn local_time(at: DateTime<Utc>) -> String {
         .to_string()
 }
 
-fn short_time(at: DateTime<Utc>) -> String {
-    at.with_timezone(&Local).format("%m/%d %H:%M").to_string()
-}
-
 fn relative(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let delta = (at - now).num_seconds();
     let secs = delta.unsigned_abs();
@@ -133,8 +129,28 @@ fn relative(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     }
 }
 
+fn calendar_time(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let local = at.with_timezone(&Local);
+    let today = now.with_timezone(&Local).date_naive();
+    let pattern = match (local.date_naive() - today).num_days() {
+        0 => "Today %H:%M",
+        1 => "Tomorrow %H:%M",
+        _ => "%m/%d %H:%M",
+    };
+    local.format(pattern).to_string()
+}
+
 fn time_cell(at: DateTime<Utc>, now: DateTime<Utc>) -> TextCell {
-    TextCell::new(format!("{} · {}", short_time(at), relative(at, now))).title(local_time(at))
+    TextCell::new(format!(
+        "{} · {}",
+        calendar_time(at, now),
+        relative(at, now)
+    ))
+    .title(
+        at.with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M:%S %:z")
+            .to_string(),
+    )
 }
 
 const OMP_DEFAULT: &str = "omp default";
@@ -169,9 +185,30 @@ pub(super) fn history(value: &Value) -> View {
 }
 
 pub(super) fn status(value: &Value) -> View {
-    lists::runs(ui::col(), value, None, Utc::now())
+    View::new().main(lists::runs(ui::col(), value, None, Utc::now()))
 }
 
 pub(super) fn show(value: &Value) -> View {
     run_detail::view(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn today_and_tomorrow_follow_local_midnight_not_elapsed_hours() {
+        let at = |day, hour, minute| {
+            Local
+                .with_ymd_and_hms(2026, 1, day, hour, minute, 0)
+                .earliest()
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let now = at(15, 23, 59);
+        assert_eq!(calendar_time(at(15, 0, 0), now), "Today 00:00");
+        assert_eq!(calendar_time(at(16, 0, 1), now), "Tomorrow 00:01");
+        assert_eq!(calendar_time(at(17, 0, 0), now), "01/17 00:00");
+    }
 }

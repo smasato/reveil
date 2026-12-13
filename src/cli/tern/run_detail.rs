@@ -5,7 +5,7 @@ use super::{
     timestamp,
 };
 use crate::{
-    cli,
+    cli::history::show,
     model::{NativeSession, RunTrigger, TernTarget},
     paths::Paths,
     store::RunEvent,
@@ -16,12 +16,18 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::time::Duration;
-use tern_sdk::View;
-use tern_sdk::ui::{self, Span, Text, Tone, TreeItem};
+use tern_sdk::ui::{self, Icon, Span, Text, Tone, TreeItem};
+use tern_sdk::{Event, View};
 
 /// Key of the button that shows the run's Tern tab; the dashboard answers
 /// its click, and the `o` key, with [`open_tab`].
 const OPEN_TAB: &str = "open-tab";
+
+const OPEN_HISTORY: &str = "run-history";
+const OLDER_EVENTS: &str = "run-history-older";
+const LATEST_EVENTS: &str = "run-history-latest";
+const CLOSE_HISTORY: &str = "run-history-close";
+const HISTORY_PAGE: usize = 8;
 
 const RUN_DETAILS: &[(&str, &str)] = &[
     ("scheduled_at", "Scheduled"),
@@ -123,29 +129,28 @@ fn facts<'a>(
     })
 }
 
-fn execution_details(run: &Value, events: &[Value]) -> ui::Kv<()> {
-    let trigger = events
-        .iter()
-        .find_map(RunEvent::trigger_from_snapshot)
-        .unwrap_or_else(|| {
-            RunTrigger::from_run_flags(run["manual"] == true, run["rescheduled"] == true)
-        });
-    let label = match trigger {
+fn trigger_label(run: &Value, trigger: Option<RunTrigger>) -> &'static str {
+    match trigger.unwrap_or_else(|| {
+        RunTrigger::from_run_flags(run["manual"] == true, run["rescheduled"] == true)
+    }) {
         RunTrigger::Regular => "Regular schedule",
         RunTrigger::Manual => "Manual",
         RunTrigger::Rescheduled => "Rescheduled",
         RunTrigger::PulledForward => "Pulled forward",
         RunTrigger::FollowUp => "Follow-up check",
-    };
+    }
+}
+
+fn execution_details(run: &Value, info: ui::Kv<()>) -> ui::Kv<()> {
     facts(run, EXECUTION_DETAILS)
         .chain(facts(&run["target"], TARGET_DETAILS))
         .chain(facts(&run["native_session"], SESSION_DETAILS))
-        .fold(ui::kv().item("Trigger", label), |kv, (label, value)| {
+        .fold(info, |kv, (label, value)| {
             kv.item(label, value.into_owned())
         })
 }
 
-fn event_item(index: usize, event: &Value) -> TreeItem {
+fn event_label(event: &Value) -> String {
     let time = timestamp(&event["at"])
         .map(local_time)
         .unwrap_or_else(|| field(event, "at"));
@@ -159,6 +164,10 @@ fn event_item(index: usize, event: &Value) -> TreeItem {
         label.push_str(" · ");
         label.push_str(&status_label(status));
     }
+    label
+}
+
+fn event_item(index: usize, event: &Value) -> TreeItem {
     let snapshot = &event["run"];
     facts(snapshot, EVENT_DETAILS)
         .chain(facts(snapshot, RUN_DETAILS))
@@ -170,7 +179,7 @@ fn event_item(index: usize, event: &Value) -> TreeItem {
         .chain(artifacts(snapshot).map(|url| ("Artifact", Cow::Borrowed(url))))
         .enumerate()
         .fold(
-            TreeItem::new(index.to_string(), label),
+            TreeItem::new(index.to_string(), event_label(event)),
             |node, (i, (label, value))| {
                 node.child(TreeItem::new(
                     format!("{index}.{i}"),
@@ -186,7 +195,7 @@ pub(super) fn has_tab(run: &Value) -> bool {
 }
 
 /// What the run waits for, when it waits for a human or for a merge.
-fn notice(run: &Value) -> Option<ui::TextNode<()>> {
+fn notice(run: &Value, interactive: bool) -> Option<ui::TextNode<()>> {
     if run["awaiting_stop"] == true {
         return Some(
             ui::text("Waiting for the agent to stop. The task cannot run again until it stops.")
@@ -198,7 +207,7 @@ fn notice(run: &Value) -> Option<ui::TextNode<()>> {
         // The badge already says it.
         Category::Released => return None,
         Category::WaitingForMerge => "",
-        Category::NeedsReply if run["tab_closed"] != true => {
+        Category::NeedsReply if run["tab_closed"] != true && (!interactive || has_tab(run)) => {
             " Respond in the run's Tern tab to continue."
         }
         _ => " Review the run before unblocking it.",
@@ -208,7 +217,10 @@ fn notice(run: &Value) -> Option<ui::TextNode<()>> {
 
 fn outcome(run: &Value, interactive: bool) -> ui::Card<()> {
     let status = nonblank(&run["status"]).unwrap_or(EMPTY);
-    let card = ui::card().head(field(run, "task_id"));
+    let mut card = ui::card().head(field(run, "task_id"));
+    if interactive {
+        card = card.key("run-outcome").icon(status_icon(status));
+    }
     let status_badge = ui::badge(status_label(status)).tone(run_tone(status));
     let mut card = if run["released"] == true {
         card.end(
@@ -224,13 +236,14 @@ fn outcome(run: &Value, interactive: bool) -> ui::Card<()> {
     if let Some(summary) = nonblank(&run["summary"]) {
         card = card.child(ui::text(summary));
     }
-    if let Some(notice) = notice(run) {
+    if let Some(notice) = notice(run, interactive) {
         card = card.child(notice);
     }
     if interactive && has_tab(run) {
         card = card.child(
             ui::row().child(
                 ui::button("Open Tern tab")
+                    .icon(Icon::Tern)
                     .key(OPEN_TAB)
                     .keys(["o"])
                     .on_click(()),
@@ -238,6 +251,27 @@ fn outcome(run: &Value, interactive: bool) -> ui::Card<()> {
         );
     }
     card
+}
+
+fn status_icon(status: &str) -> Icon {
+    match status {
+        "starting" | "working" => Icon::Activity,
+        "queued" => Icon::Clock,
+        "success" | "no_changes" => Icon::Check,
+        "timed_out" | "failed" | "interrupted" => Icon::X,
+        "attention" | "missed" | "unknown" => Icon::Warn,
+        _ => Icon::Info,
+    }
+}
+
+fn artifact_card(run: &Value) -> Option<ui::Card<()>> {
+    let mut artifacts = artifacts(run).peekable();
+    artifacts.peek()?;
+    Some(
+        artifacts.fold(ui::card().head("Artifacts"), |card, artifact| {
+            card.child(ui::text(artifact_text(artifact)))
+        }),
+    )
 }
 
 /// The tab and conversation Tern has to hold before the run's tab is shown.
@@ -253,8 +287,8 @@ fn tab(run: &Value) -> Result<(TernTarget, Option<NativeSession>)> {
 
 async fn focus_tab(paths: &Paths, run: &Value) -> Result<()> {
     // The page may be older than a resume that moved the run to a new tab.
-    let shown = cli::load_run(&field(run, "id"), paths).await?;
-    let (target, session) = tab(&shown["run"])?;
+    let shown = show::state(paths, &field(run, "id")).await?;
+    let (target, session) = tab(&shown)?;
     Tern::new(&target.session, &paths.runs_dir)?
         .focus(&target, session.as_ref())
         .await
@@ -273,22 +307,9 @@ pub(super) async fn open_tab(paths: &Paths, run: &Value) -> (Tone, String) {
 
 /// The run as `reveil show` prints it: nothing in it answers a click.
 pub(super) fn view(value: &Value) -> View {
-    render(ui::col(), value, false)
-}
-
-/// The run inside the dashboard.
-pub(super) fn page(page: ui::Col<()>, value: &Value) -> View {
-    render(page, value, true)
-}
-
-fn render(page: ui::Col<()>, value: &Value, interactive: bool) -> View {
     let run = &value["run"];
-    let mut page = page.child(outcome(run, interactive));
-    let mut artifacts = artifacts(run).peekable();
-    if artifacts.peek().is_some() {
-        let card = artifacts.fold(ui::card().head("Artifacts"), |card, artifact| {
-            card.child(ui::text(artifact_text(artifact)))
-        });
+    let mut page = ui::col().child(outcome(run, false));
+    if let Some(card) = artifact_card(run) {
         page = page.child(card);
     }
 
@@ -320,21 +341,275 @@ fn render(page: ui::Col<()>, value: &Value, interactive: bool) -> View {
                 .head("Execution details")
                 .collapsible(true)
                 .collapsed(true)
-                .child(execution_details(run, events)),
+                .child(execution_details(
+                    run,
+                    ui::kv().item(
+                        "Trigger",
+                        trigger_label(run, events.iter().find_map(RunEvent::trigger_from_snapshot)),
+                    ),
+                )),
         ),
     )
+}
+
+struct History {
+    page: show::EventPage,
+    /// The head when the user opened or refreshed history, not the head of
+    /// the older page they may be reading right now.
+    head: Option<String>,
+}
+
+/// An open run's latest state and an independent, explicitly paged audit view.
+#[derive(Default)]
+pub(super) struct Timeline {
+    cursor: Option<String>,
+    origin: Option<Value>,
+    update: Option<Value>,
+    history: Option<History>,
+}
+
+impl Timeline {
+    pub(super) async fn open(&mut self, paths: &Paths, id: &str) -> Result<Value> {
+        let show::RunSnapshot {
+            run,
+            origin,
+            update,
+            cursor,
+        } = show::snapshot(paths, id, None).await?;
+        *self = Self {
+            cursor,
+            origin,
+            update,
+            history: None,
+        };
+        Ok(Value::from_iter([("run", run)]))
+    }
+
+    pub(super) async fn refresh(&mut self, paths: &Paths, shown: &mut Value) -> Result<()> {
+        let snapshot = show::snapshot(paths, run_id(shown)?, self.cursor.as_deref()).await?;
+        if snapshot.cursor.is_some() {
+            self.cursor = snapshot.cursor;
+        }
+        if snapshot.origin.is_some() {
+            self.origin = snapshot.origin;
+        }
+        if snapshot.update.is_some() {
+            self.update = snapshot.update;
+        }
+        shown["run"] = snapshot.run;
+        Ok(())
+    }
+
+    pub(super) async fn event(
+        &mut self,
+        paths: &Paths,
+        shown: &mut Value,
+        event: &Event,
+    ) -> Result<bool> {
+        let Event::Action(action) = event else {
+            return Ok(false);
+        };
+        if action.act != "click" {
+            return Ok(false);
+        }
+        match action.id.rsplit('.').next().unwrap_or_default() {
+            OPEN_HISTORY | LATEST_EVENTS => {
+                let page = show::event_page(paths, run_id(shown)?, None, HISTORY_PAGE).await?;
+                if page.first_cursor != self.cursor {
+                    self.refresh(paths, shown).await?;
+                }
+                self.history = Some(History {
+                    head: page.first_cursor.clone(),
+                    page,
+                });
+            }
+            OLDER_EVENTS => {
+                if let Some(history) = &mut self.history
+                    && let Some(before) = history.page.next_cursor.as_deref()
+                {
+                    history.page =
+                        show::event_page(paths, run_id(shown)?, Some(before), HISTORY_PAGE).await?;
+                }
+            }
+            CLOSE_HISTORY => self.history = None,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    pub(super) fn page(&self, mut page: ui::Col<()>, shown: &Value) -> View {
+        let run = &shown["run"];
+        page = page.child(outcome(run, true));
+        if let Some(card) = artifact_card(run) {
+            page = page.child(card.key("run-artifacts").icon(Icon::Link));
+        }
+        let trigger = self
+            .origin
+            .as_ref()
+            .and_then(RunEvent::trigger_from_snapshot);
+        let mut info = ui::kv()
+            .item("Run ID", field(run, "id"))
+            .item("Trigger", trigger_label(run, trigger));
+        if let Some(reason) = self
+            .origin
+            .as_ref()
+            .and_then(|event| nonblank(&event["reason"]))
+        {
+            info = info.item("Trigger reason", reason);
+        }
+        for (label, value) in facts(run, RUN_DETAILS) {
+            info = info.item(label, value.into_owned());
+        }
+        let mut details = ui::card()
+            .key("run-details")
+            .icon(Icon::Info)
+            .head("Run details")
+            .child(info);
+        if let Some(update) = &self.update
+            && self
+                .origin
+                .as_ref()
+                .is_none_or(|origin| origin["reason"] != update["reason"])
+        {
+            details = details
+                .child(ui::text("Latest state update").tone(Tone::Muted))
+                .child(ui::text(event_label(update)));
+        }
+        if let Some(source) = self
+            .origin
+            .as_ref()
+            .and_then(related_run)
+            .or_else(|| self.update.as_ref().and_then(related_run))
+        {
+            let label = if trigger == Some(RunTrigger::FollowUp) {
+                "Open source run"
+            } else {
+                "Open covering run"
+            };
+            details = details.child(jump_run(label, source));
+        }
+        View::new().main(
+            page.child(details).child(self.activity()).child(
+                ui::card()
+                    .key("run-execution")
+                    .icon(Icon::Gear)
+                    .head("Execution details")
+                    .collapsible(true)
+                    .collapsed(true)
+                    .child(execution_details(run, ui::kv())),
+            ),
+        )
+    }
+
+    fn activity(&self) -> ui::Card<()> {
+        let card = ui::card()
+            .key("run-activity")
+            .icon(Icon::History)
+            .head("Event history");
+        let Some(history) = &self.history else {
+            return if self.cursor.is_some() {
+                card.child(button("View event history", OPEN_HISTORY, Icon::List))
+            } else {
+                card.child(no_events())
+            };
+        };
+        let latest = if history.page.first_cursor == history.head {
+            button("Refresh events", LATEST_EVENTS, Icon::Repeat)
+        } else {
+            button("Latest events", LATEST_EVENTS, Icon::ArrowUp)
+        };
+        let mut controls = ui::row()
+            .gap("sm")
+            .wrap(true)
+            .child(button("Hide history", CLOSE_HISTORY, Icon::X))
+            .child(latest);
+        if history.page.next_cursor.is_some() {
+            controls = controls.child(button("Older events", OLDER_EVENTS, Icon::ArrowDown));
+        }
+        let mut card = card.meta("Newest first").child(controls);
+        if history.head != self.cursor {
+            card = card.child(ui::text("New events are available.").tone(Tone::Info));
+        }
+        if let Some(first) = &history.page.first_cursor {
+            let nodes = history
+                .page
+                .events
+                .iter()
+                .enumerate()
+                .map(|(index, event)| {
+                    let mut item = event_item(index, event).open(false);
+                    if let Some(status) = nonblank(&event["status"]) {
+                        item.icon = Some(status_icon(status));
+                    }
+                    item
+                })
+                .collect::<Vec<_>>();
+            card.child(ui::tree().key(first).nodes(nodes))
+        } else {
+            card.child(no_events())
+        }
+    }
+}
+
+fn run_id(shown: &Value) -> Result<&str> {
+    nonblank(&shown["run"]["id"]).ok_or_else(|| eyre::eyre!("no run ID to refresh"))
+}
+
+fn button(text: &str, key: &str, icon: Icon) -> ui::Button<()> {
+    ui::button(text).key(key).icon(icon).on_click(())
+}
+
+fn related_run(event: &Value) -> Option<&str> {
+    nonblank(&event["source_run"])
+}
+
+fn jump_run(text: &str, id: &str) -> ui::Button<()> {
+    ui::button(text)
+        .key(format!("jump-run-{id}"))
+        .icon(Icon::Link)
+        .title(id)
+        .on_click(())
+}
+
+fn no_events() -> ui::Empty<()> {
+    ui::empty("No events recorded").icon(Icon::History)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{model::RunRecord, store::Store};
+    use crate::{
+        model::{FOLLOW_UP_LIFETIME, FollowUp, RunRecord, RunStatus},
+        store::{Store, timeline::testing::run as recorded},
+    };
     use serde_json::json;
 
     const BUTTON: &str = "[Open Tern tab]";
 
+    fn page(shown: &Value) -> View {
+        Timeline::default().page(ui::col(), shown)
+    }
+
     fn render(run: Value) -> String {
-        page(ui::col(), &json!({"run": run})).plain(180)
+        page(&json!({"run": run})).plain(180)
+    }
+
+    fn paths(dir: &tempfile::TempDir) -> Paths {
+        Paths {
+            config: dir.path().join("config.toml"),
+            state_dir: dir.path().to_path_buf(),
+            socket: dir.path().join("daemon.sock"),
+            database: dir.path().join("state.sqlite3"),
+            runs_dir: dir.path().join("runs"),
+        }
+    }
+
+    fn click(key: &str) -> Event {
+        Event::Action(tern_sdk::wire::Action {
+            id: format!("main.run-activity.{key}"),
+            act: "click".into(),
+            ..Default::default()
+        })
     }
 
     fn target() -> Value {
@@ -350,7 +625,7 @@ mod tests {
     fn only_a_true_release_flag_marks_a_run_released() {
         let id = "report-20300407T090312Z-77381a8cd65e4c63bb0a87463483caef";
         let mut value = json!({"run": {"id": id, "task_id": "report", "status": "timed_out"}});
-        let text = page(ui::col(), &value).plain(180);
+        let text = page(&value).plain(180);
         assert!(text.contains("[Timed out]"));
         assert!(text.contains(id));
         assert!(!text.contains("[Released]"));
@@ -359,10 +634,10 @@ mod tests {
 
         for unreleased in [json!(false), json!("true")] {
             value["run"]["released"] = unreleased;
-            assert!(!page(ui::col(), &value).plain(180).contains("[Released]"));
+            assert!(!page(&value).plain(180).contains("[Released]"));
         }
         value["run"]["released"] = json!(true);
-        let text = page(ui::col(), &value).plain(180);
+        let text = page(&value).plain(180);
         assert!(text.contains("[Released]"));
         assert!(!text.contains("Needs recovery:"));
         assert!(!text.contains("unblocking"));
@@ -370,7 +645,8 @@ mod tests {
 
     #[test]
     fn live_attention_and_a_pending_stop_explain_different_next_steps() {
-        let waiting_for_input = render(json!({"status": "attention", "finished_at": null}));
+        let waiting_for_input =
+            render(json!({"status": "attention", "finished_at": null, "target": target()}));
         assert!(waiting_for_input.contains("Needs reply:"));
         assert!(waiting_for_input.contains("Respond in the run's Tern tab"));
 
@@ -386,6 +662,7 @@ mod tests {
             "finished_at": "2030-04-07T09:03:12Z",
             "artifacts": ["https://github.com/acme/app/pull/12"],
             "auto_clear_candidate": true,
+            "target": target(),
         });
         let waiting = render(run.clone());
         assert!(waiting.contains("Waiting for merge: PR state unverified here."));
@@ -418,17 +695,17 @@ mod tests {
     fn the_tab_button_needs_an_open_tab_and_a_surface_that_listens() {
         let mut value = json!({"run": {"status": "working", "target": target()}});
         assert!(has_tab(&value["run"]));
-        assert!(page(ui::col(), &value).plain(180).contains(BUTTON));
+        assert!(page(&value).plain(180).contains(BUTTON));
         assert!(!view(&value).plain(180).contains(BUTTON));
 
         value["run"]["tab_closed"] = json!(true);
         assert!(!has_tab(&value["run"]));
-        assert!(!page(ui::col(), &value).plain(180).contains(BUTTON));
+        assert!(!page(&value).plain(180).contains(BUTTON));
 
         // Queued: no tab exists yet.
         let queued = json!({"run": {"status": "queued", "target": null}});
         assert!(!has_tab(&queued["run"]));
-        assert!(!page(ui::col(), &queued).plain(180).contains(BUTTON));
+        assert!(!page(&queued).plain(180).contains(BUTTON));
     }
 
     #[test]
@@ -470,13 +747,7 @@ mod tests {
     #[tokio::test]
     async fn a_page_older_than_the_tabs_close_opens_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let paths = Paths {
-            config: dir.path().join("config.toml"),
-            state_dir: dir.path().to_path_buf(),
-            socket: dir.path().join("daemon.sock"),
-            database: dir.path().join("state.sqlite3"),
-            runs_dir: dir.path().join("runs"),
-        };
+        let paths = paths(&dir);
         // The page still shows the tab the run had when it was loaded.
         let shown = json!({"id": "r1", "task_id": "report", "target": target()});
         assert!(has_tab(&shown));
@@ -567,6 +838,92 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn live_state_updates_without_moving_the_audit_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(&dir);
+        let mut store = Store::open(&paths.database).unwrap();
+        let at = timestamp(&json!("2030-04-07T09:03:12Z")).unwrap();
+        let mut run = recorded("report.follow-up", "report", at, RunStatus::Queued);
+        let follow_up = FollowUp {
+            task_id: run.task_id.clone(),
+            key: "ci".into(),
+            reason: "CI checks were pending".into(),
+            reference: None,
+            due_at: at,
+            expires_at: at + FOLLOW_UP_LIFETIME,
+            source_run: "report.daily-original".into(),
+            attempt: 1,
+        };
+        store
+            .save_event(
+                &run,
+                "Follow-up requested because CI checks were pending",
+                RunEvent::FollowUpQueued {
+                    follow_up: &follow_up,
+                },
+            )
+            .unwrap();
+        for index in 0..HISTORY_PAGE {
+            store
+                .note(&run.id, at, &format!("Audit entry {index}"), json!({}))
+                .unwrap();
+        }
+
+        let mut timeline = Timeline::default();
+        let mut shown = timeline.open(&paths, &run.id).await.unwrap();
+        let snapshot = timeline.page(ui::col(), &shown).plain(180);
+        assert!(snapshot.contains("Follow-up check"));
+        assert!(snapshot.contains("Follow-up requested because CI checks were pending"));
+        assert!(snapshot.contains("Open source run"));
+        assert!(!snapshot.contains("Audit entry 0"));
+
+        timeline
+            .event(&paths, &mut shown, &click(OPEN_HISTORY))
+            .await
+            .unwrap();
+        let newest = timeline.page(ui::col(), &shown).plain(180);
+        assert!(newest.contains("Audit entry 0"));
+        assert!(newest.contains("Older events"));
+        timeline
+            .event(&paths, &mut shown, &click(OLDER_EVENTS))
+            .await
+            .unwrap();
+        assert!(
+            !timeline
+                .page(ui::col(), &shown)
+                .plain(180)
+                .contains("Audit entry 0")
+        );
+
+        run.status = RunStatus::Working;
+        store.save(&run, "Agent started").unwrap();
+        timeline.refresh(&paths, &mut shown).await.unwrap();
+        let historical = timeline.page(ui::col(), &shown).plain(180);
+        assert!(historical.contains("[Working]"));
+        let (details, history) = historical.split_once("Event history").unwrap();
+        assert!(details.contains("Agent started"));
+        assert!(history.contains("New events are available"));
+        assert!(!history.contains("Agent started"));
+
+        assert!(timeline.open(&paths, "missing").await.is_err());
+        assert!(
+            timeline
+                .page(ui::col(), &shown)
+                .plain(180)
+                .contains("New events are available")
+        );
+
+        timeline
+            .event(&paths, &mut shown, &click(LATEST_EVENTS))
+            .await
+            .unwrap();
+        let refreshed = timeline.page(ui::col(), &shown).plain(180);
+        let (_, history) = refreshed.split_once("Event history").unwrap();
+        assert!(history.contains("Agent started"));
+        assert!(!history.contains("New events are available"));
+    }
+
     #[test]
     fn result_and_artifacts_precede_diagnostics_and_audit_dates_use_detail_precision() {
         let at = timestamp(&json!("2030-04-07T09:03:12Z")).unwrap();
@@ -584,7 +941,7 @@ mod tests {
                 {"at": at, "reason": "next_run ignored: disabled"},
             ],
         });
-        let text = page(ui::col(), &value).plain(180);
+        let text = view(&value).plain(180);
 
         let summary = text.find("CI is still running").unwrap();
         let artifact = text.find("https://example.test/actions/1").unwrap();

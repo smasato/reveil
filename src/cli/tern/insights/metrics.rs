@@ -384,6 +384,7 @@ mod tests {
     /// A run of `task` recorded `age` before `now` that never started.
     fn run(task: &str, age: TimeDelta, status: RunStatus) -> RunFacts {
         RunFacts {
+            id: task.into(),
             task_id: task.into(),
             created_at: now() - age,
             first_started_at: None,

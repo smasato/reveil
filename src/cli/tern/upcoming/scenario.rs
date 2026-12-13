@@ -1,6 +1,8 @@
 //! The load ahead under one configuration, held against its capacity, and
 //! the same window under two configurations side by side.
 
+pub(super) mod prediction;
+
 use super::buckets::Buckets;
 use super::estimate::{Estimate, Estimates, SAMPLE, WINDOW_DAYS, missing};
 use super::forecast::{self, Capacity, Holder, Job, PoolUse, Projection};
@@ -32,6 +34,8 @@ enum Source {
 /// A pending check that the configuration keeps.
 pub(super) struct Check<'a> {
     pub pending: &'a PendingCheck,
+    /// Place in the saved checks of the same reload.
+    index: usize,
     /// When it may start: at its own time, or once the manual override
     /// that holds its task back is due.
     pub ready: DateTime<Utc>,
@@ -82,15 +86,37 @@ fn share(busy: f64, limit: usize, secs: f64) -> Option<f64> {
     (capacity > 0.0).then(|| busy / capacity)
 }
 
+#[derive(Clone, Copy)]
+enum Limitation {
+    Usage,
+    Budget,
+    TaskLock,
+    Reschedule,
+    FollowUpRequests,
+}
+
+impl Limitation {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Usage => "usage",
+            Self::Budget => "budget",
+            Self::TaskLock => "task_lock",
+            Self::Reschedule => "reschedule",
+            Self::FollowUpRequests => "follow_up_requests",
+        }
+    }
+}
+
 /// The rows of a timeline, the checks that wait for its tasks and the runs
 /// in flight, held against the capacity of its configuration.
 pub(super) struct Scenario<'a> {
     upcoming: &'a Upcoming,
     config: &'a Config,
-    /// Seconds in the window.
-    window: f64,
+    edges: Vec<DateTime<Utc>>,
     /// The pending checks of the window, in the order dispatch takes them.
     pub checks: Vec<Check<'a>>,
+    /// Checks due in the window but held past the window or their expiry.
+    withheld_checks: Vec<Check<'a>>,
     /// What each job of the projection stands for.
     sources: Vec<Source>,
     projection: Projection,
@@ -193,34 +219,42 @@ impl<'a> Scenario<'a> {
                 sources.push(Source::Row(index));
             }
         }
-        let checks: Vec<Check<'a>> = estimates
-            .pending
-            .iter()
-            .filter_map(|pending| {
-                let check = &pending.check;
-                // The daemon starts no check for a task that asks for none,
-                // and drops those of a task whose definition changed.
-                let task = config.tasks.get(&check.task_id).filter(|task| {
-                    task.enabled
-                        && task.follow_up
-                        && task.execution_fingerprint() == pending.fingerprint
-                })?;
-                // A manual override holds the task's checks back until its
-                // own run.
-                let ready = overrides
-                    .get(&task.id)
-                    .filter(|held| {
-                        held.is_future_at(now) && held.source_run.is_none() && !held.usage_deferred
-                    })
-                    .map_or(check.due_at, |held| held.due_at.max(check.due_at));
-                (ready <= until && ready < check.expires_at).then(|| Check {
-                    pending,
-                    ready,
-                    estimate: estimates.check(&task.id),
-                    bucket: upcoming.buckets.index(ready, &Local),
+        let (mut checks, mut withheld_checks) = (Vec::new(), Vec::new());
+        for (index, pending) in estimates.pending.iter().enumerate() {
+            let check = &pending.check;
+            if check.due_at > until || check.expires_at <= now {
+                continue;
+            }
+            // The daemon starts no check for a task that asks for none,
+            // and drops those of a task whose definition changed.
+            let Some(task) = config.tasks.get(&check.task_id).filter(|task| {
+                task.enabled
+                    && task.follow_up
+                    && task.execution_fingerprint() == pending.fingerprint
+            }) else {
+                continue;
+            };
+            // A manual override holds the task's checks back until its
+            // own run.
+            let ready = overrides
+                .get(&task.id)
+                .filter(|held| {
+                    held.is_future_at(now) && held.source_run.is_none() && !held.usage_deferred
                 })
-            })
-            .collect();
+                .map_or(check.due_at, |held| held.due_at.max(check.due_at));
+            let plan = Check {
+                pending,
+                index,
+                ready,
+                estimate: estimates.check(&task.id),
+                bucket: upcoming.buckets.index(ready, &Local),
+            };
+            if ready <= until && ready < check.expires_at {
+                checks.push(plan);
+            } else {
+                withheld_checks.push(plan);
+            }
+        }
         for (index, check) in checks.iter().enumerate() {
             if let Some(estimate) = check.estimate.filter(|estimate| estimate.rate > 0.0)
                 && let Some(task) = place(&check.pending.check.task_id)
@@ -239,9 +273,10 @@ impl<'a> Scenario<'a> {
         Self {
             upcoming,
             config,
-            window: (until - now).as_seconds_f64(),
             projection: forecast::project(&capacity, &holders, &jobs, &edges),
+            edges,
             checks,
+            withheld_checks,
             sources,
             running,
             queued,
@@ -261,22 +296,44 @@ impl<'a> Scenario<'a> {
     /// What can change the load ahead and has no place in the projection,
     /// named only where the configuration or the tracked runs make it
     /// possible.
-    fn not_projected(&self) -> Vec<&'static str> {
+    fn not_projected(&self) -> Vec<Limitation> {
         let any = |has: fn(&Task) -> bool| {
             let mut enabled = self.config.tasks.values().filter(|task| task.enabled);
             enabled.any(has)
         };
         [
-            ("usage", self.config.settings.usage.is_some()),
-            ("budget", any(|task| task.budget.is_some())),
-            ("task_lock", !self.locked.is_empty()),
-            ("reschedule", any(|task| task.reschedule.is_some())),
-            ("follow_up_requests", any(|task| task.follow_up)),
+            (Limitation::Usage, self.config.settings.usage.is_some()),
+            (Limitation::Budget, any(|task| task.budget.is_some())),
+            (Limitation::TaskLock, !self.locked.is_empty()),
+            (
+                Limitation::Reschedule,
+                any(|task| task.reschedule.is_some()),
+            ),
+            (Limitation::FollowUpRequests, any(|task| task.follow_up)),
         ]
         .into_iter()
-        .filter(|(_, possible)| *possible)
-        .map(|(what, _)| what)
+        .filter_map(|(what, possible)| possible.then_some(what))
         .collect()
+    }
+
+    /// What has no estimate is left out of the projection, not guessed.
+    fn unknown(&self) -> [usize; 4] {
+        [
+            self.upcoming
+                .rows
+                .iter()
+                .filter(|row| row.estimate.is_none())
+                .count(),
+            self.checks
+                .iter()
+                .filter(|check| check.estimate.is_none())
+                .count(),
+            self.running
+                .iter()
+                .filter(|(_, remaining)| remaining.is_none())
+                .count(),
+            self.queued.iter().filter(|(_, known)| !known).count(),
+        ]
     }
 
     /// The pending checks of the window, apart from the occurrences of the
@@ -314,11 +371,12 @@ impl<'a> Scenario<'a> {
     pub fn json(&self) -> Value {
         let projection = &self.projection;
         let tracked = &self.upcoming.estimates.tracked;
+        let window = (self.edges[self.edges.len() - 1] - self.edges[0]).as_seconds_f64();
         let pool = |used: &PoolUse| {
             json!({
                 "limit": used.limit,
                 "busy_secs": used.busy,
-                "use": share(used.busy, used.limit, self.window),
+                "use": share(used.busy, used.limit, window),
                 "peak": used.peak,
                 "peak_at": used.peak_at,
                 "full_secs": used.full,
@@ -387,20 +445,7 @@ impl<'a> Scenario<'a> {
             })
             .collect();
         let waiting: f64 = projection.pools.iter().map(|used| used.waiting).sum();
-        // What has no estimate is left out of the projection, not guessed.
-        let rows = self.upcoming.rows.iter();
-        let unknown = [
-            rows.filter(|row| row.estimate.is_none()).count(),
-            self.checks
-                .iter()
-                .filter(|check| check.estimate.is_none())
-                .count(),
-            self.running
-                .iter()
-                .filter(|(_, remaining)| remaining.is_none())
-                .count(),
-            self.queued.iter().filter(|(_, known)| !known).count(),
-        ];
+        let [occurrences, checks, unknown_running, unknown_queued] = self.unknown();
         json!({
             "slots": pool(&projection.pools[0]),
             "resources": resources,
@@ -418,12 +463,12 @@ impl<'a> Scenario<'a> {
             "queued": queued,
             "locked": locked,
             "unknown": {
-                "occurrences": unknown[0],
-                "follow_ups": unknown[1],
-                "running": unknown[2],
-                "queued": unknown[3],
+                "occurrences": occurrences,
+                "follow_ups": checks,
+                "running": unknown_running,
+                "queued": unknown_queued,
             },
-            "not_projected": self.not_projected(),
+            "not_projected": self.not_projected().into_iter().map(Limitation::key).collect::<Vec<_>>(),
         })
     }
 
@@ -434,11 +479,11 @@ impl<'a> Scenario<'a> {
     pub fn bucket(&self, index: usize, secs: i64) -> Value {
         let pools = &self.projection.pools;
         let used = |pool: &PoolUse| {
-            let (busy, peak) = pool.buckets[index];
+            let bucket = pool.buckets[index];
             json!({
-                "busy_secs": busy,
-                "use": share(busy, pool.limit, secs as f64),
-                "peak": peak,
+                "busy_secs": bucket.busy,
+                "use": share(bucket.busy, pool.limit, secs as f64),
+                "peak": bucket.peak,
             })
         };
         let names = self.config.settings.resource_limits.keys();

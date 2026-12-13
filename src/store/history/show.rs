@@ -1,13 +1,13 @@
 //! One run and its events, read in pages that each fit one daemon reply.
 
 use eyre::{Context, Result};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::{PAGE_BYTES, PAGE_ROWS, invalid, json_len};
 use crate::model::{CommandError, RunRecord};
-use crate::store::{Store, decode_json};
+use crate::store::{Store, decode_json, events::KIND};
 
 /// Every field an event has at its top level: those all events share, those
 /// a kind adds, and the `data` of a note.
@@ -44,8 +44,40 @@ pub struct ShowQuery {
     /// Most events in the page, which may hold fewer and still continue; as
     /// many as fit when `None`.
     pub limit: Option<usize>,
-    /// `next_cursor` of the page this one continues.
+    /// `next_cursor` of the page this one continues, or the last observed
+    /// event in snapshot mode.
     pub cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ShowMode>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShowMode {
+    Snapshot,
+    NewestEvents,
+}
+
+impl ShowQuery {
+    pub(crate) fn snapshot(run_id: &str, after: Option<&str>) -> Self {
+        Self {
+            run_id: run_id.to_owned(),
+            cursor: after.map(str::to_owned),
+            mode: Some(ShowMode::Snapshot),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn newest_events(run_id: &str, before: Option<&str>, limit: usize) -> Self {
+        Self {
+            run_id: run_id.to_owned(),
+            events_only: true,
+            cursor: before.map(str::to_owned),
+            limit: Some(limit),
+            mode: Some(ShowMode::NewestEvents),
+            ..Self::default()
+        }
+    }
 }
 
 /// The SQL of an event cut down to `names`, each once and in that order.
@@ -95,12 +127,76 @@ fn parse_cursor(run_id: &str, raw: &str) -> Result<i64> {
 }
 
 impl Store {
-    /// One page of the run `query` names as `{"events", "next_cursor"}`: its
-    /// events, oldest first, after those of the page it continues.
-    /// `next_cursor` is null after the last event. Unless only events are
-    /// asked for, that last page also holds the `"run"` as `to_value`
-    /// renders it, so the run is never older than an event read before it.
-    /// A run that does not fit beside its last events follows alone.
+    /// Run state plus small audit deltas, independent of the size of history.
+    fn show_snapshot(
+        &self,
+        run_id: &str,
+        after: Option<i64>,
+        to_value: impl FnOnce(&RunRecord) -> Result<Value>,
+    ) -> Result<Value> {
+        // An offline read can race a daemon coming up and appending events.
+        let tx = self.conn.unchecked_transaction()?;
+        let run = self
+            .get(run_id)?
+            .ok_or_else(|| CommandError::run_not_found(run_id))?;
+        let run = to_value(&run)?;
+        let newest = tx
+            .query_row(
+                "SELECT id FROM events WHERE run_id = ?1 AND id > ?2 ORDER BY id DESC LIMIT 1",
+                params![run_id, after.unwrap_or(0)],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+
+        let mut page = Map::new();
+        page.insert("run".to_owned(), run);
+        if let Some(newest) = newest {
+            let cursor = format!("{run_id}.{newest}");
+            page.insert("cursor".to_owned(), cursor.into());
+            // Notes may be newer than the last state change. They advance
+            // the history cursor without replacing the reason for that state.
+            if let Some(update) = tx
+                .query_row(
+                    "SELECT json_object('at', data -> '$.at', 'reason', reason, \
+                                        'status', data -> '$.status', \
+                                        'source_run', data -> '$.source_run') \
+                     FROM events WHERE run_id = ?1 AND id > ?2 \
+                       AND json_type(data, '$.status') = 'text' \
+                     ORDER BY id DESC LIMIT 1",
+                    params![run_id, after.unwrap_or(0)],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                page.insert("update".to_owned(), decode_json(&update, "run update")?);
+            }
+
+            // The queue, pull, or follow-up binding is recorded before any
+            // later segment starts. Only the first read needs the origin.
+            if after.is_none() {
+                let origin: String = tx.query_row(
+                    &format!(
+                        "SELECT json_object('version', 1, 'kind', {KIND}, \
+                                            'reason', reason, 'source_run', \
+                                            COALESCE(data ->> '$.follow_up.source_run', \
+                                                     data ->> '$.source_run')) \
+                         FROM events WHERE run_id = ?1 ORDER BY id LIMIT 1",
+                    ),
+                    [run_id],
+                    |row| row.get(0),
+                )?;
+                page.insert("origin".to_owned(), decode_json(&origin, "run origin")?);
+            }
+        }
+        tx.commit()?;
+        Ok(Value::Object(page))
+    }
+
+    /// One page of the run `query` names. By default its events are oldest
+    /// first, with the run attached to the last page when requested. It may
+    /// follow its last events alone if they do not fit together. The dashboard
+    /// instead reads either an independent snapshot or a newest-first page
+    /// whose `first_cursor` identifies its first event.
     pub fn show_page(
         &self,
         query: &ShowQuery,
@@ -109,10 +205,27 @@ impl Store {
         if query.limit == Some(0) {
             return Err(invalid("a page of events holds at least one event".into()));
         }
+        let cursor = query
+            .cursor
+            .as_deref()
+            .map(|raw| parse_cursor(&query.run_id, raw))
+            .transpose()?;
+        if query.mode == Some(ShowMode::Snapshot) {
+            if query.events_only || query.fields.is_some() || query.limit.is_some() {
+                return Err(invalid("a run snapshot does not page events".into()));
+            }
+            return self.show_snapshot(&query.run_id, cursor, to_value);
+        }
+        let newest = query.mode == Some(ShowMode::NewestEvents);
+        if newest && !query.events_only {
+            return Err(invalid("newest-first pages contain events only".into()));
+        }
         let cut = query.fields.as_deref().map(projection).transpose()?;
-        let after = match &query.cursor {
-            Some(raw) => parse_cursor(&query.run_id, raw)?,
-            None => 0,
+        let (bound, order) = match (newest, cursor.is_some()) {
+            (true, true) => ("AND events.id < ?2", "DESC"),
+            (true, false) => ("", "DESC"),
+            (false, true) => ("AND events.id > ?2", "ASC"),
+            (false, false) => ("", "ASC"),
         };
         let limit = query.limit.unwrap_or(PAGE_ROWS).min(PAGE_ROWS);
 
@@ -122,18 +235,19 @@ impl Store {
             .conn
             .prepare(&format!(
                 "SELECT events.id, {} FROM runs LEFT JOIN events \
-                 ON events.run_id = runs.id AND events.id > ?2 \
-                 WHERE runs.id = ?1 ORDER BY events.id LIMIT ?3",
+                 ON events.run_id = runs.id {bound} \
+                 WHERE runs.id = ?1 ORDER BY events.id {order} LIMIT ?3",
                 cut.as_deref().unwrap_or("events.data")
             ))
             .wrap_err("prepare events page query")?;
         // One event more than the page holds tells whether another follows.
         let mut rows = read
-            .query(params![query.run_id, after, limit as i64 + 1])
+            .query(params![query.run_id, cursor, limit as i64 + 1])
             .wrap_err("run events page query")?;
         let mut events = Vec::new();
         let mut bytes = 0;
-        let mut last = after;
+        let mut first = None;
+        let mut last = 0;
         let mut recorded = false;
         let mut more = false;
         while let Some(row) = rows.next().wrap_err("read events page")? {
@@ -148,6 +262,7 @@ impl Store {
             }
             bytes += raw.len();
             events.push(decode_json::<Value>(raw, "event")?);
+            first.get_or_insert(id);
             last = id;
         }
         if !recorded {
@@ -165,6 +280,10 @@ impl Store {
             } else {
                 more = true;
             }
+        }
+        if newest {
+            let first_cursor = first.map(|id| format!("{}.{id}", query.run_id));
+            page.insert("first_cursor".to_owned(), first_cursor.into());
         }
         // Whatever the limit or the size left out follows the last event here.
         let next_cursor = more.then(|| format!("{}.{last}", query.run_id));
@@ -316,6 +435,91 @@ mod tests {
             };
             assert!(matches!(code(&store, &missing), ErrorCode::RunNotFound));
         }
+    }
+
+    #[test]
+    fn newest_event_pages_continue_at_the_boundary_even_if_more_events_arrive() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let shown = run("report.daily", "job", minute(0), RunStatus::Queued);
+        let other = run("other", "job", minute(0), RunStatus::Queued);
+        for reason in ["first", "second", "third", "fourth"] {
+            store.save(&shown, reason).unwrap();
+            store.save(&other, "not part of this run").unwrap();
+        }
+        let first = store
+            .show_page(&ShowQuery::newest_events(&shown.id, None, 2), stored)
+            .unwrap();
+        assert_eq!(reasons(&first), ["fourth", "third"]);
+        store.save(&shown, "fifth").unwrap();
+
+        let cursor = first["next_cursor"].as_str().unwrap();
+        let older = store
+            .show_page(
+                &ShowQuery::newest_events(&shown.id, Some(cursor), 2),
+                stored,
+            )
+            .unwrap();
+        assert_eq!(reasons(&older), ["second", "first"]);
+        assert_eq!(older["next_cursor"], Value::Null);
+        assert!(matches!(
+            code(
+                &store,
+                &ShowQuery::newest_events(&other.id, Some(cursor), 2)
+            ),
+            ErrorCode::InvalidArguments
+        ));
+    }
+
+    #[test]
+    fn snapshot_keeps_the_legacy_pull_reason_and_does_not_treat_a_note_as_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let mut shown = run("report", "job", minute(0), RunStatus::Queued);
+        let pull = "run pulled forward for usage: provider/5h has time left";
+        store.save(&shown, pull).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE events SET data = json_remove(data, '$.kind', '$.version')",
+                [],
+            )
+            .unwrap();
+        shown.status = RunStatus::Working;
+        store.save(&shown, "started").unwrap();
+        let first = store
+            .show_page(&ShowQuery::snapshot(&shown.id, None), stored)
+            .unwrap();
+        assert_eq!(first["run"]["status"], "working");
+        assert_eq!(first["origin"]["kind"], "usage_pulled_forward");
+        assert_eq!(first["origin"]["reason"], pull);
+        assert_eq!(first["update"]["reason"], "started");
+
+        shown.status = RunStatus::Success;
+        store.save(&shown, "result saved").unwrap();
+        store
+            .note(&shown.id, minute(1), "next run accepted", json!({}))
+            .unwrap();
+        let delta = store
+            .show_page(
+                &ShowQuery::snapshot(&shown.id, first["cursor"].as_str()),
+                stored,
+            )
+            .unwrap();
+        assert_eq!(delta["run"]["status"], "success");
+        assert_eq!(delta["update"]["reason"], "result saved");
+
+        store
+            .note(&shown.id, minute(1), "override recorded", json!({}))
+            .unwrap();
+        let notes_only = store
+            .show_page(
+                &ShowQuery::snapshot(&shown.id, delta["cursor"].as_str()),
+                stored,
+            )
+            .unwrap();
+        assert_ne!(notes_only["cursor"], delta["cursor"]);
+        assert!(notes_only.get("update").is_none());
     }
 
     #[test]

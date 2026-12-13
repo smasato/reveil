@@ -2841,6 +2841,20 @@ impl Engine {
                 let cancelled = self.store.delete_follow_up(&task_id, &key)?;
                 Ok(json!({"task_id":task_id, "key":key, "cancelled":cancelled}))
             }
+            Command::CancelFollowUpIfCurrent {
+                task_id,
+                key,
+                reservation,
+            } => {
+                let task = self
+                    .config
+                    .tasks
+                    .get(&task_id)
+                    .ok_or_else(|| CommandError::task_not_found(&task_id))?;
+                self.store
+                    .cancel_follow_up(task, &key, &reservation, Utc::now())?;
+                Ok(json!({"task_id":task_id, "key":key, "cancelled":true}))
+            }
             Command::Reschedule {
                 task_id,
                 due_at,

@@ -94,9 +94,8 @@ fn samples(history: HashMap<String, LaunchHistory>) -> Samples {
         .collect()
 }
 
-/// What the store says of the load ahead, read at most once per
-/// [`MAX_AGE`]: an estimate for each task, the checks that wait for their
-/// time and the runs the daemon tracks.
+/// What the store says of the load ahead: samples refreshed at most once
+/// per [`MAX_AGE`], and the currently saved checks and tracked runs.
 #[derive(Default)]
 pub(super) struct Estimates {
     /// By the scheduled occurrences of each task.
@@ -112,39 +111,61 @@ pub(super) struct Estimates {
 }
 
 impl Estimates {
-    /// Read the store for `tasks` again unless the last reading is recent.
-    /// A failed reading leaves nothing rather than what is outdated.
+    /// Refresh dispatch state and sample history when it is stale. A
+    /// failed reading leaves nothing rather than what is outdated.
     pub fn refresh<'a>(
         &mut self,
         paths: &Paths,
         tasks: impl IntoIterator<Item = &'a str>,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        if self.read_at.is_some_and(|at| (now - at).abs() < MAX_AGE) {
+        let result = self.read(paths, tasks, now);
+        if result.is_err() {
+            *self = Self::default();
+        }
+        result
+    }
+
+    fn read<'a>(
+        &mut self,
+        paths: &Paths,
+        tasks: impl IntoIterator<Item = &'a str>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        // The schedule is useful before the daemon ever ran.
+        if !paths.database.try_exists()? {
+            *self = Self {
+                read_at: Some(now),
+                ..Self::default()
+            };
             return Ok(());
         }
-        *self = Self::default();
-        // The schedule is useful before the daemon ever ran.
-        if paths.database.try_exists()? {
-            let store = Store::open_readonly(&paths.database)?;
-            let since = now - TimeDelta::days(WINDOW_DAYS);
-            let by_task = store.launch_history(Sampled::Occurrences, tasks, since, SAMPLE)?;
-            let pending = store.pending_checks(now)?;
-            let checked: BTreeSet<&str> = pending
-                .iter()
-                .map(|pending| pending.check.task_id.as_str())
-                .collect();
-            let checks = store.launch_history(Sampled::FollowUps, checked, since, SAMPLE)?;
-            let tracked = store.tracked()?;
-            *self = Self {
-                by_task: samples(by_task),
-                checks: samples(checks),
-                pending,
-                tracked,
-                read_at: None,
-            };
+        let store = Store::open_readonly(&paths.database)?;
+        let since = now - TimeDelta::days(WINDOW_DAYS);
+        if self.read_at.is_none_or(|at| (now - at).abs() >= MAX_AGE) {
+            self.by_task =
+                samples(store.launch_history(Sampled::Occurrences, tasks, since, SAMPLE)?);
+            self.checks.clear();
+            self.read_at = Some(now);
         }
-        self.read_at = Some(now);
+
+        let pending = store.pending_checks(now)?;
+        let checked: BTreeSet<&str> = pending
+            .iter()
+            .map(|pending| pending.check.task_id.as_str())
+            .filter(|task| !self.checks.contains_key(*task))
+            .collect();
+        if !checked.is_empty() {
+            let mut history =
+                store.launch_history(Sampled::FollowUps, checked.iter().copied(), since, SAMPLE)?;
+            self.checks.extend(checked.into_iter().map(|task| {
+                // Remember checks without history, too, until sampling is due.
+                let sample = history.remove(task).unwrap_or_default();
+                (task.to_owned(), (sample, Estimate::new(sample)))
+            }));
+        }
+        self.pending = pending;
+        self.tracked = store.tracked()?;
         Ok(())
     }
 

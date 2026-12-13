@@ -153,7 +153,9 @@ fn method(command: &Command) -> &'static str {
         Command::LockRelease { .. } => "lock release",
         Command::LockList => "lock list",
         Command::ClearMemory { .. } => "task memory clear",
-        Command::CancelFollowUp { .. } => "task follow-up cancel",
+        Command::CancelFollowUp { .. } | Command::CancelFollowUpIfCurrent { .. } => {
+            "task follow-up cancel"
+        }
         Command::Reschedule { .. } => "task reschedule",
     }
 }

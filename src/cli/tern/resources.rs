@@ -1,10 +1,217 @@
-//! Who holds the execution slots and the limited resources, and what keeps
-//! each queued run from starting, as the daemon's `status` reports them.
+//! Task constraints, budget accounts and queue capacity reported by the daemon.
 
-use super::{EMPTY, items, status_label};
+use super::{
+    EMPTY, attention::Category, calendar_time, items, local_time, relative, status_label, timestamp,
+};
+use chrono::{DateTime, Datelike, Days, TimeZone, Utc};
+use chrono_tz::{GapInfo, Tz};
 use serde_json::Value;
-use std::collections::HashMap;
-use tern_sdk::ui::{self, Column, MeterCell, TableRow, TextCell, Tone};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+};
+use tern_sdk::{
+    Node,
+    ui::{self, Cell, Column, Icon, MeterCell, SelectOption, TableRow, TextCell, Tone},
+};
+
+#[derive(Clone, Copy)]
+pub(super) enum Constraint {
+    BudgetReached,
+    Run(Category),
+    BudgetChecking,
+    Deferred,
+    UsageLow,
+    Stopping,
+    QueueBlocked,
+}
+
+impl Constraint {
+    const ALL: [Self; 11] = [
+        Self::BudgetReached,
+        Self::Run(Category::NeedsRecovery),
+        Self::Run(Category::NeedsReply),
+        Self::Run(Category::PrClosed),
+        Self::Run(Category::WaitingForMerge),
+        Self::Run(Category::Unclassified),
+        Self::BudgetChecking,
+        Self::Deferred,
+        Self::UsageLow,
+        Self::Stopping,
+        Self::QueueBlocked,
+    ];
+
+    fn bit(self) -> u16 {
+        1 << match self {
+            Self::Run(category) => category as usize,
+            Self::BudgetReached => Category::ALL.len(),
+            Self::BudgetChecking => Category::ALL.len() + 1,
+            Self::Deferred => Category::ALL.len() + 2,
+            Self::UsageLow => Category::ALL.len() + 3,
+            Self::Stopping => Category::ALL.len() + 4,
+            Self::QueueBlocked => Category::ALL.len() + 5,
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::BudgetReached => "Budget reached",
+            Self::BudgetChecking => "Checking budget",
+            Self::Deferred => "Usage deferred",
+            Self::UsageLow => "Usage low",
+            Self::Stopping => "Waiting for stop",
+            Self::QueueBlocked => "Queued with blockers",
+            Self::Run(category) => category.label(),
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            Self::BudgetReached | Self::BudgetChecking | Self::UsageLow => Icon::Gauge,
+            Self::Deferred | Self::Stopping => Icon::Clock,
+            Self::Run(Category::NeedsReply) => Icon::Message,
+            Self::Run(Category::WaitingForMerge) => Icon::Merge,
+            Self::QueueBlocked => Icon::Lock,
+            Self::Run(Category::Unclassified) => Icon::Help,
+            Self::Run(_) => Icon::Warn,
+        }
+    }
+
+    fn tone(self) -> Tone {
+        match self {
+            Self::BudgetReached | Self::UsageLow => Tone::Warning,
+            Self::BudgetChecking | Self::Deferred | Self::Stopping | Self::QueueBlocked => {
+                Tone::Pending
+            }
+            Self::Run(category) => category.tone(),
+        }
+    }
+}
+
+/// All observed reasons for a task, without storing the daemon response twice.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Constraints(u16);
+
+impl Constraints {
+    pub(super) fn insert(&mut self, constraint: Constraint) {
+        self.0 |= constraint.bit();
+    }
+
+    pub(super) fn iter(self) -> impl Iterator<Item = Constraint> {
+        Constraint::ALL
+            .into_iter()
+            .filter(move |constraint| self.0 & constraint.bit() != 0)
+    }
+
+    pub(super) fn matches(self, filter: &str) -> bool {
+        match filter {
+            "" => true,
+            "constrained" => self.0 != 0,
+            label => self.iter().any(|c| c.label() == label),
+        }
+    }
+
+    pub(super) fn options(all: &str) -> Vec<SelectOption> {
+        [
+            SelectOption::new("", all),
+            SelectOption::new("constrained", "Any constraint"),
+        ]
+        .into_iter()
+        .chain(Constraint::ALL.map(|c| SelectOption::new(c.label(), c.label())))
+        .collect()
+    }
+
+    fn headline(self) -> Option<(Constraint, Cow<'static, str>)> {
+        let mut constraints = self.iter();
+        let first = constraints.next()?;
+        let Some(second) = constraints.next() else {
+            return Some((first, Cow::Borrowed(first.label())));
+        };
+        let mut labels = format!("{} · {}", first.label(), second.label());
+        for c in constraints {
+            labels.push_str(" · ");
+            labels.push_str(c.label());
+        }
+        Some((first, Cow::Owned(labels)))
+    }
+
+    pub(super) fn cell(self) -> TextCell {
+        let Some((first, labels)) = self.headline() else {
+            return TextCell::new(EMPTY);
+        };
+        let cell = TextCell::new(labels.as_ref())
+            .icon(first.icon())
+            .tone(first.tone());
+        match labels {
+            Cow::Borrowed(_) => cell,
+            Cow::Owned(title) => cell.title(title),
+        }
+    }
+}
+
+fn budget_constraint(account: &Value) -> Option<Constraint> {
+    match text(account, "state") {
+        "exceeded" => Some(Constraint::BudgetReached),
+        "checking" => Some(Constraint::BudgetChecking),
+        _ => None,
+    }
+}
+
+fn usage_deferrals(
+    status: &Value,
+    now: DateTime<Utc>,
+) -> impl Iterator<Item = (&str, DateTime<Utc>, &str)> {
+    items(&status["overrides"]).iter().filter_map(move |entry| {
+        if entry["usage_deferred"] != true {
+            return None;
+        }
+        let due = timestamp(&entry["due_at"])?;
+        (due > now).then(|| (text(entry, "task_id"), due, text(entry, "reason")))
+    })
+}
+
+pub(super) fn schedule_constraints(
+    status: &Value,
+    now: DateTime<Utc>,
+) -> impl Iterator<Item = (&str, Constraint)> {
+    status["budgets"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, account)| Some((id.as_str(), budget_constraint(account)?)))
+        .chain(usage_deferrals(status, now).map(|(id, ..)| (id, Constraint::Deferred)))
+}
+
+pub(super) fn run_constraints(status: &Value, run: &Value) -> Constraints {
+    let mut constraints = Constraints::default();
+    if run["awaiting_stop"] == true {
+        constraints.insert(Constraint::Stopping);
+    }
+    if let Some(category) = Category::of(run).filter(|c| *c != Category::Released) {
+        constraints.insert(Constraint::Run(category));
+    }
+    if run["released"] != true {
+        for wait in items(&run["waiting"]) {
+            constraints.insert(match text(wait, "kind") {
+                "usage" => Constraint::UsageLow,
+                "budget" => budget_constraint(&status["budgets"][text(run, "task_id")])
+                    .unwrap_or(Constraint::QueueBlocked),
+                _ => Constraint::QueueBlocked,
+            });
+        }
+    }
+    constraints
+}
+
+pub(super) fn task_constraints(
+    status: &Value,
+    now: DateTime<Utc>,
+) -> impl Iterator<Item = (&str, Constraint)> {
+    schedule_constraints(status, now).chain(items(&status["runs"]).iter().flat_map(move |run| {
+        let task = text(run, "task_id");
+        run_constraints(status, run).iter().map(move |c| (task, c))
+    }))
+}
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or_default()
@@ -126,11 +333,17 @@ fn capacity(status: &Value, resources: &[Value], runs: &[Value], queue: &[&Value
     ui::card()
         .key("resource-capacity")
         .head("Resources")
+        .icon(Icon::Gauge)
         .collapsible(true)
         .child(
             ui::table()
                 .col(Column::new("name", "Resource").priority(6.).grow(1.))
-                .col(Column::new("held", "In use").priority(5.))
+                .col(
+                    Column::new("held", "In use")
+                        .priority(5.)
+                        .align(ui::TextAlign::End)
+                        .mono(true),
+                )
                 .col(Column::new("use", "Use").priority(1.))
                 .col(Column::new("holders", "Held by").priority(4.).grow(1.))
                 .col(Column::new("waiting", "Waiting").priority(3.).grow(1.))
@@ -161,11 +374,10 @@ fn wait_label(wait: &Value) -> (String, Tone) {
     (label.to_owned(), tone)
 }
 
-fn queue_row(run: &Value, tasks: &HashMap<&str, &str>) -> TableRow {
+fn queue_row(run: &Value, tasks: &HashMap<&str, &str>, blockers: &[&str]) -> TableRow {
     let waits = items(&run["waiting"]);
     let mut labels = Vec::with_capacity(waits.len());
     let mut reasons = Vec::with_capacity(waits.len());
-    let mut blockers: Vec<&str> = Vec::new();
     // The waits come in the order dispatch meets them.
     let mut tone = None;
     for wait in waits {
@@ -173,16 +385,13 @@ fn queue_row(run: &Value, tasks: &HashMap<&str, &str>) -> TableRow {
         labels.push(label);
         tone.get_or_insert(wait_tone);
         reasons.push(text(wait, "reason"));
-        for id in items(&wait["blockers"]).iter().filter_map(Value::as_str) {
-            if !blockers.contains(&id) {
-                blockers.push(id);
-            }
-        }
     }
     let (waiting, details) = if waits.is_empty() {
         (
-            TextCell::new("Starts next").dot(Tone::Success),
-            "The next dispatch starts it".to_owned(),
+            TextCell::new("Ready to dispatch")
+                .icon(Icon::Play)
+                .tone(Tone::Success),
+            "No blocker reported at this refresh".to_owned(),
         )
     } else {
         let details = reasons.join("; ");
@@ -201,7 +410,8 @@ fn queue_row(run: &Value, tasks: &HashMap<&str, &str>) -> TableRow {
             "blockers",
             tasks_cell(
                 blockers
-                    .into_iter()
+                    .iter()
+                    .copied()
                     .map(|id| (id, tasks.get(id).copied().unwrap_or(id))),
             ),
         )
@@ -209,58 +419,389 @@ fn queue_row(run: &Value, tasks: &HashMap<&str, &str>) -> TableRow {
         .cell("id", short_id(id))
 }
 
-fn queue(runs: &[Value], queue: &[&Value]) -> ui::Card<()> {
+fn jump_run(label: &str, id: &str) -> ui::Button<()> {
+    ui::button(label)
+        .key(format!("jump-run-{id}"))
+        .icon(Icon::ArrowRight)
+        .title(id)
+        .on_click(())
+}
+
+fn queue(page: ui::Col<()>, runs: &[Value], queue: &[&Value]) -> ui::Col<()> {
     let tasks: HashMap<&str, &str> = runs.iter().map(run_ref).collect();
+    let mut by_blocker: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
     let rows = queue
         .iter()
-        .map(|run| queue_row(run, &tasks))
+        .map(|run| {
+            let mut blockers = Vec::new();
+            for wait in items(&run["waiting"]) {
+                for id in items(&wait["blockers"]).iter().filter_map(Value::as_str) {
+                    if !blockers.contains(&id) {
+                        blockers.push(id);
+                        if tasks.contains_key(id) {
+                            by_blocker.entry(id).or_default().push(run_ref(run));
+                        }
+                    }
+                }
+            }
+            queue_row(run, &tasks, &blockers)
+        })
         .collect::<Vec<_>>();
-    ui::card()
+    let mut card = ui::card()
         .key("resource-queue")
         .head(format!("Queue · {}", rows.len()))
+        .icon(Icon::ListChecks)
         .collapsible(true)
         .child(
             ui::table()
+                .key("queue-runs")
+                .selectable(true)
                 .col(Column::new("task", "Task").priority(6.).grow(1.))
                 .col(Column::new("waiting", "Waiting for").priority(5.))
                 .col(Column::new("blockers", "Held by").priority(3.))
                 .col(Column::new("details", "Details").priority(2.).grow(2.))
                 .col(Column::new("id", "Run ID").priority(1.).mono(true))
                 .rows(rows),
-        )
+        );
+    if let [run] = queue {
+        card = card.end(jump_run("Open queued run", text(run, "id")));
+    }
+    let page = page.child(card);
+    if by_blocker.is_empty() {
+        return page;
+    }
+    let mut card = ui::card()
+        .key("queue-blockers")
+        .head(format!("Blocking runs · {}", by_blocker.len()))
+        .icon(Icon::Lock)
+        .collapsible(true)
+        .child(
+            ui::table()
+                .key("queue-runs")
+                .selectable(true)
+                .col(Column::new("task", "Blocking task").priority(3.).grow(1.))
+                .col(Column::new("waiting", "Holding up").priority(2.).grow(1.))
+                .col(Column::new("id", "Run ID").priority(1.).mono(true))
+                .rows(
+                    by_blocker
+                        .iter()
+                        .map(|(id, waiting)| {
+                            TableRow::new(*id)
+                                .cell("task", tasks[id])
+                                .cell("waiting", tasks_cell(waiting.iter().copied()))
+                                .cell("id", short_id(id))
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+        );
+    if let Some((id, _)) = by_blocker
+        .first_key_value()
+        .filter(|_| by_blocker.len() == 1)
+    {
+        card = card.end(jump_run("Open blocking run", id));
+    }
+    page.child(card)
 }
 
-fn budget_row(task: &str, account: &Value) -> TableRow {
-    let (state, tone) = match text(account, "state") {
-        "exceeded" => ("Paused", Tone::Warning),
-        "available" => ("Available", Tone::Success),
-        _ => ("Checking", Tone::Pending),
+fn reset(tz: Tz, now: DateTime<Utc>, weekly: bool) -> Option<DateTime<Tz>> {
+    let day = now.with_timezone(&tz).date_naive();
+    let days = if weekly {
+        7 - u64::from(day.weekday().num_days_from_monday())
+    } else {
+        1
     };
-    let amount = |period: &str| {
-        let Some(limit) = account["limits"][period].as_f64() else {
-            return EMPTY.to_owned();
-        };
-        match account["spent"][period].as_f64() {
-            Some(spent) => format!("${spent:.4} / ${limit}"),
-            None => format!("{EMPTY} / ${limit}"),
+    let midnight = day
+        .checked_add_days(Days::new(days))?
+        .and_hms_opt(0, 0, 0)?;
+    match tz.from_local_datetime(&midnight) {
+        chrono::LocalResult::Single(at) => Some(at),
+        chrono::LocalResult::Ambiguous(first, second) => {
+            Some(if first.to_utc() > now { first } else { second })
         }
-    };
-    let partial = account["spent"]["incomplete"] == true;
-    TableRow::new(task)
-        .cell("task", task)
-        .cell("state", TextCell::new(state).dot(tone))
-        .cell("daily", amount("daily_usd"))
-        .cell("weekly", amount("weekly_usd"))
-        .cell("timezone", text(account, "timezone"))
-        .cell("note", if partial { "Known costs only" } else { "" })
+        chrono::LocalResult::None => GapInfo::new(&midnight, &tz)?.end,
+    }
+}
+
+fn budget_state(account: &Value) -> (&'static str, Icon, Tone) {
+    if let Some(state) = budget_constraint(account) {
+        return (state.label(), state.icon(), state.tone());
+    }
+    match text(account, "state") {
+        "available" if account["spent"]["incomplete"] == true => {
+            ("Within known spend", Icon::Info, Tone::Info)
+        }
+        "available" => ("Within budget", Icon::Check, Tone::Success),
+        _ => ("Status unavailable", Icon::Info, Tone::Muted),
+    }
+}
+
+struct BudgetPeriod {
+    name: &'static str,
+    limit: f64,
+    spent: Option<f64>,
+    partial: bool,
+    reset: Option<DateTime<Tz>>,
+}
+
+impl BudgetPeriod {
+    fn cost(&self) -> String {
+        match self.spent {
+            Some(spent) => {
+                let (marker, spend) = if self.partial {
+                    ("≥", (spent * 10_000.).floor() / 10_000.)
+                } else {
+                    ("", spent)
+                };
+                format!("{marker}${spend:.4} / ${}", self.limit)
+            }
+            None => format!("{EMPTY} / ${}", self.limit),
+        }
+    }
+
+    fn remaining(&self) -> String {
+        self.spent.map_or_else(
+            || EMPTY.to_owned(),
+            |spent| {
+                let remaining = (self.limit - spent).max(0.);
+                if self.partial && remaining > 0. {
+                    let scaled = remaining * 10_000.;
+                    let upper = if scaled.is_finite() {
+                        scaled.ceil() / 10_000.
+                    } else {
+                        remaining
+                    };
+                    format!("≤${upper:.4}")
+                } else {
+                    format!("${remaining:.4}")
+                }
+            },
+        )
+    }
+
+    fn meter(&self) -> Option<(f64, Tone)> {
+        let spent = self.spent?;
+        let tone = if spent >= self.limit {
+            Tone::Warning
+        } else {
+            Tone::Info
+        };
+        Some(((spent / self.limit).min(1.), tone))
+    }
+}
+
+fn budget_periods(account: &Value, now: DateTime<Utc>) -> impl Iterator<Item = BudgetPeriod> {
+    let tz = text(account, "timezone").parse::<Tz>().ok();
+    // The daemon can retain yesterday's scan as it checks a new period.
+    let spent =
+        matches!(text(account, "state"), "available" | "exceeded").then_some(&account["spent"]);
+    let partial = spent.is_some_and(|spent| spent["incomplete"] == true);
+    [("Daily", "daily_usd"), ("Weekly", "weekly_usd")]
+        .into_iter()
+        .filter_map(move |(name, key)| {
+            Some(BudgetPeriod {
+                name,
+                limit: account["limits"][key].as_f64()?,
+                spent: spent.and_then(|s| s[key].as_f64()),
+                partial,
+                reset: tz.and_then(|tz| reset(tz, now, name == "Weekly")),
+            })
+        })
+}
+
+fn budget_rows<'a>(
+    task: &'a str,
+    account: &'a Value,
+    now: DateTime<Utc>,
+) -> impl Iterator<Item = TableRow> + use<'a> {
+    let timezone = text(account, "timezone");
+    budget_periods(account, now).map(move |period| {
+        let cost = period.cost();
+        let meter = period.meter().map_or_else(
+            || Cell::from(EMPTY),
+            |(value, tone)| {
+                MeterCell {
+                    value: Some(value),
+                    tone: Some(tone),
+                    title: Some(cost.clone()),
+                    ..MeterCell::default()
+                }
+                .into()
+            },
+        );
+        let reset = period.reset.as_ref().map_or_else(
+            || TextCell::new(EMPTY),
+            |at| {
+                TextCell::new(at.format("%a %m/%d %H:%M").to_string()).title(format!(
+                    "{} · {timezone}",
+                    at.format("%Y-%m-%d %H:%M:%S %:z")
+                ))
+            },
+        );
+        let (label, icon, tone) = budget_state(account);
+        TableRow::new(format!("{task}:{}", period.name))
+            .cell("task", task)
+            .cell("state", TextCell::new(label).icon(icon).tone(tone))
+            .cell("period", period.name)
+            .cell("cost", cost)
+            .cell("remaining", period.remaining())
+            .cell("reset", reset)
+            .cell("timezone", timezone)
+            .cell("use", meter)
+            .cell(
+                "note",
+                if period.partial {
+                    "Known costs only"
+                } else {
+                    ""
+                },
+            )
+    })
+}
+
+const BUDGET_NOTE: &str = "Budgets apply to automatic launches only. Run now bypasses the budget. \
+    With incomplete costs, spend is a lower bound and remaining is an upper bound.";
+
+fn budgets(rows: impl Iterator<Item = TableRow>) -> ui::Card<()> {
+    ui::card()
+        .key("task-budgets")
+        .head("Task budgets")
+        .icon(Icon::Gauge)
+        .collapsible(true)
+        .child(
+            ui::table()
+                .col(Column::new("task", "Task").priority(9.))
+                .col(Column::new("state", "Automatic runs").priority(8.))
+                .col(Column::new("period", "Period").priority(7.))
+                .col(
+                    Column::new("cost", "Spend / Limit")
+                        .priority(6.)
+                        .align(ui::TextAlign::End)
+                        .mono(true),
+                )
+                .col(
+                    Column::new("remaining", "Remaining")
+                        .priority(5.)
+                        .align(ui::TextAlign::End)
+                        .mono(true),
+                )
+                .col(Column::new("reset", "Next reset").priority(4.))
+                .col(Column::new("timezone", "Task timezone").priority(2.))
+                .col(Column::new("use", "Use").priority(3.))
+                .col(Column::new("note", "Note").priority(1.))
+                .rows(rows.collect::<Vec<_>>()),
+        )
+        .child(ui::text(BUDGET_NOTE).tone(Tone::Muted))
+}
+
+fn budget_details(account: &Value, now: DateTime<Utc>) -> ui::Card<()> {
+    let (state, icon, tone) = budget_state(account);
+    let mut card = ui::card()
+        .key("task-budget")
+        .head("Task budget")
+        .icon(Icon::Gauge)
+        .meta(text(account, "timezone"))
+        .child(
+            ui::row()
+                .gap("sm")
+                .child(ui::icon(icon).tone(tone))
+                .child(ui::text(state)),
+        );
+    for period in budget_periods(account, now) {
+        let mut details = ui::col().key(period.name).child(ui::text(format!(
+            "{} spend / limit: {}",
+            period.name,
+            period.cost()
+        )));
+        details = if let Some((value, tone)) = period.meter() {
+            details.child(
+                ui::meter()
+                    .value(value)
+                    .tone(tone)
+                    .label(format!("{} remaining", period.remaining())),
+            )
+        } else {
+            details.child(ui::text("Remaining unavailable").tone(Tone::Muted))
+        };
+        if let Some(at) = period.reset {
+            details = details.child(
+                ui::text(format!("Next reset: {}", at.format("%a %Y-%m-%d %H:%M %Z")))
+                    .title(at.to_rfc3339())
+                    .tone(Tone::Muted),
+            );
+        }
+        card = card.child(details);
+    }
+    card.child(ui::text(BUDGET_NOTE).tone(Tone::Muted))
+}
+
+/// Only show task-specific reasons the daemon actually reported.
+pub(super) fn task_state(status: &Value, task: &str) -> Option<Node<()>> {
+    let account = status["budgets"]
+        .get(task)
+        .filter(|account| account.is_object());
+    let now = Utc::now();
+    let deferral = usage_deferrals(status, now).find(|(id, ..)| *id == task);
+    let mut runs = items(&status["runs"])
+        .iter()
+        .filter(|run| run["task_id"] == task)
+        .filter_map(|run| Some((run, run_constraints(status, run).headline()?)))
+        .peekable();
+    let has_constraints = deferral.is_some() || runs.peek().is_some();
+    if !has_constraints && account.is_none() {
+        return None;
+    }
+    let mut page = ui::col().key("task-state");
+    if has_constraints {
+        let mut card = ui::card().head("Current constraints").icon(Icon::Lock);
+        if let Some((_, at, reason)) = deferral {
+            card = card.child(
+                ui::row()
+                    .gap("sm")
+                    .wrap(true)
+                    .child(ui::icon(Icon::Clock))
+                    .child(ui::text("Usage deferred"))
+                    .child(
+                        ui::text(format!(
+                            "Planned for {} · {}",
+                            calendar_time(at, now),
+                            relative(at, now)
+                        ))
+                        .title(local_time(at)),
+                    ),
+            );
+            if !reason.is_empty() {
+                card = card.child(ui::text(reason).tone(Tone::Muted));
+            }
+        }
+        for (run, (first, labels)) in runs {
+            let id = text(run, "id");
+            card = card.child(
+                ui::row()
+                    .gap("sm")
+                    .wrap(true)
+                    .child(ui::icon(first.icon()).tone(first.tone()))
+                    .child(ui::text(labels.into_owned()))
+                    .child(ui::text(short_id(id).text).title(id).tone(Tone::Muted)),
+            );
+            if let Constraint::Run(category) = first {
+                card = card.child(ui::text(category.hint()).tone(Tone::Muted));
+            }
+            for wait in items(&run["waiting"]) {
+                if let Some(reason) = wait["reason"].as_str() {
+                    card = card.child(ui::text(reason).tone(Tone::Muted));
+                }
+            }
+        }
+        page = page.child(card);
+    }
+    if let Some(account) = account {
+        page = page.child(budget_details(account, now));
+    }
+    Some(page.into())
 }
 
 /// Show the configured limits even if no run is currently queued.
 pub(super) fn panel(page: ui::Col<()>, status: &Value) -> ui::Col<()> {
-    // A daemon started before resources were reported, or none at all.
-    let Some(resources) = status["resources"].as_array() else {
-        return page;
-    };
     let runs = items(&status["runs"]);
     // The daemon lists the queue in dispatch order.
     let queued: Vec<&Value> = runs
@@ -268,33 +809,19 @@ pub(super) fn panel(page: ui::Col<()>, status: &Value) -> ui::Col<()> {
         .filter(|run| run["waiting"].is_array())
         .collect();
     let mut page = page;
-    if !resources.is_empty() {
+    if let Some(resources) = status["resources"].as_array().filter(|r| !r.is_empty()) {
         page = page.child(capacity(status, resources, runs, &queued));
     }
     if !queued.is_empty() {
-        page = page.child(queue(runs, &queued));
+        page = queue(page, runs, &queued);
     }
-    if let Some(budgets) = status["budgets"].as_object().filter(|map| !map.is_empty()) {
-        let rows = budgets
-            .iter()
-            .map(|(id, account)| budget_row(id, account))
-            .collect::<Vec<_>>();
-        page = page.child(
-            ui::card()
-                .key("task-budgets")
-                .head("Task budgets")
-                .collapsible(true)
-                .child(
-                    ui::table()
-                        .col(Column::new("task", "Task").priority(6.).grow(1.))
-                        .col(Column::new("state", "Automatic runs").priority(5.))
-                        .col(Column::new("daily", "Daily").priority(4.))
-                        .col(Column::new("weekly", "Weekly").priority(3.))
-                        .col(Column::new("timezone", "Timezone").priority(1.))
-                        .col(Column::new("note", "Note").priority(2.))
-                        .rows(rows),
-                ),
-        );
+    if let Some(accounts) = status["budgets"].as_object().filter(|map| !map.is_empty()) {
+        let now = Utc::now();
+        page = page.child(budgets(
+            accounts
+                .iter()
+                .flat_map(|(id, account)| budget_rows(id, account, now)),
+        ));
     }
     page
 }
@@ -343,10 +870,85 @@ mod tests {
         }));
         let task = line(&text, "report");
         assert!(
-            task.contains("Paused") && task.contains("$5.2500 / $5"),
+            task.contains("Budget reached") && task.contains("≥$5.2500 / $5"),
             "{text}"
         );
         assert!(task.contains("Known costs only"), "{text}");
+    }
+
+    #[test]
+    fn the_task_budget_shows_a_daily_lower_bound_and_weekly_headroom() {
+        let status = json!({
+            "budgets": {
+                "build": {"state": "exceeded", "timezone": "Asia/Tokyo",
+                    "limits": {"daily_usd": 5.0, "weekly_usd": 30.0},
+                    "spent": {"daily_usd": 6.0, "weekly_usd": 20.00006, "incomplete": true}},
+                "other": {"state": "checking", "timezone": "UTC", "limits": {"daily_usd": 100.0}}
+            },
+            "runs": [
+                {"id": "pr-run", "task_id": "build", "status": "attention", "auto_clear_candidate": true},
+                {"id": "old-run", "task_id": "build", "status": "failed", "released": true}
+            ]
+        });
+        let text = View::new()
+            .main(task_state(&status, "build").unwrap())
+            .plain(200);
+        assert!(
+            text.contains("Waiting for merge") && !text.contains("Needs recovery"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Daily spend / limit: ≥$6.0000 / $5"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Weekly spend / limit: ≥$20.0000 / $30"),
+            "{text}"
+        );
+        assert!(
+            text.contains("≤$10.0000 remaining") && !text.contains("$100"),
+            "{text}"
+        );
+        assert!(text.contains("Run now bypasses the budget"), "{text}");
+        assert!(task_state(&status, "unknown").is_none());
+        assert!(task_state(&Value::Null, "build").is_none());
+    }
+
+    #[test]
+    fn checking_budget_does_not_display_the_previous_periods_spend() {
+        let now = "2026-12-13T23:00:00Z".parse().unwrap();
+        let account = json!({
+            "state": "checking", "timezone": "Asia/Tokyo",
+            "limits": {"daily_usd": 5.0, "weekly_usd": 30.0},
+            "spent": {"daily_usd": 6.0, "weekly_usd": 20.0}
+        });
+        let text = View::new().main(budget_details(&account, now)).plain(200);
+        assert!(
+            text.contains("Checking budget") && text.contains("Daily spend / limit: — / $5"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("$6.0000") && !text.contains("$20.0000"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Tue 2026-12-15 00:00") && text.contains("Mon 2026-12-21 00:00"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_reset_at_a_skipped_midnight_uses_the_first_valid_time() {
+        let now = "2018-11-03T15:00:00Z".parse().unwrap();
+        let tz = chrono_tz::America::Sao_Paulo;
+        assert_eq!(
+            reset(tz, now, false).unwrap().to_rfc3339(),
+            "2018-11-04T01:00:00-02:00"
+        );
+        assert_eq!(
+            reset(tz, now, true).unwrap().to_rfc3339(),
+            "2018-11-05T00:00:00-02:00"
+        );
     }
 
     #[test]
@@ -402,7 +1004,7 @@ mod tests {
     }
 
     #[test]
-    fn the_queue_tells_a_gate_from_a_run_that_starts_next() {
+    fn the_queue_distinguishes_reported_blockers_from_ready_runs() {
         let text = plain(&json!({
             "occupied_slots": 0, "max_concurrent": 1, "resources": [],
             "runs": [
@@ -425,12 +1027,19 @@ mod tests {
         );
         assert!(text.contains("Queue · 3"), "{text}");
         let next = line(&text, "next");
-        assert!(next.contains("Starts next"), "{text}");
+        assert!(next.contains("Ready to dispatch"), "{text}");
         assert!(next.contains("…00000001"), "{text}");
-        // The run ahead is named by its task.
+        // The run ahead is named by its task and is available in the blocker list.
         let behind = line(&text, "behind");
         assert!(behind.contains("Execution slot"), "{text}");
         assert!(behind.contains("next"), "{text}");
+        let (_, blockers) = text.split_once("Blocking runs · 1").unwrap();
+        assert!(blockers.contains("Open blocking run"), "{text}");
+        let blocker = line(blockers, "next");
+        assert!(
+            blocker.contains("behind") && blocker.contains("…00000001"),
+            "{text}"
+        );
         // An unknown kind and a blocker that is no longer tracked still show.
         let paused = line(&text, "paused");
         assert!(

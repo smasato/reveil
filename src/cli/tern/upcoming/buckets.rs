@@ -1,7 +1,6 @@
 //! Clock-aligned time buckets over a schedule range.
 
-use chrono::{DateTime, NaiveDate, TimeDelta, TimeZone, Timelike, Utc};
-use std::fmt::Display;
+use chrono::{DateTime, LocalResult, NaiveDate, Offset, TimeDelta, TimeZone, Timelike, Utc};
 
 const HOUR: i64 = 3600;
 const DAY: i64 = 24 * HOUR;
@@ -18,8 +17,8 @@ pub(super) struct Bucket {
 enum Grid {
     #[default]
     None,
-    /// Hours counted from this instant.
-    Hours(DateTime<Utc>),
+    /// The start of each clock hour, including partial hours at offset changes.
+    Hours(Vec<DateTime<Utc>>),
     /// Calendar days counted from this date.
     Days(NaiveDate),
 }
@@ -31,37 +30,55 @@ pub(super) struct Buckets {
 }
 
 impl Buckets {
-    /// Clock hours of `tz` from the one holding `now` through the one
-    /// holding `until`. Hours are counted on the UTC timeline from the start
-    /// of the current clock hour, so a clock change inside the range repeats
-    /// or skips a label instead of merging or losing an hour.
+    /// Clock hours in `tz`; a change of offset can repeat, skip or shorten
+    /// an hour. The ID identifies a UTC instant even when the clock repeats.
     pub fn hourly<Tz: TimeZone>(now: DateTime<Utc>, until: DateTime<Utc>, tz: &Tz) -> Self
     where
-        Tz::Offset: Display,
+        Tz::Offset: std::fmt::Display,
     {
-        let local = now.with_timezone(tz);
-        let first = now
-            - TimeDelta::seconds(i64::from(local.minute() * 60 + local.second()))
-            - TimeDelta::nanoseconds(i64::from(now.timestamp_subsec_nanos()));
-        let count = (until - first).num_seconds().div_euclid(HOUR) + 1;
-        let list = (0..count)
-            .map(|hour| {
-                let start = first + TimeDelta::seconds(hour * HOUR);
-                let end = start + TimeDelta::seconds(HOUR);
-                let shown = start.with_timezone(tz);
-                Bucket {
-                    id: start.timestamp().to_string(),
-                    label: shown.format("%a %H:%M").to_string(),
-                    title: format!(
+        let into_hour = |at: DateTime<Utc>| {
+            let shown = at.with_timezone(tz);
+            TimeDelta::seconds(i64::from(shown.minute() * 60 + shown.second()))
+                + TimeDelta::nanoseconds(i64::from(at.timestamp_subsec_nanos()))
+        };
+        let nominal_start = now - into_hour(now);
+        let mut start = clock_change(nominal_start, now, tz).unwrap_or(nominal_start);
+        let mut starts = Vec::new();
+        let mut list = Vec::new();
+        while start <= until {
+            let nominal_end = start + TimeDelta::hours(1) - into_hour(start);
+            let end = clock_change(start, nominal_end, tz).unwrap_or(nominal_end);
+            let shown = start.with_timezone(tz);
+            let until = end.with_timezone(tz);
+            let repeated = matches!(
+                tz.from_local_datetime(&shown.naive_local()),
+                LocalResult::Ambiguous(..)
+            );
+            let changes_offset = shown.offset().fix() != until.offset().fix();
+            starts.push(start);
+            list.push(Bucket {
+                id: start.timestamp().to_string(),
+                label: shown
+                    .format(if repeated { "%a %H:%M %:z" } else { "%a %H:%M" })
+                    .to_string(),
+                title: if repeated || changes_offset {
+                    format!(
+                        "{} – {}",
+                        shown.format("%Y-%m-%d %H:%M %:z"),
+                        until.format("%Y-%m-%d %H:%M %:z")
+                    )
+                } else {
+                    format!(
                         "{} – {}",
                         shown.format("%Y-%m-%d %H:%M"),
-                        end.with_timezone(tz).format("%H:%M")
-                    ),
-                }
-            })
-            .collect();
+                        until.format("%H:%M")
+                    )
+                },
+            });
+            start = end;
+        }
         Self {
-            grid: Grid::Hours(first),
+            grid: Grid::Hours(starts),
             list,
         }
     }
@@ -89,14 +106,18 @@ impl Buckets {
 
     /// The bucket holding `at`, clamped to the range's first or last bucket.
     pub fn index<Tz: TimeZone>(&self, at: DateTime<Utc>, tz: &Tz) -> usize {
-        let index = match self.grid {
+        match &self.grid {
             Grid::None => 0,
-            Grid::Hours(first) => (at - first).num_seconds().div_euclid(HOUR),
-            Grid::Days(today) => (at.with_timezone(tz).date_naive() - today).num_days(),
-        };
-        usize::try_from(index)
-            .unwrap_or(0)
-            .min(self.list.len().saturating_sub(1))
+            Grid::Hours(starts) => starts
+                .partition_point(|start| *start <= at)
+                .saturating_sub(1),
+            Grid::Days(today) => {
+                let index = (at.with_timezone(tz).date_naive() - *today).num_days();
+                usize::try_from(index)
+                    .unwrap_or(0)
+                    .min(self.list.len().saturating_sub(1))
+            }
+        }
     }
 
     pub fn position(&self, id: &str) -> Option<usize> {
@@ -107,8 +128,8 @@ impl Buckets {
     /// it is a date of the local calendar, whose midnight a clock change
     /// can skip or repeat.
     pub fn hour(&self, index: usize) -> Option<DateTime<Utc>> {
-        match self.grid {
-            Grid::Hours(first) => Some(first + TimeDelta::seconds(index as i64 * HOUR)),
+        match &self.grid {
+            Grid::Hours(starts) => starts.get(index).copied(),
             Grid::None | Grid::Days(_) => None,
         }
     }
@@ -128,11 +149,11 @@ impl Buckets {
         edges.push(now);
         for index in 1..self.list.len() {
             let last = edges[index - 1];
-            let edge = match self.grid {
+            let edge = match &self.grid {
                 Grid::None => until,
-                Grid::Hours(first) => first + TimeDelta::seconds(index as i64 * HOUR),
+                Grid::Hours(starts) => starts[index],
                 Grid::Days(today) => {
-                    let date = today + TimeDelta::days(index as i64);
+                    let date = *today + TimeDelta::days(index as i64);
                     let reached = |at: DateTime<Utc>| at.with_timezone(tz).date_naive() >= date;
                     if reached(last) {
                         last
@@ -158,8 +179,8 @@ impl Buckets {
         edges
     }
 
-    /// Seconds in a whole bucket. The first and last buckets of a range are
-    /// cut by its ends, and a day with a clock change still counts 24 hours.
+    /// Nominal seconds for comparing due load. Actual elapsed time,
+    /// including partial buckets and clock changes, comes from `edges`.
     pub fn secs(&self) -> i64 {
         match self.grid {
             Grid::None => 0,
@@ -169,10 +190,37 @@ impl Buckets {
     }
 }
 
+/// First offset change between two instants at most an hour apart. A
+/// transition need not fall on a clock hour (for example, Lord Howe's DST).
+fn clock_change<Tz: TimeZone>(
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    tz: &Tz,
+) -> Option<DateTime<Utc>> {
+    let offset = |at: DateTime<Utc>| tz.offset_from_utc_datetime(&at.naive_utc()).fix();
+    let original = offset(start);
+    if offset(end) == original {
+        return None;
+    }
+    let (mut before, mut after) = (start.timestamp(), end.timestamp());
+    while after - before > 1 {
+        let middle = before + (after - before) / 2;
+        let at = DateTime::from_timestamp(middle, 0).unwrap();
+        if offset(at) == original {
+            before = middle;
+        } else {
+            after = middle;
+        }
+    }
+    DateTime::from_timestamp(after, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono_tz::{America::New_York, Asia::Kolkata, Asia::Tokyo, Pacific::Apia};
+    use chrono_tz::{
+        America::New_York, Asia::Kolkata, Asia::Tokyo, Australia::Lord_Howe, Pacific::Apia,
+    };
 
     fn at(text: &str) -> DateTime<Utc> {
         text.parse().unwrap()
@@ -226,7 +274,12 @@ mod tests {
         let back = Buckets::hourly(now, now + TimeDelta::hours(24), &New_York);
         assert_eq!(
             labels(&back)[..4],
-            ["Sun 00:00", "Sun 01:00", "Sun 01:00", "Sun 02:00"]
+            [
+                "Sun 00:00",
+                "Sun 01:00 -04:00",
+                "Sun 01:00 -05:00",
+                "Sun 02:00"
+            ]
         );
         assert_ne!(back.list[1].id, back.list[2].id);
         assert_eq!(back.index(at("2026-11-01T05:45:00Z"), &New_York), 1);
@@ -241,6 +294,24 @@ mod tests {
             ["Sun 00:00", "Sun 01:00", "Sun 03:00", "Sun 04:00"]
         );
         assert_eq!(forward.list.len(), 25);
+    }
+
+    #[test]
+    fn a_half_hour_clock_change_keeps_the_same_bucket_after_refresh() {
+        // 02:00 daylight time becomes 01:30 standard time.
+        let now = at("2026-04-04T14:20:00Z");
+        let after = at("2026-04-04T15:00:00Z");
+        let during = after + TimeDelta::minutes(15);
+        let end = after + TimeDelta::hours(1);
+        let grid = Buckets::hourly(now, end, &Lord_Howe);
+        let refreshed = Buckets::hourly(during, end, &Lord_Howe);
+
+        assert_eq!(grid.hour(grid.index(during, &Lord_Howe)), Some(after));
+        assert_eq!(refreshed.hour(0), Some(after));
+        assert_eq!(
+            grid.edges(now, end, &Lord_Howe),
+            [now, after, after + TimeDelta::minutes(30), end]
+        );
     }
 
     #[test]

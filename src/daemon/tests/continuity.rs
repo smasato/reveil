@@ -378,6 +378,107 @@ async fn independent_checks_keep_the_first_due_time_and_respect_human_plans_and_
 }
 
 #[tokio::test]
+async fn cancelling_a_reviewed_follow_up_never_cancels_a_replacement_with_the_same_key() {
+    let (_root, mut engine, task) = fixture();
+    let task = enable(&mut engine, &task);
+    let run = active_run(&mut engine, &task);
+    report(&mut engine, &run, HANDOFF).await;
+
+    let read_reservation = |engine: &Engine| {
+        Store::open_readonly(&engine.paths.database)
+            .unwrap()
+            .follow_up_reservations(&task)
+            .unwrap()
+            .pop()
+            .unwrap()
+    };
+    let shown = read_reservation(&engine);
+    let guarded = |reservation| Command::CancelFollowUpIfCurrent {
+        task_id: task.id.clone(),
+        key: shown.check.key.clone(),
+        reservation,
+    };
+
+    // The CLI still cancels by key. An identical reservation can then replace
+    // it while the dashboard's confirmation is open.
+    let legacy = Command::CancelFollowUp {
+        task_id: task.id.clone(),
+        key: shown.check.key.clone(),
+    };
+    assert_eq!(engine.command(legacy).await.unwrap()["cancelled"], true);
+    engine
+        .store
+        .put_follow_up(&task, &shown.check, Utc::now())
+        .unwrap();
+    let stale = engine
+        .command(guarded(shown.reservation.unwrap()))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        stale.downcast_ref::<CommandError>().unwrap().code,
+        ErrorCode::StateChanged
+    ));
+    assert_eq!(pending(&engine, &task), shown.check);
+
+    let current = read_reservation(&engine);
+    assert_eq!(
+        engine
+            .command(guarded(current.reservation.unwrap()))
+            .await
+            .unwrap()["cancelled"],
+        true
+    );
+    assert!(engine.store.follow_ups(&task).unwrap().is_empty());
+    engine.stop_notifications().await;
+}
+
+#[tokio::test]
+async fn a_pending_follow_up_in_an_old_store_can_be_reviewed_then_cancelled_after_upgrade() {
+    let (_root, mut engine, task) = fixture();
+    let task = enable(&mut engine, &task);
+    let run = active_run(&mut engine, &task);
+    report(&mut engine, &run, HANDOFF).await;
+    let database = &engine.paths.database;
+    let legacy = rusqlite::Connection::open(database).unwrap();
+    legacy
+        .execute_batch(
+            "DROP TRIGGER follow_up_reservation;
+             ALTER TABLE follow_ups DROP COLUMN reservation;",
+        )
+        .unwrap();
+    drop(legacy);
+
+    let existing = pending(&engine, &task);
+    let readonly = Store::open_readonly(database).unwrap();
+    let shown = readonly
+        .follow_up_reservations(&task)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(shown.check, existing);
+    assert!(shown.reservation.is_none());
+    drop(readonly);
+
+    let mut upgraded = Store::open(database).unwrap();
+    let shown = upgraded
+        .follow_up_reservations(&task)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(shown.check, existing);
+    upgraded
+        .cancel_follow_up(
+            &task,
+            &existing.key,
+            &shown.reservation.unwrap(),
+            Utc::now(),
+        )
+        .unwrap();
+    assert!(upgraded.follow_ups(&task).unwrap().is_empty());
+    engine.stop_notifications().await;
+}
+
+#[tokio::test]
 async fn a_check_cannot_change_its_key_renew_its_lifetime_or_replace_the_schedule() {
     let (_root, mut engine, task) = fixture();
     opt_in(&mut engine, &task);

@@ -601,6 +601,12 @@ pub enum Command {
         task_id: String,
         key: String,
     },
+    /// Cancel only the reservation the caller reviewed, not a later reuse of its key.
+    CancelFollowUpIfCurrent {
+        task_id: String,
+        key: String,
+        reservation: String,
+    },
     /// Replace the task's next run with `due_at`, or with `None` remove the
     /// override so the regular schedule applies.
     Reschedule {

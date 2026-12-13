@@ -4,7 +4,8 @@ use super::{Store, decode_json, decode_time, encode_time, json_string};
 use crate::model::{CommandError, ErrorCode, FollowUp, Task, TaskHold, TaskMemory};
 use chrono::{DateTime, Utc};
 use eyre::{Context, Result, bail};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::Serialize;
 use std::collections::BTreeMap;
 
 // These two tables extend v8 without changing a run, event or cursor. Old
@@ -41,8 +42,16 @@ macro_rules! knows_hold {
     };
 }
 
+fn has_reservation_ids(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('follow_ups') WHERE name='reservation')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 pub(super) fn initialize(conn: &Connection) -> Result<()> {
-    if available(conn)? && has_holds(conn)? {
+    if available(conn)? && has_holds(conn)? && has_reservation_ids(conn)? {
         return Ok(());
     }
     let tx = conn.unchecked_transaction()?;
@@ -77,6 +86,19 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
             reason TEXT
         );",
     )?;
+    if !has_reservation_ids(&tx)? {
+        // Give every insertion a new identity, even when all the visible fields
+        // are identical to a cancelled row. The trigger covers older writers too.
+        tx.execute_batch(
+            "ALTER TABLE follow_ups ADD COLUMN reservation TEXT;
+             UPDATE follow_ups SET reservation=hex(randomblob(16));
+             CREATE TRIGGER follow_up_reservation AFTER INSERT ON follow_ups
+             BEGIN
+                 UPDATE follow_ups SET reservation=hex(randomblob(16))
+                 WHERE task_id=NEW.task_id AND key=NEW.key;
+             END;",
+        )?;
+    }
     tx.commit().wrap_err("initialize task state")
 }
 
@@ -107,6 +129,28 @@ impl ContextLoss {
     pub(crate) fn is_empty(&self) -> bool {
         !self.memory && self.follow_up_keys.is_empty() && self.held_pr.is_none()
     }
+}
+
+#[derive(Serialize)]
+pub(crate) struct FollowUpReservation {
+    #[serde(flatten)]
+    pub(crate) check: FollowUp,
+    /// An old database opened read-only has no reservation IDs until a daemon migrates it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reservation: Option<String>,
+}
+
+fn read_follow_up(row: &Row<'_>) -> Result<FollowUp> {
+    Ok(FollowUp {
+        task_id: row.get("task_id")?,
+        key: row.get("key")?,
+        source_run: row.get("source_run")?,
+        due_at: decode_time(row.get("due_at")?)?,
+        expires_at: decode_time(row.get("expires_at")?)?,
+        attempt: row.get("attempt")?,
+        reason: row.get("reason")?,
+        reference: row.get("reference")?,
+    })
 }
 
 impl Store {
@@ -285,36 +329,88 @@ impl Store {
         )? != 0)
     }
 
+    pub(crate) fn cancel_follow_up(
+        &mut self,
+        task: &Task,
+        key: &str,
+        reservation: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        if task.enabled
+            && task.follow_up
+            && self.conn.execute(
+                "DELETE FROM follow_ups WHERE task_id=?1 AND key=?2 AND reservation=?3 \
+                 AND expires_at>?4 AND fingerprint=?5",
+                params![
+                    task.id,
+                    key,
+                    reservation,
+                    encode_time(now),
+                    task.execution_fingerprint()
+                ],
+            )? != 0
+        {
+            return Ok(());
+        }
+        Err(CommandError::new(
+            ErrorCode::StateChanged,
+            format!("follow-up {key} changed or is no longer pending; review it before cancelling"),
+        )
+        .into())
+    }
+
     pub(crate) fn follow_ups(&self, task: &Task) -> Result<Vec<FollowUp>> {
+        self.task_pending_checks(task, read_follow_up)
+    }
+
+    pub(crate) fn follow_up_reservations(&self, task: &Task) -> Result<Vec<FollowUpReservation>> {
+        self.task_pending_checks(task, |row| {
+            let reservation = match row.get("reservation") {
+                Ok(reservation) => reservation,
+                Err(rusqlite::Error::InvalidColumnName(_)) => None,
+                Err(error) => return Err(error.into()),
+            };
+            Ok(FollowUpReservation {
+                check: read_follow_up(row)?,
+                reservation,
+            })
+        })
+    }
+
+    fn task_pending_checks<T>(
+        &self,
+        task: &Task,
+        read: impl Fn(&Row<'_>) -> Result<T>,
+    ) -> Result<Vec<T>> {
         if !self.has_continuity || !task.enabled || !task.follow_up {
             return Ok(Vec::new());
         }
-        self.checks("SELECT * FROM follow_ups WHERE task_id=?1 AND fingerprint=?2 AND expires_at>?3 ORDER BY due_at, key",
-            params![task.id, task.execution_fingerprint(), encode_time(Utc::now())])
+        self.checks(
+            "SELECT * FROM follow_ups WHERE task_id=?1 AND fingerprint=?2 AND expires_at>?3 ORDER BY due_at, key",
+            params![task.id, task.execution_fingerprint(), encode_time(Utc::now())],
+            read,
+        )
     }
 
     pub(crate) fn due_follow_ups(&self, now: DateTime<Utc>) -> Result<Vec<FollowUp>> {
         self.checks(
             "SELECT * FROM follow_ups WHERE due_at<=?1 ORDER BY due_at, task_id, key",
             [encode_time(now)],
+            read_follow_up,
         )
     }
 
-    fn checks(&self, sql: &str, values: impl rusqlite::Params) -> Result<Vec<FollowUp>> {
+    fn checks<T>(
+        &self,
+        sql: &str,
+        values: impl rusqlite::Params,
+        read: impl Fn(&Row<'_>) -> Result<T>,
+    ) -> Result<Vec<T>> {
         let mut stmt = self.conn.prepare_cached(sql)?;
         let mut rows = stmt.query(values)?;
         let mut checks = Vec::new();
         while let Some(row) = rows.next()? {
-            checks.push(FollowUp {
-                task_id: row.get("task_id")?,
-                key: row.get("key")?,
-                source_run: row.get("source_run")?,
-                due_at: decode_time(row.get("due_at")?)?,
-                expires_at: decode_time(row.get("expires_at")?)?,
-                attempt: row.get("attempt")?,
-                reason: row.get("reason")?,
-                reference: row.get("reference")?,
-            });
+            checks.push(read(row)?);
         }
         Ok(checks)
     }

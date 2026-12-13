@@ -27,6 +27,7 @@ use ledger::{Ledger, Reading, Want};
 use metrics::{NoChangeSpend, Report, Tally};
 use serde_json::{Map, Value, json};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::time::Duration;
 use tern_sdk::View;
 use tern_sdk::ui::{
@@ -35,6 +36,23 @@ use tern_sdk::ui::{
 
 /// The periods offered, in days.
 const PERIODS: [u32; 3] = [7, 14, 30];
+
+pub(super) const PERIOD_HISTORY: &str = "insight-period-history";
+pub(super) const REASON_HISTORY_PREFIX: &str = "insight-reason-";
+
+pub(super) fn reason_label(reason: OutcomeReason) -> &'static str {
+    match reason {
+        OutcomeReason::PreflightEmpty => "Preflight found nothing",
+        OutcomeReason::PreflightUnchanged => "Preflight key unchanged",
+        OutcomeReason::SourcesUnchanged => "Sources unchanged",
+        OutcomeReason::UsageDeferred => "Deferred for usage",
+        OutcomeReason::EarlyCovered => "Covered by an early run",
+        OutcomeReason::TaskLocked => "Skipped because the task was locked",
+        OutcomeReason::BudgetExceeded => "Task budget reached",
+        OutcomeReason::AgentNoChanges => "Agent reported no changes",
+        OutcomeReason::UnclassifiedNoChanges => "Unclassified no changes",
+    }
+}
 
 /// The most days `reveil insights` reports on.
 const MAX_DAYS: u32 = 365;
@@ -353,36 +371,70 @@ fn diagnostics(rows: &[(&str, &Tally)]) -> ui::Card<()> {
     )
 }
 
-fn recommendations(rows: &[(&str, &Tally)], now: DateTime<Utc>) -> Option<ui::Card<()>> {
+fn source_run(label: impl Into<String>, id: &str) -> ui::Button<()> {
+    ui::button(label)
+        .key(format!("jump-run-{id}"))
+        .icon(ui::Icon::History)
+        .title(id)
+        .on_click(())
+}
+
+fn recommendations<'a>(
+    rows: &[(&str, &Tally)],
+    recent: impl DoubleEndedIterator<Item = &'a RunFacts>,
+    now: DateTime<Utc>,
+) -> Option<ui::Card<()>> {
+    let mut latest_no_change = HashMap::new();
+    if rows.iter().any(|(_, tally)| tally.no_change_streak >= 3) {
+        for run in recent
+            .rev()
+            .filter(|r| r.reason == Some(OutcomeReason::AgentNoChanges))
+        {
+            latest_no_change
+                .entry(run.task_id.as_str())
+                .or_insert(run.id.as_str());
+        }
+    }
     let mut card = None;
+    let row = || ui::row().gap("sm").wrap(true).align("center");
     for &(task, tally) in rows {
-        let mut suggest = |text: String| {
+        let mut suggest = |row: ui::Row<()>| {
             let current: ui::Card<()> = card
                 .take()
                 .unwrap_or_else(|| ui::card().key("recommendations").head("Recommendations"));
-            card = Some(current.child(ui::text(text)));
+            card = Some(current.child(row));
         };
         if tally.no_change_streak >= 3 {
             let spending = no_change_cost(&tally.no_change_spend).map_or_else(
                 || "cost unavailable for agent no-change runs this period".to_owned(),
                 |cost| format!("{cost} spent on agent no-change runs this period"),
             );
-            suggest(format!(
+            let mut recommendation = row().child(ui::text(format!(
                 "{task}: {} consecutive agent no-change runs; {spending}. Consider adding a preflight check.",
                 tally.no_change_streak,
-            ));
+            )));
+            if let Some(id) = latest_no_change.get(task) {
+                recommendation = recommendation.child(source_run("Open latest run", id));
+            }
+            suggest(recommendation);
         }
         if let Some(block) = &tally.review_block
             && now - block.since >= TimeDelta::hours(24)
             && tally.last_lock_skip.is_some_and(|skip| skip >= block.since)
         {
-            suggest(format!(
-                "{task}: blocked for {}; {} same-task lock skip{} this period. Review run {}.",
-                span((now - block.since).as_seconds_f64()),
-                tally.lock_skips,
-                plural(tally.lock_skips as usize),
-                block.run_id,
-            ));
+            suggest(
+                row()
+                    .child(ui::text(format!(
+                        "{task}: blocked for {}; {} same-task lock skip{} this period.",
+                        span((now - block.since).as_seconds_f64()),
+                        tally.lock_skips,
+                        plural(tally.lock_skips as usize),
+                    )))
+                    .child(source_run(
+                        format!("Review run {}.", block.run_id),
+                        &block.run_id,
+                    )),
+            );
         }
     }
     card
@@ -569,6 +621,16 @@ impl Insights {
         asked
     }
 
+    /// Reflect transcripts read by the worker without rereading history or
+    /// moving the report window.
+    pub(super) fn refresh_usage(&mut self) {
+        if let Some(at) = self.read_at
+            && self.usage.is_some()
+        {
+            self.summarize(at);
+        }
+    }
+
     /// Ask for the usage of the runs' conversations, starting the reader
     /// with the first of them.
     fn ask(&mut self, paths: &Paths, since: DateTime<Utc>) -> Result<()> {
@@ -593,6 +655,33 @@ impl Insights {
                 self.summarize(at);
             }
         }
+    }
+
+    /// The period the visible figures were calculated for, not a sliding
+    /// window recalculated when someone opens or pages through its history.
+    pub(super) fn history_period(&self) -> Option<(u32, [DateTime<Utc>; 2])> {
+        let end = self.read_at?;
+        let [start, _] = metrics::starts(self.days, end);
+        Some((self.days, [start, end]))
+    }
+
+    fn period_runs(&self) -> impl DoubleEndedIterator<Item = &RunFacts> {
+        let period = self.history_period();
+        self.runs.iter().filter(move |run| {
+            period.is_some_and(|(_, [start, end])| (start..=end).contains(&run.created_at))
+        })
+    }
+
+    pub(super) fn history_reason(&self, key: &str) -> Option<OutcomeReason> {
+        OutcomeReason::ALL
+            .into_iter()
+            .find(|&reason| reason.key() == key && self.report.reasons[0][reason as usize] > 0)
+    }
+
+    pub(super) fn reason_ids(&self, reason: OutcomeReason) -> impl Iterator<Item = &str> {
+        self.period_runs()
+            .filter(move |run| run.reason == Some(reason))
+            .map(|run| run.id.as_str())
     }
 
     /// The tasks shown, in the order shown.
@@ -628,7 +717,7 @@ impl Insights {
         if !rows.is_empty() {
             page = page.child(diagnostics(&rows));
         }
-        if let Some(recommendations) = recommendations(&rows, read_at) {
+        if let Some(recommendations) = recommendations(&rows, self.period_runs(), read_at) {
             page = page.child(recommendations);
         }
         View::new().main(page)
@@ -706,6 +795,12 @@ impl Insights {
                 ),
             )
             .child(
+                ui::button("Open period history")
+                    .key(PERIOD_HISTORY)
+                    .icon(ui::Icon::History)
+                    .on_click(()),
+            )
+            .child(
                 ui::text(format!("Runs count by when they were recorded · {before}"))
                     .tone(Tone::Muted),
             )
@@ -724,17 +819,7 @@ impl Insights {
             .gap("sm")
             .child(ui::text("No-change and skip reasons").tone(Tone::Muted));
         Some(counts.fold(row, |row, (reason, count)| {
-            let label = match reason {
-                OutcomeReason::PreflightEmpty => "Preflight found nothing",
-                OutcomeReason::PreflightUnchanged => "Preflight key unchanged",
-                OutcomeReason::SourcesUnchanged => "Sources unchanged",
-                OutcomeReason::UsageDeferred => "Deferred for usage",
-                OutcomeReason::EarlyCovered => "Covered by an early run",
-                OutcomeReason::TaskLocked => "Skipped because the task was locked",
-                OutcomeReason::BudgetExceeded => "Task budget reached",
-                OutcomeReason::AgentNoChanges => "Agent reported no changes",
-                OutcomeReason::UnclassifiedNoChanges => "Unclassified no changes",
-            };
+            let label = reason_label(reason);
             let figure = if reason == OutcomeReason::AgentNoChanges {
                 let spend = &self.report.periods[0].no_change_spend;
                 let cost = no_change_cost(spend).unwrap_or_else(|| "cost unavailable".to_owned());
@@ -742,7 +827,13 @@ impl Insights {
             } else {
                 format!("{label}: {count}")
             };
-            row.child(ui::text(figure))
+            row.child(
+                ui::button(figure)
+                    .key(format!("{REASON_HISTORY_PREFIX}{}", reason.key()))
+                    .icon(ui::Icon::History)
+                    .title("Open the runs behind this count")
+                    .on_click(()),
+            )
         }))
     }
 
@@ -1188,10 +1279,11 @@ mod tests {
         paths
     }
 
-    /// Refresh, as the dashboard keeps doing, until no usage is being read.
+    /// Refresh history once, then reflect the background ledger as it fills.
     fn settle(insights: &mut Insights, paths: &Paths) {
+        insights.refresh(paths, at()).unwrap();
         for _ in 0..2000 {
-            insights.refresh(paths, at()).unwrap();
+            insights.refresh_usage();
             if insights
                 .report
                 .periods

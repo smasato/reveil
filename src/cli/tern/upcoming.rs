@@ -5,7 +5,7 @@ mod estimate;
 mod forecast;
 mod scenario;
 
-use super::{EMPTY, Filters, local_time, model_label, relative, short_time, time_cell};
+use super::{EMPTY, Filters, calendar_time, local_time, model_label, relative, time_cell};
 use crate::cli::{plural, task_data};
 use crate::model::{CommandError, ErrorCode, Override};
 use crate::store::timeline::LaunchHistory;
@@ -14,7 +14,7 @@ use buckets::Buckets;
 use chrono::{DateTime, Local, SecondsFormat, TimeDelta, Utc};
 use estimate::{Estimate, Estimates, SAMPLE, WINDOW_DAYS, missing, span};
 use eyre::{Context, Result};
-use scenario::{Check, Scenario};
+use scenario::{Check, Scenario, prediction::Forecast};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
@@ -59,20 +59,58 @@ impl Range {
         }
     }
 
+    fn duration(self) -> Option<TimeDelta> {
+        match self {
+            Self::Next => None,
+            Self::Day => Some(TimeDelta::hours(24)),
+            Self::Week => Some(TimeDelta::days(7)),
+        }
+    }
+
     /// The last instant of a time span and its buckets in local time;
     /// neither for a count.
     fn window(self, now: DateTime<Utc>) -> Option<(DateTime<Utc>, Buckets)> {
+        let until = now + self.duration()?;
+        let buckets = if self == Self::Day {
+            Buckets::hourly(now, until, &Local)
+        } else {
+            Buckets::daily(now, until, &Local)
+        };
+        Some((until, buckets))
+    }
+}
+
+/// The chronological list or one of the two views of the same projection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Mode {
+    #[default]
+    Schedule,
+    Capacity,
+    Waits,
+}
+
+impl Mode {
+    const ALL: [Self; 3] = [Self::Schedule, Self::Capacity, Self::Waits];
+
+    fn key(self) -> &'static str {
         match self {
-            Self::Next => None,
-            Self::Day => {
-                let until = now + TimeDelta::hours(24);
-                Some((until, Buckets::hourly(now, until, &Local)))
-            }
-            Self::Week => {
-                let until = now + TimeDelta::days(7);
-                Some((until, Buckets::daily(now, until, &Local)))
-            }
+            Self::Schedule => "forecast-schedule",
+            Self::Capacity => "forecast-capacity",
+            Self::Waits => "forecast-waits",
         }
+    }
+
+    fn button(self, active: Self) -> ui::Button<()> {
+        let (label, icon) = match self {
+            Self::Schedule => ("Schedule", ui::Icon::Clock),
+            Self::Capacity => ("Capacity", ui::Icon::Gauge),
+            Self::Waits => ("Waits", ui::Icon::Activity),
+        };
+        ui::button(label)
+            .key(self.key())
+            .icon(icon)
+            .on(self == active)
+            .on_click(())
     }
 }
 
@@ -181,6 +219,18 @@ pub(super) struct Occurrence {
 }
 
 impl Occurrence {
+    fn matches(&self, f: &Filters) -> bool {
+        let kind = self.origin.label();
+        (f.status.is_empty() || f.status == kind)
+            && f.matches([
+                self.task.as_str(),
+                self.model.as_str(),
+                self.advisor.as_str(),
+                kind,
+                self.reason.as_str(),
+            ])
+    }
+
     /// The occurrence as data. One that replaces the regular time says why
     /// when its override does, and names the run when an agent asked.
     fn json(&self, overrides: &BTreeMap<String, Override>) -> Value {
@@ -317,22 +367,40 @@ impl Tally {
 pub(super) struct Upcoming {
     pub rows: Vec<Occurrence>,
     pub errors: Vec<String>,
+    mode: Mode,
     range: Range,
     metric: Metric,
     /// Id of the time bucket the list is narrowed to; empty for all.
     bucket: String,
+    /// Independent of the filtered Schedule list; shared by Capacity and Waits.
+    forecast_bucket: String,
     buckets: Buckets,
+    /// Buckets with a scheduled row that the current filters keep.
+    matching_buckets: Vec<bool>,
     estimates: Estimates,
+    forecast: Option<Forecast>,
     /// Runs the daemon starts side by side: what a bucket's load is held
     /// against.
     slots: usize,
 }
 
 impl Upcoming {
-    /// The Schedule tab's key legend: the dashboard's own keys around those
-    /// that [`Upcoming::key`] takes.
-    pub const KEYS: &'static str = "/ Search   ↑↓ Select   Enter Details   t Range   \
-        m Count / Load   ← → Time bucket   Tab / Shift+Tab Switch   q Quit";
+    pub(super) fn bucketed(&self) -> bool {
+        !self.buckets.list.is_empty()
+    }
+
+    pub(super) fn searchable(&self) -> bool {
+        self.mode == Mode::Schedule
+    }
+
+    fn active_range(&self) -> Range {
+        // A count has no time denominator for capacity. Entering a forecast
+        // from the count uses a day without changing the Schedule preference.
+        match (self.searchable(), self.range) {
+            (false, Range::Next) => Range::Day,
+            (_, range) => range,
+        }
+    }
 
     /// The next [`LIMIT`] occurrences, without load estimates.
     pub fn new(
@@ -361,6 +429,18 @@ impl Upcoming {
         if let Err(error) = history {
             self.errors
                 .push(format!("Load estimates unavailable: {error:#}"));
+        } else if !self.searchable()
+            && let Some(duration) = self.active_range().duration()
+        {
+            let forecast = Scenario::new(self, config, overrides, now, now + duration).dashboard();
+            if self
+                .buckets
+                .position(&self.forecast_bucket)
+                .is_none_or(|index| !forecast.selectable(index))
+            {
+                self.forecast_bucket.clear();
+            }
+            self.forecast = Some(forecast);
         }
     }
 
@@ -371,9 +451,11 @@ impl Upcoming {
         overrides: &BTreeMap<String, Override>,
         now: DateTime<Utc>,
     ) {
-        let window = self.range.window(now);
+        self.forecast = None;
+        let window = self.active_range().window(now);
         let failed = self.list(config, overrides, now, window);
         self.errors = failed.into_iter().map(|(_, error)| error).collect();
+        self.match_buckets(None);
     }
 
     /// List the occurrences after `now`: through the last instant of
@@ -389,10 +471,6 @@ impl Upcoming {
     ) -> Vec<(&'a str, String)> {
         let (until, buckets) = window.unzip();
         self.buckets = buckets.unwrap_or_default();
-        // The chosen bucket left the range, or belonged to another one.
-        if self.buckets.position(&self.bucket).is_none() {
-            self.bucket.clear();
-        }
         self.slots = config.settings.max_concurrent;
         let limit = if until.is_some() { usize::MAX } else { LIMIT };
         let mut failed = Vec::new();
@@ -459,26 +537,41 @@ impl Upcoming {
 
     /// Rows the search and the schedule filter keep, in every time bucket.
     fn matching(&self, f: &Filters) -> impl Iterator<Item = &Occurrence> {
-        self.rows.iter().filter(move |row| {
-            let kind = row.origin.label();
-            (f.status.is_empty() || f.status == kind)
-                && f.matches([
-                    row.task.as_str(),
-                    row.model.as_str(),
-                    row.advisor.as_str(),
-                    kind,
-                    row.reason.as_str(),
-                ])
-        })
+        self.rows.iter().filter(move |row| row.matches(f))
+    }
+
+    /// Reconcile navigation after the dashboard changes the Schedule filters
+    /// or reloads the occurrence list.
+    pub(super) fn sync_filters(&mut self, f: &Filters) {
+        self.match_buckets(Some(f));
+    }
+
+    fn match_buckets(&mut self, f: Option<&Filters>) {
+        self.matching_buckets.resize(self.buckets.list.len(), false);
+        self.matching_buckets.fill(false);
+        if !self.matching_buckets.is_empty() {
+            for row in &self.rows {
+                if !self.matching_buckets[row.bucket] && f.is_none_or(|f| row.matches(f)) {
+                    self.matching_buckets[row.bucket] = true;
+                }
+            }
+        }
+        if self
+            .buckets
+            .position(&self.bucket)
+            .is_none_or(|index| !self.matching_buckets[index])
+        {
+            self.bucket.clear();
+        }
     }
 
     /// The listed rows: those that also lie in the chosen time bucket, up to
-    /// [`LISTED`].
+    /// [`LISTED`]. The two forecast views have no occurrence selection.
     pub fn visible(&self, f: &Filters) -> impl Iterator<Item = &Occurrence> {
         let chosen = self.buckets.position(&self.bucket);
         self.matching(f)
             .filter(move |row| chosen.is_none_or(|bucket| row.bucket == bucket))
-            .take(LISTED)
+            .take(if self.searchable() { LISTED } else { 0 })
     }
 
     /// The totals of `rows` and of each time bucket.
@@ -620,7 +713,7 @@ impl Upcoming {
         let last = if !counted {
             self.peak(tallies)
         } else if let Some(row) = self.rows.first() {
-            StatItem::new("Next run", short_time(row.at))
+            StatItem::new("Next run", calendar_time(row.at, now))
                 .sub(relative(row.at, now))
                 .title(local_time(row.at))
         } else {
@@ -634,9 +727,11 @@ impl Upcoming {
         let mut range = ui::tabs()
             .key("range")
             .variant("segmented")
-            .active(self.range.id());
+            .active(self.active_range().id());
         for choice in Range::ALL {
-            range = range.tab(choice.id(), choice.label());
+            if self.searchable() || choice != Range::Next {
+                range = range.tab(choice.id(), choice.label());
+            }
         }
         let bar = ui::row()
             .key("timeline")
@@ -645,7 +740,7 @@ impl Upcoming {
             .align("center")
             .wrap(true)
             .child(range);
-        if self.buckets.list.is_empty() {
+        if !self.searchable() || self.buckets.list.is_empty() {
             return bar;
         }
         bar.child(
@@ -725,7 +820,7 @@ impl Upcoming {
                     .mono(true),
             )
             .col(
-                Column::new("use", "Slot use")
+                Column::new("use", "Due vs. slots")
                     .priority(3.)
                     .align(TextAlign::End)
                     .mono(true),
@@ -735,15 +830,35 @@ impl Upcoming {
     }
 
     pub fn view(&self, page: ui::Col<()>, f: &Filters, now: DateTime<Utc>) -> View {
-        let (total, all) = self.tally(self.rows.iter());
-        let mut page = page.child(self.stats(&total, &all, now));
+        let mut page = page.child(
+            ui::buttons()
+                .key("schedule-modes")
+                .label("Schedule view")
+                .variant("joined")
+                .children(Mode::ALL.map(|mode| mode.button(self.mode))),
+        );
         for error in &self.errors {
             page = page.child(ui::text(error.as_str()).tone(Tone::Error));
         }
+        if self.searchable() {
+            return View::new().main(self.schedule_view(page, f, now));
+        }
+        let page = page.child(self.toolbar());
+        let page = match &self.forecast {
+            Some(forecast) if self.mode == Mode::Capacity => forecast.capacity(self, page),
+            Some(forecast) => forecast.waits(self, page),
+            None => page.child(ui::text("Capacity forecast unavailable.").tone(Tone::Muted)),
+        };
+        View::new().main(page)
+    }
+
+    fn schedule_view(&self, page: ui::Col<()>, f: &Filters, now: DateTime<Utc>) -> ui::Col<()> {
+        let (total, all) = self.tally(self.rows.iter());
+        let page = page.child(self.stats(&total, &all, now));
         // The buckets count what the search and the schedule filter keep, so
         // each bar says what choosing its bucket lists.
         let (matched, kept) = self.tally(self.matching(f));
-        let bucketed = !self.buckets.list.is_empty();
+        let bucketed = self.bucketed();
         let listed = self
             .buckets
             .position(&self.bucket)
@@ -789,7 +904,11 @@ impl Upcoming {
         };
         let mut page = page.child(self.toolbar()).child(filters);
         if bucketed {
-            page = page.child(self.bucket_table(&kept));
+            page = page
+                .child(self.bucket_table(&kept))
+                .child(ui::text(
+                    "Estimated load is assigned to the time it is due; Capacity shows occupancy across buckets.",
+                ).tone(Tone::Muted));
         }
         page = page.child(
             ui::table()
@@ -825,31 +944,65 @@ impl Upcoming {
                 .tone(Tone::Muted),
             );
         }
-        View::new().main(page)
+        page
     }
 
-    /// Narrow the list to time bucket `id`; an empty id lists all buckets.
-    fn choose(&mut self, id: &str) -> Effect {
-        if !id.is_empty() && self.buckets.position(id).is_none() {
+    fn set_mode(&mut self, mode: Mode) -> Effect {
+        if self.mode == mode {
             return Effect::None;
         }
-        id.clone_into(&mut self.bucket);
+        let previous_range = self.active_range();
+        let was_schedule = self.searchable();
+        self.mode = mode;
+        if self.active_range() != previous_range
+            || (was_schedule && !self.searchable() && self.forecast.is_none())
+        {
+            Effect::Reload
+        } else {
+            Effect::Redraw
+        }
+    }
+
+    fn bucket_enabled(&self, index: usize) -> bool {
+        if self.searchable() {
+            self.matching_buckets[index]
+        } else {
+            self.forecast
+                .as_ref()
+                .is_some_and(|forecast| forecast.selectable(index))
+        }
+    }
+
+    /// An empty id selects all buckets.
+    fn choose(&mut self, id: &str) -> Effect {
+        if !id.is_empty()
+            && self
+                .buckets
+                .position(id)
+                .is_none_or(|index| !self.bucket_enabled(index))
+        {
+            return Effect::None;
+        }
+        if self.searchable() {
+            id.clone_into(&mut self.bucket);
+        } else {
+            id.clone_into(&mut self.forecast_bucket);
+        }
         Effect::Redraw
     }
 
-    /// Move to the next or previous time bucket that holds a run. Stepping
-    /// back from the first one lists all buckets again.
+    /// Step through the same buckets the current view offers with the pointer.
     fn step(&mut self, forward: bool) -> Effect {
-        let mut busy = vec![false; self.buckets.list.len()];
-        for row in &self.rows {
-            if let Some(seen) = busy.get_mut(row.bucket) {
-                *seen = true;
-            }
-        }
-        let current = self.buckets.position(&self.bucket);
+        let schedule = self.searchable();
+        let current = self.buckets.position(if schedule {
+            &self.bucket
+        } else {
+            &self.forecast_bucket
+        });
         let target = if forward {
             let from = current.map_or(0, |at| at + 1);
-            let Some(next) = (from..busy.len()).find(|&at| busy[at]) else {
+            let Some(next) = (from..self.buckets.list.len()).find(|&at| self.bucket_enabled(at))
+            else {
                 return Effect::None;
             };
             Some(next)
@@ -857,66 +1010,97 @@ impl Upcoming {
             let Some(current) = current else {
                 return Effect::None;
             };
-            (0..current).rev().find(|&at| busy[at])
+            (0..current).rev().find(|&at| self.bucket_enabled(at))
         };
-        match target {
-            Some(at) => self.buckets.list[at].id.clone_into(&mut self.bucket),
-            None => self.bucket.clear(),
+        let bucket = if schedule {
+            &mut self.bucket
+        } else {
+            &mut self.forecast_bucket
+        };
+        if let Some(at) = target {
+            self.buckets.list[at].id.clone_into(bucket);
+        } else {
+            bucket.clear();
         }
         Effect::Redraw
     }
 
-    /// Take a pointer event of the timeline's own controls: the range and
-    /// metric tabs, a row of the bucket table (choosing the chosen bucket
-    /// again lists all of them) and the bucket menu.
+    /// Take a pointer event of the timeline's own controls. The dashboard
+    /// handles the occurrence list and the links to runs and tasks.
     pub fn event(&mut self, event: &Event) -> Effect {
         match event {
+            Event::Action(action) if action.act == "click" => {
+                let key = action.id.rsplit('.').next().unwrap_or_default();
+                Mode::ALL
+                    .into_iter()
+                    .find(|mode| mode.key() == key)
+                    .map_or(Effect::None, |mode| self.set_mode(mode))
+            }
             Event::Select(select) => match select.id.rsplit('.').next() {
                 Some("range") => match Range::ALL
                     .into_iter()
                     .find(|range| range.id() == select.item)
                 {
-                    Some(range) if range != self.range => {
+                    Some(range)
+                        if range != self.active_range()
+                            && (self.searchable() || range != Range::Next) =>
+                    {
                         self.range = range;
                         Effect::Reload
                     }
                     _ => Effect::None,
                 },
-                Some("metric") => {
-                    self.metric = if select.item == Metric::Load.id() {
-                        Metric::Load
-                    } else {
-                        Metric::Count
+                Some("metric") if self.searchable() && !self.buckets.list.is_empty() => {
+                    self.metric = match select.item.as_str() {
+                        "load" => Metric::Load,
+                        "count" => Metric::Count,
+                        _ => return Effect::None,
                     };
                     Effect::Redraw
                 }
-                Some("buckets") if select.item == self.bucket => self.choose(""),
-                Some("buckets") => self.choose(&select.item),
+                Some("buckets") if self.searchable() && select.item == self.bucket => {
+                    self.choose("")
+                }
+                Some("buckets") if self.searchable() => self.choose(&select.item),
                 _ => Effect::None,
             },
-            Event::Change(change) if change.id.ends_with(".bucket") => {
-                self.choose(change.value.as_str().unwrap_or_default())
+            Event::Change(change) => {
+                let key = if self.searchable() {
+                    "bucket"
+                } else {
+                    "forecast-bucket"
+                };
+                match (change.id.rsplit('.').next(), change.value.as_str()) {
+                    (Some(node), Some(id)) if node == key => self.choose(id),
+                    _ => Effect::None,
+                }
             }
             _ => Effect::None,
         }
     }
 
-    /// Take one of the timeline's own keys: `t` turns to the next range,
-    /// `m` flips the metric and the horizontal arrows step through the time
-    /// buckets.
+    /// Switch view or range, change the Schedule metric, or step in time.
     pub fn key(&mut self, key: &Key) -> Effect {
+        if key.is("v") {
+            return self.set_mode(match self.mode {
+                Mode::Schedule => Mode::Capacity,
+                Mode::Capacity => Mode::Waits,
+                Mode::Waits => Mode::Schedule,
+            });
+        }
         if key.is("t") {
-            self.range = match self.range {
+            self.range = match self.active_range() {
                 Range::Next => Range::Day,
                 Range::Day => Range::Week,
-                Range::Week => Range::Next,
+                Range::Week if self.searchable() => Range::Next,
+                Range::Week => Range::Day,
             };
             return Effect::Reload;
         }
         if self.buckets.list.is_empty() {
             return Effect::None;
         }
-        if key.is("m") {
+        if key.is("m") && self.searchable() {
             self.metric = match self.metric {
                 Metric::Count => Metric::Load,
                 Metric::Load => Metric::Count,
@@ -1149,7 +1333,7 @@ mod tests {
     use crate::store::timeline::testing::{launched, run};
     use crate::store::{RunEvent, Store};
     use std::path::Path;
-    use tern_sdk::wire::{Change, Select};
+    use tern_sdk::wire::{Action, Change, Select};
 
     fn at(text: &str) -> DateTime<Utc> {
         text.parse().unwrap()
@@ -1241,6 +1425,14 @@ mod tests {
         Event::Select(Select {
             id: format!("main.{key}"),
             item: item.to_owned(),
+            ..Default::default()
+        })
+    }
+
+    fn click(key: &str) -> Event {
+        Event::Action(Action {
+            id: format!("main.schedule-modes.{key}"),
+            act: "click".to_owned(),
             ..Default::default()
         })
     }
@@ -1644,6 +1836,165 @@ rrule = "FREQ=HOURLY"
         assert_eq!(schedule.event(&pick(&last_busy)), Effect::Redraw);
         assert_eq!(schedule.key(&Key::named("right")), Effect::None);
         assert_eq!(schedule.bucket, last_busy);
+    }
+
+    #[test]
+    fn searching_again_keeps_navigation_on_buckets_with_matching_runs() {
+        let config = config(&[
+            ("first", "2026-01-01T01:05:00", "FREQ=DAILY;COUNT=1"),
+            ("second", "2026-01-01T03:05:00", "FREQ=DAILY;COUNT=1"),
+        ]);
+        let now = at("2026-01-01T00:00:00Z");
+        let mut schedule = Upcoming {
+            range: Range::Day,
+            ..Default::default()
+        };
+        schedule.fill(&config, &BTreeMap::new(), now);
+        let starting = schedule.buckets.list[schedule.rows[0].bucket].id.clone();
+        let matching = schedule.buckets.list[schedule.rows[1].bucket].id.clone();
+
+        assert_eq!(schedule.key(&Key::named("right")), Effect::Redraw);
+        assert_eq!(schedule.bucket, starting);
+        let filters = search("second");
+        schedule.sync_filters(&filters);
+        assert_eq!(tasks(&schedule, &filters), ["second"]);
+        assert_eq!(schedule.event(&pick(&starting)), Effect::None);
+        assert_eq!(schedule.key(&Key::named("right")), Effect::Redraw);
+        assert_eq!(schedule.bucket, matching);
+        assert_eq!(schedule.key(&Key::named("left")), Effect::Redraw);
+        assert!(schedule.bucket.is_empty());
+    }
+
+    #[test]
+    fn capacity_selects_occupied_buckets_with_nothing_due() {
+        let config = limited(&[(
+            "browser-job",
+            "2026-02-01T00:00:00",
+            "FREQ=DAILY;COUNT=1",
+            "resources = [\"browser\"]\n",
+        )]);
+        let now = at("2026-01-01T00:17:00Z");
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let mut store = Store::open(&paths.database).unwrap();
+        let history = launched("history", "browser-job", now - TimeDelta::days(2), 3 * 3600);
+        store.save(&history, "finished").unwrap();
+        let mut active = launched("active", "browser-job", now - TimeDelta::minutes(10), 0);
+        active.status = RunStatus::Working;
+        active.finished_at = None;
+        active.released = false;
+        store.save(&active, "working").unwrap();
+
+        let overrides = BTreeMap::new();
+        let all = Filters::default();
+        let mut schedule = Upcoming::new(&config, &overrides, now);
+        assert_eq!(tasks(&schedule, &all), ["browser-job"]);
+        assert_eq!(schedule.key(&Key::named("v")), Effect::Reload);
+        schedule.reload(&paths, &config, &overrides, now);
+        assert!(schedule.rows.is_empty());
+        assert_eq!(schedule.key(&Key::named("right")), Effect::Redraw);
+        assert_eq!(schedule.forecast_bucket, schedule.buckets.list[0].id);
+        let text = plain(&schedule, &all, now);
+        // The first bucket is short, but its one running job takes half the
+        // two slots and all the browser capacity for the entire elapsed time.
+        assert!(
+            text.lines()
+                .any(|line| line.contains("Execution slots") && line.contains("50%")),
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|line| line.contains("browser") && line.contains("100%")),
+            "{text}"
+        );
+
+        assert_eq!(schedule.key(&Key::named("right")), Effect::Redraw);
+        assert_eq!(schedule.forecast_bucket, schedule.buckets.list[1].id);
+        assert_eq!(schedule.event(&click("forecast-waits")), Effect::Redraw);
+        assert!(!schedule.searchable());
+        assert!(plain(&schedule, &all, now).contains("2h 50m estimated remaining"));
+
+        // Refresh dispatch state even while the run's historic sample is cached.
+        let later = now + TimeDelta::seconds(1);
+        active.status = RunStatus::Success;
+        active.finished_at = Some(later);
+        active.released = true;
+        store.save(&active, "finished").unwrap();
+        schedule.reload(&paths, &config, &overrides, later);
+        assert!(schedule.forecast_bucket.is_empty());
+        assert_eq!(schedule.key(&Key::named("right")), Effect::None);
+        assert!(plain(&schedule, &all, later).contains("No runs in flight"));
+
+        assert_eq!(schedule.key(&Key::named("v")), Effect::Reload);
+        schedule.reload(&paths, &config, &overrides, later);
+        assert!(schedule.searchable());
+        assert_eq!(tasks(&schedule, &all), ["browser-job"]);
+    }
+
+    #[test]
+    fn waits_reports_checks_held_until_or_past_their_deadline() {
+        let config = limited(&[(
+            "job",
+            "2026-02-01T00:00:00",
+            "FREQ=DAILY;COUNT=1",
+            "follow_up = true\n",
+        )]);
+        let now = at("2026-01-01T00:00:00Z");
+        let held_until = now + TimeDelta::hours(3);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let mut store = Store::open(&paths.database).unwrap();
+        let source = launched("source", "job", now - TimeDelta::days(2), 60);
+        store.save(&source, "finished").unwrap();
+        let mut check = FollowUp {
+            task_id: "job".into(),
+            key: "too-late".into(),
+            reason: "Check CI".into(),
+            reference: None,
+            due_at: now + TimeDelta::hours(1),
+            expires_at: held_until,
+            source_run: source.id,
+            attempt: 1,
+        };
+        assert!(
+            store
+                .put_follow_up(&config.tasks["job"], &check, now)
+                .unwrap()
+        );
+        check.key = "still-eligible".into();
+        check.expires_at += TimeDelta::hours(1);
+        assert!(
+            store
+                .put_follow_up(&config.tasks["job"], &check, now)
+                .unwrap()
+        );
+
+        let overrides = BTreeMap::from([replacement(&config, "job", held_until, None, None)]);
+        let mut schedule = Upcoming::new(&config, &overrides, now);
+        assert_eq!(schedule.event(&click("forecast-waits")), Effect::Reload);
+        schedule.reload(&paths, &config, &overrides, now);
+        let text = plain(&schedule, &Filters::default(), now);
+        assert!(
+            text.contains("too-late") && text.contains("still-eligible"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Excluded: not eligible before expiry"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Manual hold until") && text.contains("Expires"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Not estimated (missing history or duration): 1 follow-up"),
+            "{text}"
+        );
+
+        // The CLI still returns only the check eligible for the projection.
+        let cli = day_ahead(&paths, &config, &overrides, now, None, true);
+        assert_eq!(cli["follow_ups"]["count"], 1);
+        assert_eq!(cli["follow_ups"]["pending"][0]["key"], "still-eligible");
     }
 
     #[test]
@@ -2474,6 +2825,19 @@ rrule = "FREQ=HOURLY"
                 "wait_secs": 2400.0,
                 "for": "browser",
             })
+        );
+
+        let overrides = BTreeMap::new();
+        let mut schedule = Upcoming::default();
+        assert_eq!(schedule.event(&click("forecast-waits")), Effect::Reload);
+        schedule.reload(&paths, &config, &overrides, now);
+        let text = plain(&schedule, &Filters::default(), now);
+        assert!(text.contains("40m wait before start · browser"), "{text}");
+        assert!(text.contains("remaining time unknown"), "{text}");
+        assert!(
+            text.lines()
+                .any(|line| line.contains("browser") && line.contains("1h 30m")),
+            "{text}"
         );
     }
 

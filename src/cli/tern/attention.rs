@@ -136,11 +136,6 @@ pub(in crate::cli) fn needs_action(run: &Value) -> bool {
     Category::of(run).is_some_and(Category::needs_action)
 }
 
-/// Whether this run is a candidate for release after a verified merge.
-pub(super) fn waiting_for_merge(run: &Value) -> bool {
-    Category::of(run) == Some(Category::WaitingForMerge)
-}
-
 /// The run's category, or `""` for a run nobody has to look at: active,
 /// queued, cleanly finished or still stopping.
 pub(super) fn label(run: &Value) -> &'static str {
@@ -214,6 +209,10 @@ mod tests {
     use serde_json::json;
 
     const PR: &str = "https://github.com/acme/app/pull/12";
+
+    fn waiting_for_merge(run: &Value) -> bool {
+        Category::of(run) == Some(Category::WaitingForMerge)
+    }
 
     fn reported(candidate: Value, artifacts: Value) -> Value {
         let mut run = json!({

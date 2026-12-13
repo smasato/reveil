@@ -1,6 +1,7 @@
 use super::{
-    EMPTY, Filters, local_time, model_label, model_name, relative, run_tone, short_time,
-    status_label, time_cell,
+    EMPTY, Filters, calendar_time, local_time, model_label, model_name, relative,
+    resources::{self, Constraints},
+    run_tone, status_label, time_cell,
 };
 use crate::{
     cli::TaskRow,
@@ -9,13 +10,14 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use eyre::Result;
+use serde_json::Value;
 use std::{
     cmp::Ordering,
     collections::{BTreeSet, HashMap},
 };
 use tern_sdk::{
     View,
-    ui::{self, Column, SelectOption, Sort, StatItem, TableRow, TextCell, Tone},
+    ui::{self, Column, Icon, SelectOption, Sort, StatItem, TableRow, TextCell, Tone},
 };
 
 impl TaskRow {
@@ -55,7 +57,7 @@ impl TaskRow {
         if !compact && !self.rescheduled {
             return time_cell(at, now);
         }
-        let mut text = short_time(at);
+        let mut text = calendar_time(at, now);
         let wait = relative(at, now);
         let title = if compact {
             format!("{} · {wait}", self.label)
@@ -73,21 +75,48 @@ impl TaskRow {
     }
 }
 
-fn stats(rows: &[TaskRow], schedule: StatItem) -> ui::Stats<()> {
+fn stats(rows: &[TaskRow], schedule: StatItem, constrained: Option<usize>) -> ui::Stats<()> {
     let enabled = rows.iter().filter(|r| r.enabled).count();
-    ui::stats([
-        StatItem::new("Tasks", rows.len().to_string()),
-        StatItem::new("Enabled", enabled.to_string()).tone(Tone::Success),
-        StatItem::new("Disabled", (rows.len() - enabled).to_string()),
-        schedule,
-    ])
+    ui::stats(
+        [
+            StatItem::new("Tasks", rows.len().to_string()),
+            StatItem::new("Enabled", enabled.to_string()).tone(Tone::Success),
+            StatItem::new("Disabled", (rows.len() - enabled).to_string()),
+            schedule,
+        ]
+        .into_iter()
+        .chain(constrained.map(|count| {
+            StatItem::new("Constrained", count.to_string()).tone(if count > 0 {
+                Tone::Warning
+            } else {
+                Tone::Neutral
+            })
+        })),
+    )
 }
 
 fn table(interactive: bool) -> ui::Table<()> {
     let columns = [
-        ("task", "Task", 9.),
-        ("status", "Status", 8.),
-        ("next", "Next run", if interactive { 7. } else { 3. }),
+        ("task", "Task", 11.),
+        (
+            "status",
+            if interactive {
+                "Configuration"
+            } else {
+                "Status"
+            },
+            10.,
+        ),
+        ("constraint", "Current constraints", 9.),
+        (
+            "next",
+            if interactive {
+                "Next planned"
+            } else {
+                "Next run"
+            },
+            if interactive { 8. } else { 3. },
+        ),
         ("last", "Last run", 6.),
         ("model", "Model · effort", 5.),
         ("advisor", "Advisor · effort", 4.),
@@ -102,7 +131,9 @@ fn table(interactive: bool) -> ui::Table<()> {
     ui::table().key("tasks").selectable(interactive).cols(
         columns
             .into_iter()
-            .filter(|(id, _, _)| interactive || !matches!(*id, "last" | "model" | "advisor"))
+            .filter(|(id, _, _)| {
+                interactive || !matches!(*id, "constraint" | "last" | "model" | "advisor")
+            })
             .map(|(id, name, priority)| {
                 let col = Column::new(id, name)
                     .priority(priority)
@@ -145,7 +176,7 @@ pub(crate) fn tasks_view(rows: &[TaskRow]) -> View {
         .first()
         .and_then(|r| r.next)
         .map_or_else(|| EMPTY.to_owned(), local_time);
-    let summary = stats(rows, StatItem::new("Next run", next));
+    let summary = stats(rows, StatItem::new("Next run", next), None);
     View::new().main(tern_sdk::nodes![summary, table])
 }
 
@@ -155,9 +186,34 @@ pub(super) struct Tasks {
     pub column: String,
     pub descending: bool,
     last_runs: HashMap<String, LatestRun>,
+    live_status: bool,
+    constraint_filter: String,
+    constraints: HashMap<String, Constraints>,
 }
 
 impl Tasks {
+    pub(super) fn update_status(&mut self, status: &Value) {
+        self.live_status = status.is_object();
+        self.constraints.clear();
+        for (task, constraint) in resources::task_constraints(status, Utc::now()) {
+            if let Some(current) = self.constraints.get_mut(task) {
+                current.insert(constraint);
+            } else {
+                let mut current = Constraints::default();
+                current.insert(constraint);
+                self.constraints.insert(task.to_owned(), current);
+            }
+        }
+    }
+
+    pub(super) fn set_constraint_filter(&mut self, value: &str) {
+        value.clone_into(&mut self.constraint_filter);
+    }
+
+    fn constraints(&self, task: &str) -> Constraints {
+        self.constraints.get(task).copied().unwrap_or_default()
+    }
+
     pub fn load(&mut self, rows: Vec<TaskRow>, paths: &Paths) -> Result<()> {
         self.rows = rows;
         self.last_runs.clear();
@@ -173,7 +229,9 @@ impl Tasks {
             .rows
             .iter()
             .filter(|r| {
+                let constraints = self.constraints(&r.id);
                 (f.repo.is_empty() || f.repo == r.repo)
+                    && (!self.live_status || constraints.matches(&self.constraint_filter))
                     && match f.status.as_str() {
                         "Enabled" => r.enabled,
                         "Disabled" => !r.enabled,
@@ -192,7 +250,8 @@ impl Tasks {
                             r.rescheduled.then_some("Rescheduled"),
                         ]
                         .into_iter()
-                        .flatten(),
+                        .flatten()
+                        .chain(constraints.iter().map(|c| c.label())),
                     )
             })
             .collect();
@@ -225,6 +284,12 @@ impl Tasks {
                     "repo" => a.repo.cmp(&b.repo),
                     "timeout" => a.timeout_secs.cmp(&b.timeout_secs),
                     "status" => a.status().0.cmp(b.status().0),
+                    "constraint" => {
+                        let first = |row: &TaskRow| {
+                            self.constraints(&row.id).iter().next().map(|c| c.label())
+                        };
+                        first(a).cmp(&first(b))
+                    }
                     "last" => return by_date(last_at(a), last_at(b)),
                     _ => return by_date(a.next, b.next),
                 })
@@ -241,22 +306,28 @@ impl Tasks {
         }
     }
 
-    pub fn view(&self, page: ui::Col<()>, f: &Filters, now: DateTime<Utc>, cols: u32) -> View {
+    pub fn view(
+        &self,
+        mut page: ui::Col<()>,
+        f: &Filters,
+        now: DateTime<Utc>,
+        cols: u32,
+    ) -> ui::Col<()> {
         // Leave room for Last run before Tern hides lower-priority columns.
         let compact = (1..100).contains(&cols);
         let rows = self.visible(f);
         let repos: BTreeSet<_> = self.rows.iter().map(|r| r.repo.as_str()).collect();
-        let filters = f
+        let mut filters = f
             .bar(
-                "Search tasks, repos, and models",
+                "Search tasks, repos, models and constraints",
                 rows.len(),
                 self.rows.len(),
             )
             .child(ui::select().key("status").value(&f.status).options(vec![
-                SelectOption::new("", "All statuses"),
-                SelectOption::new("Enabled", "Enabled"),
-                SelectOption::new("Disabled", "Disabled"),
-                SelectOption::new("Rescheduled", "Rescheduled"),
+                SelectOption::new("", "All tasks"),
+                SelectOption::new("Enabled", "Enabled").group("Configuration"),
+                SelectOption::new("Disabled", "Disabled").group("Configuration"),
+                SelectOption::new("Rescheduled", "Rescheduled").group("Plan"),
             ]))
             .child(
                 ui::select().key("repo").value(&f.repo).options(
@@ -265,6 +336,14 @@ impl Tasks {
                         .collect::<Vec<_>>(),
                 ),
             );
+        if self.live_status {
+            filters = filters.child(
+                ui::select()
+                    .key("constraint")
+                    .value(&self.constraint_filter)
+                    .options(Constraints::options("All constraint states")),
+            );
+        }
         let sort = if self.descending {
             Sort::desc(self.sort_column())
         } else {
@@ -282,6 +361,9 @@ impl Tasks {
                 rows.into_iter()
                     .map(|row| {
                         row.table_row()
+                            .menu("Open details")
+                            .menu("Run now…")
+                            .cell("constraint", self.constraints(&row.id).cell())
                             .cell("next", row.next_cell(now, compact))
                             .cell("last", last_cell(self.last_runs.get(&row.id), now, compact))
                             .cell(
@@ -298,11 +380,26 @@ impl Tasks {
         } else {
             Tone::Neutral
         });
-        View::new().main(
-            page.child(stats(&self.rows, schedule))
-                .child(filters)
-                .child(table),
-        )
+        let constrained = self.live_status.then(|| {
+            self.rows
+                .iter()
+                .filter(|row| self.constraints.contains_key(&row.id))
+                .count()
+        });
+        page = page
+            .child(stats(&self.rows, schedule, constrained))
+            .child(filters);
+        if !self.live_status {
+            page = page.child(
+                ui::row()
+                    .gap("sm")
+                    .child(ui::icon(Icon::Info).tone(Tone::Muted))
+                    .child(
+                        ui::text("Current constraints unavailable while offline").tone(Tone::Muted),
+                    ),
+            );
+        }
+        page.child(table)
     }
 }
 
@@ -367,10 +464,66 @@ mod tests {
             visible.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
             ["retry-task"]
         );
-        let text = tasks.view(ui::col(), &f, now, 180).plain(180);
+        let text = View::new()
+            .main(tasks.view(ui::col(), &f, now, 180))
+            .plain(180);
         assert!(text.lines().any(|line| {
             line.contains("retry-task") && line.contains("Enabled") && line.contains("Rescheduled")
         }));
+    }
+
+    #[test]
+    fn live_constraints_combine_with_config_filters_and_are_cleared_offline() {
+        let mut off = row("disabled-task");
+        off.enabled = false;
+        let mut tasks = Tasks {
+            rows: vec![row("reply-task"), row("other-task"), off],
+            ..Tasks::default()
+        };
+        tasks.update_status(&serde_json::json!({
+            "budgets": {"reply-task": {"state": "checking"}, "disabled-task": {"state": "checking"}},
+            "runs": [
+                {"task_id": "reply-task", "status": "attention", "auto_clear_candidate": false},
+                {"task_id": "other-task", "status": "attention", "released": true}
+            ]
+        }));
+        let mut f = Filters::default();
+        f.status = "Enabled".into();
+        for reason in ["Checking budget", "Needs reply"] {
+            tasks.set_constraint_filter(reason);
+            let visible = tasks.visible(&f);
+            assert_eq!(
+                visible.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+                ["reply-task"]
+            );
+        }
+        let now = "2026-12-01T00:00:00Z".parse().unwrap();
+        let view = |tasks: &Tasks| {
+            View::new()
+                .main(tasks.view(ui::col(), &f, now, 180))
+                .plain(180)
+        };
+        let online = view(&tasks);
+        assert!(
+            online.lines().any(|line| {
+                line.contains("reply-task")
+                    && line.contains("Enabled")
+                    && line.contains("Checking budget")
+                    && line.contains("Needs reply")
+            }),
+            "{online}"
+        );
+
+        tasks.update_status(&Value::Null);
+        let offline = view(&tasks);
+        assert!(
+            offline.contains("other-task") && offline.contains("unavailable while offline"),
+            "{offline}"
+        );
+        assert!(
+            !offline.contains("Checking budget") && !offline.contains("Needs reply"),
+            "{offline}"
+        );
     }
 
     #[test]

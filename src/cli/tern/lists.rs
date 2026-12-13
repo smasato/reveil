@@ -1,14 +1,14 @@
 use super::{
     EMPTY, Filters,
     attention::{self, Category, needs_action},
-    field, items, relative, run_tone, scalar_text, short_time, status_label, time_cell, timestamp,
+    calendar_time, field, items, relative, run_tone, scalar_text, status_label, time_cell,
+    timestamp,
 };
 use crate::model::RunStatus;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
-use tern_sdk::View;
 use tern_sdk::ui::{
     self, BadgeSpec, Cell, Column, SelectOption, StatItem, TableRow, TextCell, Tone,
 };
@@ -144,6 +144,7 @@ pub(super) fn run_table<'a>(
             at.map_or_else(|| TextCell::new(EMPTY), |t| time_cell(t, now))
         };
         TableRow::new(id)
+            .menu("Open details")
             .cell("id", ids.cell(id))
             .cell("task", field(run, "task_id"))
             .cell(
@@ -173,7 +174,12 @@ pub(super) fn run_table<'a>(
                 .grow(1.),
         )
         .col(Column::new("started", "Started").priority(if active { 5. } else { 6. }))
-        .col(Column::new("duration", "Duration").priority(if active { 6. } else { 5. }))
+        .col(
+            Column::new("duration", "Duration")
+                .priority(if active { 6. } else { 5. })
+                .align(ui::TextAlign::End)
+                .mono(true),
+        )
         .col(Column::new("id", "Run ID").priority(4.).mono(true))
         .col(Column::new("branch", "Branch").priority(3.))
         .col(Column::new("scheduled", "Scheduled").priority(2.))
@@ -223,24 +229,26 @@ fn filtered_runs(
     now: DateTime<Utc>,
 ) -> ui::Col<()> {
     let visible = visible_runs(runs, f);
-    let bar = f
-        .bar(
-            "Search tasks, run IDs, branches, repos, results, PRs",
-            visible.clone().count(),
-            runs.len(),
-        )
-        .child(
+    let placeholder = if active {
+        "Search tasks, run IDs, branches, repos, results, PRs"
+    } else {
+        "Search loaded tasks, run IDs, branches, repos, results, PRs"
+    };
+    let mut bar = f.bar(placeholder, visible.clone().count(), runs.len());
+    if active {
+        bar = bar.child(
             ui::select()
                 .key("status")
                 .value(&f.status)
                 .options(status_options(runs, f)),
         );
+    }
     let empty = if !runs.is_empty() {
         "No matching runs"
     } else if active {
         "No tracked runs"
     } else {
-        "No runs recorded"
+        "No runs match this history"
     };
     page.child(bar).child(
         run_table(visible, empty, active, now)
@@ -291,29 +299,23 @@ pub(super) fn history(
     page: ui::Col<()>,
     runs: &[Value],
     f: &Filters,
-    task: Option<&str>,
-    limit: usize,
     now: DateTime<Utc>,
-) -> View {
+) -> ui::Col<()> {
     let mut success = 0;
+    let mut no_changes = 0;
     let mut failed = 0;
     for run in runs {
         match text(run, "status") {
-            "success" | "no_changes" => success += 1,
+            "success" => success += 1,
+            "no_changes" => no_changes += 1,
             "failed" | "timed_out" => failed += 1,
             _ => (),
         }
     }
-    let mut scope = format!("Latest {limit} run{}", crate::cli::plural(limit));
-    if let Some(task) = task {
-        scope.push_str(" · ");
-        scope.push_str(task);
-    }
     let page = page.child(ui::stats([
-        StatItem::new("Loaded", runs.len().to_string()).sub(scope),
-        StatItem::new("Success", success.to_string())
-            .sub("Includes no changes")
-            .tone(Tone::Success),
+        StatItem::new("Loaded", runs.len().to_string()),
+        StatItem::new("Success", success.to_string()).tone(Tone::Success),
+        StatItem::new("No changes", no_changes.to_string()),
         StatItem::new("Failed", failed.to_string())
             .sub("Includes timeouts")
             .tone(if failed > 0 {
@@ -323,51 +325,62 @@ pub(super) fn history(
             }),
         attention_stat(runs),
     ]));
-    View::new().main(filtered_runs(page, runs, f, false, now))
+    filtered_runs(page, runs, f, false, now)
 }
 
 pub(super) fn runs(
-    page: ui::Col<()>,
+    mut page: ui::Col<()>,
     value: &Value,
     filters: Option<&Filters>,
     now: DateTime<Utc>,
-) -> View {
+) -> ui::Col<()> {
     let runs = items(&value["runs"]);
+    let standalone = filters.is_none();
     let mut blocked = BTreeSet::new();
     let mut working = 0;
     let mut queued = 0;
     for run in runs {
         let status = RunStatus::deserialize(&run["status"]).ok();
-        working += usize::from(status == Some(RunStatus::Working));
-        queued += usize::from(status == Some(RunStatus::Queued));
+        if standalone {
+            working += usize::from(status == Some(RunStatus::Working));
+            queued += usize::from(status == Some(RunStatus::Queued));
+        }
         if run["awaiting_stop"] == true
             || (run["released"] != true && status.is_some_and(RunStatus::blocks_task))
         {
             blocked.insert(text(run, "task_id"));
         }
     }
-    let stats = ui::stats([
-        StatItem::new(
-            "Occupied slots",
-            format!("{} / {}", value["occupied_slots"], value["max_concurrent"]),
-        ),
-        StatItem::new("Working", working.to_string()),
-        StatItem::new("Queued", queued.to_string()),
-        StatItem::new("Blocked tasks", blocked.len().to_string()).sub("Includes active and queued"),
-    ]);
+    let mut badges = ui::row().gap("sm").wrap(true);
+    if standalone {
+        page = page.child(ui::stats([
+            StatItem::new(
+                "Occupied slots",
+                format!("{} / {}", value["occupied_slots"], value["max_concurrent"]),
+            ),
+            StatItem::new("Working", working.to_string()),
+            StatItem::new("Queued", queued.to_string()),
+            StatItem::new("Blocked tasks", blocked.len().to_string())
+                .sub("Includes active and queued"),
+        ]));
+        badges =
+            badges.child(ui::badge(format!("Daemon · PID {}", value["pid"])).tone(Tone::Success));
+    } else {
+        badges = badges.child(
+            ui::badge(format!("Blocked tasks: {}", blocked.len()))
+                .title("Includes active and queued"),
+        );
+    }
     let paused = !value["dispatch_suspended"].is_null() || !value["config_error"].is_null();
-    let mut badges = ui::row()
-        .wrap(true)
-        .child(ui::badge(format!("Daemon · PID {}", value["pid"])).tone(Tone::Success))
-        .child(if paused {
-            ui::badge("Dispatch paused").tone(Tone::Warning)
-        } else {
-            ui::badge("Dispatch enabled").tone(Tone::Success)
-        });
+    let mut badges = badges.child(if paused {
+        ui::badge("Dispatch paused").tone(Tone::Warning)
+    } else {
+        ui::badge("Dispatch enabled").tone(Tone::Success)
+    });
     if value["backend_uncertain"] == true {
         badges = badges.child(ui::badge("Backend uncertain").tone(Tone::Warning));
     }
-    let mut page = page.child(stats).child(badges);
+    page = page.child(badges);
     for (label, reason) in [
         ("Config error", &value["config_error"]),
         ("Dispatch suspended", &value["dispatch_suspended"]),
@@ -384,20 +397,21 @@ pub(super) fn runs(
     let mut details = ui::kv()
         .item("Config", field(value, "config"))
         .item("State", field(value, "state_dir"));
+    if !standalone {
+        details = details.item("Daemon PID", field(value, "pid"));
+    }
     if !value["usage"].is_null() {
         details = details.item("Usage", field(value, "usage"));
     }
     for entry in items(&value["overrides"]) {
         details = details.item("Override", scalar_text(entry));
     }
-    View::new().main(
-        page.child(
-            ui::card()
-                .head("Scheduler details")
-                .collapsible(true)
-                .collapsed(true)
-                .child(details),
-        ),
+    page.child(
+        ui::card()
+            .head("Scheduler details")
+            .collapsible(true)
+            .collapsed(true)
+            .child(details),
     )
 }
 
@@ -411,7 +425,12 @@ pub(super) fn visible_locks<'a>(
     })
 }
 
-pub(super) fn locks(page: ui::Col<()>, locks: &[Value], f: &Filters, now: DateTime<Utc>) -> View {
+pub(super) fn locks(
+    page: ui::Col<()>,
+    locks: &[Value],
+    f: &Filters,
+    now: DateTime<Utc>,
+) -> ui::Col<()> {
     let mut holders: BTreeSet<_> = locks.iter().map(|lock| text(lock, "run_id")).collect();
     let oldest = locks
         .iter()
@@ -421,7 +440,7 @@ pub(super) fn locks(page: ui::Col<()>, locks: &[Value], f: &Filters, now: DateTi
         StatItem::new("Held locks", locks.len().to_string()),
         StatItem::new("Holders", holders.len().to_string()),
         match oldest {
-            Some(at) => StatItem::new("Oldest lock", short_time(at)).sub(relative(at, now)),
+            Some(at) => StatItem::new("Oldest lock", calendar_time(at, now)).sub(relative(at, now)),
             None => StatItem::new("Oldest lock", EMPTY),
         },
     ]);
@@ -441,6 +460,7 @@ pub(super) fn locks(page: ui::Col<()>, locks: &[Value], f: &Filters, now: DateTi
             let at = timestamp(&lock["acquired_at"]);
             let name = text(lock, "name");
             TableRow::new(name)
+                .menu("Open details")
                 .cell("name", name)
                 .cell("run", ids.cell(text(lock, "run_id")))
                 .cell(
@@ -452,22 +472,20 @@ pub(super) fn locks(page: ui::Col<()>, locks: &[Value], f: &Filters, now: DateTi
     let bar = f
         .bar("Search locks, run IDs", rows.len(), locks.len())
         .child(ui::select().key("status").value(&f.status).options(options));
-    View::new().main(
-        page.child(stats).child(bar).child(
-            ui::table()
-                .key("locks")
-                .selectable(true)
-                .selected(&f.selected)
-                .col(Column::new("name", "Lock").priority(3.).grow(1.))
-                .col(Column::new("run", "Run ID").priority(2.).mono(true))
-                .col(Column::new("at", "Acquired").priority(1.))
-                .rows(rows)
-                .empty(if locks.is_empty() {
-                    "No locks held"
-                } else {
-                    "No matching locks"
-                }),
-        ),
+    page.child(stats).child(bar).child(
+        ui::table()
+            .key("locks")
+            .selectable(true)
+            .selected(&f.selected)
+            .col(Column::new("name", "Lock").priority(3.).grow(1.))
+            .col(Column::new("run", "Run ID").priority(2.).mono(true))
+            .col(Column::new("at", "Acquired").priority(1.))
+            .rows(rows)
+            .empty(if locks.is_empty() {
+                "No locks held"
+            } else {
+                "No matching locks"
+            }),
     )
 }
 
@@ -475,7 +493,7 @@ pub(super) fn locks(page: ui::Col<()>, locks: &[Value], f: &Filters, now: DateTi
 mod tests {
     use super::*;
     use serde_json::json;
-    use tern_sdk::Key;
+    use tern_sdk::{Key, View};
 
     const PR: &str = "https://github.com/acme/app/pull/12";
     const REPORTED: &str = "2030-04-07T09:03:12Z";
@@ -669,6 +687,25 @@ mod tests {
         assert_eq!(none.value.plain(), "0");
         assert_eq!(none.sub, None);
         assert_eq!(none.tone, Some(Tone::Neutral));
+    }
+
+    #[test]
+    fn history_counts_success_and_no_changes_separately() {
+        let runs = json!([
+            {"id": "changed", "status": "success"},
+            {"id": "unchanged", "status": "no_changes"},
+            {"id": "preflight", "status": "no_changes"},
+        ]);
+        let text = View::new()
+            .main(history(
+                ui::col(),
+                items(&runs),
+                &Filters::default(),
+                Utc::now(),
+            ))
+            .plain(160);
+        assert!(text.contains("Success: 1"));
+        assert!(text.contains("No changes: 2"));
     }
 
     #[test]
