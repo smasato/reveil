@@ -3,6 +3,7 @@
 
 use super::{Store, decode_json, decode_opt_time, encode_time, json_string};
 use crate::model::{RunRecord, RunStatus};
+use crate::notify::{self, Handoff};
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use eyre::Result;
 use rusqlite::{Connection, params};
@@ -27,6 +28,14 @@ pub(crate) enum Notice {
     ClosedPr {
         id: String,
         segment: u32,
+    },
+    PrCheck {
+        id: String,
+        segment: u32,
+    },
+    ScopedSuspended {
+        scope: String,
+        key: String,
     },
     Cleanup {
         id: String,
@@ -71,7 +80,7 @@ impl Notice {
                     && run.finished_at.is_some() == *finished
                     && run.approval.as_ref().map(|a| a.requested_at) == *approval_at
             }
-            Self::ClosedPr { segment, .. } => {
+            Self::ClosedPr { segment, .. } | Self::PrCheck { segment, .. } => {
                 run.segment == *segment
                     && run.status == RunStatus::Attention
                     && !run.released
@@ -84,7 +93,10 @@ impl Notice {
                         .as_deref()
                         .is_some_and(|s| s.starts_with("failed: "))
             }
-            Self::Budget { .. } | Self::TernWait | Self::Suspended => false,
+            Self::Budget { .. }
+            | Self::TernWait
+            | Self::Suspended
+            | Self::ScopedSuspended { .. } => false,
         }
     }
 }
@@ -109,7 +121,13 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_notification_due ON notification_outbox (next_at)
             WHERE next_at IS NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_notification_run
-            ON notification_outbox (json_extract(notice, '$.id')) WHERE notice IS NOT NULL;",
+            ON notification_outbox (json_extract(notice, '$.id')) WHERE notice IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS notification_health (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            last_success_at INTEGER,
+            last_failure_at INTEGER,
+            last_failure_kind TEXT
+        );",
     )?;
     prune(conn, Utc::now())
 }
@@ -124,7 +142,11 @@ pub(super) fn reconcile_run(conn: &Connection, run: &RunRecord, reopened: bool) 
     let mut stale = Vec::new();
     while let Some(row) = rows.next()? {
         let notice: Notice = decode_json(row.get_ref(1)?.as_str()?, "notification")?;
-        if !notice.applies_to(run) || (reopened && matches!(notice, Notice::ClosedPr { .. })) {
+        if !notice.applies_to(run)
+            || (reopened && matches!(notice, Notice::ClosedPr { .. }))
+            || (matches!(notice, Notice::PrCheck { .. })
+                && !super::pr_watch::has_watch(conn, &run.id)?)
+        {
             stale.push(row.get::<_, i64>(0)?);
         }
     }
@@ -154,9 +176,35 @@ pub(super) fn enqueue(conn: &Connection, notice: &Notice) -> Result<()> {
     Ok(())
 }
 
+fn record_handoff(conn: &Connection, result: Handoff, now: DateTime<Utc>) -> Result<()> {
+    let now = encode_time(now);
+    match result {
+        Ok(()) => conn.execute(
+            "INSERT INTO notification_health (id, last_success_at) VALUES (1, ?1) \
+             ON CONFLICT(id) DO UPDATE SET last_success_at = excluded.last_success_at",
+            [now],
+        )?,
+        Err(kind) => conn.execute(
+            "INSERT INTO notification_health (id, last_failure_at, last_failure_kind) VALUES (1, ?1, ?2) \
+             ON CONFLICT(id) DO UPDATE SET last_failure_at = excluded.last_failure_at, \
+                last_failure_kind = excluded.last_failure_kind",
+            params![now, kind.as_str()],
+        )?,
+    };
+    Ok(())
+}
+
 impl Store {
     pub(crate) fn enqueue_notice(&self, notice: &Notice) -> Result<()> {
         enqueue(&self.conn, notice)
+    }
+
+    pub(crate) fn cancel_notice(&self, notice: &Notice) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM notification_outbox WHERE notice = ?1",
+            [json_string(notice, "notification")?],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn due_notice(&self, now: DateTime<Utc>) -> Result<Option<Pending>> {
@@ -175,8 +223,7 @@ impl Store {
         }))
     }
 
-    /// A stale condition and a successful handoff both end delivery. Never
-    /// acknowledge by content: a new occurrence can have the same wording.
+    /// Never remove by content: a new occurrence can have the same wording.
     pub(crate) fn remove_notice(&self, id: i64) -> Result<()> {
         self.conn
             .execute("DELETE FROM notification_outbox WHERE id = ?1", [id])?;
@@ -192,53 +239,95 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn fail_notice(&self, pending: &Pending, now: DateTime<Utc>) -> Result<()> {
-        if let Some(&delay) = RETRY_SECONDS.get(pending.failures) {
-            self.conn.execute(
+    pub(crate) fn finish_notice(
+        &self,
+        pending: &Pending,
+        result: Handoff,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        if result.is_ok() {
+            tx.execute(
+                "DELETE FROM notification_outbox WHERE id = ?1",
+                [pending.id],
+            )?;
+        } else if let Some(&delay) = RETRY_SECONDS.get(pending.failures) {
+            tx.execute(
                 "UPDATE notification_outbox SET failures = failures + 1, next_at = ?2 WHERE id = ?1",
                 params![pending.id, encode_time(now + TimeDelta::seconds(delay))],
             )?;
         } else {
-            // Keep just the time and attempt count for the last day's health report.
-            self.conn.execute(
+            tx.execute(
                 "UPDATE notification_outbox SET failures = failures + 1, notice = NULL, \
                  next_at = NULL, failed_at = ?2 WHERE id = ?1",
                 params![pending.id, encode_time(now)],
             )?;
-            prune(&self.conn, now)?;
+            prune(&tx, now)?;
         }
+        // An already-stale notice stays gone, but its attempted handoff still counts.
+        record_handoff(&tx, result, now)?;
+        tx.commit()?;
         Ok(())
     }
 
+    pub(crate) fn record_notification_test(
+        &self,
+        result: &Value,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        record_handoff(&self.conn, notify::test_handoff(result)?, now)
+    }
+
     pub(crate) fn outbox_status(&self, now: DateTime<Utc>) -> Result<Value> {
-        let (pending, retrying, failed, next): (i64, i64, i64, Option<i64>) = self.conn.query_row(
-            "SELECT count(*) FILTER (WHERE failures = 0), \
-                    count(*) FILTER (WHERE failures > 0 AND next_at IS NOT NULL), \
-                    count(*) FILTER (WHERE failed_at > ?1), \
-                    min(next_at) FILTER (WHERE failures > 0) FROM notification_outbox",
+        let (pending, retrying, failed, next, success, failure, kind) = self.conn.query_row(
+            "SELECT queue.*, h.last_success_at, h.last_failure_at, h.last_failure_kind \
+             FROM (SELECT count(*) FILTER (WHERE failures = 0), \
+                          count(*) FILTER (WHERE failures > 0 AND next_at IS NOT NULL), \
+                          count(*) FILTER (WHERE failed_at > ?1), \
+                          min(next_at) FILTER (WHERE failures > 0) FROM notification_outbox) AS queue \
+             LEFT JOIN notification_health AS h ON h.id = 1",
             [encode_time(now - TimeDelta::days(1))],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            },
         )?;
-        Ok(
-            json!({"pending": pending, "retrying": retrying, "failed": failed,
-            "next_retry_at": decode_opt_time(next)?}),
-        )
+        Ok(json!({
+            "pending": pending,
+            "retrying": retrying,
+            "failed": failed,
+            "next_retry_at": decode_opt_time(next)?,
+            "last_success_at": decode_opt_time(success)?,
+            "last_failure_at": decode_opt_time(failure)?,
+            "last_failure_kind": kind,
+        }))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notify::FailureKind;
 
     #[test]
     fn retries_keep_their_deadline_and_exhaustion_expires_from_status() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("state.sqlite3")).unwrap();
+        let path = dir.path().join("state.sqlite3");
+        let store = Store::open(&path).unwrap();
         store.enqueue_notice(&Notice::Suspended).unwrap();
-        let mut now = Utc::now();
+        let mut now = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
         for delay in [5, 30, 300] {
             let pending = store.due_notice(now).unwrap().unwrap();
-            store.fail_notice(&pending, now).unwrap();
+            store
+                .finish_notice(&pending, Err(FailureKind::Timeout), now)
+                .unwrap();
             store.enqueue_notice(&Notice::Suspended).unwrap();
             now += TimeDelta::seconds(delay);
             assert!(
@@ -250,11 +339,16 @@ mod tests {
             assert_eq!(store.outbox_status(now).unwrap()["retrying"], 1);
         }
         let pending = store.due_notice(now).unwrap().unwrap();
-        store.fail_notice(&pending, now).unwrap();
+        store
+            .finish_notice(&pending, Err(FailureKind::NonzeroExit), now)
+            .unwrap();
         assert_eq!(
             store.outbox_status(now).unwrap(),
             json!({
-                "pending": 0, "retrying": 0, "failed": 1, "next_retry_at": null
+                "pending": 0, "retrying": 0, "failed": 1, "next_retry_at": null,
+                "last_success_at": null,
+                "last_failure_at": now,
+                "last_failure_kind": "nonzero_exit",
             })
         );
         assert!(
@@ -263,10 +357,34 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(
-            store.outbox_status(now + TimeDelta::days(1)).unwrap()["failed"],
-            0
-        );
+        let later = now + TimeDelta::days(1);
+        prune(&store.conn, later).unwrap();
+        drop(store);
+        let reopened = Store::open(&path).unwrap().outbox_status(later).unwrap();
+        assert_eq!(reopened["failed"], 0);
+        assert_eq!(reopened["last_failure_at"], json!(now));
+        assert_eq!(reopened["last_failure_kind"], "nonzero_exit");
+    }
+
+    #[test]
+    fn a_late_failure_cannot_defer_a_new_occurrence_of_the_same_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.sqlite3")).unwrap();
+        store.enqueue_notice(&Notice::Suspended).unwrap();
+        let stale = store.due_notice(Utc::now()).unwrap().unwrap();
+        store.remove_notice(stale.id).unwrap();
+        store.enqueue_notice(&Notice::Suspended).unwrap();
+
+        let now = Utc::now();
+        store
+            .finish_notice(&stale, Err(FailureKind::Timeout), now)
+            .unwrap();
+        let current = store.due_notice(now).unwrap().unwrap();
+        assert_ne!(current.id, stale.id);
+        let status = store.outbox_status(now).unwrap();
+        assert_eq!(status["pending"], 1);
+        assert_eq!(status["retrying"], 0);
+        assert_eq!(status["last_failure_kind"], "timeout");
     }
 
     #[test]

@@ -56,6 +56,18 @@ pub(crate) struct IncludedSnippet {
 }
 
 pub(crate) fn load(path: &Path, id: &str) -> Result<Explanation> {
+    explain(path, id, None)
+}
+
+pub(crate) fn load_for_scheduler(path: &Path, id: &str) -> Result<Explanation> {
+    explain(path, id, Some(&mut BTreeMap::new()))
+}
+
+fn explain(
+    path: &Path,
+    id: &str,
+    mut errors: Option<&mut BTreeMap<String, String>>,
+) -> Result<Explanation> {
     let mut trace = Trace {
         id,
         main_text: String::new(),
@@ -63,7 +75,10 @@ pub(crate) fn load(path: &Path, id: &str) -> Result<Explanation> {
         fields: BTreeMap::new(),
         prompt_parts: Vec::new(),
     };
-    let mut config = super::load_with(path, None, Some(&mut trace))?;
+    let mut config = super::load_with(path, None, Some(&mut trace), errors.as_deref_mut())?;
+    if let Some(message) = errors.and_then(|errors| errors.remove(id)) {
+        return Err(eyre!(message));
+    }
     let task = config
         .tasks
         .remove(id)

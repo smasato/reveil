@@ -1,7 +1,7 @@
 use super::{
     EMPTY, Filters,
     attention::{self, Category},
-    items, layout, lists, model_label, outbox_notice,
+    dashboard_config, items, layout, lists, model_label, operations,
     resources::{self, Constraints},
     run_tone, status_label, time_cell, timestamp,
     upcoming::{Occurrence, Upcoming},
@@ -23,6 +23,7 @@ pub(super) struct Overview {
     enabled: usize,
     total: usize,
     config_error: Option<String>,
+    task_config_errors: BTreeMap<String, String>,
     counts: HashMap<String, i64>,
     history_error: Option<String>,
 }
@@ -105,7 +106,9 @@ fn run_matches(status: &Value, run: &Value, f: &Filters) -> bool {
                 .into_iter()
                 .filter_map(|key| run[key].as_str()),
         ) || (state.contains('_') && f.matches([status_label(state).as_str()]))
-            || f.matches([attention::label(run)])
+            || f.matches(
+                std::iter::once(attention::label(run)).chain(run["pr_check"]["reason"].as_str()),
+            )
             || constraints.iter().any(|reason| f.matches([reason.label()]))
             || items(&run["waiting"]).iter().any(|wait| {
                 f.matches(
@@ -132,8 +135,10 @@ impl Overview {
             observed_at: Some(now),
             ..Self::default()
         };
-        match cli::task_data(paths) {
-            Ok((config, overrides)) => {
+        match dashboard_config(paths) {
+            Ok((config, task_config_errors)) => {
+                let overrides = cli::task_overrides(paths, &config);
+                data.task_config_errors = task_config_errors;
                 data.enabled = config.tasks.values().filter(|t| t.enabled).count();
                 data.total = config.tasks.len();
                 data.schedule = Upcoming::new(&config, &overrides, now);
@@ -502,7 +507,19 @@ impl Overview {
                 },
             ));
         }
-        page = page.children(outbox_notice(status, now));
+        page = page
+            .children(operations::observation(status, now))
+            .children(operations::dispatch_suspensions(status, now, online))
+            .children(if online {
+                operations::task_config_errors(status)
+            } else {
+                operations::task_config_error_card(
+                    self.task_config_errors
+                        .iter()
+                        .map(|(task, reason)| (task.as_str(), reason.as_str())),
+                )
+            })
+            .children(operations::notifications(status, now, online));
         let searching = !f.text().trim().is_empty();
         if (online || !focused) && shown == 0 && (focused || searching) {
             page = page.child(layout::no_matches("No matching runs or tasks").frame(true));
@@ -699,7 +716,7 @@ rrule = "FREQ=DAILY;COUNT=1"
     }
 
     #[test]
-    fn notification_delivery_is_quiet_when_idle_and_shows_the_next_retry() {
+    fn notification_delivery_reports_last_attempts_without_rendering_raw_errors() {
         let now = "2026-12-13T12:00:00Z".parse().unwrap();
         let overview = Overview::default();
         let render = |status: &Value| {
@@ -707,18 +724,19 @@ rrule = "FREQ=DAILY;COUNT=1"
                 .main(overview.view(ui::col(), status, &Filters::default(), now))
                 .plain(160)
         };
-        assert!(!render(&json!({})).contains("Notification delivery"));
-        assert!(
-            !render(&json!({
-                "outbox": {"pending": 0, "retrying": 0, "failed": 0, "next_retry_at": null}
-            }))
-            .contains("Notification delivery")
-        );
+        assert!(!render(&Value::Null).contains("Test notification"));
+        let idle = render(&json!({"outbox": {"pending": 0, "retrying": 0, "failed": 0}}));
+        assert!(idle.contains("Test notification"));
+        assert!(!idle.contains("0 failed"));
 
         let status = json!({
             "outbox": {
                 "pending": 2, "retrying": 3, "failed": 1,
-                "next_retry_at": "2026-12-13T12:05:00Z"
+                "next_retry_at": "2026-12-13T12:05:00Z",
+                "last_success_at": "2026-12-13T11:59:00Z",
+                "last_failure_at": "2026-12-13T11:58:00Z",
+                "last_failure_kind": "permission_denied",
+                "last_error": "private delivery options"
             }
         });
         let text = render(&status);
@@ -729,9 +747,43 @@ rrule = "FREQ=DAILY;COUNT=1"
             "1 failed (last 24h)",
             "Next retry:",
             "in 5m",
+            "Last success:",
+            "Last failure · Permission denied:",
+            "2m ago",
         ] {
             assert!(text.contains(expected), "{expected}: {text}");
         }
+        assert!(!text.contains("private delivery options"));
+    }
+
+    #[test]
+    fn pr_checks_that_need_a_human_are_not_counted_as_waiting_for_merge() {
+        let now = "2026-12-13T12:00:00Z".parse().unwrap();
+        let overview = Overview::default();
+        let runs = ["waiting", "unavailable", "manual"].map(|state| {
+            json!({
+                "id": state,
+                "task_id": state,
+                "status": "attention",
+                "finished_at": "2026-12-13T11:00:00Z",
+                "auto_clear_candidate": true,
+                "artifacts": ["https://github.com/acme/app/pull/7"],
+                "pr_check": {"state": state, "checked_at": "2026-12-13T11:59:00Z"}
+            })
+        });
+        let status = json!({"runs": runs});
+        let f = Filters::default();
+        let page = ui::Node::from(overview.view(ui::col(), &status, &f, now));
+        let count = |key: &str| {
+            &page
+                .child_nodes()
+                .iter()
+                .find(|node| node.props().get("key").and_then(Value::as_str) == Some(key))
+                .unwrap()
+                .props()["meta"]
+        };
+        assert_eq!(count("overview-attention"), "2 / 2 shown");
+        assert_eq!(count("overview-merging"), "1 / 1 shown");
     }
 
     #[test]

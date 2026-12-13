@@ -106,6 +106,83 @@ dtstart = "2026-01-01T00:00:00"
 }
 
 #[tokio::test]
+async fn retained_work_is_inspectable_offline_but_never_removed_for_a_failed_run() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.json(&["cleanup", "list"], 0), json!([]));
+    let mut run = Fixture::run("inspect-me", "failed", false);
+    let worktree = fixture._root.path().join("retained");
+    std::fs::create_dir(&worktree).unwrap();
+    std::fs::write(worktree.join("notes"), "pending edits").unwrap();
+    run.worktree = Some(worktree.clone());
+    run.branch = "omp/review".into();
+    run.artifacts
+        .push("https://github.com/example/app/pull/7".into());
+    Store::open(&fixture.paths.database)
+        .unwrap()
+        .save(&run, "failure to inspect")
+        .unwrap();
+    let inventory = fixture.json(&["cleanup", "list"], 0);
+    assert_eq!(inventory[0]["id"], run.id);
+    assert_eq!(inventory[0]["worktree"], json!(worktree));
+    assert_eq!(inventory[0]["pull_requests"], json!(run.artifacts));
+    let inspect = ["cleanup", "inspect", &run.id];
+    let retry = ["cleanup", "retry", &run.id];
+    let item = fixture.json(&inspect, 0);
+    assert_eq!(item["retryable"], false);
+    assert!(item["reason"].as_str().unwrap().contains("recovery"));
+    assert_eq!(
+        fixture.json(&retry, 1)["error"]["code"],
+        "daemon_unavailable"
+    );
+    let _daemon = fixture.start().await;
+    assert_eq!(fixture.json(&inspect, 0)["retryable"], false);
+    assert_eq!(fixture.json(&retry, 1)["error"]["code"], "daemon_rejected");
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("notes")).unwrap(),
+        "pending edits"
+    );
+}
+
+#[tokio::test]
+async fn partial_config_start_reports_the_bad_task_and_keeps_the_good_one_available() {
+    let fixture = Fixture::new();
+    let mut config = std::fs::read_to_string(&fixture.paths.config).unwrap();
+    config.push_str("\n[tasks.bad]\nprompt = 42\n");
+    std::fs::write(&fixture.paths.config, config).unwrap();
+    let _daemon = fixture.start().await;
+    let status = fixture.json(&["status"], 0);
+    assert!(status["task_config_errors"]["bad"].is_string());
+    assert_eq!(
+        fixture.json(&["run", "review", "--dry-run"], 0)["would_enqueue"],
+        true
+    );
+    assert_eq!(
+        fixture.json(&["run", "bad"], 1)["error"]["code"],
+        "config_invalid"
+    );
+    assert_eq!(
+        fixture.json(&["config", "check"], 1)["error"]["code"],
+        "config_invalid"
+    );
+    for args in [["--repo", "/tmp"], ["--task", "review"]] {
+        assert_eq!(
+            fixture.json(&["daemon", "resume", args[0], args[1]], 0)["resumed"],
+            false
+        );
+    }
+    let both = fixture
+        .cli()
+        .args([
+            "--json", "daemon", "resume", "--repo", "/tmp", "--task", "review",
+        ])
+        .output()
+        .unwrap();
+    assert!(!both.status.success());
+    let error: Value = serde_json::from_slice(&both.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "invalid_arguments");
+}
+
+#[tokio::test]
 async fn stale_commands_do_not_mutate_a_later_segment_and_preview_never_enqueues() {
     let fixture = Fixture::new();
     fixture.save("r", "failed", false);

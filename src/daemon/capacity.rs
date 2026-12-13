@@ -58,6 +58,8 @@ pub(super) struct Flagged<'a> {
     auto_clear_candidate: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pr_closed_unmerged: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pr_check: Option<crate::store::pr_watch::PrCheck>,
 }
 
 /// A tracked run as `status` shows it.
@@ -92,6 +94,7 @@ impl Engine {
             run,
             auto_clear_candidate: watching && !pr_closed_unmerged,
             pr_closed_unmerged,
+            pr_check: if watching { self.pr_check(run)? } else { None },
         })
     }
 
@@ -104,12 +107,13 @@ impl Engine {
                 format!("configuration rejected: {error}"),
             ));
         }
-        if let Some(reason) = &self.dispatch_suspended {
+        if let Some(stop) = self.global_stop() {
+            gates.push(Wait::new("paused", stop.message()));
+        }
+        if self.observing_since.is_some() {
             gates.push(Wait::new(
-                "paused",
-                format!(
-                    "dispatch suspended ({reason}); fix the cause, then run `reveil daemon resume`"
-                ),
+                "observing",
+                "Checking Tern before starting queued runs".into(),
             ));
         }
         if self.backend_uncertain {
@@ -194,6 +198,7 @@ impl Engine {
                             }
                         }
                     }
+                    Admission::Suspended(reason) => waits.push(Wait::new("paused", reason)),
                     Admission::Ineligible => waits.push(Wait::new(
                         "task",
                         "task removed or automatic scheduling disabled; \
@@ -300,7 +305,11 @@ impl Engine {
             "max_concurrent": max,
             "occupied_slots": occupied,
             "backend_uncertain": self.backend_uncertain,
-            "dispatch_suspended": self.dispatch_suspended,
+            "dispatch_suspended": self.global_stop().map(|stop| &stop.reason),
+            "dispatch_suspensions": self.suspension_status(),
+            "task_config_errors": self.task_config_errors,
+            "observing_since": self.observing_since,
+            "last_observed_at": self.last_observed_at,
             "usage": self.usage_status(),
             "budgets": self.budgets.status(config, now),
             "outbox": self.store.outbox_status(now)?,

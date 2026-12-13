@@ -159,6 +159,8 @@ reveil task list
 | `reveil clear RUN_ID` | 作業を再開せず、同じタスクの次の実行を許可する |
 | `reveil ui` | [Tern のダッシュボード](#tern-のダッシュボード)を開く |
 | `reveil doctor` | 設定、常駐環境、ツール、Tern への接続を[診断する](#トラブルシューティング) |
+| `reveil doctor --test-notification` | 稼働中のデーモンから macOS に[テスト通知](#通知)を 1 件送る |
+| `reveil cleanup list` | [残った worktree](#残った-worktree-を調べる) の場所、経過時間、理由、関連 PR を見る |
 
 <details>
 <summary>設定の編集、予定の変更、引き継ぎ、集計、デーモンの操作</summary>
@@ -181,7 +183,9 @@ reveil task list
 | `reveil report daily` / `reveil report weekly` | [日次・週次レポート](#日次週次レポート)を Markdown または JSON で出す |
 | `reveil daemon status` | デーモンの稼働を確認する。停止中は終了コード 1 |
 | `reveil daemon stop` | デーモンを正常終了する。実行中の omp は止めない |
-| `reveil daemon resume` | 起動の連続失敗で停止した自動実行を再開する |
+| `reveil daemon resume` | 起動失敗による全体停止を解除する。タスク単位なら `--task TASK`、リポジトリ単位なら `--repo PATH` を指定する |
+| `reveil cleanup inspect RUN_ID` | worktree を残した理由と再試行の可否を調べる |
+| `reveil cleanup retry RUN_ID` | デーモンに安全確認と片付けの再試行を依頼する |
 
 </details>
 
@@ -214,8 +218,9 @@ Tern では `task list`、`task show`、`status`、`history`、`show` を表や�
 | `reveil --json task follow-up list TASK` | `key`、`due_at`、`expires_at`、`attempt`、`reason`、`ref`、`source_run` などを含む配列。予約がなければ `[]` |
 | `reveil --json task show TASK --explain` | `task` はタスクキー。`fields.<設定名>.value` と `source`、順序付きの `prompt_parts`。時間の値は秒単位 |
 | `reveil --json doctor` | `checks` の各項目に `name`、`status`、`message`。必要に応じて `path`、`hint` |
-| `reveil --json status` | `runs`、`occupied_slots`、`max_concurrent`、`resources`、`overrides`、`usage`、`budgets`、[`outbox`](#通知)、`config_error`、`dispatch_suspended`、`backend_uncertain` |
-| `reveil --json show RUN_ID` | `run.status`、`run.summary`、`run.approval`、`run.artifacts`、`run.cleanup`、`run.rescheduled`、`events` |
+| `reveil --json status` | `runs`、`occupied_slots`、`max_concurrent`、`resources`、`overrides`、`usage`、`budgets`、[`outbox`](#通知)、`config_error`、`task_config_errors`、`dispatch_suspensions`、`dispatch_suspended`、`backend_uncertain`、`observing_since`、`last_observed_at` |
+| `reveil --json show RUN_ID` | `run.status`、`run.summary`、`run.approval`、`run.pr_check`、`run.artifacts`、`run.cleanup`、`run.rescheduled`、`events` |
+| `reveil --json cleanup list` | 残った worktree ごとの `id`、`task_id`、`worktree`、`branch`、`age_seconds`、`reason`、`pull_requests`、`retryable` など。該当なしなら `[]` |
 
 実行の理由を集計するには、表示文の `events[].reason` ではなく `events[].version` と `events[].kind` を使います。バージョン `1` では、たとえば `usage_pulled_forward` に先取りの判断に使った `window`、残量の百分率 `remaining`、リセット時刻 `resets_at` が付きます。次回の変更が使用量による先送りかどうかは `next_run.override.usage_deferred` で判別できます。
 
@@ -232,7 +237,7 @@ reveil --json task list --fields id,enabled,model,next_run
 
 `attention` は Tern の **Needs action** と同じ基準で実行を選びます。各行の `run_id`、`task_id`、`status`、`segment`、`summary`、`artifacts` に加えて、`blocks_task` で次の実行を妨げているか、`available_actions` で操作候補を確認できます。デーモン停止中は保存済みの状態を使い、操作候補は空になります。
 
-`category` は `needs_reply`（返答や判断待ち）、`needs_recovery`（失敗などからの復旧待ち）、`pr_closed`（未マージで終了）、`unclassified`（返答待ちかマージ待ちか未確認）のいずれかです。`attention --all` は追跡中の `waiting_for_merge`（マージ待ち）と `released`（解除済み）も含めます。
+`category` は `needs_reply`（返答や判断待ち）、`needs_recovery`（失敗などからの復旧待ち）、`check_unavailable`（PR の確認に連続失敗）、`manual_review`（PR の手動確認が必要）、`pr_closed`（未マージで終了）、`unclassified`（返答待ちかマージ待ちか未確認）のいずれかです。`attention --all` は追跡中の `waiting_for_merge`（マージ待ち）と `released`（解除済み）も含めます。
 
 ツールの承認待ちも `needs_reply` です。詳細を取得できた場合、`reveil --json attention` の行と `status`、`show` の実行に `approval` が付きます。`tool` はツール名、`target` は判別できた操作、`requested_at` は拡張が要求を受けた時刻、`pending` は未回答の件数です。複数あるときは最も古い要求を表示します。
 
@@ -268,7 +273,7 @@ reveil --json history --needs-action --agent-started
 - `--time-field` は絞り込みと降順の並べ替えに使う時刻です。既定は `created_at`。`finished_at` は直近の区間の終了時刻、`first_result_at` は最初に終了を記録したイベントの時刻で、再開しても変わりません。指定した時刻のない実行は除きます。
 - `--status` は列挙した状態のいずれか、`--reason` は指定した `kind` のイベントがある実行を選びます。たとえば `--reason pr_closed` は PR を再オープンした後も該当します。現在も対応が必要な実行には `--needs-action` を使います。`--agent-started` は omp を起動した実行だけを選びます。
 - 既定では条件に合う最新 20 件を配列で返します。`--limit N` で件数を変えられます。`--all` は `--limit` を無視して全件を取得します。
-- `--fields` を指定すると、必要な項目だけを取得します。実行の各項目に加え `first_result_at`、`auto_clear_candidate`、`pr_closed_unmerged` を指定できます。後者 2 項目はデーモン停止中は `null` です。列名が空または不明なら、該当する実行がなくても `invalid_arguments` です。
+- `--fields` を指定すると、必要な項目だけを取得します。実行の各項目に加え `first_result_at`、`auto_clear_candidate`、`pr_closed_unmerged`、`pr_check` を指定できます。デーモン停止中は PR 監視の 3 項目が `null` です。列名が空または不明なら、該当する実行がなくても `invalid_arguments` です。
 
 大量の履歴を少しずつ取得する場合は、`--all` の代わりに `--page` を使います。次の例は最後のページです。
 
@@ -400,6 +405,7 @@ compinit
 | Schedule | 有効なタスク全体で次の 20 件の予定。現地時刻で通常の予定と変更済みの予定を区別 | 選んだ予定の日時とタスクの詳細 |
 | Runs | 実行枠、待機中・実行中の件数、タスクのブロック、設定や使用量のエラー | 実行の詳細とイベント |
 | History | 読み込んだ履歴の結果、開始時刻、所要時間、ブランチ | 実行の詳細とイベント |
+| Cleanup | 残った worktree、理由、経過時間、ブランチ、関連 PR | 実行の詳細と[片付けの再試行](#残った-worktree-を調べる) |
 | Locks | 保持中の名前付きロック、保持者、取得時刻 | ロックを保持している実行 |
 | Insights | 選択期間の実行数、起動を省いた割合、結果の内訳、費用、待ち時間、改善提案 | 選んだタスクの履歴 |
 
@@ -428,6 +434,10 @@ Schedule は RRULE と次回の変更から計算した予定です。変更時�
 
 キューに入った実行は Runs で確認します。実行詳細の **Execution details** を開くと、**Trigger** で定期実行と先取り、追加確認などを区別できます。Runs と History で **Needs action** を選ぶと、対応が必要な実行だけを表示します。
 
+Overview と Runs では、Tern の応答待ち、起動を停止した範囲と理由、設定に問題があるタスク、通知の送信状況を確認できます。停止を解除するときは、対象のタスクやリポジトリを確認してから再開します。
+
+実行詳細の **Timeline** では、元の実行とそこから予約した[追加確認](#追加確認を予約する)を一つの案件として追えます。途中の実行から開いても、元の実行までさかのぼれます。
+
 ツールの承認待ちだけを探すには、Runs または History の **Action** で **Needs approval** を選びます。実行詳細の **Tool approval pending** で操作と待ち時間を確認し、**Open Tern tab** で元のタブを開いて回答します。**Needs reply** フィルターには通常の返答待ちと承認待ちの両方が含まれます。`reveil ui` から承認を代行することはありません。
 
 - `Tab` / `Shift+Tab` またはクリックでタブを切り替えます。`/` で検索し、`Ctrl+U` で検索欄を空にします。`Enter` または `Esc` で検索欄から一覧に戻ります。検索条件はタブごとに保持します。
@@ -435,7 +445,7 @@ Schedule は RRULE と次回の変更から計算した予定です。変更時�
 - タスクの詳細では **Run now**（`r`）、**Enable** / **Disable**（`e`）を使えます。**Disable** の確認画面には取り消す追加確認のキーが表示されます。引き継ぎは残ります。有効なタスクは次回を確認時点の 30 分後・1 時間後・1 日後に変更でき、**Restore schedule** で元に戻せます。
 - 実行の詳細では状態に応じて **Cancel run**、**Interrupt**、**Resume**、**Unblock task**（`clear`）を選べます。**Confirm** で実行し、**Cancel** または `Esc` で取り消します。確認中は自動更新が止まります。確認画面を開いたときと実行の状態や `segment` が違えば、操作を取りやめます。
 
-デーモンの停止中も Tasks、Schedule、保存済みの History を参照でき、定期実行の有効・無効を変更できます。Runs と Locks のライブ情報は表示できません。
+デーモンの停止中も Tasks、Schedule、保存済みの History、Timeline、Cleanup を参照でき、定期実行の有効・無効を変更できます。Runs と Locks のライブ情報は表示できません。
 
 ## 設定
 
@@ -584,7 +594,9 @@ reveil task add weekly-check --file checks \
 
 `config set` と `task set` はコメントを保持し、全ファイルを合わせて検証してから書き込みます。`model` と `thinking` は値に `""` を渡すと個別指定を外せます。`[usage]`、`resource_limits`、`resources`、`advisor_model`、両方の起動前チェック、`sources`、`usage_defer`、`pull`、`auto_clear_merged_pr` は TOML を直接編集してください。
 
-デーモンはファイルの追加・削除も含めて設定を再読み込みします。未知のキーやタスクキーの重複などがあると、修正するまで新しい実行を始めません。`config edit` は保存後に検証するため、エラー時はファイルを修正して再度 `config check` を実行してください。chezmoi などで配布する場合は、配布先ではなく管理元を編集します。
+デーモンはファイルの追加・削除も含めて設定を再読み込みします。`[tasks.TASK]` の中の誤字、値の型違い、無効な予定などは、そのタスクだけを停止します。`status` の `task_config_errors` にタスク名と理由が出ます。設定を直すと再読み込みで復帰します。修正中は、保存済みの引き継ぎや追加確認をタスク削除として破棄しません。
+
+TOML の構文エラー、タスクキーの重複、共通設定の誤りなどは設定全体のエラーです。起動時には設定を受け付けず、稼働中は `config_error` に理由を表示して新規実行を止めます。`config check` と書き込み前の検証は、個別のタスクの誤りもエラーにします。`config edit` は保存後に検証するため、修正後に再度 `config check` を実行してください。chezmoi などで配布する場合は、配布先ではなく管理元を編集します。
 
 ## スケジュール
 
@@ -598,6 +610,8 @@ reveil task add weekly-check --file checks \
 | 一度だけ | `FREQ=DAILY;COUNT=1` | 実行したい未来の日時 |
 
 `task list` は次回の予定が近い順に並び、予定がないタスクは末尾に置きます。テキストの `NEXT RUN` は `TZ`、未設定ならシステムのタイムゾーンを使い、UTC オフセットを付けます。RRULE の探索上限に達した場合は、途中までの計算を完全な予定として扱わずエラーにします。
+
+Tern の応答待ちでも、デーモンは予定時刻に実行条件を判定し、対象をキューに保存します。たとえば 9:00 の単発予定をまたいで Tern の応答が 8 秒遅れても、確認が済んでから 1 回だけ起動します。`status` の `observing_since` は問い合わせの開始時刻、`last_observed_at` は直近の確認成功時刻です。応答待ちが 5 秒以上続くと、ダッシュボードに **Tern observation pending** が表示されます。
 
 デーモンの停止中や Mac のスリープ中に過ぎた予定は、後からまとめて実行しません。見逃した期間を `missed` として記録します。再起動時は未開始のキューを取り消し、既存の実行と Tern の状態を照合してから新しい作業を始めます。
 
@@ -712,6 +726,10 @@ Tern のタスク詳細で **Task memory** を確認し、**Clear memory**、**C
 同じタスクで同じキーの有効な予約が残っていれば、先の予約を維持します。追加確認から再予約できるのは同じキーだけです。初回を含めて最大 3 回で、最初の依頼から 7 日で失効します。失効後は通常の実行から同じキーで新しく予約できます。追加確認から `next_run` は変更できません。[先取り](#先取り)した実行からの予約も受け付けません。
 
 追加確認は新しい実行です。デーモンの停止中に予定時刻を過ぎても、未開始の予約は期限内なら再起動後に実行できます。人が指定した次回の予定が残っている間や、同じタスクのロック、実行枠、使用量の制限で開始できない間は、期限まで待ちます。承認待ちの作業を自動で再開することはありません。
+
+実行詳細の **Timeline** は予約元の実行 ID で関連付けます。後日同じキーを使っても別の案件です。各実行の結果と成果物、現在の待機理由、次回予定と失効期限、累計費用、実行時間、人の対応待ち時間を確認できます。会話を読めない場合や単価が不明な場合は、判明した分の下限と不明な分を区別します。
+
+**Human wait** には通常のマージ待ちを含めません。[PR の監視](#マージ後の自動解除)で確認不能や要手動確認になった場合は、異常を検知してから正常なマージ待ちに戻るか、人の対応待ちが終わるまでを計上します。
 
 タスクを無効にすると未開始の予約を取り消します。タスクを削除したり、プロンプトや `follow_up` などの[実行内容](#前回と同じ状態なら-omp-を起動しない)を変更したりすると、予約と引き継ぎの両方を破棄します。
 
@@ -923,6 +941,8 @@ advisor の残量だけでは先送りしません。手動の `run` と `usage_
 
 `timeout` は実行枠を確保してから数えます。起動前チェック、fetch、`wt` のフック、CI やツールの待ち時間を含みます。キュー待ちや人の対応待ちは含みません。デーモンを再起動しても期限は延びません。
 
+初回と `resume` の指示には、現在の区間の開始時刻、締め切り、指示作成時点の残り時間を含めます。`timeout = "30m"` で準備に 8 分かかれば、残りは 22 分です。保存した初回の指示を再読しても期限は延びません。実行詳細では残り時間と期限超過を確認できます。
+
 手動で続行すると新しい実行区間になり、その時点のタスクの `timeout` で期限を設定し直します。`show` の `first_started_at` は最初の開始時刻、`started_at` は現在の区間の開始時刻です。Tern の Started と Duration も現在の区間を表します。
 
 ## 結果と復旧
@@ -963,13 +983,39 @@ omp が待機状態になっただけでは成功としません。reveil が指
 - 同じリポジトリの設定が残っていれば、起点のブランチを再度 fetch します。失敗しても削除は試み、`cleanup` とログに記録します。
 - 強制削除はしません。未コミットの変更がある worktree や、`wt` がマージ済みと判定できないブランチは残ります。削除に失敗した場合は通知しますが、次の実行はブロックしません。
 
+### 残った worktree を調べる
+
+```sh
+reveil cleanup list
+reveil cleanup inspect RUN_ID
+reveil cleanup retry RUN_ID
+```
+
+`list` と `inspect` はデーモン停止中も使えます。`inspect` は、既にパスがない実行も ID で調べられます。`reveil ui` では **Cleanup** で行を開き、パス、ブランチ、PR、残した理由を確認します。再試行するには **Retry cleanup** を選び、対象を確認します。
+
+`retryable: true` は再試行の候補です。デーモンは実行時に、元のリポジトリ・worktree・ブランチと一致し、ほかの実行が使っていないことを確認します。タブを閉じる必要がある場合、元の会話が作業中だったり、別のペインがあったりすれば片付けません。復旧や再開が必要な作業も残します。
+
+手動の再試行では、受付時と削除直前に Git の状態を確認します。未コミットの変更、未追跡ファイル、進行中の Git 操作があれば中止します。通常の自動片付けと異なり、`.gitignore` の対象も保護します。`.env` や除外ディレクトリ内のメモなど、必要なファイルは worktree の外へ退避してから再試行してください。
+
+`cleanup: pending` は受け付けたという意味です。結果は `cleanup inspect RUN_ID` で確認します。処理中にデーモンが停止した場合、次回起動時に `interrupted` と記録し、自動で再試行しません。前の `wt remove` がまだ動いている間は、手動の再試行も受け付けません。
+
 ### マージ後の自動解除
 
 人が PR をマージすれば次の実行に進めるタスクでは、`auto_clear_merged_pr = true` を指定できます。デーモンから認証済みの GitHub CLI（`gh`）を使えるようにし、omp には `needs_attention` の `artifacts` に `https://github.com/OWNER/REPO/pull/番号` を 1 件だけ記録するよう指示します。
 
 デーモンは起動時と 5 分ごとに確認します。報告後に同じリポジトリの実行ブランチから `base_branch` にマージされ、PR の URL が一致し、同じ会話が待機したままのときだけ、`clear` と同様にロックを解除します。履歴は `attention` のままで、タブと worktree も残ります。
 
-マージ待ちの間は通知しません。PR が未マージのまま閉じたことを確認すると、ロックを残して[通知](#通知)を 1 件登録します。Tern の Overview では **Waiting for merge** から **Needs action** に移り、**PR closed** と表示します。PR が閉じたままなら、デーモンを再起動しても同じ通知を新たに登録しません。
+監視中の実行には、確認後に `pr_check` が付きます。実行詳細や `reveil --json show RUN_ID` で最終確認時刻 `checked_at`、最後に正常に確認できた時刻 `last_success_at`、連続失敗回数 `failures`、理由 `reason` を確認できます。
+
+| 表示 | `pr_check.state` | 対処 |
+| --- | --- | --- |
+| Waiting for merge | `waiting` | 通常のマージ待ち。一時的な問い合わせ失敗は次の確認を待つ |
+| Check unavailable | `unavailable` | 3 回連続で確認できない。`gh` の認証、通信、Tern を確認する |
+| Manual review required | `manual` | URL やブランチの不一致、フォーク、報告前のマージなど。PR と実行内容を照合する |
+
+通常のマージ待ちでは通知しません。確認不能または手動確認が必要な状態になるとロックを残して通知します。同じ異常が続く間は、再起動しても重複して通知を登録しません。正常に戻ると未送信の異常通知を取り消します。
+
+PR が未マージのまま閉じたことを確認すると、ロックを残して[通知](#通知)を 1 件登録します。Tern の Overview では **Needs action** に移り、**PR closed** と表示します。PR が閉じたままなら、デーモンを再起動しても同じ通知を新たに登録しません。
 
 `reveil show RUN_ID` で作業内容を確認し、続けるなら `reveil resume RUN_ID`、次の実行を許可するなら `reveil clear RUN_ID` を使います。PR を再オープンした場合は、デーモンが確認するとマージ待ちに戻ります。
 
@@ -1017,12 +1063,14 @@ reveil daemon status
 reveil doctor
 reveil --json doctor
 reveil doctor --login-shell
+reveil doctor --test-notification
 ```
 
 - `ok` は正常、`notice` は環境の違いなどの注意点、`problem` は異常、`unchecked` は未確認です。`problem` が 1 件でもあれば終了コード 1、なければ 0 です。**未確認は正常を意味しません。**
 - デーモン停止中は、デーモン側のツールと Tern の接続を確認できません。起動中なら、そのプロセスから `git`、`wt`、Tern を調べます。PR のマージ後に自動解除するタスクがある場合は `gh` も調べます。
 - LaunchAgent に登録した `PATH` と、稼働中のデーモンの `PATH` は別に調べます。手元で使える `wt` が登録先で見つからない場合は、意図した `PATH` のシェルから `reveil service restart` で登録を更新してください。
 - `--login-shell` を付けたときだけ、CLI のログインシェルで `command -v omp` を実行します。シェルの起動ファイルも実行されます。Tern 内の認証やモデルへの接続は検査しません。
+- `--test-notification` を付けたときだけ、指定した設定と状態ディレクトリのデーモンからテスト通知を 1 件送ります。デーモンを確認できないときは送信しません。`--json` では `notification_test` の `status` と、送信失敗時の `kind` を確認できます。
 
 キューと停止理由は `reveil status`、個別の実行は `reveil show RUN_ID` で確認します。
 
@@ -1030,13 +1078,26 @@ reveil doctor --login-shell
 | --- | --- |
 | `config_error` がある | `reveil config check` で対象ファイルを特定して修正します。正常な設定を読み込むと新規実行を再開します。 |
 | `queued` のまま、`backend_uncertain` が `true` | Tern に接続できないか、追跡中の実行を確認できません。Tern の起動と `tern` のパスを確認します。接続が戻ればキューから開始します。 |
-| `dispatch_suspended` に理由がある | 起動が 3 回連続で失敗しました。原因を直して `reveil daemon resume` を実行します。停止時に未開始のキューを取り消し、停止中の予定は `skipped` にします。手動の `run` も受け付けません。 |
+| `task_config_errors` がある | 該当タスクの設定を直し、`reveil config check` で確認します。ほかのタスクは動作を続けます。 |
+| `dispatch_suspensions` に停止理由がある | 対象のタスク、リポジトリ、共通環境のどこで起動が失敗したか確認し、原因を直して[該当範囲だけ再開](#起動失敗による停止を解除する)します。 |
 | fetch や `wt` の準備で `failed` | `setup.log` でリモート、ブランチ、認証、フックの承認を確認します。タブも worktree も作る前の失敗なら `clear` は不要です。 |
 | 指示の送信に失敗した | 自動で再送しません。omp が待機中で会話にメッセージがなく、安全にタブを閉じられた場合は `failed` として片付け、ロックを解除します。送信の有無が不明なら、会話とイベントを確認してから復旧します。 |
 | Tern 再起動後に `interrupted` になった | Tern の自動復元では omp を再起動しません。元の会話と worktree を確認し、`reveil resume RUN_ID` を使います。 |
 | `Unix socket path is too long` | `daemon.sock` を含むパスを 104 バイト未満にします。CLI とデーモンの両方で短い `--state-dir` を指定してください。 |
 
-起動失敗の連続回数は omp が指示を受け付けるとリセットされます。`daemon resume` は停止と失敗回数を解除します。停止状態はメモリ上にあり、デーモンの再起動でも解除されます。見送った予定は再実行しません。
+### 起動失敗による停止を解除する
+
+同じ範囲で起動が 3 回連続で失敗すると、その範囲の未開始のキューを取り消します。停止中の定期実行は `skipped` になり、手動の `run` も受け付けません。既に進行中の作業は中断しません。`reveil --json status` の `dispatch_suspensions` に範囲 `scope`、対象 `key`、理由 `reason`、停止時刻 `since`、失敗回数 `failures` が出ます。
+
+| 失敗した箇所 | 停止範囲 | 原因を直した後の操作 |
+| --- | --- | --- |
+| タスク固有の起動前チェックを実行できない | `task` | `reveil daemon resume --task TASK` |
+| 起点を fetch できない | `repo` | `reveil daemon resume --repo PATH`。`key` に表示されたリポジトリのパスを指定 |
+| Tern や omp の共通障害、原因を特定できない起動失敗 | `global` | `reveil daemon resume`。全体停止の理由は `dispatch_suspended` にも表示 |
+
+起動前チェック自体が実行でき、終了コードで失敗を報告した場合は、その回だけ見送ります。起動に成功すると、そのタスクとリポジトリ、共通環境の停止前の失敗回数をリセットします。別のリポジトリでの成功は、そのリポジトリ以外の fetch 失敗回数に影響しません。
+
+停止状態と失敗回数は再起動後も残ります。複数の停止がある場合はそれぞれを解除してください。引数なしの `daemon resume` は全体停止だけを解除します。見送った予定は再実行しません。
 
 ## 保存先と通知
 
@@ -1046,7 +1107,7 @@ reveil doctor --login-shell
 
 | 相対パス | 内容 |
 | --- | --- |
-| `state.sqlite3` | 実行状態、承認待ちの詳細、履歴、イベント、会話参照、引き継ぎ、保留中の PR、追加確認の予約、通知の送信待ちと失敗記録、予算の通知記録、スケジュールの進捗、次回の変更、名前付きロック |
+| `state.sqlite3` | 実行状態、承認待ちの詳細、履歴、イベント、会話参照、引き継ぎ、PR の保留と監視状態、追加確認の予約、通知の送信待ちと診断記録、予算の通知記録、スケジュールの進捗、起動失敗と停止範囲、次回の変更、名前付きロック |
 | `daemon.sock` | CLI とデーモン間の Unix ソケット |
 | `daemon.log` | LaunchAgent の標準出力と標準エラー |
 | `runs/RUN_ID/initial-prompt.txt` | 作業場所や報告方法を含む初回の指示全文 |
@@ -1068,7 +1129,7 @@ reveil doctor --login-shell
 
 終了時は送信を最長 2 秒待ち、未送信分は次の起動時に引き継ぎます。送信成功は `osascript` が正常終了したという意味で、画面への表示や既読は確認できません。正常終了から送信記録の更新までにデーモンが停止すると、同じ通知が再送されることがあります。
 
-送信待ちや失敗があると、`reveil ui` の Overview と Runs に **Notification delivery** が表示されます。`reveil --json status` の `outbox` でも確認できます。
+`reveil ui` の Overview と Runs にある **Notification delivery** で、送信待ちと直近の送信結果を確認できます。**Test notification** を選び、確認画面で送信すると、`reveil doctor --test-notification` と同じテスト通知を 1 件送ります。テスト通知は自動で再送しません。診断記録には通知本文やコマンド引数を保存しません。`reveil --json status` の `outbox` でも確認できます。
 
 | フィールド | 意味 |
 | --- | --- |
@@ -1076,6 +1137,9 @@ reveil doctor --login-shell
 | `retrying` | 再送待ちまたは再送中の件数 |
 | `next_retry_at` | 次の再送予定時刻。再送待ちがなければ `null` |
 | `failed` | 直近 24 時間に再送の上限に達した件数 |
+| `last_success_at` | 最後に macOS への引き渡しに成功した時刻。未記録なら `null` |
+| `last_failure_at` | 最後に引き渡しに失敗した時刻。成功後も残る |
+| `last_failure_kind` | `environment_unavailable`（実行環境）、`missing_executable`（コマンドなし）、`permission_denied`（権限）、`spawn_failed`（起動不可）、`timeout`（時間切れ）、`nonzero_exit`（異常終了）。失敗記録がなければ `null` |
 
 通知が表示されない場合は「スクリプトエディタ」の通知許可と集中モードを確認してください。常駐時のログは `tail -f "$HOME/.local/state/reveil/daemon.log"` で確認できます。
 

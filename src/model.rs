@@ -559,6 +559,14 @@ impl RunRecord {
 pub enum Command {
     Status,
     Doctor,
+    TestNotification,
+    CleanupList,
+    CleanupInspect {
+        run_id: String,
+    },
+    CleanupRetry {
+        run_id: String,
+    },
     Run {
         task_id: String,
     },
@@ -594,6 +602,11 @@ pub enum Command {
     Stop,
     /// Resume automatic dispatch suspended after repeated startup failures.
     ResumeDispatch,
+    /// Resume just the repository or task named by `status`.
+    ResumeScope {
+        scope: String,
+        key: String,
+    },
     /// Take the named lock for an active run; never waits.
     LockAcquire {
         name: String,

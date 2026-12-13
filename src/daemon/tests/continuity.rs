@@ -271,7 +271,7 @@ async fn changing_inputs_invalidates_old_and_in_flight_handoffs() {
         .prompt = "Different work".into();
     engine
         .store
-        .reconcile_context(&engine.config.tasks)
+        .reconcile_context(&engine.config.tasks, &engine.task_config_errors)
         .unwrap();
     let mut body: Value = serde_json::from_str(HANDOFF).unwrap();
     body["next_run"] = json!({"after":"2h"});
@@ -299,7 +299,7 @@ async fn changing_inputs_invalidates_old_and_in_flight_handoffs() {
         .insert(task.id.clone(), task.clone());
     engine
         .store
-        .reconcile_context(&engine.config.tasks)
+        .reconcile_context(&engine.config.tasks, &engine.task_config_errors)
         .unwrap();
     engine
         .apply_observation(&first.id, native("working"))
@@ -544,7 +544,7 @@ async fn attention_cannot_schedule_a_check_and_disabling_cancels_a_pending_one()
         .enabled = false;
     engine
         .store
-        .reconcile_context(&engine.config.tasks)
+        .reconcile_context(&engine.config.tasks, &engine.task_config_errors)
         .unwrap();
     assert!(
         engine
@@ -940,7 +940,7 @@ async fn a_hold_outlives_restarts_and_prompt_edits_until_a_run_reports_it_resolv
     };
     engine
         .store
-        .reconcile_context(&engine.config.tasks)
+        .reconcile_context(&engine.config.tasks, &engine.task_config_errors)
         .unwrap();
     assert!(engine.store.task_memory(&task).unwrap().is_none());
 

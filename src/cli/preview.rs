@@ -543,7 +543,9 @@ mod tests {
         }
 
         let after = config::load(&candidate.config).unwrap();
-        store.reconcile_context(&after.tasks).unwrap();
+        store
+            .reconcile_context(&after.tasks, &Default::default())
+            .unwrap();
         for (id, task) in &current.tasks {
             assert_eq!(
                 store.task_memory(task).unwrap().is_some(),

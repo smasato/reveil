@@ -1,6 +1,6 @@
 use super::{Dashboard, Event, Filters, Input, Paths, cli, field, items, selection};
 use crate::{
-    cli::tern::{relative, run_tone, status_label, timestamp},
+    cli::tern::{dashboard_config, relative, run_tone, status_label, timestamp},
     store::history::HistoryQuery,
 };
 use chrono::{DateTime, Utc};
@@ -82,8 +82,8 @@ impl Picker {
     pub(super) fn load(paths: &Paths, status: &Value) -> Self {
         let mut picker = Self::default();
         let mut warnings = Vec::new();
-        match cli::task_config(paths) {
-            Ok(config) => picker
+        match dashboard_config(paths) {
+            Ok((config, _)) => picker
                 .entries
                 .extend(config.tasks.into_values().map(|task| {
                     let repo = cli::repo_label(&task.repo);

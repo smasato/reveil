@@ -164,7 +164,7 @@ struct RawFile {
     defaults: RawDefaults,
     usage: Option<RawUsage>,
     #[serde(default)]
-    tasks: BTreeMap<String, RawTask>,
+    tasks: BTreeMap<String, TaskEntry>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -197,7 +197,7 @@ struct RawTaskFile {
     #[serde(default)]
     prompt: RawPrompt,
     #[serde(default)]
-    tasks: BTreeMap<String, RawTask>,
+    tasks: BTreeMap<String, TaskEntry>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -250,6 +250,17 @@ struct RawDefaults {
     auto_clear_merged_pr: Option<bool>,
 }
 
+/// Keep a bad field local to its named task. Errors outside a task, including
+/// TOML syntax and duplicate definitions, still reject the entire file.
+#[derive(Debug)]
+struct TaskEntry(Result<RawTask, toml::de::Error>);
+
+impl<'de> Deserialize<'de> for TaskEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        Ok(Self(toml::Value::deserialize(input)?.try_into()))
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawTask {
@@ -288,7 +299,14 @@ struct RawTask {
 /// Read and validate the main config and every task file, resolving
 /// symlinks first.
 pub fn load(path: &Path) -> Result<Config> {
-    load_with(path, None, None)
+    load_with(path, None, None, None)
+}
+
+/// Keep scheduling valid tasks without mistaking invalid siblings for removals.
+pub(crate) fn load_for_scheduler(path: &Path) -> Result<(Config, BTreeMap<String, String>)> {
+    let mut errors = BTreeMap::new();
+    let config = load_with(path, None, None, Some(&mut errors))?;
+    Ok((config, errors))
 }
 
 /// `replace` substitutes the text of one resolved file so an edit can be
@@ -297,10 +315,11 @@ fn load_with(
     path: &Path,
     replace: Option<(&Path, &str)>,
     mut trace: Option<&mut Trace<'_>>,
+    errors: Option<&mut BTreeMap<String, String>>,
 ) -> Result<Config> {
     let (raw, files) = read_files(path, replace, trace.as_deref_mut())?;
     let mut snippets = Snippets::new(Some(snippets_dir(path)));
-    build_config(path, &raw, &files, &mut snippets, trace)
+    build_config(path, &raw, &files, &mut snippets, trace, errors)
 }
 
 /// Read and parse the main config and every task file, in merge order.
@@ -351,6 +370,7 @@ pub fn parse(text: &str) -> Result<Config> {
         &raw,
         &[],
         &mut Snippets::new(None),
+        None,
         None,
     )
 }
@@ -563,34 +583,25 @@ fn build_config(
     files: &[(PathBuf, RawTaskFile)],
     snippets: &mut Snippets,
     mut trace: Option<&mut Trace<'_>>,
+    mut errors: Option<&mut BTreeMap<String, String>>,
 ) -> Result<Config> {
     let settings = build_settings(&raw.settings, raw.usage.as_ref())?;
     let limits = &settings.resource_limits;
     check_defaults(&raw.defaults, limits)?;
     let mut tasks = BTreeMap::new();
     let mut sources: BTreeMap<String, PathBuf> = BTreeMap::new();
-    for (id, raw_task) in &raw.tasks {
-        check_task_id(id)?;
-        let mut trace = trace.as_deref_mut().filter(|trace| trace.id == id.as_str());
-        let mut task = build_task(
-            id,
-            raw_task,
-            &raw.defaults,
-            None,
-            limits,
-            trace.as_deref_mut(),
-        )?;
-        task.prompt = render_prompt(task.prompt, None, snippets, trace)
-            .wrap_err_with(|| format!("task '{id}'"))?;
-        tasks.insert(id.clone(), task);
-        sources.insert(id.clone(), path.to_path_buf());
-    }
-    for (file, task_file) in files {
-        let context = || format!("invalid task file {}", file.display());
-        check_defaults(&task_file.defaults, limits).wrap_err_with(context)?;
-        for (id, raw_task) in &task_file.tasks {
-            check_task_id(id).wrap_err_with(context)?;
-            if let Some(previous) = sources.get(id) {
+    let main = std::iter::once((path, &raw.tasks, None));
+    let filed = files
+        .iter()
+        .map(|(file, data)| (file.as_path(), &data.tasks, Some(data)));
+    for (file, entries, shared) in main.chain(filed) {
+        if let Some(data) = shared {
+            check_defaults(&data.defaults, limits)
+                .wrap_err_with(|| format!("invalid task file {}", file.display()))?;
+        }
+        for (id, entry) in entries {
+            check_task_id(id).wrap_err_with(|| format!("invalid task id in {}", file.display()))?;
+            if let Some(previous) = sources.insert(id.clone(), file.to_owned()) {
                 return Err(eyre!(
                     "task '{id}' is defined in both {} and {}",
                     previous.display(),
@@ -598,20 +609,39 @@ fn build_config(
                 ));
             }
             let mut trace = trace.as_deref_mut().filter(|trace| trace.id == id.as_str());
-            let mut task = build_task(
-                id,
-                raw_task,
-                &raw.defaults,
-                Some(&task_file.defaults),
-                limits,
-                trace.as_deref_mut(),
-            )
-            .wrap_err_with(context)?;
-            task.prompt = render_prompt(task.prompt, Some(&task_file.prompt), snippets, trace)
-                .wrap_err_with(|| format!("task '{id}'"))
-                .wrap_err_with(context)?;
-            tasks.insert(id.clone(), task);
-            sources.insert(id.clone(), file.clone());
+            let resolved = (|| -> Result<Task> {
+                let raw_task = entry.0.as_ref().map_err(|err| eyre!("{err}"))?;
+                let mut task = build_task(
+                    id,
+                    raw_task,
+                    &raw.defaults,
+                    shared.map(|data| &data.defaults),
+                    limits,
+                    trace.as_deref_mut(),
+                )?;
+                task.prompt = render_prompt(
+                    task.prompt,
+                    shared.map(|data| &data.prompt),
+                    snippets,
+                    trace,
+                )?;
+                Ok(task)
+            })()
+            .wrap_err_with(|| format!("task '{id}' in {}", file.display()));
+            match (resolved, errors.as_deref_mut()) {
+                (Ok(task), _) => {
+                    tasks.insert(id.clone(), task);
+                }
+                (Err(error), Some(errors)) => {
+                    errors.insert(id.clone(), format!("{error:#}"));
+                }
+                (Err(error), None) => return Err(error),
+            }
+        }
+    }
+    if let Some(errors) = errors {
+        for id in errors.keys() {
+            sources.remove(id);
         }
     }
     Ok(Config {
@@ -732,7 +762,7 @@ pub(crate) fn snippet_use(path: &Path, name: &str) -> Result<SnippetUse> {
     }
     let (raw, files) = read_files(path, None, None)?;
     let mut snippets = Snippets::new(Some(snippets_dir(path)));
-    let config = build_config(path, &raw, &files, &mut snippets, None)?;
+    let config = build_config(path, &raw, &files, &mut snippets, None, None)?;
     // The load read only the snippets that a task includes, so a failure
     // here is about a snippet that no task uses.
     snippets
@@ -750,6 +780,7 @@ pub(crate) fn snippet_use(path: &Path, name: &str) -> Result<SnippetUse> {
     });
     let mut tasks = BTreeMap::new();
     for ((id, task), shared) in main.chain(filed) {
+        let task = task.0.as_ref().expect("a loaded task was validated");
         let prompt = task.prompt.as_deref().expect("a loaded task has a prompt");
         let parts: Vec<_> = prompt_parts(prompt, shared)
             .into_iter()
@@ -1443,7 +1474,7 @@ fn edited(
     // The mutated file must still load, with every other file, as a fully
     // valid config before write.
     let out = doc.to_string();
-    let merged = load_with(config, Some((target, &out)), None)
+    let merged = load_with(config, Some((target, &out)), None, None)
         .wrap_err("refusing to write: resulting config is invalid")?;
     Ok((text, out, merged))
 }

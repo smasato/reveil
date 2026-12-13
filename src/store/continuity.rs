@@ -528,13 +528,20 @@ impl Store {
 
     /// Invalidate on reload, not just at read time: restoring an old prompt
     /// later must not bring back a cancelled timer or forgotten decision.
-    pub(crate) fn reconcile_context(&mut self, tasks: &BTreeMap<String, Task>) -> Result<()> {
+    pub(crate) fn reconcile_context(
+        &mut self,
+        tasks: &BTreeMap<String, Task>,
+        invalid: &BTreeMap<String, String>,
+    ) -> Result<()> {
         let tx = self.conn.transaction()?;
         let states = tx.prepare(
             "SELECT task_id, fingerprint FROM task_memory UNION SELECT task_id, fingerprint FROM follow_ups"
         )?.query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (id, saved) in states {
+            if invalid.contains_key(&id) {
+                continue;
+            }
             let (memory, follow_ups) = context_discard(tasks.get(&id), &saved);
             if memory
                 && tx.execute(
@@ -556,7 +563,10 @@ impl Store {
             .prepare("SELECT task_id FROM task_holds")?
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for id in held.iter().filter(|id| !tasks.contains_key(*id)) {
+        for id in held
+            .iter()
+            .filter(|id| !tasks.contains_key(*id) && !invalid.contains_key(*id))
+        {
             tx.execute("DELETE FROM task_holds WHERE task_id=?1", [id])?;
         }
         tx.commit().wrap_err("reconcile task state")

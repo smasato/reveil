@@ -3,7 +3,11 @@ use crate::{
     model::*,
     paths::{Paths, private_dir},
     preflight, prompt, schedule,
-    store::{Baseline, RunEvent, Store, outbox::Notice},
+    store::{
+        Baseline, RunEvent, Store,
+        dispatch::{Scope, Suspension},
+        outbox::Notice,
+    },
     tern::Tern,
     usage,
     worktree::{self, CommandFiles, Tools},
@@ -29,10 +33,12 @@ use tokio::{
 
 mod budget;
 mod capacity;
+mod cleanup;
 mod continuity;
 mod merged_pr;
 mod outbox;
 mod report;
+mod suspension;
 use report::{Report, read_result};
 
 const MAX_FRAME: u64 = 1024 * 1024;
@@ -112,7 +118,12 @@ enum WorkerEvent {
     },
     Failed {
         run_id: String,
+        scope: Scope,
         error: String,
+    },
+    CleanupReady {
+        run_id: String,
+        ack: oneshot::Sender<Result<(), String>>,
     },
     Cleaned {
         run_id: String,
@@ -151,7 +162,7 @@ fn lock(path: &Path) -> Result<File> {
 }
 
 pub async fn run(paths: Paths) -> Result<()> {
-    let config = config::load(&paths.config)?;
+    let (config, task_config_errors) = config::load_for_scheduler(&paths.config)?;
     let canonical = std::fs::canonicalize(&paths.config)?;
     let mut lock_name = canonical.as_os_str().to_os_string();
     lock_name.push(".reveil-daemon.lock");
@@ -188,7 +199,8 @@ pub async fn run(paths: Paths) -> Result<()> {
     };
     let (requests_tx, mut requests_rx) = mpsc::channel::<Incoming>(64);
     let (stop_tx, stop_rx) = oneshot::channel();
-    let server = tokio::spawn(serve(listener, requests_tx, stop_rx));
+    let (status_tx, status_rx) = mpsc::channel(64);
+    let server = tokio::spawn(serve(listener, requests_tx, status_tx, stop_rx));
     let (worker_tx, mut worker_rx) = mpsc::channel(64);
     let (usage_tx, mut usage_rx) = mpsc::channel(1);
     let mut engine = Engine {
@@ -207,8 +219,11 @@ pub async fn run(paths: Paths) -> Result<()> {
         worker_tx,
         backend_uncertain: false,
         queue_waiting: 0,
-        startup_failures: 0,
-        dispatch_suspended: None,
+        task_config_errors,
+        suspensions: Vec::new(),
+        status_rx,
+        observing_since: None,
+        last_observed_at: None,
         last_tick: Utc::now(),
         usage: None,
         usage_error: None,
@@ -220,6 +235,7 @@ pub async fn run(paths: Paths) -> Result<()> {
     let result = async {
         engine.recover().await?;
         let mut pr_checks = JoinSet::new();
+        let mut samples = JoinSet::new();
         let mut pr_interval = tokio::time::interval(Duration::from_secs(300));
         pr_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut ticks = tokio::time::interval(Duration::from_secs(1));
@@ -232,7 +248,25 @@ pub async fn run(paths: Paths) -> Result<()> {
                 Some(done) = engine.notifications.join_next() => engine.notification_done(done?)?,
                 _ = tokio::signal::ctrl_c() => break,
                 _ = terminate.recv() => break,
+                Some(reply) = engine.status_rx.recv() => engine.reply_status(reply),
+                Some(done) = samples.join_next(), if !samples.is_empty() => {
+                    let (reply, result): (Reply, Result<Value>) = done?;
+                    let result = result.and_then(|value| {
+                        engine.store.record_notification_test(&value, Utc::now())?;
+                        Ok(value)
+                    });
+                    let _ = reply.send(result.map_err(|error| CommandError::from_report(error, ErrorCode::DaemonRejected)));
+                }
                 Some(incoming) = requests_rx.recv() => {
+                    if matches!(incoming.command, Command::TestNotification) {
+                        if samples.is_empty() {
+                            let tern = engine.tern();
+                            samples.spawn(async move { (incoming.reply, outbox::test_notification(tern).await) });
+                        } else {
+                            let _ = incoming.reply.send(Err(CommandError::new(ErrorCode::DaemonRejected, "a test notification is already in progress")));
+                        }
+                        continue;
+                    }
                     let stop = matches!(incoming.command, Command::Stop);
                     let response = engine.command(incoming.command).await
                         .map_err(|error| CommandError::from_report(error, ErrorCode::DaemonRejected));
@@ -243,9 +277,9 @@ pub async fn run(paths: Paths) -> Result<()> {
                 _ = pr_interval.tick() => engine.check_pending_prs(&mut pr_checks)?,
                 Some(check) = pr_checks.join_next(), if !pr_checks.is_empty() => {
                     match check {
-                        Ok((id, updated_at, result)) => {
-                            if let Err(error) = engine.reconcile_pr(&id, updated_at, result).await {
-                                tracing::warn!(run = %id, %error, "cannot reconcile merged PR; keeping task lock");
+                        Ok(check) => {
+                            if let Err(error) = engine.reconcile_pr_check(&check) {
+                                tracing::warn!(run = %check.id, %error, "cannot reconcile PR check; keeping task lock");
                             }
                         }
                         Err(error) => tracing::warn!(%error, "PR check worker failed"),
@@ -267,7 +301,7 @@ pub async fn run(paths: Paths) -> Result<()> {
                     engine.observe_all().await?;
                     engine.tick()?;
                     engine.refresh_usage();
-                    engine.refresh_budgets(now).await?;
+                    engine.refresh_budgets(Utc::now()).await?;
                     engine.pull_forward(Utc::now())?;
                     engine.dispatch().await?;
                 }
@@ -278,6 +312,10 @@ pub async fn run(paths: Paths) -> Result<()> {
     }.await;
     for worker in engine.workers.values() {
         worker.abort();
+    }
+    engine.status_rx.close();
+    while let Some(reply) = engine.status_rx.recv().await {
+        let _ = reply.send(Err(stopping()));
     }
     tokio::join!(
         stop_serving(server, stop_tx, requests_rx),
@@ -292,6 +330,7 @@ pub async fn run(paths: Paths) -> Result<()> {
 async fn serve(
     listener: UnixListener,
     requests: mpsc::Sender<Incoming>,
+    status: mpsc::Sender<Reply>,
     mut stop: oneshot::Receiver<()>,
 ) -> Result<()> {
     let mut connections = JoinSet::new();
@@ -301,8 +340,9 @@ async fn serve(
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
                 let sender = requests.clone();
+                let status = status.clone();
                 connections.spawn(async move {
-                    if let Err(error) = serve_connection(stream, sender).await {
+                    if let Err(error) = serve_connection(stream, sender, status).await {
                         tracing::debug!(%error, "RPC connection closed");
                     }
                 });
@@ -335,7 +375,11 @@ async fn stop_serving(
     }
 }
 
-async fn serve_connection(stream: UnixStream, sender: mpsc::Sender<Incoming>) -> Result<()> {
+async fn serve_connection(
+    stream: UnixStream,
+    sender: mpsc::Sender<Incoming>,
+    status: mpsc::Sender<Reply>,
+) -> Result<()> {
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read).take(MAX_FRAME + 1);
     let mut line = String::new();
@@ -348,14 +392,16 @@ async fn serve_connection(stream: UnixStream, sender: mpsc::Sender<Incoming>) ->
         bail!("RPC id is too long");
     }
     let (reply, response) = oneshot::channel();
-    let incoming = Incoming {
-        command: request.command,
-        reply,
+    // A status snapshot is safe even while the single writer awaits Tern.
+    // All mutations still go through the ordinary command loop in order.
+    let accepted = match request.command {
+        Command::Status => status.send(reply).await.is_ok(),
+        command => sender.send(Incoming { command, reply }).await.is_ok(),
     };
-    // A closed queue or a dropped reply means the daemon is stopping.
-    let outcome = match sender.send(incoming).await {
-        Ok(()) => response.await.unwrap_or_else(|_| Err(stopping())),
-        Err(_) => Err(stopping()),
+    let outcome = if accepted {
+        response.await.unwrap_or_else(|_| Err(stopping()))
+    } else {
+        Err(stopping())
     };
     let response = match outcome {
         Ok(value) => RpcResponse {
@@ -398,11 +444,11 @@ struct Engine {
     backend_uncertain: bool,
     /// How many launches await Tern. Only the start of a wait raises an alert.
     queue_waiting: usize,
-    /// Startup failures since a prompt was last acknowledged.
-    startup_failures: u32,
-    /// Why automatic dispatch stopped after repeated startup failures.
-    /// Cleared by `reveil daemon resume` or a restart.
-    dispatch_suspended: Option<String>,
+    task_config_errors: BTreeMap<String, String>,
+    suspensions: Vec<Suspension>,
+    status_rx: mpsc::Receiver<Reply>,
+    observing_since: Option<DateTime<Utc>>,
+    last_observed_at: Option<DateTime<Utc>>,
     last_tick: DateTime<Utc>,
     /// Latest usage report, when `[usage]` is set and a read succeeded.
     usage: Option<Arc<usage::Snapshot>>,
@@ -417,6 +463,46 @@ struct Engine {
 }
 
 impl Engine {
+    fn reply_status(&self, reply: Reply) {
+        let _ = reply.send(
+            self.status()
+                .map_err(|error| CommandError::from_report(error, ErrorCode::DaemonRejected)),
+        );
+    }
+
+    async fn during_tern<F: Future>(&mut self, future: F) -> Result<F::Output> {
+        self.observing_since = Some(Utc::now());
+        let result = self.while_waiting(future).await;
+        self.observing_since = None;
+        result
+    }
+
+    /// A slow dependency blocks launch, not the durable schedule. Don't
+    /// dispatch or handle competing commands here. A missed timer on wake
+    /// is still a real clock gap rather than a series of catch-up ticks.
+    async fn while_waiting<F: Future>(&mut self, future: F) -> Result<F::Output> {
+        let now = Utc::now();
+        let period = Duration::from_secs(1);
+        let elapsed = (now - self.last_tick).to_std().unwrap_or_default();
+        let mut pulse = tokio::time::interval_at(
+            tokio::time::Instant::now() + period.saturating_sub(elapsed),
+            period,
+        );
+        pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tokio::pin!(future);
+        loop {
+            tokio::select! {
+                biased;
+                _ = pulse.tick() => {
+                    self.reload(false)?;
+                    self.tick()?;
+                }
+                output = &mut future => return Ok(output),
+                Some(reply) = self.status_rx.recv() => self.reply_status(reply),
+            }
+        }
+    }
+
     /// The client for the configured Tern session.
     fn tern(&mut self) -> Result<Tern> {
         let session = &self.config.settings.tern_session;
@@ -570,6 +656,7 @@ impl Engine {
         let invalid: Vec<_> = self
             .overrides
             .values()
+            .filter(|value| !self.task_config_errors.contains_key(&value.task_id))
             .filter_map(|value| {
                 value
                     .invalid_for(config.tasks.get(&value.task_id))
@@ -684,10 +771,10 @@ impl Engine {
                 && let Some(target) = &run.target
                 && (run.status != RunStatus::Starting || run.prompt_submitted)
             {
+                let tern = self.tern()?;
                 let observation = self
-                    .tern()?
-                    .observe(target, run.native_session.as_ref())
-                    .await
+                    .during_tern(tern.observe(target, run.native_session.as_ref()))
+                    .await?
                     .wrap_err_with(unavailable)?;
                 if matches!(&observation, Observation::Live(o) if o.status == "unknown") {
                     return Err(unavailable().into());
@@ -732,14 +819,16 @@ impl Engine {
             return Ok(());
         }
         self.config_stamp = stamp;
-        match config::load(&self.paths.config) {
-            Ok(next) => {
+        match config::load_for_scheduler(&self.paths.config) {
+            Ok((next, errors)) => {
+                let previous_errors = std::mem::replace(&mut self.task_config_errors, errors);
                 let now = Utc::now();
                 self.budgets = budget::Tracker::new(&next);
                 let previous_config = std::mem::replace(&mut self.config, Arc::new(next));
                 let was_invalid = self.config_error.take().is_some();
                 self.validate_overrides()?;
-                self.store.reconcile_context(&self.config.tasks)?;
+                self.store
+                    .reconcile_context(&self.config.tasks, &self.task_config_errors)?;
                 let config = Arc::clone(&self.config);
                 for (id, task) in &config.tasks {
                     let previous = previous_config.tasks.get(id);
@@ -751,8 +840,9 @@ impl Engine {
                     });
                     if was_invalid || changed_schedule {
                         self.atomically(|engine| {
-                            if was_invalid
-                                && previous.is_some_and(|old| old.enabled)
+                            if task.enabled
+                                && ((was_invalid && previous.is_some_and(|old| old.enabled))
+                                    || previous_errors.contains_key(id))
                                 && let Some(cursor) = engine.store.cursor(id)?
                             {
                                 engine.record_gap(
@@ -781,6 +871,8 @@ impl Engine {
     }
 
     async fn recover(&mut self) -> Result<()> {
+        self.suspensions = self.store.suspensions()?;
+        self.recover_cleanup()?;
         self.config_stamp = config::stamp(&self.paths.config)?;
         self.overrides = self
             .store
@@ -790,7 +882,8 @@ impl Engine {
             .collect();
         // The configuration may have changed while the daemon was stopped.
         self.validate_overrides()?;
-        self.store.reconcile_context(&self.config.tasks)?;
+        self.store
+            .reconcile_context(&self.config.tasks, &self.task_config_errors)?;
         self.restore_pulled(Utc::now())?;
         self.store.release_inactive_locks()?;
         self.cancel_queue("pending queue discarded after scheduler restart")?;
@@ -835,8 +928,19 @@ impl Engine {
     }
 
     fn cancel_queue(&mut self, reason: &str) -> Result<()> {
+        self.cancel_matching_queue(reason, None)
+    }
+
+    fn cancel_matching_queue(&mut self, reason: &str, stop: Option<&Suspension>) -> Result<()> {
         for mut run in self.store.tracked()? {
-            if run.status == RunStatus::Queued {
+            let repo = self
+                .config
+                .tasks
+                .get(&run.task_id)
+                .map_or(&run.repo, |task| &task.repo);
+            if run.status == RunStatus::Queued
+                && stop.is_none_or(|stop| stop.affects(&run.task_id, repo))
+            {
                 run.status = RunStatus::Cancelled;
                 run.released = true;
                 run.finished_at = Some(Utc::now());
@@ -963,11 +1067,9 @@ impl Engine {
         now: DateTime<Utc>,
         rescheduled: bool,
     ) -> Result<()> {
-        let skip = if let Some(reason) = &self.dispatch_suspended {
+        let skip = if let Some(stop) = self.task_stop(task) {
             Some((
-                format!(
-                    "automatic dispatch suspended ({reason}); fix the cause, then run `reveil daemon resume`"
-                ),
+                stop.message(),
                 "occurrence skipped while dispatch is suspended",
                 RunEvent::State,
             ))
@@ -1212,10 +1314,7 @@ impl Engine {
     fn pull_forward(&mut self, now: DateTime<Utc>) -> Result<()> {
         self.pulled
             .retain(|(_, _, resets_at)| *resets_at + usage::RESET_JITTER > now);
-        if self.config_error.is_some()
-            || self.backend_uncertain
-            || self.dispatch_suspended.is_some()
-        {
+        if self.config_error.is_some() || self.backend_uncertain || self.global_stop().is_some() {
             return Ok(());
         }
         let Some((config, snapshot)) = self.usage_view(now) else {
@@ -1247,7 +1346,7 @@ impl Engine {
         for task in config
             .tasks
             .values()
-            .filter(|task| task.enabled && task.pull)
+            .filter(|task| task.enabled && task.pull && self.task_stop(task).is_none())
         {
             let Some(due) = self.next_due.get(&task.id).copied().flatten() else {
                 continue;
@@ -1349,7 +1448,7 @@ impl Engine {
     }
 
     async fn dispatch(&mut self) -> Result<()> {
-        if self.config_error.is_some() || self.dispatch_suspended.is_some() {
+        if self.config_error.is_some() || self.global_stop().is_some() {
             return Ok(());
         }
         let (queue, others): (Vec<_>, Vec<_>) = self
@@ -1379,19 +1478,25 @@ impl Engine {
         // Starting prepares a worktree first. Without the place to run in,
         // that start fails, and a few such failures suspend every schedule:
         // the queue waits instead until Tern answers.
-        if let Err(error) = self.tern()?.reachable().await {
+        let config = Arc::clone(&self.config);
+        let tern = self.tern()?;
+        if let Err(error) = self.during_tern(tern.reachable()).await? {
             tracing::debug!(%error, "Tern probe failed");
             self.backend_uncertain = true;
             self.announce_wait(waiting)?;
             return Ok(());
         }
+        self.last_observed_at = Some(Utc::now());
         self.queue_waiting = 0;
-        let config = Arc::clone(&self.config);
+        // A heartbeat may have reloaded tasks or invalidated a check.
+        if !Arc::ptr_eq(&self.config, &config) || self.config_error.is_some() {
+            return Ok(());
+        }
         let holders = others.iter().filter(|run| occupies_slot(run));
         let mut resources = ResourceUse::new(&config, holders);
         for mut run in queue {
             // A failure in this loop may suspend dispatch and cancel the queue.
-            if available == 0 || self.dispatch_suspended.is_some() {
+            if available == 0 || self.global_stop().is_some() {
                 break;
             }
             let task = match self.admission(&run, &config, &resources, Utc::now())? {
@@ -1407,6 +1512,14 @@ impl Engine {
                         "queued run skipped at task budget",
                         RunEvent::BudgetExceeded,
                     )?;
+                    continue;
+                }
+                Admission::Suspended(reason) => {
+                    run.status = RunStatus::Cancelled;
+                    run.released = true;
+                    run.summary = Some(reason);
+                    run.finished_at = Some(Utc::now());
+                    self.persist(&mut run, "queued task suspended before dispatch")?;
                     continue;
                 }
                 Admission::Ineligible => {
@@ -1466,12 +1579,13 @@ impl Engine {
         }
         // A follow-up uses spare capacity only after the ordinary queue.
         for check in checks {
-            if available == 0 || self.dispatch_suspended.is_some() {
+            if available == 0 || self.global_stop().is_some() {
                 break;
             }
             let task = &config.tasks[&check.task_id];
             let now = Utc::now();
             if now >= check.expires_at
+                || self.task_stop(task).is_some()
                 || resources.full(task).is_some()
                 || self.store.blocking(&task.id, None)?.is_some()
             {
@@ -1507,8 +1621,7 @@ impl Engine {
             run.deadline = None;
             // Nothing outside reveil's state exists yet.
             run.released = true;
-            self.persist_alert(&mut run, "run preparation failed", RunEvent::State)?;
-            self.startup_failed(&run)?;
+            self.startup_failed(&mut run, Scope::Global, "run preparation failed")?;
         }
         Ok(())
     }
@@ -1528,8 +1641,17 @@ impl Engine {
             .get(&run.task_id)
             .filter(|task| task.enabled || run.manual);
         let Some(task) = task else {
+            if let Some(error) = self.task_config_errors.get(&run.task_id) {
+                return Ok(Admission::Suspended(error.clone()));
+            }
             return Ok(Admission::Ineligible);
         };
+        if let Some(stop) = self
+            .task_stop(task)
+            .filter(|stop| stop.scope != Scope::Global)
+        {
+            return Ok(Admission::Suspended(stop.message()));
+        }
         if let Some(blocker) = self.store.blocking(&run.task_id, Some(&run.id))? {
             return Ok(Admission::Locked(blocker.id));
         }
@@ -1621,7 +1743,8 @@ impl Engine {
                                 preflight::COMMAND_TIMEOUT,
                             )
                             .await
-                            .wrap_err("preflight could not run")?
+                            .wrap_err("preflight could not run")
+                            .wrap_err(Scope::Task)?
                         {
                             return Ok(Some(stop));
                         }
@@ -1641,7 +1764,9 @@ impl Engine {
                         remote: &task.base_remote,
                         branch: &task.base_branch,
                     };
-                    let revision = worktree::fetch_revision(&tools, &base, &log).await?;
+                    let revision = worktree::fetch_revision(&tools, &base, &log)
+                        .await
+                        .wrap_err(Scope::Repo)?;
                     let source_sha = (!task.sources.is_empty()).then_some(revision.as_str());
                     if source_sha.is_some()
                         && task.worktree_preflight.is_empty()
@@ -1680,7 +1805,8 @@ impl Engine {
                                 preflight::WORKTREE_COMMAND_TIMEOUT,
                             )
                             .await
-                            .wrap_err("worktree preflight could not run")?
+                            .wrap_err("worktree preflight could not run")
+                            .wrap_err(Scope::Task)?
                         {
                             return Ok(Some(stop));
                         }
@@ -1779,7 +1905,7 @@ impl Engine {
             bail!(summary);
         }
         let tern = self.tern()?;
-        match tern.check_resume(&run).await? {
+        match self.during_tern(tern.check_resume(&run)).await?? {
             Observation::Live(observation) if observation.status == "blocked" => bail!(
                 "agent is waiting for human input; answer it in its Tern tab, not through resume"
             ),
@@ -1788,6 +1914,8 @@ impl Engine {
             }
             _ => {}
         }
+        // The schedule can acquire a released task's lock during check_resume.
+        self.check_unlocked(&run.task_id, Some(&run.id))?;
         let initial_not_submitted = run.segment == 0 && !run.prompt_submitted;
         if let Some(task) = self.config.tasks.get(&run.task_id) {
             run.timeout_secs = task.timeout_secs;
@@ -1812,12 +1940,7 @@ impl Engine {
             .get(&run.task_id)
             .and_then(|task| task.advisor_model.clone());
         let overlay = self.prepare_files(&run, advisor_model.as_deref())?;
-        let text = prompt::resume(
-            &run,
-            &worktree,
-            &self.paths.run_dir(&run.id).join("initial-prompt.txt"),
-            initial_not_submitted,
-        );
+        let instructions = self.paths.run_dir(&run.id).join("initial-prompt.txt");
         let sender = self.worker_tx.clone();
         let worker_run = run.clone();
         let id = run.id.clone();
@@ -1832,6 +1955,12 @@ impl Engine {
                         .await?;
                     persist_ready(&sender, &id, observation).await?;
                     persist_fence(&sender, &id).await?;
+                    let text = prompt::resume(
+                        &worker_run,
+                        &worktree,
+                        &instructions,
+                        initial_not_submitted,
+                    );
                     tern.prompt_resume(&target, &worker_run, &text).await
                 }
                 .await;
@@ -1866,7 +1995,10 @@ impl Engine {
                 let result = (|| {
                     let mut run = self.record(&run_id)?;
                     run.worktree = Some(path);
-                    self.persist(&mut run, "run worktree created")?;
+                    self.atomically(|engine| {
+                        engine.persist(&mut run, "run worktree created")?;
+                        engine.store.remember_cleanup_worktree(&run)
+                    })?;
                     if run.status != RunStatus::Starting {
                         bail!("run no longer permits startup");
                     }
@@ -1874,28 +2006,11 @@ impl Engine {
                 })();
                 let _ = ack.send(result.map_err(|error: eyre::Report| format!("{error:#}")));
             }
-            WorkerEvent::Cleaned { run_id, result } => {
-                let mut run = self.record(&run_id)?;
-                match result {
-                    Ok(cleanup) => {
-                        run.cleanup = Some(cleanup);
-                        self.persist(&mut run, "worktree cleanup finished")?;
-                    }
-                    Err(error) => {
-                        run.cleanup = Some(format!("failed: {error}"));
-                        self.atomically(|engine| {
-                            engine.persist(
-                                &mut run,
-                                "worktree cleanup failed; worktree retained without blocking the task",
-                            )?;
-                            engine.store.enqueue_notice(&Notice::Cleanup {
-                                id: run_id,
-                                segment: run.segment,
-                            })
-                        })?;
-                    }
-                }
+            WorkerEvent::CleanupReady { run_id, ack } => {
+                let result = self.cleanup_ready(&run_id).await;
+                let _ = ack.send(result.map_err(|error| format!("{error:#}")));
             }
+            WorkerEvent::Cleaned { run_id, result } => self.cleanup_finished(&run_id, result)?,
             WorkerEvent::Target {
                 run_id,
                 target,
@@ -2060,16 +2175,22 @@ impl Engine {
                 if run.status == RunStatus::Starting {
                     run.status = RunStatus::Working;
                     run.saw_activity = true;
-                    self.persist(
-                        &mut run,
-                        "prompt submission acknowledged; awaiting native activity or report",
-                    )?;
-                    self.startup_failures = 0;
+                    self.atomically(|engine| {
+                        engine.persist(
+                            &mut run,
+                            "prompt submission acknowledged; awaiting native activity or report",
+                        )?;
+                        engine.store.startup_succeeded(&run)
+                    })?;
                 } else if run.awaiting_stop {
                     self.signal_interrupt(&mut run).await?;
                 }
             }
-            WorkerEvent::Failed { run_id, error } => {
+            WorkerEvent::Failed {
+                run_id,
+                error,
+                scope,
+            } => {
                 self.workers.remove(&run_id);
                 let mut run = self.record(&run_id)?;
                 if run.awaiting_stop {
@@ -2083,9 +2204,9 @@ impl Engine {
                     return Ok(());
                 }
                 let observation = if let Some(target) = &run.target {
-                    self.tern()?
-                        .observe(target, run.native_session.as_ref())
-                        .await
+                    let tern = self.tern()?;
+                    self.during_tern(tern.observe(target, run.native_session.as_ref()))
+                        .await?
                         .ok()
                 } else {
                     None
@@ -2125,9 +2246,8 @@ impl Engine {
                     } else if run.prompt_submitted
                         && observation.status == "idle"
                         && transcript_has_no_messages(run.native_session.as_ref())
-                        && self.close_unstarted(&mut run, &error).await?
+                        && self.close_unstarted(&mut run, &error, scope).await?
                     {
-                        self.startup_failed(&run)?;
                         return Ok(());
                     } else {
                         run.status = if run.prompt_submitted {
@@ -2155,16 +2275,15 @@ impl Engine {
                     run.deadline = None;
                     run.finished_at = Some(Utc::now());
                 }
-                self.persist_alert(
+                self.startup_failed(
                     &mut run,
+                    scope,
                     if nothing_created {
                         "startup failed before any tab or worktree existed; task not locked"
                     } else {
                         "uncertain or failed startup retained for manual recovery"
                     },
-                    RunEvent::State,
                 )?;
-                self.startup_failed(&run)?;
             }
         }
         Ok(())
@@ -2187,18 +2306,27 @@ impl Engine {
                 });
             }
         }
-        self.backend_uncertain = false;
-        while let Some(observation) = observations.join_next().await {
+        let queried = !observations.is_empty();
+        let mut uncertain = false;
+        while !observations.is_empty() {
+            let observation = self
+                .during_tern(observations.join_next())
+                .await?
+                .expect("nonempty batch");
             let (id, observation) = observation?;
             match observation {
                 Ok(observation) => self.apply_observation(&id, observation).await?,
                 Err(error) => {
-                    self.backend_uncertain = true;
+                    uncertain = true;
                     tracing::debug!(run = %id, %error, "Tern state unavailable; preserve identity and deadline, suspend dispatch");
                 }
             }
         }
         let now = Utc::now();
+        self.backend_uncertain = uncertain;
+        if queried && !uncertain {
+            self.last_observed_at = Some(now);
+        }
         for run in self.store.tracked()? {
             if run.status.holds_slot() && run.deadline.is_some_and(|deadline| deadline <= now) {
                 self.interrupt_run(run, true).await?;
@@ -2475,7 +2603,14 @@ impl Engine {
     async fn close_success(&mut self, run: &mut RunRecord) -> Result<()> {
         if let Some(target) = &run.target {
             let tern = self.tern()?;
-            match tern.close_tab(target, run.native_session.as_ref()).await {
+            let close = match &run.native_session {
+                Some(session) => {
+                    self.during_tern(tern.close_idle_tab_for_cleanup(target, session))
+                        .await?
+                }
+                None => Err(eyre!("cannot verify the run's native session")),
+            };
+            match close {
                 Ok(()) => {
                     run.tab_closed = true;
                     self.persist(run, "only the owned successful run tab was closed")?;
@@ -2496,50 +2631,6 @@ impl Engine {
                 }
             }
         }
-        Ok(())
-    }
-
-    /// Remove a successful run's worktree in the background. Failure keeps the
-    /// worktree, is recorded on the run and notified, and never blocks the task.
-    fn start_cleanup(&mut self, run: &mut RunRecord) -> Result<()> {
-        if run.worktree.is_none() || run.branch.is_empty() {
-            return Ok(());
-        }
-        run.cleanup = Some("pending".into());
-        self.persist(run, "worktree cleanup started after the run tab closed")?;
-        let tools = self.tools.clone();
-        let repo = run.repo.clone();
-        let branch = run.branch.clone();
-        // The base is configuration, not run state; refresh it only while the
-        // task still points at this repository.
-        let base = self
-            .config
-            .tasks
-            .get(&run.task_id)
-            .filter(|task| task.repo == run.repo)
-            .map(|task| (task.base_remote.clone(), task.base_branch.clone()));
-        let directory = self.paths.run_dir(&run.id);
-        let sender = self.worker_tx.clone();
-        let id = run.id.clone();
-        tokio::spawn(async move {
-            let log = directory.join("cleanup.log");
-            let wt_output = directory.join("wt-remove.json");
-            let files = CommandFiles {
-                log: &log,
-                wt_output: &wt_output,
-            };
-            let base = base.as_ref().map(|(remote, base_branch)| worktree::Base {
-                repo: &repo,
-                remote,
-                branch: base_branch,
-            });
-            let result = worktree::remove(&tools, &repo, base.as_ref(), &branch, &files)
-                .await
-                .map_err(|error| format!("{error:#}"));
-            let _ = sender
-                .send(WorkerEvent::Cleaned { run_id: id, result })
-                .await;
-        });
         Ok(())
     }
 
@@ -2589,7 +2680,10 @@ impl Engine {
     async fn signal_interrupt(&mut self, run: &mut RunRecord) -> Result<()> {
         if let Some(target) = &run.target {
             let tern = self.tern()?;
-            match tern.interrupt(target, run.native_session.as_ref()).await {
+            match self
+                .during_tern(tern.interrupt(target, run.native_session.as_ref()))
+                .await?
+            {
                 Ok(()) => {
                     run.interrupt_sent = true;
                     self.persist(run, "owned agent acknowledged interruption input")?;
@@ -2610,55 +2704,44 @@ impl Engine {
         Ok(())
     }
 
-    /// Count a run that failed to start. Enough in a row suspend automatic
-    /// dispatch: the queue is cancelled, later occurrences are recorded as
-    /// skipped, and one notification says how to resume.
-    fn startup_failed(&mut self, run: &RunRecord) -> Result<()> {
-        self.startup_failures += 1;
-        if self.startup_failures < STARTUP_FAILURE_LIMIT || self.dispatch_suspended.is_some() {
-            return Ok(());
-        }
-        let reason = format!(
-            "{} consecutive runs failed to start; last {}: {}",
-            self.startup_failures,
-            run.task_id,
-            shorten(run.summary.as_deref().unwrap_or("no summary"))
-        );
-        tracing::error!(%reason, "automatic dispatch suspended");
-        self.atomically(|engine| {
-            engine.cancel_queue("automatic dispatch suspended after repeated startup failures")?;
-            engine.store.enqueue_notice(&Notice::Suspended)
-        })?;
-        self.dispatch_suspended = Some(reason);
-        Ok(())
-    }
-
     /// Close a run whose prompt never reached omp: submission failed, the
     /// agent is idle and its transcript holds no message. Closing the tab
     /// discards any unsent input, so no work can follow; the worktree is
     /// removed and the task is not locked. Returns `false`, changing nothing,
     /// when the tab cannot be closed safely.
-    async fn close_unstarted(&mut self, run: &mut RunRecord, error: &str) -> Result<bool> {
+    async fn close_unstarted(
+        &mut self,
+        run: &mut RunRecord,
+        error: &str,
+        scope: Scope,
+    ) -> Result<bool> {
         let Some(target) = run.target.clone() else {
             return Ok(false);
         };
         let tern = self.tern()?;
-        if let Err(close_error) = tern.close_tab(&target, run.native_session.as_ref()).await {
+        let Some(session) = &run.native_session else {
+            return Ok(false);
+        };
+        if let Err(close_error) = self
+            .during_tern(tern.close_idle_tab_for_cleanup(&target, session))
+            .await?
+        {
             tracing::warn!(run = %run.id, error = %close_error, "unstarted run tab retained");
             return Ok(false);
         }
         run.tab_closed = true;
+        run.native_session = None;
         run.status = RunStatus::Failed;
         run.released = true;
         run.deadline = None;
         run.finished_at = Some(Utc::now());
         run.summary = Some(format!(
-            "prompt never reached omp; tab closed and worktree removed, no automatic retry: {error}"
+            "prompt never reached omp; tab closed, no automatic retry: {error}"
         ));
-        self.persist_alert(
+        self.startup_failed(
             run,
+            scope,
             "prompt never reached omp; run closed without work",
-            RunEvent::State,
         )?;
         self.start_cleanup(run)?;
         Ok(true)
@@ -2676,24 +2759,43 @@ impl Engine {
         Ok(())
     }
 
-    fn manual_task<'a>(&self, config: &'a Config, id: &str) -> Result<&'a Task> {
-        if let Some(reason) = &self.dispatch_suspended {
-            return Err(CommandError::new(ErrorCode::DispatchSuspended, format!(
-                "automatic dispatch is suspended ({reason}); fix the cause, then run `reveil daemon resume`"
-            )).into());
+    fn manual_task<'a>(
+        &self,
+        config: &'a Config,
+        invalid: &BTreeMap<String, String>,
+        id: &str,
+    ) -> Result<&'a Task> {
+        if let Some(reason) = invalid.get(id) {
+            return Err(CommandError::new(ErrorCode::ConfigInvalid, reason).into());
         }
-        Ok(config
+        let task = config
             .tasks
             .get(id)
-            .ok_or_else(|| CommandError::task_not_found(id))?)
+            .ok_or_else(|| CommandError::task_not_found(id))?;
+        if let Some(stop) = self.task_stop(task) {
+            return Err(CommandError::new(ErrorCode::DispatchSuspended, stop.message()).into());
+        }
+        Ok(task)
     }
 
     async fn command(&mut self, command: Command) -> Result<Value> {
         match command {
             Command::Status => self.status(),
             Command::Doctor => {
-                crate::doctor::daemon_checks(&self.paths, &self.config.settings.tern_session).await
+                let paths = self.paths.clone();
+                let config = Arc::clone(&self.config);
+                self.during_tern(crate::doctor::daemon_checks(
+                    &paths,
+                    &config.settings.tern_session,
+                ))
+                .await?
             }
+            Command::TestNotification => {
+                unreachable!("notification tests run outside the command loop")
+            }
+            Command::CleanupList => self.store.cleanup_list(),
+            Command::CleanupInspect { run_id } => self.store.cleanup_inspect(&run_id),
+            Command::CleanupRetry { run_id } => self.retry_cleanup(&run_id).await,
             Command::HistoryPage(query) => self
                 .store
                 .history_page(&query, |run| Ok(serde_json::to_value(self.flagged(run)?)?)),
@@ -2717,17 +2819,27 @@ impl Engine {
                 Ok(json!({"reloaded":true}))
             }
             Command::Stop => Ok(json!({"stopping":true,"agents_interrupted":false})),
-            Command::ResumeDispatch => {
-                let suspended = self.dispatch_suspended.take();
-                self.startup_failures = 0;
-                Ok(json!({"resumed": suspended.is_some(), "reason": suspended}))
+            Command::ResumeDispatch => self.resume_dispatch(Scope::Global, ""),
+            Command::ResumeScope { scope, key } => {
+                let scope = match scope.as_str() {
+                    "task" if !key.is_empty() => Scope::Task,
+                    "repo" if Path::new(&key).is_absolute() => Scope::Repo,
+                    _ => {
+                        return Err(CommandError::new(
+                            ErrorCode::InvalidArguments,
+                            "expected a task id or absolute repository path",
+                        )
+                        .into());
+                    }
+                };
+                self.resume_dispatch(scope, &key)
             }
             Command::RunPreview { task_id } => {
                 // Reload would also update cursors and discard overrides. Validate
                 // the same on-disk inputs without changing any daemon state.
-                let config = config::load(&self.paths.config)
+                let (config, invalid) = config::load_for_scheduler(&self.paths.config)
                     .map_err(|e| CommandError::from_report(e, ErrorCode::ConfigInvalid))?;
-                let task = self.manual_task(&config, &task_id)?;
+                let task = self.manual_task(&config, &invalid, &task_id)?;
                 self.check_unlocked(&task_id, None)?;
                 Ok(json!({
                     "task_id": task.id, "dry_run": true, "would_enqueue": true,
@@ -2743,7 +2855,7 @@ impl Engine {
             Command::Run { task_id } => {
                 self.reload_checked()?;
                 let config = Arc::clone(&self.config);
-                let task = self.manual_task(&config, &task_id)?;
+                let task = self.manual_task(&config, &self.task_config_errors, &task_id)?;
                 let run = self.enqueue(task, Utc::now(), true)?;
                 Ok(serde_json::to_value(run)?)
             }
@@ -2996,6 +3108,8 @@ fn occupies_slot(run: &RunRecord) -> bool {
 
 /// What dispatch does with a queued run that an execution slot is free for.
 enum Admission<'a> {
+    /// A task-local error or a stop for this task or repository.
+    Suspended(String),
     /// Its task was removed, or disabled for a scheduled run: cancelled.
     Ineligible,
     /// The run with this ID took the task lock meanwhile: skipped.
@@ -3274,6 +3388,10 @@ async fn report_worker(sender: &mpsc::Sender<WorkerEvent>, id: String, outcome: 
         Ok(()) => WorkerEvent::Finished { run_id: id },
         Err(error) => WorkerEvent::Failed {
             run_id: id,
+            scope: error
+                .downcast_ref::<Scope>()
+                .copied()
+                .unwrap_or(Scope::Global),
             error: format!("{error:#}"),
         },
     };

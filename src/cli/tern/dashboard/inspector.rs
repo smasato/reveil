@@ -1,5 +1,7 @@
 //! A selection preview. Never fetch the run's event stream to draw a row.
-use super::{Dashboard, Paths, Tab, View, button, detail, field, items, resources};
+use super::{
+    Dashboard, Paths, Tab, View, button, cleanup, detail, field, items, operations, resources,
+};
 use crate::cli::tern::{
     attention::{Category, pull_request_links},
     calendar_time, layout, local_time, model_label, relative, run_tone, status_label, timestamp,
@@ -32,6 +34,7 @@ impl Dashboard {
             && match self.tab {
                 Tab::Overview | Tab::Tasks | Tab::History => true,
                 Tab::Runs => !self.status.is_null(),
+                Tab::Cleanup => self.cleanup.inspected().is_none(),
                 Tab::Locks => !self.locks.is_null(),
                 Tab::Insights => self.insight_task.is_some(),
                 Tab::Schedule => self.upcoming.searchable() && self.upcoming.calendar().is_none(),
@@ -102,6 +105,11 @@ impl Dashboard {
                 "Adjust your search or filters to inspect an item.",
             ));
         }
+        if self.tab == Tab::Cleanup {
+            return self.cleanup.row(id).map_or(pane, |row| {
+                cleanup::details(row, !self.status.is_null(), !self.refresh_failed, true, now)
+            });
+        }
         let open = button("Open details", "open-selected")
             .variant("primary")
             .keys(["enter"])
@@ -134,6 +142,11 @@ impl Dashboard {
             if let Some(desc) = config["description"].as_str().filter(|s| !s.is_empty()) {
                 pane = pane.child(ui::text(desc).lines(3u32));
             }
+            pane = pane.children(operations::task_dispatch_notice(
+                &self.status,
+                name,
+                config["repo"].as_str().unwrap_or_default(),
+            ));
             if let Some(state) = resources::task_state(&self.status, name) {
                 pane = pane.child(state);
             }
@@ -212,6 +225,18 @@ impl Dashboard {
             pane = pane
                 .child(ui::badge(category.label()).tone(category.tone()))
                 .child(ui::text(category.hint()));
+        }
+        let pr_check = &run["pr_check"];
+        if let Some(reason) = operations::text(&pr_check["reason"]) {
+            pane = pane.child(ui::text(reason).tone(Tone::Muted));
+        }
+        for (key, label) in [
+            ("checked_at", "Last PR check"),
+            ("last_success_at", "Last successful PR check"),
+        ] {
+            if let Some(at) = timestamp(&pr_check[key]) {
+                pane = pane.child(when(label, at, now));
+            }
         }
         let mut constraints = resources::run_constraints(&self.status, run)
             .iter()

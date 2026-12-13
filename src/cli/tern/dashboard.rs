@@ -1,4 +1,5 @@
 mod chrome;
+mod cleanup;
 mod history;
 mod inspector;
 mod navigation;
@@ -12,9 +13,9 @@ use super::{
     EMPTY, Filters,
     actions::{self, Action},
     attention::ActionFilter,
-    detail, field,
+    dashboard_config, detail, field,
     insights::Insights,
-    items, lists, needs_action,
+    items, lists, needs_action, operations,
     overview::Overview,
     resources, run_detail,
     tasks::Tasks,
@@ -47,16 +48,18 @@ enum Tab {
     Schedule,
     Runs,
     History,
+    Cleanup,
     Locks,
     Insights,
 }
 
-const TABS: [(Tab, &str); 7] = [
+const TABS: [(Tab, &str); 8] = [
     (Tab::Overview, "Overview"),
     (Tab::Tasks, "Tasks"),
     (Tab::Schedule, "Schedule"),
     (Tab::Runs, "Runs"),
     (Tab::History, "History"),
+    (Tab::Cleanup, "Cleanup"),
     (Tab::Locks, "Locks"),
     (Tab::Insights, "Insights"),
 ];
@@ -97,6 +100,7 @@ struct Dashboard {
     inspector: inspector::Inspector,
     picker: Option<picker::Picker>,
     timeline: run_detail::Timeline,
+    cleanup: cleanup::Cleanup,
     locks: Value,
     task: Option<TaskDetail>,
     run: Option<Value>,
@@ -243,6 +247,7 @@ impl Dashboard {
 
     fn move_by(&mut self, step: isize) {
         if self.run.is_some()
+            || (self.tab == Tab::Cleanup && self.cleanup.inspected().is_some())
             || self
                 .task
                 .as_ref()
@@ -287,6 +292,7 @@ impl Dashboard {
                     &f.selected,
                     step,
                 ),
+                Tab::Cleanup => selection(self.cleanup.ids(f), &f.selected, step),
                 Tab::Locks => selection(
                     lists::visible_locks(self.locks(), items(&self.status["runs"]), f)
                         .filter_map(|l| l["name"].as_str()),
@@ -319,7 +325,8 @@ impl Dashboard {
                     }
                 }
                 Tab::Tasks | Tab::Schedule => {
-                    let (config, overrides) = cli::task_data(paths)?;
+                    let (config, _) = dashboard_config(paths)?;
+                    let overrides = cli::task_overrides(paths, &config);
                     if self.tab == Tab::Schedule {
                         self.upcoming.reload(paths, &config, &overrides, Utc::now());
                     } else {
@@ -334,6 +341,7 @@ impl Dashboard {
                 }
                 Tab::Runs => (), // The common header already loaded the tracked runs.
                 Tab::History | Tab::Insights => self.refresh_history(paths).await?,
+                Tab::Cleanup => self.cleanup.refresh(paths).await?,
                 Tab::Locks => {
                     self.locks = Value::Null;
                     if !self.status.is_null() {
@@ -353,6 +361,7 @@ impl Dashboard {
             .err()
             .map(|e| format!("Daemon unavailable: {e:#}"));
         self.status = status.ok().flatten().unwrap_or_default();
+        operations::hide_brief_observation(&mut self.status, Utc::now());
     }
 
     fn reading_older(&self) -> bool {
@@ -507,6 +516,17 @@ impl Dashboard {
         if self.run.is_some() || id.is_empty() {
             return Ok(());
         }
+        if self.tab == Tab::Cleanup && self.browsing() {
+            if self.cleanup.inspected().is_none()
+                && self.cleanup.ids(self.filter()).any(|row| row == id)
+            {
+                let id = id.to_owned();
+                self.cleanup.inspect(paths, &id).await?;
+                self.filter_mut().selected = id;
+                self.clear_feedback();
+            }
+            return Ok(());
+        }
         if self.reports_open() {
             if self.reports.analytics()
                 && self.insights.visible(self.filter()).any(|task| task == id)
@@ -551,6 +571,7 @@ impl Dashboard {
         self.browsing()
             && match self.tab {
                 Tab::Runs => !self.status.is_null(),
+                Tab::Cleanup => self.cleanup.inspected().is_none(),
                 Tab::Locks => !self.locks.is_null(),
                 Tab::Schedule => self.upcoming.searchable(),
                 Tab::Insights => self.insight_task.is_some() || self.reports.analytics(),
@@ -640,6 +661,7 @@ impl Dashboard {
         self.tab = tab;
         self.run = None;
         self.task = None;
+        self.cleanup.close();
         self.clear_insight_history();
         self.clear_feedback();
         self.updated = None;
@@ -717,7 +739,13 @@ impl Dashboard {
             _ => "",
         };
         if self.pending.is_some() {
-            if control == "confirm" || matches!(&input, Input::Key(k) if k.is("ctrl+enter")) {
+            let clicked = match &input {
+                Input::Event(Event::Action(a)) if a.act == "click" => a.id.as_str(),
+                _ => "",
+            };
+            if clicked == "layer.confirm-sheet.foot.confirm"
+                || matches!(&input, Input::Key(k) if k.is("ctrl+enter"))
+            {
                 let action = self.pending.take().unwrap();
                 self.preview = None;
                 self.notice = Some(
@@ -727,11 +755,58 @@ impl Dashboard {
                         .unwrap_or_else(|e| (Tone::Error, format!("Action failed: {e:#}"))),
                 );
                 self.reload(paths).await;
-            } else if control == "cancel" || matches!(&input, Input::Key(k) if k.is("escape")) {
+            } else if clicked == "layer.confirm-sheet.foot.cancel"
+                || matches!(&input, Input::Key(k) if k.is("escape"))
+            {
                 self.pending = None;
                 self.preview = None;
             }
             return Ok(true);
+        }
+        if self.browsing()
+            && let Input::Event(Event::Action(a)) = &input
+            && a.act == "click"
+        {
+            if matches!(self.tab, Tab::Overview | Tab::Runs) {
+                if control == operations::TEST_NOTIFICATION {
+                    if !self.status.is_null() {
+                        self.begin_action(paths, Action::test_notification()).await;
+                    }
+                    return Ok(true);
+                }
+                if control.starts_with(operations::RESUME_PREFIX) {
+                    if let Some(recovery) = operations::Recovery::from_click(&self.status, control)
+                    {
+                        self.begin_action(paths, Action::resume_dispatch(recovery))
+                            .await;
+                    }
+                    return Ok(true);
+                }
+            } else if self.tab == Tab::Cleanup
+                && (control.starts_with(cleanup::OPEN_RUN) || control.starts_with(cleanup::RETRY))
+            {
+                let row = self.cleanup.inspected().or_else(|| {
+                    if self.split(self.inspector.cols) {
+                        self.cleanup.row(self.selected())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(row) = row
+                    && let Some(id) = row["id"].as_str()
+                {
+                    if control == operations::action_key(cleanup::OPEN_RUN, id) {
+                        let id = id.to_owned();
+                        self.show_run(paths, &id).await?;
+                    } else if control == operations::action_key(cleanup::RETRY, id)
+                        && cleanup::can_retry(row, !self.status.is_null(), !self.refresh_failed)
+                        && let Some(action) = Action::retry_cleanup(row)
+                    {
+                        self.begin_action(paths, action).await;
+                    }
+                }
+                return Ok(true);
+            }
         }
         match control {
             "help" => self.dialog = Some(Dialog::Help),
@@ -916,7 +991,8 @@ impl Dashboard {
             return Ok(true);
         }
         let mut tab = None;
-        let mut back = control == "back";
+        let mut back = control == "back"
+            || (control == cleanup::BACK && self.browsing() && self.tab == Tab::Cleanup);
         let mut changed = false;
         match &input {
             Input::Key(k) if self.searching => {
@@ -989,21 +1065,25 @@ impl Dashboard {
                 self.show_task(paths, &e.item, None).await?;
             }
             Input::Event(event @ (Event::Select(e) | Event::Activate(e)))
-                if matches!(
-                    e.id.rsplit('.').next(),
-                    Some(
-                        "tasks"
-                            | "overview-tasks"
-                            | "overview-upcoming-rows"
-                            | "runs"
-                            | "upcoming"
-                            | "locks"
-                            | "attention"
-                            | "active"
-                            | "merging"
-                            | "insights"
-                    )
-                ) =>
+                if (e.id.ends_with(".cleanup-runs")
+                    && self.browsing()
+                    && self.tab == Tab::Cleanup
+                    && self.cleanup.inspected().is_none())
+                    || matches!(
+                        e.id.rsplit('.').next(),
+                        Some(
+                            "tasks"
+                                | "overview-tasks"
+                                | "overview-upcoming-rows"
+                                | "runs"
+                                | "upcoming"
+                                | "locks"
+                                | "attention"
+                                | "active"
+                                | "merging"
+                                | "insights"
+                        )
+                    ) =>
             {
                 if matches!(event, Event::Select(_)) && self.split(self.inspector.cols) {
                     self.searching = false;
@@ -1070,7 +1150,7 @@ impl Dashboard {
                         self.notice = Some(run_detail::open_tab(paths, &shown["run"]).await);
                     }
                 }
-                "" | "back" => (),
+                "" | "back" | cleanup::BACK => (),
                 act => {
                     let task = self.task.as_ref().filter(|_| self.run.is_none());
                     let online = !self.status.is_null();
@@ -1095,6 +1175,11 @@ impl Dashboard {
             self.navigate(paths, tab).await;
         } else if back {
             if self.run.take().is_none() && self.task.take().is_none() {
+                if self.tab == Tab::Cleanup && self.cleanup.close() {
+                    self.clear_feedback();
+                    self.move_by(0);
+                    return Ok(true);
+                }
                 if self.exit_loaded() {
                     self.clear_feedback();
                     self.move_by(0);
@@ -1521,6 +1606,164 @@ mod tests {
         assert!(app.pending.is_none());
     }
 
+    fn click(id: &str) -> Input<()> {
+        Input::Event(Event::Action(tern_sdk::wire::Action {
+            id: id.into(),
+            act: "click".into(),
+            ..Default::default()
+        }))
+    }
+
+    #[tokio::test]
+    async fn test_notification_requires_online_and_confirming_its_own_sheet() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(
+            Some(dir.path().join("config.toml")),
+            Some(dir.path().to_path_buf()),
+        )
+        .unwrap();
+        let mut app = Dashboard::default();
+        let test_button = "main.browser.list.notification-delivery.end.test-notification";
+        app.handle(&paths, click(test_button)).await.unwrap();
+        assert!(app.pending.is_none());
+
+        app.status = json!({"runs":[]});
+        app.handle(&paths, click(test_button)).await.unwrap();
+        let view = app.view(160);
+        assert!(view.plain(160).contains("Send one sample notification"));
+        drop(view);
+        app.handle(&paths, click("main.nav.confirm")).await.unwrap();
+        app.handle(&paths, Input::Key(Key::named("enter")))
+            .await
+            .unwrap();
+        assert!(app.pending.is_some());
+
+        app.handle(&paths, click("layer.confirm-sheet.foot.cancel"))
+            .await
+            .unwrap();
+        assert!(app.pending.is_none());
+        assert!(app.notice.is_none());
+    }
+
+    #[tokio::test]
+    async fn cleanup_retries_only_the_inspected_target_and_refreshes_on_rejection() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::UnixListener,
+        };
+
+        async fn reply(listener: &UnixListener, command: Value, body: Value) {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            stream.read_to_string(&mut line).await.unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["command"], command);
+            let mut response = body;
+            response["id"] = request["id"].clone();
+            stream
+                .write_all(format!("{response}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(
+            Some(dir.path().join("config.toml")),
+            Some(dir.path().to_path_buf()),
+        )
+        .unwrap();
+        let listener = UnixListener::bind(&paths.socket).unwrap();
+        let first = json!({
+            "id":"first.repo", "task_id":"first", "worktree":"/work/first", "retryable":true,
+            "reason":"Cleanup failed"
+        });
+        let other = json!({
+            "id":"other", "task_id":"other", "worktree":"/work/other", "retryable":true,
+            "reason":"Cleanup failed"
+        });
+        let mut app = Dashboard {
+            tab: Tab::Cleanup,
+            ..Default::default()
+        };
+        let status = json!({"result":{"runs":[]}});
+        let inspect = json!({"method":"cleanup_inspect", "run_id":"first.repo"});
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                async {
+                    reply(&listener, json!({"method":"status"}), status.clone()).await;
+                    reply(
+                        &listener,
+                        json!({"method":"cleanup_list"}),
+                        json!({"result":[first, other]}),
+                    )
+                    .await;
+                    reply(&listener, inspect.clone(), json!({"result":first})).await;
+                },
+                async {
+                    app.reload(&paths).await;
+                    assert_eq!(app.selected(), "first.repo");
+                    app.handle(&paths, Input::Key(Key::named("enter")))
+                        .await
+                        .unwrap();
+                    assert_eq!(app.cleanup.inspected().unwrap()["id"], "first.repo");
+                },
+            );
+        })
+        .await
+        .unwrap();
+
+        let retry = |key| {
+            format!(
+                "main.body.1.1.{}",
+                operations::action_key(cleanup::RETRY, key)
+            )
+        };
+        app.handle(&paths, click(&retry("other"))).await.unwrap();
+        assert!(app.pending.is_none());
+        app.handle(&paths, click(&retry("first.repo")))
+            .await
+            .unwrap();
+        let view = app.view(160);
+        assert!(
+            view.plain(160)
+                .contains("Retry cleanup of /work/first for first.repo?")
+        );
+        drop(view);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                async {
+                    reply(&listener, inspect, json!({"result":first})).await;
+                    reply(
+                        &listener,
+                        json!({"method":"cleanup_retry", "run_id":"first.repo"}),
+                        json!({"error":"Worktree ownership changed"}),
+                    )
+                    .await;
+                    reply(&listener, json!({"method":"status"}), status).await;
+                    reply(
+                        &listener,
+                        json!({"method":"cleanup_list"}),
+                        json!({"result":[other]}),
+                    )
+                    .await;
+                },
+                async {
+                    app.handle(&paths, click("layer.confirm-sheet.foot.confirm"))
+                        .await
+                        .unwrap();
+                },
+            );
+        })
+        .await
+        .unwrap();
+        let (tone, message) = app.notice.as_ref().unwrap();
+        assert_eq!(*tone, Tone::Error);
+        assert!(message.contains("Worktree ownership changed"));
+        assert!(app.cleanup.inspected().is_none());
+        assert_eq!(app.filter().selected, "other");
+    }
+
     #[test]
     fn run_inspector_shows_waiting_reason_and_clickable_pull_request() {
         let reason = "Waiting for the shared GPU";
@@ -1555,6 +1798,29 @@ mod tests {
                 .flat_map(|row| row.child_nodes())
                 .filter_map(|node| node.props().get("spans"))
                 .any(|spans| spans[0]["t"] == "#42" && spans[0]["href"] == url)
+        );
+    }
+
+    #[test]
+    fn manual_pr_review_shows_the_reason_and_check_in_the_inspector() {
+        let mut app = Dashboard {
+            tab: Tab::Overview,
+            status: json!({"runs":[{
+                "id":"build-1", "task_id":"build", "status":"attention",
+                "finished_at":"2026-12-13T11:55:00Z",
+                "pr_check":{
+                    "state":"manual", "reason":"Multiple pull requests",
+                    "checked_at":"2026-12-13T11:59:00Z"
+                },
+                "artifacts":["https://github.com/example/repo/pull/42", "https://github.com/example/repo/pull/43"]
+            }]}),
+            ..Default::default()
+        };
+        app.move_by(0);
+        let text = app.view(180).plain(180);
+        assert!(
+            text.contains("Multiple pull requests") && text.contains("Last PR check"),
+            "{text}"
         );
     }
 

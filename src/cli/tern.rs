@@ -8,6 +8,7 @@ mod filters;
 pub(super) mod insights;
 mod layout;
 mod lists;
+mod operations;
 mod overview;
 mod resources;
 mod run_detail;
@@ -58,6 +59,9 @@ pub(super) fn attention_rows(runs: &[Value], online: bool, all: bool) -> Value {
                 });
                 if let Some(approval) = attention::approval(run) {
                     row["approval"] = approval.clone();
+                }
+                if let Some(check) = run.get("pr_check") {
+                    row["pr_check"] = check.clone();
                 }
                 Some(row)
             })
@@ -266,36 +270,16 @@ fn time_cell(at: DateTime<Utc>, now: DateTime<Utc>) -> TextCell {
     )
 }
 
-fn outbox_notice(status: &Value, now: DateTime<Utc>) -> Option<ui::Card<()>> {
-    let outbox = &status["outbox"];
-    let mut counts = [
-        ("pending", "pending", Tone::Neutral),
-        ("retrying", "retrying", Tone::Warning),
-        ("failed", "failed (last 24h)", Tone::Error),
-    ]
-    .into_iter()
-    .filter_map(|(key, label, tone)| {
-        let count = outbox[key].as_u64().filter(|count| *count > 0)?;
-        Some((count, label, tone))
-    })
-    .peekable();
-    counts.peek()?;
-    let counts =
-        counts.map(|(count, label, tone)| ui::badge(format!("{count} {label}")).tone(tone));
-    Some(
-        layout::card("Notification delivery", ui::Icon::Bell)
-            .key("notification-delivery")
-            .child(layout::toolbar().children(counts))
-            .children(timestamp(&outbox["next_retry_at"]).map(|at| {
-                ui::text(format!(
-                    "Next retry: {} · {}",
-                    calendar_time(at, now),
-                    relative(at, now)
-                ))
-                .title(local_time_tz(at))
-                .tone(Tone::Muted)
-            })),
-    )
+fn dashboard_config(
+    paths: &crate::paths::Paths,
+) -> Result<(
+    crate::config::Config,
+    std::collections::BTreeMap<String, String>,
+)> {
+    use eyre::WrapErr;
+    crate::config::load_for_scheduler(&paths.config)
+        .wrap_err_with(|| format!("cannot load config {}", paths.config.display()))
+        .map_err(|error| super::config_error(error).into())
 }
 
 const OMP_DEFAULT: &str = "omp default";

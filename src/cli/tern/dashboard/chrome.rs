@@ -1,8 +1,8 @@
 use super::{
     ANALYSIS_REFRESH, Action, Dashboard, Dialog, EMPTY, REFRESH, TABS, Tab, actions, button,
-    detail, feedback, field, items, lists, needs_action, resources, run_detail,
+    detail, feedback, field, items, lists, needs_action, operations, resources, run_detail,
 };
-use crate::cli::tern::{layout, model_name};
+use crate::cli::tern::{layout, local_time_tz, model_name, timestamp};
 use chrono::Utc;
 use serde_json::Value;
 use tern_sdk::{
@@ -18,6 +18,7 @@ impl Tab {
             Self::Schedule => Icon::Clock,
             Self::Runs => Icon::Activity,
             Self::History => Icon::History,
+            Self::Cleanup => Icon::Trash,
             Self::Locks => Icon::Lock,
             Self::Insights => Icon::Chart,
         }
@@ -85,13 +86,17 @@ impl Dashboard {
                     segment
                 }
             };
+            let daemon = ui::seg("Daemon online")
+                .icon(Icon::Server)
+                .tone(Tone::Success)
+                .priority(8.);
+            let daemon = if let Some(at) = timestamp(&status["last_observed_at"]) {
+                daemon.title(format!("Last Tern observation: {}", local_time_tz(at)))
+            } else {
+                daemon
+            };
             bar = bar
-                .child(
-                    ui::seg("Daemon online")
-                        .icon(Icon::Server)
-                        .tone(Tone::Success)
-                        .priority(8.),
-                )
+                .child(daemon)
                 .child(
                     ui::seg(format!(
                         "Slots {} / {}",
@@ -133,6 +138,23 @@ impl Dashboard {
                         Tone::Neutral
                     }),
                 );
+            if let Some(since) =
+                operations::observing_since(status, self.paused_at.unwrap_or_else(Utc::now))
+            {
+                bar = bar.child(
+                    ui::seg("Tern observation pending")
+                        .key("scheduler-health")
+                        .icon(Icon::Clock)
+                        .tone(Tone::Warning)
+                        .priority(10.)
+                        .title(format!(
+                            "Since {}. {}",
+                            local_time_tz(since),
+                            operations::OBSERVATION_HINT
+                        ))
+                        .on_click(()),
+                );
+            }
         }
         let (text, tone) = self.update_label();
         bar.child(
@@ -225,7 +247,10 @@ impl Dashboard {
         if let Some(message) = &self.status_error {
             page = page.child(ui::text(message).tone(Tone::Error));
         } else if (!self.browsing() || self.tab != Tab::Runs)
-            && (!status["dispatch_suspended"].is_null()
+            && (operations::has_suspensions(status)
+                || status["task_config_errors"]
+                    .as_object()
+                    .is_some_and(|map| !map.is_empty())
                 || !status["config_error"].is_null()
                 || status["backend_uncertain"] == true
                 || !status["usage"]["error"].is_null())
@@ -356,11 +381,16 @@ impl Dashboard {
                         "enter",
                         if self.reports_open() {
                             "View history"
+                        } else if self.tab == Tab::Cleanup {
+                            "Inspect cleanup"
                         } else {
                             "Open details"
                         },
                     ));
                 }
+            }
+            if self.tab == Tab::Cleanup && self.cleanup.inspected().is_some() {
+                row = row.child(hint("esc", "Back to cleanup"));
             }
             row = row.child(if self.insight_task.is_some() {
                 hint("esc", "Insights")
@@ -456,9 +486,19 @@ impl Dashboard {
                 task.occurrence,
                 &task.next_run,
                 online,
-                config["id"]
-                    .as_str()
-                    .and_then(|id| resources::task_state(&self.status, id)),
+                config["id"].as_str().and_then(|id| {
+                    let pause = operations::task_dispatch_notice(
+                        &self.status,
+                        id,
+                        config["repo"].as_str().unwrap_or_default(),
+                    );
+                    let state = resources::task_state(&self.status, id);
+                    if let Some(pause) = pause {
+                        Some(ui::col().gap("sm").child(pause).children(state).into())
+                    } else {
+                        state
+                    }
+                }),
             )
         } else if self.reports_open() {
             let page = page.child(self.reports.toolbar());
@@ -475,6 +515,9 @@ impl Dashboard {
                 Tab::Schedule => self.upcoming.view(list, f, now, cols),
                 Tab::Runs if online => lists::runs(list, &self.status, Some(f), now),
                 Tab::History | Tab::Insights => self.history_view(list, now),
+                Tab::Cleanup => self
+                    .cleanup
+                    .view(list, f, online, !self.refresh_failed, now),
                 Tab::Locks if !self.locks.is_null() => {
                     lists::locks(list, self.locks(), items(&self.status["runs"]), f, now)
                 }

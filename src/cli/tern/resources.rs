@@ -28,11 +28,13 @@ pub(super) enum Constraint {
 }
 
 impl Constraint {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 14] = [
         Self::BudgetReached,
         Self::Run(Category::NeedsRecovery),
         Self::Run(Category::NeedsApproval),
         Self::Run(Category::NeedsReply),
+        Self::Run(Category::CheckUnavailable),
+        Self::Run(Category::ManualReview),
         Self::Run(Category::PrClosed),
         Self::Run(Category::WaitingForMerge),
         Self::Run(Category::Unclassified),
@@ -895,6 +897,23 @@ mod tests {
             "{approval}"
         );
         assert!(render("review").contains("Needs reply"));
+    }
+
+    #[test]
+    fn an_unhealthy_pr_watch_is_an_actionable_constraint() {
+        for (state, label) in [
+            ("unavailable", "Check unavailable"),
+            ("manual", "Manual review required"),
+        ] {
+            let run = json!({
+                "task_id": "build", "status": "attention", "auto_clear_candidate": true,
+                "pr_check": {"state": state}
+            });
+            let constraints = run_constraints(&Value::Null, &run);
+            assert!(constraints.matches(label));
+            assert!(!constraints.matches("Waiting for merge"));
+            assert_eq!(constraints.cell().text.plain(), label);
+        }
     }
 
     #[test]

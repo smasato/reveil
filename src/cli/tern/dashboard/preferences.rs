@@ -110,6 +110,7 @@ impl Dashboard {
             Tab::Schedule => self.upcoming.mode_key(),
             Tab::Runs => "runs",
             Tab::History => "history",
+            Tab::Cleanup => "cleanup",
             Tab::Locks => "locks",
             Tab::Insights if self.insight_task.is_some() => "history",
             Tab::Insights => "insights",

@@ -139,6 +139,8 @@ enum Commands {
     Schedule(ScheduleCmd),
     /// Diagnose configuration, service, daemon tools and Tern without starting a run.
     Doctor(DoctorCmd),
+    /// Inspect retained worktrees and retry safe cleanup.
+    Cleanup(CleanupCmd),
     /// List recorded runs, newest first.
     History(HistoryCmd),
     /// Show one run with its event log.
@@ -410,6 +412,33 @@ struct DoctorCmd {
     /// Also start the login shell to locate omp. This runs shell startup files.
     #[usage(long)]
     login_shell: bool,
+    /// Send a sample macOS notification. This tests handoff, not screen display.
+    #[usage(long)]
+    test_notification: bool,
+}
+
+#[derive(Debug, Args)]
+#[usage(arg_required_else_help)]
+struct CleanupCmd {
+    #[usage(subcommand)]
+    command: Option<CleanupSub>,
+}
+
+#[derive(Debug, Subcommands)]
+enum CleanupSub {
+    /// List retained worktrees, with their age and reason.
+    List,
+    /// Show a run's worktree, branch, artifacts and cleanup eligibility.
+    Inspect(CleanupRun),
+    /// Ask the daemon to retry removal, never forcing it.
+    Retry(CleanupRun),
+}
+
+#[derive(Debug, Args)]
+struct CleanupRun {
+    /// Run identifier from cleanup list.
+    #[usage(value_name = "RUN", complete = completion::runs)]
+    run: String,
 }
 
 #[derive(Debug, Args)]
@@ -633,12 +662,19 @@ enum DaemonSub {
     Status,
     /// Ask the daemon to shut down.
     Stop,
-    /// Resume automatic dispatch after repeated startup failures suspended it.
-    ///
-    /// The daemon suspends dispatch when several runs in a row fail to start;
-    /// `daemon status` shows why. Fix the cause first: occurrences skipped
-    /// meanwhile are not caught up.
-    Resume,
+    /// Resume global dispatch, or just the affected task or repository.
+    /// Fix the cause first. This does not replay missed occurrences.
+    Resume(ResumeCmd),
+}
+
+#[derive(Debug, Args)]
+struct ResumeCmd {
+    /// Resume only the named task.
+    #[usage(long, value_name = "TASK", complete = completion::tasks)]
+    task: Option<String>,
+    /// Resume only the configured repository path shown in status.
+    #[usage(long, value_name = "PATH", value_hint = usage_rs::ValueHint::DirPath)]
+    repo: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -865,7 +901,7 @@ async fn execute(cli: Cli) -> Result<()> {
             )?,
         ),
         Some(Commands::Doctor(cmd)) => {
-            let report = crate::doctor::run(&paths, cmd.login_shell).await?;
+            let report = crate::doctor::run(&paths, cmd.login_shell, cmd.test_notification).await?;
             if json {
                 outln!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -880,6 +916,57 @@ async fn execute(cli: Cli) -> Result<()> {
             let result = ipc::call(&paths, crate::model::Command::Status).await?;
             tern::emit(json, &result, tern::status)
         }
+        Some(Commands::Cleanup(cmd)) => match cmd.command {
+            None => Ok(()),
+            Some(CleanupSub::Retry(cmd)) => {
+                dispatch(&paths, Rpc::CleanupRetry { run_id: cmd.run }, json).await
+            }
+            Some(CleanupSub::Inspect(cmd)) => {
+                let item = cleanup_inventory(&paths, Some(&cmd.run)).await?;
+                emit(json, &item, || {
+                    if let Some(map) = item.as_object() {
+                        print_object(map);
+                    }
+                })
+            }
+            Some(CleanupSub::List) => {
+                let items = cleanup_inventory(&paths, None).await?;
+                emit(json, &items, || {
+                    let rows = items
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|row| {
+                            let age = row["age_seconds"]
+                                .as_u64()
+                                .map(|s| {
+                                    humantime::format_duration(std::time::Duration::from_secs(s))
+                                        .to_string()
+                                })
+                                .unwrap_or_else(|| "-".into());
+                            vec![
+                                field(row, "id"),
+                                field(row, "task_id"),
+                                age,
+                                field(row, "branch"),
+                                field(row, "worktree"),
+                                field(row, "reason"),
+                                field(row, "pull_requests"),
+                            ]
+                        })
+                        .collect::<Vec<_>>();
+                    if rows.is_empty() {
+                        outln!("no retained worktrees");
+                    } else {
+                        print_table(
+                            &["ID", "TASK", "AGE", "BRANCH", "WORKTREE", "REASON", "PR"],
+                            &rows,
+                            "",
+                        );
+                    }
+                })
+            }
+        },
         Some(Commands::History(command)) => history(command, &paths, json).await,
         Some(Commands::Show(command)) => show(command, &paths, json).await,
         Some(Commands::Daemon(command)) => daemon_command(command, paths, json).await,
@@ -1595,9 +1682,17 @@ fn task_store(paths: &Paths) -> Result<Option<Store>> {
 
 fn task_data(paths: &Paths) -> Result<(config::Config, BTreeMap<String, crate::model::Override>)> {
     let config = task_config(paths)?;
+    let overrides = task_overrides(paths, &config);
+    Ok((config, overrides))
+}
+
+fn task_overrides(
+    paths: &Paths,
+    config: &config::Config,
+) -> BTreeMap<String, crate::model::Override> {
     // Check the saved configuration here; consumers decide what is future
     // using the same reference time as their recurrence query.
-    let overrides: BTreeMap<String, crate::model::Override> = saved_overrides(&task_store(paths))
+    saved_overrides(&task_store(paths))
         .into_iter()
         .filter(|value| {
             value
@@ -1605,8 +1700,7 @@ fn task_data(paths: &Paths) -> Result<(config::Config, BTreeMap<String, crate::m
                 .is_none()
         })
         .map(|value| (value.task_id.clone(), value))
-        .collect();
-    Ok((config, overrides))
+        .collect()
 }
 
 fn task_list(paths: &Paths, json: bool) -> Result<()> {
@@ -1825,6 +1919,24 @@ async fn show(command: ShowCmd, paths: &Paths, json: bool) -> Result<()> {
     tern::emit(json, &value, tern::show)
 }
 
+async fn cleanup_inventory(paths: &Paths, id: Option<&str>) -> Result<Value> {
+    let command = match id {
+        Some(id) => Rpc::CleanupInspect { run_id: id.into() },
+        None => Rpc::CleanupList,
+    };
+    if let Some(value) = ipc::call_opt(paths, command).await? {
+        return Ok(value);
+    }
+    if id.is_none() && !paths.database.try_exists()? {
+        return Ok(json!([]));
+    }
+    let store = offline_store(paths)?;
+    match id {
+        Some(id) => store.cleanup_inspect(id),
+        None => store.cleanup_list(),
+    }
+}
+
 fn offline_store(paths: &Paths) -> Result<Store> {
     if !paths.database.try_exists()? {
         return Err(CommandError::new(ErrorCode::DaemonUnavailable, format!(
@@ -1868,8 +1980,26 @@ async fn daemon_command(command: DaemonCmd, paths: Paths, json: bool) -> Result<
             }
         }
         Some(DaemonSub::Stop) => dispatch(&paths, crate::model::Command::Stop, json).await,
-        Some(DaemonSub::Resume) => {
-            let result = ipc::call(&paths, crate::model::Command::ResumeDispatch).await?;
+        Some(DaemonSub::Resume(cmd)) => {
+            let request = match (cmd.task, cmd.repo) {
+                (None, None) => Rpc::ResumeDispatch,
+                (Some(key), None) => Rpc::ResumeScope {
+                    scope: "task".into(),
+                    key,
+                },
+                (None, Some(repo)) => Rpc::ResumeScope {
+                    scope: "repo".into(),
+                    key: crate::paths::absolute(&repo)?.display().to_string(),
+                },
+                (Some(_), Some(_)) => {
+                    return Err(CommandError::new(
+                        ErrorCode::InvalidArguments,
+                        "choose either --task or --repo, not both",
+                    )
+                    .into());
+                }
+            };
+            let result = ipc::call(&paths, request).await?;
             emit(json, &result, || {
                 if result["resumed"].as_bool() == Some(true) {
                     outln!("automatic dispatch resumed");
@@ -2115,7 +2245,13 @@ fn print_run_detail(run: &Value) {
             outln!("{key}: {}", scalar_text(value));
         }
     }
-    for key in ["artifacts", "target", "native_session"] {
+    for key in [
+        "artifacts",
+        "target",
+        "native_session",
+        "approval",
+        "pr_check",
+    ] {
         if let Some(value) = run.get(key) {
             let empty = value.is_null() || matches!(value, Value::Array(a) if a.is_empty());
             if !empty {

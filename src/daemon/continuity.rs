@@ -238,6 +238,7 @@ impl Engine {
             };
             if task.enabled
                 && task.follow_up
+                && self.task_stop(task).is_none()
                 && self.budgets.block(task, now).is_none()
                 && self.manual_due(&task.id).is_none()
                 && (!task.usage_defer || self.usage_block(task, now).is_none())

@@ -22,6 +22,10 @@ pub(super) enum Category {
     NeedsReply,
     /// The daemon watches this PR for a qualifying merge.
     WaitingForMerge,
+    /// The monitor has failed to verify the PR for several checks.
+    CheckUnavailable,
+    /// The PR does not qualify for an automatic release.
+    ManualReview,
     /// The watched PR was closed without merging. The task is still locked.
     PrClosed,
     /// The run stopped without a result to act on.
@@ -35,10 +39,12 @@ pub(super) enum Category {
 impl Category {
     /// In the order filters list them. Counts are indexed by discriminant,
     /// so this is the declaration order too.
-    pub(super) const ALL: [Self; 7] = [
+    pub(super) const ALL: [Self; 9] = [
         Self::NeedsApproval,
         Self::NeedsReply,
         Self::WaitingForMerge,
+        Self::CheckUnavailable,
+        Self::ManualReview,
         Self::PrClosed,
         Self::NeedsRecovery,
         Self::Unclassified,
@@ -63,6 +69,11 @@ impl Category {
         if status != "attention" {
             return Some(Self::NeedsRecovery);
         }
+        match run["pr_check"]["state"].as_str() {
+            Some("unavailable") => return Some(Self::CheckUnavailable),
+            Some("manual") => return Some(Self::ManualReview),
+            _ => {}
+        }
         Some(match run["auto_clear_candidate"].as_bool() {
             Some(true) => Self::WaitingForMerge,
             Some(false) if run["pr_closed_unmerged"] == true => Self::PrClosed,
@@ -81,6 +92,8 @@ impl Category {
             self,
             Self::NeedsApproval
                 | Self::NeedsReply
+                | Self::CheckUnavailable
+                | Self::ManualReview
                 | Self::PrClosed
                 | Self::NeedsRecovery
                 | Self::Unclassified
@@ -92,6 +105,8 @@ impl Category {
             Self::NeedsApproval => "Needs approval",
             Self::NeedsReply => "Needs reply",
             Self::WaitingForMerge => "Waiting for merge",
+            Self::CheckUnavailable => "Check unavailable",
+            Self::ManualReview => "Manual review required",
             Self::PrClosed => "PR closed",
             Self::NeedsRecovery => "Needs recovery",
             Self::Unclassified => "Unclassified",
@@ -113,6 +128,8 @@ impl Category {
             Self::NeedsApproval => "needs_approval",
             Self::NeedsReply => "needs_reply",
             Self::WaitingForMerge => "waiting_for_merge",
+            Self::CheckUnavailable => "check_unavailable",
+            Self::ManualReview => "manual_review",
             Self::PrClosed => "pr_closed",
             Self::NeedsRecovery => "needs_recovery",
             Self::Unclassified => "unclassified",
@@ -128,7 +145,11 @@ impl Category {
 
     pub(super) fn tone(self) -> Tone {
         match self {
-            Self::NeedsApproval | Self::NeedsReply | Self::PrClosed => Tone::Warning,
+            Self::NeedsApproval
+            | Self::NeedsReply
+            | Self::CheckUnavailable
+            | Self::ManualReview
+            | Self::PrClosed => Tone::Warning,
             Self::WaitingForMerge => Tone::Pending,
             Self::NeedsRecovery => Tone::Error,
             Self::Unclassified | Self::Released => Tone::Neutral,
@@ -142,6 +163,12 @@ impl Category {
             Self::NeedsReply => "The agent waits for an answer or a decision.",
             Self::WaitingForMerge => {
                 "PR state unverified here. The daemon releases the task only after verifying a qualifying merge and an unchanged, idle session."
+            }
+            Self::CheckUnavailable => {
+                "The daemon could not verify the pull request or its run session. The task remains locked."
+            }
+            Self::ManualReview => {
+                "The pull request does not qualify for automatic release. Review it before unblocking the task."
             }
             Self::PrClosed => {
                 "The pull request was closed without merging. The task remains locked."
@@ -309,6 +336,27 @@ mod tests {
         for claim in [json!("true"), json!(1)] {
             assert!(!waiting_for_merge(&reported(claim, json!([PR]))));
         }
+    }
+
+    #[test]
+    fn pr_check_health_overrides_the_passive_wait_in_action_filters() {
+        let mut run = reported(json!(true), json!([PR]));
+        run["pr_check"] = json!({"state": "waiting", "failures": 2});
+        assert!(waiting_for_merge(&run));
+        assert!(!needs_action(&run));
+
+        for (state, key, text) in [
+            ("unavailable", "check_unavailable", "Check unavailable"),
+            ("manual", "manual_review", "Manual review required"),
+        ] {
+            run["pr_check"]["state"] = json!(state);
+            assert_eq!(label(&run), text);
+            assert!(ActionFilter::NeedsAction.matches(&run));
+            assert!(ActionFilter::from_key(key).unwrap().matches(&run));
+            assert!(!ActionFilter::Category(Category::WaitingForMerge).matches(&run));
+        }
+        run["released"] = json!(true);
+        assert!(!needs_action(&run));
     }
 
     #[test]

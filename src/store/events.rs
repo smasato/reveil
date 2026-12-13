@@ -1,12 +1,12 @@
 //! Machine-readable decisions live alongside the human reason in v8 event JSON.
 //! Only events written before `kind` existed are identified by their old text.
 
-use super::{Store, encode_time, run_from_row};
+use super::{Store, encode_time, json_string, run_from_row};
 use crate::model::{RunRecord, RunStatus, RunTrigger};
 use crate::usage;
 use chrono::{DateTime, Utc};
 use eyre::{Context, Result};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -52,14 +52,48 @@ pub(crate) enum RunEvent<'a> {
 }
 
 #[derive(Serialize)]
-pub(super) struct Snapshot<'a> {
-    pub version: u8,
-    pub at: DateTime<Utc>,
-    pub status: RunStatus,
-    pub reason: &'a str,
-    pub run: &'a RunRecord,
+struct Snapshot<'a> {
+    version: u8,
+    at: DateTime<Utc>,
+    status: RunStatus,
+    reason: &'a str,
+    run: &'a RunRecord,
     #[serde(flatten)]
-    pub event: RunEvent<'a>,
+    event: RunEvent<'a>,
+}
+
+/// A change in what we're waiting for does not change the report or the
+/// run's revision. Its audit time is the observation time, not updated_at.
+pub(super) fn append_snapshot(
+    conn: &Connection,
+    run: &RunRecord,
+    at: DateTime<Utc>,
+    reason: &str,
+    event: RunEvent<'_>,
+) -> Result<()> {
+    let data = json_string(
+        &Snapshot {
+            version: 1,
+            at,
+            status: run.status,
+            reason,
+            run,
+            event,
+        },
+        "event",
+    )?;
+    conn.prepare_cached("INSERT INTO events (run_id, at, reason, data) VALUES (?1, ?2, ?3, ?4)")?
+        .execute(params![run.id, encode_time(at), reason, data])
+        .wrap_err("insert run event")?;
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) enum PrWait {
+    #[default]
+    Merge,
+    Review,
+    Closed,
 }
 
 pub(super) const PULLED_KIND: &str = "usage_pulled_forward";
@@ -186,15 +220,25 @@ impl Store {
     /// Only a verified observation of this report counts. A fresh report
     /// starts a new wait, even when it links the same pull request.
     pub(crate) fn pr_closed_unmerged(&self, run: &RunRecord) -> Result<bool> {
+        Ok(matches!(self.pr_wait(run)?, PrWait::Closed))
+    }
+
+    pub(super) fn pr_wait(&self, run: &RunRecord) -> Result<PrWait> {
         self.conn
             .prepare_cached(
-                "SELECT json_extract(data, '$.kind') = 'pr_closed' FROM events \
+                "SELECT json_extract(data, '$.kind') FROM events \
                  WHERE run_id = ?1 AND json_extract(data, '$.version') = 1 \
                    AND json_extract(data, '$.kind') IN ('pr_closed', 'pr_reopened', 'agent_result', 'merge_wait', 'human_wait') \
                    AND json_extract(data, '$.run.report_stamp') = ?2 \
                  ORDER BY id DESC LIMIT 1",
             )?
-            .query_row(params![run.id, run.report_stamp], |row| row.get(0))
+            .query_row(params![run.id, run.report_stamp], |row| {
+                Ok(match row.get_ref(0)?.as_str()? {
+                    "pr_closed" => PrWait::Closed,
+                    "human_wait" => PrWait::Review,
+                    _ => PrWait::Merge,
+                })
+            })
             .optional()
             .map(Option::unwrap_or_default)
             .wrap_err("read last verified PR state")

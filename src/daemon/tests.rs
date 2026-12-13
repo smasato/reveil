@@ -2,9 +2,13 @@ use super::*;
 use std::collections::BTreeMap;
 
 mod budgets;
+mod cleanup;
 mod continuity;
 mod outbox;
+mod pr_watch;
 mod preflight;
+mod scheduling;
+mod suspensions;
 
 fn fixed_time() -> DateTime<Utc> {
     "2026-10-01T23:00:04Z".parse().unwrap()
@@ -69,6 +73,7 @@ fn engine_for(paths: Paths, config: Config) -> Engine {
     let (worker_tx, _) = mpsc::channel(8);
     let (usage_tx, _) = mpsc::channel(8);
     let root = paths.config.parent().unwrap().to_path_buf();
+    let config_stamp = config::stamp(&paths.config).unwrap();
     let mut engine = Engine {
         store: Store::open(&paths.database).unwrap(),
         budgets: budget::Tracker::new(&config),
@@ -80,7 +85,7 @@ fn engine_for(paths: Paths, config: Config) -> Engine {
             ..Tools::default()
         },
         config_error: None,
-        config_stamp: None,
+        config_stamp,
         next_due: HashMap::new(),
         overrides: HashMap::new(),
         terns: HashMap::new(),
@@ -89,9 +94,12 @@ fn engine_for(paths: Paths, config: Config) -> Engine {
         worker_tx,
         backend_uncertain: false,
         queue_waiting: 0,
-        startup_failures: 0,
-        dispatch_suspended: None,
-        last_tick: fixed_time(),
+        task_config_errors: BTreeMap::new(),
+        suspensions: Vec::new(),
+        status_rx: mpsc::channel(1).1,
+        observing_since: None,
+        last_observed_at: None,
+        last_tick: Utc::now(),
         usage: None,
         usage_error: None,
         usage_fetching: false,
@@ -244,6 +252,7 @@ async fn an_unobservable_submission_keeps_its_original_deadline_and_slot() {
     engine
         .worker_event(WorkerEvent::Failed {
             run_id: run.id.clone(),
+            scope: Scope::Global,
             error: "connection disappeared after prompt write".into(),
         })
         .await
@@ -1219,6 +1228,7 @@ async fn setup_failure_before_any_tab_or_worktree_does_not_lock_the_task() {
     engine
         .worker_event(WorkerEvent::Failed {
             run_id: run.id.clone(),
+            scope: Scope::Repo,
             error: "worktree setup failed: git fetch of origin/main failed".into(),
         })
         .await
@@ -1241,6 +1251,7 @@ async fn setup_failure_after_the_worktree_exists_keeps_the_task_locked() {
     engine
         .worker_event(WorkerEvent::Failed {
             run_id: run.id.clone(),
+            scope: Scope::Global,
             error: "tab creation failed".into(),
         })
         .await
@@ -1278,6 +1289,7 @@ async fn stalled_submission(
     engine
         .worker_event(WorkerEvent::Failed {
             run_id: run.id.clone(),
+            scope: Scope::Global,
             error: "omp reported no activity within 30s of the submission".into(),
         })
         .await
@@ -1321,7 +1333,8 @@ async fn fail_startup(engine: &mut Engine, task: &Task) {
     engine
         .worker_event(WorkerEvent::Failed {
             run_id: run.id,
-            error: "worktree setup failed: git fetch of origin/main failed".into(),
+            scope: Scope::Global,
+            error: "cannot start omp".into(),
         })
         .await
         .unwrap();
@@ -1345,13 +1358,13 @@ async fn consecutive_startup_failures_suspend_dispatch_until_resumed() {
     engine.persist(&mut started, "test run finished").unwrap();
     fail_startup(&mut engine, &task).await;
     fail_startup(&mut engine, &task).await;
-    assert!(engine.dispatch_suspended.is_none());
+    assert!(engine.global_stop().is_none());
 
     let mut other = task.clone();
     other.id = "other".into();
     let queued = engine.enqueue(&other, fixed_time(), false).unwrap();
     fail_startup(&mut engine, &task).await;
-    assert!(engine.dispatch_suspended.is_some());
+    assert!(engine.global_stop().is_some());
     assert_eq!(
         engine.record(&queued.id).unwrap().status,
         RunStatus::Cancelled
@@ -1377,10 +1390,10 @@ async fn consecutive_startup_failures_suspend_dispatch_until_resumed() {
 
     let resumed = engine.command(Command::ResumeDispatch).await.unwrap();
     assert_eq!(resumed["resumed"], json!(true));
-    assert!(engine.dispatch_suspended.is_none());
+    assert!(engine.global_stop().is_none());
     fail_startup(&mut engine, &task).await;
     assert!(
-        engine.dispatch_suspended.is_none(),
+        engine.global_stop().is_none(),
         "resume restarts the failure count"
     );
 }
@@ -2696,13 +2709,14 @@ async fn a_stopping_daemon_refuses_accepted_requests_instead_of_dropping_them() 
     let listener = UnixListener::bind(&socket).unwrap();
     let (requests_tx, requests_rx) = mpsc::channel::<Incoming>(64);
     let (stop_tx, stop_rx) = oneshot::channel();
-    let server = tokio::spawn(serve(listener, requests_tx, stop_rx));
+    let (status_tx, _status_rx) = mpsc::channel(1);
+    let server = tokio::spawn(serve(listener, requests_tx, status_tx, stop_rx));
 
     // A request the main loop accepted into its queue but never handled.
     let mut client = UnixStream::connect(&socket).await.unwrap();
     let request = RpcRequest {
         id: "probe".into(),
-        command: Command::Status,
+        command: Command::Doctor,
     };
     let mut frame = serde_json::to_vec(&request).unwrap();
     frame.push(b'\n');
@@ -2737,7 +2751,7 @@ async fn the_queue_waits_while_tern_is_down_and_starts_once_it_answers() {
         let saved = engine.record(&run.id).unwrap();
         assert_eq!(saved.status, RunStatus::Queued);
         assert_eq!(saved.worktree, None);
-        assert_eq!(engine.startup_failures, 0);
+        assert!(engine.suspensions.is_empty());
         assert!(engine.backend_uncertain);
     }
     // The wait is announced once, not every round.
@@ -3390,7 +3404,13 @@ fn status_names_every_gate_and_the_runs_dispatch_will_not_start() {
         .unwrap()
         .enabled = false;
     engine.config_error = Some("unknown key `tsaks`".into());
-    engine.dispatch_suspended = Some("3 runs failed to start".into());
+    engine.suspensions.push(Suspension {
+        scope: Scope::Global,
+        key: String::new(),
+        failures: 3,
+        reason: "3 runs failed to start".into(),
+        since: fixed_time(),
+    });
     engine.backend_uncertain = true;
 
     let status = engine.status().unwrap();
@@ -3414,7 +3434,7 @@ fn status_names_every_gate_and_the_runs_dispatch_will_not_start() {
     );
 
     engine.config_error = None;
-    engine.dispatch_suspended = None;
+    engine.suspensions.clear();
     engine.backend_uncertain = false;
     let status = engine.status().unwrap();
     assert!(wait_kinds(&status, &first).is_empty());

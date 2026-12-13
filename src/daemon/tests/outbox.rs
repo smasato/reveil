@@ -1,4 +1,5 @@
 use super::*;
+use crate::daemon::outbox::test_notification;
 
 fn approval(tool: &str, target: Option<&str>, when: DateTime<Utc>, pending: usize) -> Observation {
     Observation::Live(AgentObservation {
@@ -57,7 +58,11 @@ async fn a_failed_handoff_retries_after_restart_with_the_latest_pending_count() 
     let outbox = &engine.status().unwrap()["outbox"];
     assert_eq!(outbox["pending"], 0);
     assert_eq!(outbox["retrying"], 1);
+    assert!(outbox["last_success_at"].is_null());
+    assert_eq!(outbox["last_failure_kind"], "missing_executable");
+    let failure: DateTime<Utc> = serde_json::from_value(outbox["last_failure_at"].clone()).unwrap();
     let next: DateTime<Utc> = serde_json::from_value(outbox["next_retry_at"].clone()).unwrap();
+    assert_eq!(next - failure, TimeDelta::seconds(5));
     let (paths, config) = (engine.paths.clone(), (*engine.config).clone());
     drop(engine);
 
@@ -84,10 +89,56 @@ async fn a_failed_handoff_retries_after_restart_with_the_latest_pending_count() 
     for text in ["bash", "git push", "2 pending", "Tern"] {
         assert!(log.contains(text), "{log}");
     }
+    let healthy = &engine.status().unwrap()["outbox"];
+    let success: DateTime<Utc> =
+        serde_json::from_value(healthy["last_success_at"].clone()).unwrap();
+    assert_eq!(
+        healthy,
+        &json!({
+            "pending": 0, "retrying": 0, "failed": 0, "next_retry_at": null,
+            "last_success_at": success,
+            "last_failure_at": failure,
+            "last_failure_kind": "missing_executable",
+        })
+    );
+    let database = engine.paths.database.clone();
+    drop(engine);
+    let reopened = Store::open(&database).unwrap();
+    assert_eq!(reopened.outbox_status(Utc::now()).unwrap(), *healthy);
+}
+
+#[tokio::test]
+async fn an_explicit_test_handoff_records_health_without_queueing_or_retrying() {
+    let (root, mut engine, _) = fixture();
+    let now = fixed_time();
+    let sent = test_notification(engine.tern()).await.unwrap();
+    assert_eq!(sent, json!({"ok": true}));
+    engine.store.record_notification_test(&sent, now).unwrap();
+    let log = tern_state(root.path()).join("notify.log");
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "Test notification from the reveil daemon.\n"
+    );
+
+    std::fs::write(
+        root.path().join("osascript.sh"),
+        "#!/bin/sh\nprintf '%s\\n' 'private argument' \"$@\" >&2\nexit 1\n",
+    )
+    .unwrap();
+    let failed = test_notification(engine.tern()).await.unwrap();
+    assert_eq!(failed, json!({"ok": false, "kind": "nonzero_exit"}));
+    let later = now + TimeDelta::seconds(1);
+    engine
+        .store
+        .record_notification_test(&failed, later)
+        .unwrap();
     assert_eq!(
         engine.status().unwrap()["outbox"],
         json!({
-            "pending": 0, "retrying": 0, "failed": 0, "next_retry_at": null
+            "pending": 0, "retrying": 0, "failed": 0, "next_retry_at": null,
+            "last_success_at": now,
+            "last_failure_at": later,
+            "last_failure_kind": "nonzero_exit",
         })
     );
 }

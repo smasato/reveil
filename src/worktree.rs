@@ -7,18 +7,23 @@
 //! hooks instead of prompting, and reveil never passes `--yes`.
 
 use eyre::{Context, Result, bail, eyre};
+use fs2::FileExt;
 use globset::{Candidate, GlobBuilder, GlobSet};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     ffi::OsStr,
     fs::{File, OpenOptions},
+    future::Future,
     io::Write,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     sync::{Arc, LazyLock, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{process::Command, sync::OwnedMutexGuard};
 
@@ -29,6 +34,7 @@ const SLUG_LIMIT: usize = 40;
 /// Names tried per run: the base name, then `-2` through `-100`.
 const MAX_CANDIDATES: u32 = 100;
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(600);
+const CLEANUP_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pause before the single retry of a failed base fetch.
 const FETCH_RETRY_DELAY: Duration = Duration::from_secs(10);
 
@@ -405,24 +411,317 @@ async fn refresh_base(
     fetch_base(tools, base, log, snapshot).await
 }
 
-/// Remove a successful run's worktree without forcing anything. Returns a
-/// short description of what wt did with the branch.
-///
-/// `base`, when known, is fetched again first: the run's pull request was
-/// usually merged after setup, and wt only recognizes a squash-merged branch
-/// as integrated against an up-to-date remote ref. A failed refresh does not
-/// stop the removal; it is noted in the result and the log.
-pub async fn remove(
+/// The checkout and its Git pointer must still be the ones reveil created,
+/// not a replacement at the same branch and path.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct CheckoutIdentity {
+    repo_device: u64,
+    repo_inode: u64,
+    dir_device: u64,
+    dir_inode: u64,
+    git_device: u64,
+    git_inode: u64,
+    git_created: Option<SystemTime>,
+}
+
+impl CheckoutIdentity {
+    pub(crate) fn read(repo: &Path, path: &Path) -> Result<Self> {
+        let dir = std::fs::symlink_metadata(path)
+            .wrap_err_with(|| format!("cannot read worktree path {}", path.display()))?;
+        if !dir.is_dir() {
+            bail!(
+                "worktree path is not a directory or is a symlink: {}",
+                path.display()
+            );
+        }
+        let git = std::fs::symlink_metadata(path.join(".git"))
+            .wrap_err("cannot read the worktree's Git pointer")?;
+        if !git.is_file() {
+            bail!("worktree is not a linked Git checkout");
+        }
+        let repo = std::fs::metadata(repo).wrap_err("cannot read the run's repository")?;
+        if !repo.is_dir() {
+            bail!("the run's repository is not a directory");
+        }
+        Ok(Self {
+            repo_device: repo.dev(),
+            repo_inode: repo.ino(),
+            dir_device: dir.dev(),
+            dir_inode: dir.ino(),
+            git_device: git.dev(),
+            git_inode: git.ino(),
+            git_created: git.created().ok(),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CleanupOwner {
+    Recorded(CheckoutIdentity),
+    /// v8 runs from before checkout identities were recorded. A Git pointer
+    /// newer than the saved creation event cannot belong to that run.
+    Legacy {
+        recorded_at: i64,
+    },
+}
+
+/// Before removal, a rejected attempt must release the lock immediately,
+/// even if a concurrent fork briefly inherited its descriptor. After handoff
+/// don't unlock until we have observed the foreground command exit.
+pub(crate) struct CleanupLease(Option<File>);
+
+impl CleanupLease {
+    pub(crate) fn acquire(directory: &Path) -> Result<Self> {
+        crate::paths::private_dir(directory)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(directory.join("cleanup.lock"))
+            .wrap_err("open the worktree cleanup lease")?;
+        file.try_lock_exclusive().wrap_err(
+            "a previous cleanup may still be running; wait for it to finish before retrying",
+        )?;
+        Ok(Self(Some(file)))
+    }
+
+    fn handoff(mut self) -> File {
+        self.0.take().expect("cleanup lease is consumed only once")
+    }
+}
+
+impl Drop for CleanupLease {
+    fn drop(&mut self) {
+        if let Some(file) = &self.0 {
+            let _ = file.unlock();
+        }
+    }
+}
+
+pub(crate) struct Cleanup<'a> {
+    pub repo: &'a Path,
+    pub worktree: &'a Path,
+    pub branch: &'a str,
+    pub owner: CleanupOwner,
+    /// Retained checkouts may contain private files added after the run.
+    pub protect_ignored: bool,
+}
+
+struct Checkout {
+    repo: PathBuf,
+    path: PathBuf,
+}
+
+impl Cleanup<'_> {
+    pub(crate) async fn check(&self, tools: &Tools, log: &Path) -> Result<()> {
+        self.verify(tools, log).await.map(drop)
+    }
+
+    async fn verify(&self, tools: &Tools, log: &Path) -> Result<Checkout> {
+        tokio::time::timeout(CLEANUP_CHECK_TIMEOUT, self.verify_checkout(tools, log))
+            .await
+            .wrap_err("timed out verifying worktree ownership and cleanliness")?
+    }
+
+    async fn verify_checkout(&self, tools: &Tools, log: &Path) -> Result<Checkout> {
+        if !self.repo.is_absolute() || !self.worktree.is_absolute() || self.branch.is_empty() {
+            bail!("run does not record an absolute repository, worktree path and branch");
+        }
+        let identity = CheckoutIdentity::read(self.repo, self.worktree)?;
+        let owned = match self.owner {
+            CleanupOwner::Recorded(expected) => identity == expected,
+            CleanupOwner::Legacy { recorded_at } => identity.git_created.is_some_and(|created| {
+                chrono::DateTime::<chrono::Utc>::from(created).timestamp_micros() <= recorded_at
+            }),
+        };
+        if !owned {
+            bail!(
+                "worktree ownership cannot be confirmed; checkout or Git pointer was replaced or cannot be dated"
+            );
+        }
+        let repo = std::fs::canonicalize(self.repo).wrap_err_with(|| {
+            format!(
+                "cannot resolve the run's repository {}",
+                self.repo.display()
+            )
+        })?;
+        let path =
+            std::fs::canonicalize(self.worktree).wrap_err("cannot resolve the run's worktree")?;
+        if path == repo {
+            bail!("run worktree points to its base checkout; refusing removal");
+        }
+        let (repo_root, _, common) = cleanup_git_paths(tools, &repo, log).await?;
+        let (root, git_dir, worktree_common) = cleanup_git_paths(tools, &path, log).await?;
+        if repo_root != repo
+            || root != path
+            || worktree_common != common
+            || git_dir.parent() != Some(common.join("worktrees").as_path())
+        {
+            bail!("worktree path or repository does not match the run's recorded checkout");
+        }
+        let backlink = std::fs::read(git_dir.join("gitdir"))
+            .wrap_err("cannot read the repository's worktree registration")?;
+        let backlink = Path::new(OsStr::from_bytes(
+            backlink.strip_suffix(b"\n").unwrap_or(&backlink),
+        ));
+        if std::fs::canonicalize(git_dir.join(backlink))
+            .ok()
+            .as_deref()
+            != Some(path.join(".git").as_path())
+        {
+            bail!("repository does not register this worktree path");
+        }
+        let head = cleanup_git(tools, &["symbolic-ref", "-q", "HEAD"], &path, log)
+            .await
+            .wrap_err("worktree is detached or its current branch cannot be verified")?;
+        let expected = format!("refs/heads/{}\n", self.branch);
+        if head != expected.as_bytes() {
+            bail!(
+                "worktree is no longer on the run's branch {}; restore the recorded checkout before retrying",
+                self.branch
+            );
+        }
+        for operation in [
+            "locked",
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "rebase-apply",
+            "rebase-merge",
+            "BISECT_START",
+            "sequencer",
+        ] {
+            if git_dir.join(operation).try_exists()? {
+                bail!(
+                    "worktree is locked or has an unfinished Git operation ({operation}); resolve it before retrying"
+                );
+            }
+        }
+        let status = cleanup_git(
+            tools,
+            &[
+                "-c",
+                "core.fsmonitor=false",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=normal",
+                if self.protect_ignored {
+                    "--ignored=matching"
+                } else {
+                    "--ignored=no"
+                },
+                "--ignore-submodules=none",
+            ],
+            &path,
+            log,
+        )
+        .await
+        .wrap_err("cannot check whether the worktree has local changes")?;
+        if status.starts_with(b"!! ") {
+            bail!("worktree contains ignored files; move them to a safe location before retrying");
+        }
+        if !status.is_empty() {
+            bail!(
+                "worktree has uncommitted or untracked changes; save or remove them before retrying"
+            );
+        }
+        if CheckoutIdentity::read(self.repo, self.worktree)? != identity {
+            bail!(
+                "worktree or repository changed while its cleanup was being verified; inspect it before retrying"
+            );
+        }
+        Ok(Checkout { repo, path })
+    }
+}
+
+/// Using the paths Git resolved also detects moved, nested and foreign
+/// checkouts. A worktree must have its own git-dir under this repo's common
+/// directory, and the registration must point back to this checkout.
+async fn cleanup_git_paths(
     tools: &Tools,
-    repo: &Path,
+    path: &Path,
+    log: &Path,
+) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    let output = cleanup_git(
+        tools,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--absolute-git-dir",
+            "--git-common-dir",
+        ],
+        path,
+        log,
+    )
+    .await
+    .wrap_err_with(|| format!("cannot verify Git checkout {}", path.display()))?;
+    let mut parts = output
+        .strip_suffix(b"\n")
+        .unwrap_or(&output)
+        .split(|&byte| byte == b'\n');
+    let mut next = || -> Result<PathBuf> {
+        let raw = parts
+            .next()
+            .ok_or_else(|| eyre!("git did not report checkout paths"))?;
+        let path = Path::new(OsStr::from_bytes(raw));
+        if !path.is_absolute() {
+            bail!("git did not report absolute checkout paths");
+        }
+        Ok(std::fs::canonicalize(path)?)
+    };
+    let paths = (next()?, next()?, next()?);
+    if parts.next().is_some() {
+        bail!("git reported ambiguous checkout paths");
+    }
+    Ok(paths)
+}
+
+fn local_checkout(command: &mut Command) {
+    for key in [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_NAMESPACE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        command.env_remove(key);
+    }
+    command.env("GIT_OPTIONAL_LOCKS", "0");
+}
+
+async fn cleanup_git(tools: &Tools, args: &[&str], cwd: &Path, log: &Path) -> Result<Vec<u8>> {
+    let (mut command, sink) = logged_command(&tools.git, args, cwd, log)?;
+    local_checkout(&mut command);
+    git_stdout(command, sink, args[0], log).await
+}
+
+/// Recheck after the base refresh and target the verified path, never just
+/// the branch name. wt keeps unmerged branches and independently refuses
+/// dirty worktrees. The lease follows wt through daemon shutdown/restart.
+pub(crate) async fn remove(
+    tools: &Tools,
+    cleanup: &Cleanup<'_>,
     base: Option<&Base<'_>>,
-    branch: &str,
     files: &CommandFiles<'_>,
+    lease: CleanupLease,
+    authorize: impl Future<Output = Result<()>>,
 ) -> Result<String> {
     let mut note = "";
     if let Some(base) = base {
+        let checked = cleanup.verify(tools, files.log).await?;
+        let base = Base {
+            repo: &checked.repo,
+            remote: base.remote,
+            branch: base.branch,
+        };
         let refreshed =
-            tokio::time::timeout(CLEANUP_TIMEOUT, refresh_base(tools, base, files.log, None))
+            tokio::time::timeout(CLEANUP_TIMEOUT, refresh_base(tools, &base, files.log, None))
                 .await
                 .map_err(|_| eyre!("timed out"))
                 .and_then(|status| status);
@@ -433,43 +732,63 @@ pub async fn remove(
             note = "; base refresh failed, so wt judged it against the setup-time ref";
         }
     }
+    authorize.await?;
+    let checked = cleanup.verify(tools, files.log).await?;
+    let args = [
+        OsStr::new("remove"),
+        OsStr::new("--foreground"),
+        OsStr::new("--format"),
+        OsStr::new("json"),
+        OsStr::new("--"),
+        checked.path.as_os_str(),
+    ];
+    let (mut command, sink) = logged_command(&tools.wt, &args, &checked.repo, files.log)?;
+    local_checkout(&mut command);
+    // A nonterminal, empty stdin keeps the file lock held even if the
+    // daemon dies while wt or one of its foreground hooks is still running.
+    let lease = lease.handoff();
+    command.stdin(Stdio::from(lease.try_clone()?));
     let status = tokio::time::timeout(
         CLEANUP_TIMEOUT,
-        run(
-            &tools.wt,
-            &[
-                "remove".as_ref(),
-                "--foreground".as_ref(),
-                "--format".as_ref(),
-                "json".as_ref(),
-                branch.as_ref(),
-            ],
-            repo,
-            files.log,
-            Some(files.wt_output),
-        ),
+        wait_logged(command, sink, &tools.wt, Some(files.wt_output)),
     )
     .await
-    .map_err(|_| eyre!("wt remove timed out after {CLEANUP_TIMEOUT:?}"))??;
+    .wrap_err("wt remove timed out")??;
+    // On timeout or cancellation the child may still hold stdin. Only a
+    // confirmed exit (including nonzero) makes an immediate retry safe.
+    let _ = lease.unlock();
     if !status.success() {
-        bail!(
-            "wt remove {branch} failed ({status}); worktree retained. See {}",
-            files.log.display()
-        );
+        bail!("wt remove failed ({status}); see {}", files.log.display());
+    }
+    match std::fs::symlink_metadata(&checked.path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => bail!(
+            "wt reported success but the worktree path still exists; inspect it before retrying"
+        ),
+        Err(error) => return Err(error).wrap_err("cannot verify that wt removed the worktree"),
     }
     #[derive(Deserialize)]
     struct Removed {
         branch_outcome: String,
     }
-    let removed: Vec<Removed> = serde_json::from_slice(
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Removal {
+        Single(Removed),
+        Multiple(Vec<Removed>),
+    }
+    let removed: Removal = serde_json::from_slice(
         &std::fs::read(files.wt_output)
             .wrap_err_with(|| format!("read {}", files.wt_output.display()))?,
     )
     .wrap_err("wt remove did not report its result")?;
-    let outcome = removed
-        .first()
-        .map(|entry| entry.branch_outcome.as_str())
-        .unwrap_or("unknown");
+    let outcome = match &removed {
+        Removal::Single(entry) => &entry.branch_outcome,
+        Removal::Multiple(entries) => match entries.as_slice() {
+            [entry] => &entry.branch_outcome,
+            _ => bail!("wt remove did not report one worktree result"),
+        },
+    };
     Ok(format!("worktree removed; branch {outcome}{note}"))
 }
 
@@ -488,7 +807,16 @@ async fn run(
     log: &Path,
     stdout: Option<&Path>,
 ) -> Result<ExitStatus> {
-    let (mut command, mut sink) = logged_command(program, arguments, cwd, log)?;
+    let (command, sink) = logged_command(program, arguments, cwd, log)?;
+    wait_logged(command, sink, program, stdout).await
+}
+
+async fn wait_logged(
+    mut command: Command,
+    mut sink: File,
+    program: &Path,
+    stdout: Option<&Path>,
+) -> Result<ExitStatus> {
     let out = match stdout {
         Some(path) => OpenOptions::new()
             .write(true)
@@ -512,7 +840,16 @@ async fn run(
 
 /// Capture stdout only for local git plumbing; stderr stays in the log.
 async fn git_output(tools: &Tools, args: &[&str], repo: &Path, log: &Path) -> Result<Vec<u8>> {
-    let (mut command, mut sink) = logged_command(&tools.git, args, repo, log)?;
+    let (command, sink) = logged_command(&tools.git, args, repo, log)?;
+    git_stdout(command, sink, args[0], log).await
+}
+
+async fn git_stdout(
+    mut command: Command,
+    mut sink: File,
+    subcommand: &str,
+    log: &Path,
+) -> Result<Vec<u8>> {
     let output = command
         .stdout(Stdio::piped())
         .spawn()
@@ -524,7 +861,7 @@ async fn git_output(tools: &Tools, args: &[&str], repo: &Path, log: &Path) -> Re
     if !output.status.success() {
         bail!(
             "git {} failed ({}); see {}",
-            args[0],
+            subcommand,
             output.status,
             log.display()
         );
@@ -666,7 +1003,10 @@ done
 dir="$PWD/../wt-$(printf %s "$branch" | tr / -)"
 case "$cmd" in
   switch) git branch --no-track "$branch" "$base" >/dev/null && mkdir -p "$dir" && printf '{"path":"%s"}\n' "$dir" ;;
-  remove) rm -rf "$dir" && printf '[{"branch":"%s","branch_outcome":"deleted"}]\n' "$branch" ;;
+  remove)
+    case "$branch" in "${PWD%/*}"/wt-*) ;; *) exit 1 ;; esac
+    rm -rf "$branch" && printf '[{"branch_outcome":"deleted"}]\n'
+    ;;
 esac
 "#
             .to_string()
@@ -1008,6 +1348,52 @@ esac
         assert!(log.contains("Cannot prompt for approval"), "{log}");
     }
 
+    fn link_prepared<'a>(repo: &'a Path, prepared: &'a Prepared) -> Cleanup<'a> {
+        // Only fixture setup: the stand-in wt creates the branch and an
+        // empty dir, so give cleanup a real linked Git checkout to verify.
+        std::fs::remove_dir(&prepared.path).unwrap();
+        git(
+            repo,
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "worktree",
+                "add",
+                "-q",
+                "--",
+                prepared.path.to_str().unwrap(),
+                &prepared.branch,
+            ],
+        );
+        Cleanup {
+            repo,
+            worktree: &prepared.path,
+            branch: &prepared.branch,
+            owner: CleanupOwner::Recorded(CheckoutIdentity::read(repo, &prepared.path).unwrap()),
+            protect_ignored: false,
+        }
+    }
+
+    #[test]
+    fn rejected_cleanup_releases_the_lease_but_running_wt_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let lease = CleanupLease::acquire(dir.path()).unwrap();
+        let inherited = lease.0.as_ref().unwrap().try_clone().unwrap();
+        drop(lease);
+
+        // A descriptor inherited before exec must not block the next retry.
+        let wt_stdin = CleanupLease::acquire(dir.path()).unwrap().handoff();
+        drop(inherited);
+        let blocked = CleanupLease::acquire(dir.path()).err().unwrap();
+        assert!(
+            blocked
+                .to_string()
+                .contains("previous cleanup may still be running")
+        );
+        drop(wt_stdin);
+        let _next = CleanupLease::acquire(dir.path()).unwrap();
+    }
+
     #[tokio::test]
     async fn cleanup_reports_the_branch_outcome_or_the_failure() {
         let root = tempfile::tempdir().unwrap();
@@ -1023,18 +1409,21 @@ esac
             log: &log,
             wt_output: &output,
         };
+        let cleanup = link_prepared(&repo, &prepared);
+        let lease = || CleanupLease::acquire(root.path()).unwrap();
         let failing = tools(fake_wt(root.path(), true));
-        assert!(
-            remove(&failing, &repo, None, &prepared.branch, &files)
-                .await
-                .is_err()
-        );
+        let first = lease();
+        let _inherited = first.0.as_ref().unwrap().try_clone().unwrap();
+        let error = remove(&failing, &cleanup, None, &files, first, async { Ok(()) })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("wt remove failed"), "{error:#}");
         assert!(
             prepared.path.is_dir(),
             "a failed cleanup keeps the worktree"
         );
         assert_eq!(
-            remove(&ok, &repo, None, &prepared.branch, &files)
+            remove(&ok, &cleanup, None, &files, lease(), async { Ok(()) })
                 .await
                 .unwrap(),
             "worktree removed; branch deleted"
@@ -1054,6 +1443,9 @@ esac
         let offline = prepare_in(root.path(), &repo, &ok, "offline", 1, &taken)
             .await
             .unwrap();
+        let merged_cleanup = link_prepared(&repo, &merged);
+        let offline_cleanup = link_prepared(&repo, &offline);
+        let lease = || CleanupLease::acquire(root.path()).unwrap();
         // The pull request lands on origin after setup fetched the base.
         let other = root.path().join("other");
         git(
@@ -1092,9 +1484,11 @@ esac
             branch: "main",
         };
         assert_eq!(
-            remove(&ok, &repo, Some(&base), &merged.branch, &files)
-                .await
-                .unwrap(),
+            remove(&ok, &merged_cleanup, Some(&base), &files, lease(), async {
+                Ok(())
+            })
+            .await
+            .unwrap(),
             "worktree removed; branch deleted"
         );
         assert_eq!(
@@ -1103,9 +1497,11 @@ esac
             "wt must judge the branch against the merged base"
         );
         std::fs::remove_dir_all(root.path().join("origin.git")).unwrap();
-        let removed = remove(&ok, &repo, Some(&base), &offline.branch, &files)
-            .await
-            .unwrap();
+        let removed = remove(&ok, &offline_cleanup, Some(&base), &files, lease(), async {
+            Ok(())
+        })
+        .await
+        .unwrap();
         assert!(
             removed.starts_with("worktree removed; branch deleted; base refresh failed"),
             "{removed}"

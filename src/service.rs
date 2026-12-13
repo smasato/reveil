@@ -558,7 +558,8 @@ mod launchd {
                     self.paths.socket.display()
                 );
             }
-            config::load(&self.paths.config)
+            // Enforce the same file-level safety boundary as daemon run.
+            config::load_for_scheduler(&self.paths.config)
                 .wrap_err("refusing service start: invalid configuration")?;
             let metadata = std::fs::metadata(&self.paths.config)?;
             if !metadata.is_file() || metadata.uid() != self.uid || metadata.mode() & 0o022 != 0 {

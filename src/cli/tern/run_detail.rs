@@ -1,5 +1,7 @@
 //! A run's outcome, recovery context and audit history.
 
+mod follow;
+
 use super::{
     EMPTY,
     attention::{self, Category},
@@ -13,6 +15,7 @@ use crate::{
     store::RunEvent,
     tern::Tern,
 };
+use chrono::{DateTime, Utc};
 use eyre::{Result, bail};
 use serde::Deserialize;
 use serde_json::Value;
@@ -223,7 +226,7 @@ fn notice(run: &Value, interactive: bool) -> Option<ui::TextNode<()>> {
     let next = match category {
         // The badge already says it.
         Category::Released => return None,
-        Category::WaitingForMerge => "",
+        Category::WaitingForMerge | Category::ManualReview => "",
         Category::NeedsReply if run["tab_closed"] != true && (!interactive || has_tab(run)) => {
             " Respond in the run's Tern tab to continue."
         }
@@ -323,6 +326,56 @@ fn outcome(run: &Value, interactive: bool) -> Option<ui::Card<()>> {
         identity(run, false)
     };
     Some(card.children(summary.map(ui::text::<()>)).children(notice))
+}
+
+fn deadline_countdown(run: &Value, now: DateTime<Utc>) -> Option<String> {
+    if !matches!(run["status"].as_str(), Some("starting" | "working")) {
+        return None;
+    }
+    let left = timestamp(&run["deadline"])? - now;
+    Some(if left > chrono::TimeDelta::zero() {
+        let remaining = left.as_seconds_f64().ceil() as u64;
+        format!("{} remaining", format_duration(remaining))
+    } else if left < chrono::TimeDelta::zero() {
+        let elapsed = (-left).num_seconds() as u64;
+        if elapsed == 0 {
+            "Overdue by less than 1s".into()
+        } else {
+            format!("Overdue by {}", format_duration(elapsed))
+        }
+    } else {
+        "Deadline reached".into()
+    })
+}
+
+fn pr_check_card(run: &Value) -> Option<ui::Card<()>> {
+    let check = &run["pr_check"];
+    if !check.is_object() {
+        return None;
+    }
+    let category = Category::of(run)?;
+    let mut info = ui::kv()
+        .item(
+            "Last checked",
+            timestamp(&check["checked_at"]).map_or_else(|| "Not recorded".into(), local_time_tz),
+        )
+        .item(
+            "Last successful check",
+            timestamp(&check["last_success_at"])
+                .map_or_else(|| "Not recorded".into(), local_time_tz),
+        );
+    if let Some(failures) = check["failures"].as_u64() {
+        info = info.item("Consecutive failures", failures.to_string());
+    }
+    if let Some(reason) = nonblank(&check["reason"]) {
+        info = info.item("Reason", reason);
+    }
+    Some(
+        layout::card("PR check health", Icon::Link)
+            .key("run-pr-health")
+            .end(ui::badge(category.label()).tone(category.tone()))
+            .child(info),
+    )
 }
 
 fn status_icon(status: &str) -> Icon {
@@ -439,16 +492,23 @@ enum Section {
     #[default]
     Overview,
     Events,
+    Timeline,
     Execution,
 }
 
 impl Section {
-    const ALL: [Self; 3] = [Self::Overview, Self::Events, Self::Execution];
+    const ALL: [Self; 4] = [
+        Self::Overview,
+        Self::Events,
+        Self::Timeline,
+        Self::Execution,
+    ];
 
     fn tab(self) -> (&'static str, &'static str) {
         match self {
             Self::Overview => ("overview", "Overview"),
             Self::Events => ("events", "Events"),
+            Self::Timeline => ("timeline", "Timeline"),
             Self::Execution => ("execution", "Execution"),
         }
     }
@@ -507,6 +567,7 @@ pub(super) struct Timeline {
     origin: Option<Value>,
     update: Option<Value>,
     history: Option<History>,
+    follow: follow::Panel,
     logs: Vec<RunLog>,
     selected_log: Option<String>,
 }
@@ -525,10 +586,11 @@ impl Timeline {
     }
 
     async fn select(&mut self, paths: &Paths, shown: &mut Value, section: Section) -> Result<()> {
-        if section == Section::Events && self.history.is_none() {
-            self.latest_events(paths, shown).await?;
-        } else if section == Section::Execution {
-            self.load_logs(paths, run_id(shown)?);
+        match section {
+            Section::Events if self.history.is_none() => self.latest_events(paths, shown).await?,
+            Section::Timeline => self.follow.refresh(paths, run_id(shown)?).await?,
+            Section::Execution => self.load_logs(paths, run_id(shown)?),
+            _ => (),
         }
         self.section = section;
         Ok(())
@@ -578,6 +640,9 @@ impl Timeline {
             self.update = snapshot.update;
         }
         shown["run"] = snapshot.run;
+        if self.section == Section::Timeline {
+            self.follow.refresh(paths, run_id(shown)?).await?;
+        }
         Ok(())
     }
 
@@ -654,9 +719,13 @@ impl Timeline {
             Section::Overview => page
                 .children(approval_card(run, true))
                 .children(outcome(run, true))
+                .children(pr_check_card(run))
                 .children(artifact_card(run, true))
                 .child(self.details(run)),
             Section::Events => page.child(self.activity()),
+            Section::Timeline => {
+                page.child(self.follow.view(run["id"].as_str().unwrap_or_default()))
+            }
             Section::Execution => page
                 .child(
                     layout::card("Execution details", Icon::Gear)
@@ -716,6 +785,9 @@ impl Timeline {
         }
         for (label, value) in facts(run, RUN_DETAILS) {
             info = info.item(label, value.into_owned());
+        }
+        if let Some(countdown) = deadline_countdown(run, Utc::now()) {
+            info = info.item("Execution budget", countdown);
         }
         let mut details = layout::card("Run details", Icon::Info)
             .key("run-details")
@@ -1005,6 +1077,141 @@ mod tests {
         assert!(unknown.contains("Unclassified:"));
         assert!(unknown.contains("only a running daemon can tell which"));
         assert!(!unknown.contains("Respond in the run's Tern tab"));
+    }
+
+    #[test]
+    fn execution_budget_counts_down_to_the_stored_deadline_only_while_active() {
+        let deadline: DateTime<Utc> = "2030-04-07T09:03:12Z".parse().unwrap();
+        let mut run = json!({"status": "starting", "deadline": deadline});
+        let budget = |run: &Value, offset| {
+            deadline_countdown(run, deadline + chrono::TimeDelta::milliseconds(offset))
+        };
+        assert_eq!(budget(&run, -10_200).as_deref(), Some("11s remaining"));
+        assert_eq!(budget(&run, 0).as_deref(), Some("Deadline reached"));
+        run["status"] = json!("working");
+        assert_eq!(
+            budget(&run, 200).as_deref(),
+            Some("Overdue by less than 1s")
+        );
+        assert_eq!(budget(&run, 12_000).as_deref(), Some("Overdue by 12s"));
+        for inactive in ["queued", "attention", "timed_out", "success"] {
+            run["status"] = json!(inactive);
+            assert_eq!(budget(&run, 12_000), None);
+        }
+        run["status"] = json!("working");
+        run["deadline"] = Value::Null;
+        assert_eq!(budget(&run, -10_000), None);
+    }
+
+    #[test]
+    fn overview_shows_pr_observation_health_without_inventing_a_success() {
+        let checked: DateTime<Utc> = "2030-04-07T09:03:12Z".parse().unwrap();
+        let previous = checked - chrono::TimeDelta::minutes(3);
+        let mut run = json!({
+            "status": "attention",
+            "pr_check": {
+                "state": "unavailable",
+                "checked_at": checked,
+                "last_success_at": previous,
+                "failures": 3,
+                "reason": "Authentication failed",
+            }
+        });
+        let text = render(run.clone());
+        for expected in [
+            "PR check health",
+            "Check unavailable",
+            "Consecutive failures",
+            "Authentication failed",
+            &local_time_tz(checked),
+            &local_time_tz(previous),
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        run["pr_check"]["last_success_at"] = Value::Null;
+        let text = render(run.clone());
+        assert!(text.lines().any(|line| line.contains("Last successful check") && line.contains("Not recorded")));
+        run["pr_check"]["state"] = json!("waiting");
+        run["pr_closed_unmerged"] = json!(true);
+        run["auto_clear_candidate"] = json!(false);
+        let text = render(run.clone());
+        assert!(text.contains("PR closed") && !text.contains("Waiting for merge"));
+        run["pr_check"] = Value::Null;
+        assert!(!render(run).contains("PR check health"));
+    }
+
+    #[tokio::test]
+    async fn timeline_opens_related_runs_from_either_member_and_refreshes_the_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(&dir);
+        let at = DateTime::UNIX_EPOCH;
+        let original = recorded("original", "report", at, RunStatus::NoChanges);
+        let follow_up = FollowUp {
+            task_id: original.task_id.clone(),
+            key: "ci".into(),
+            reason: "CI checks were pending".into(),
+            reference: Some("https://example.test/checks/3".into()),
+            due_at: at + chrono::TimeDelta::minutes(5),
+            expires_at: at + FOLLOW_UP_LIFETIME,
+            source_run: original.id.clone(),
+            attempt: 1,
+        };
+        let mut child = recorded("check", "report", follow_up.due_at, RunStatus::Queued);
+        let mut store = Store::open(&paths.database).unwrap();
+        store.save(&original, "Waiting on CI").unwrap();
+        store
+            .save_event(
+                &child,
+                "Check queued",
+                RunEvent::FollowUpQueued {
+                    follow_up: &follow_up,
+                },
+            )
+            .unwrap();
+
+        let mut timeline = Timeline::default();
+        let mut shown = timeline.open(&paths, &original.id).await.unwrap();
+        let overview = timeline.page(ui::col(), &shown).plain(180);
+        assert!(overview.contains("[Overview]") && overview.contains("Timeline"));
+        assert!(!overview.contains("Active execution"));
+
+        let select = pick_section(Section::Timeline);
+        timeline.event(&paths, &mut shown, &select).await.unwrap();
+        let case = timeline.page(ui::col(), &shown);
+        let text = case.plain(180);
+        assert!(text.contains("[Timeline]") && text.contains("Follow-up case"));
+        assert!(text.contains("CI checks were pending"));
+        assert!(text.contains("Queued"));
+        let wire = case.regions()[0].unwrap().to_json().to_string();
+        assert!(wire.contains("jump-run-check"));
+        assert!(!wire.contains("jump-run-original"));
+
+        child.status = RunStatus::Success;
+        child.artifacts.push("https://example.test/checks/3".into());
+        child.finished_at = Some(follow_up.due_at);
+        store
+            .save_event(&child, "CI passed", RunEvent::AgentResult)
+            .unwrap();
+        store
+            .note(
+                &child.id,
+                follow_up.due_at,
+                "follow-up resolved",
+                json!({"follow_up_resolved": true}),
+            )
+            .unwrap();
+        timeline.refresh(&paths, &mut shown).await.unwrap();
+        let text = timeline.page(ui::col(), &shown).plain(180);
+        assert!(text.contains("Resolved"));
+        assert_eq!(text.matches("https://example.test/checks/3").count(), 1);
+
+        let mut shown = timeline.open(&paths, &child.id).await.unwrap();
+        timeline.event(&paths, &mut shown, &select).await.unwrap();
+        let case = timeline.page(ui::col(), &shown);
+        let wire = case.regions()[0].unwrap().to_json().to_string();
+        assert!(case.plain(180).contains("CI checks were pending"));
+        assert!(wire.contains("jump-run-original"));
+        assert!(!wire.contains("jump-run-check"));
     }
 
     #[tokio::test]

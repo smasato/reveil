@@ -20,7 +20,7 @@ use crate::store::Store;
 use crate::store::history::{HistoryQuery, TimeField, check_run_fields};
 
 /// What Tern reads of a run to tell whether it needs action.
-const JUDGED_BY: [&str; 7] = [
+const JUDGED_BY: [&str; 8] = [
     "status",
     "released",
     "awaiting_stop",
@@ -28,6 +28,7 @@ const JUDGED_BY: [&str; 7] = [
     "artifacts",
     "auto_clear_candidate",
     "pr_closed_unmerged",
+    "pr_check",
 ];
 
 fn invalid(message: impl Into<String>) -> eyre::Report {
@@ -405,7 +406,7 @@ mod tests {
         // What only a daemon judges can be asked for without one.
         command.cursor = None;
         command.limit = 1;
-        command.fields = Some("id,auto_clear_candidate,pr_closed_unmerged".into());
+        command.fields = Some("id,auto_clear_candidate,pr_closed_unmerged,pr_check".into());
         let unjudged = query(&command, &paths).await.unwrap();
         assert_eq!(
             unjudged,
@@ -413,6 +414,7 @@ mod tests {
                 "id": "unclassified",
                 "auto_clear_candidate": null,
                 "pr_closed_unmerged": null,
+                "pr_check": null,
             }])
         );
 

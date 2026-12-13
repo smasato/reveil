@@ -131,6 +131,8 @@ fn run_completion_filters_by_command_and_lock_owner() {
     );
     for (line, expected) in [
         ("reveil show do", vec!["done"]),
+        ("reveil cleanup inspect ab", vec!["abc"]),
+        ("reveil cleanup inspect active", vec![]),
         ("reveil resume ", vec!["xyz"]),
         ("reveil clear --if-status failed ", vec!["abc"]),
         ("reveil interrupt --if-status queued ", vec!["pending"]),

@@ -1,4 +1,4 @@
-//! Read-only scheduler diagnostics. Shell startup is an explicit opt-in.
+//! Scheduler diagnostics. Shell startup and a notification handoff are explicit opt-ins.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -17,6 +17,7 @@ use tokio::time::timeout;
 use crate::{
     config, ipc,
     model::Command,
+    notify::{self, FailureKind},
     paths::Paths,
     store::Store,
     tern::{self, Tern},
@@ -25,6 +26,7 @@ use crate::{
 const IPC_TIMEOUT: Duration = Duration::from_secs(5);
 const TERN_TIMEOUT: Duration = Duration::from_secs(2);
 const SHELL_TIMEOUT: Duration = Duration::from_secs(5);
+const NOTIFICATION_TEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -57,6 +59,8 @@ struct Check {
     hint: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<FailureKind>,
 }
 
 impl Check {
@@ -67,6 +71,7 @@ impl Check {
             message,
             hint: None,
             path: None,
+            kind: None,
         }
     }
 
@@ -116,7 +121,7 @@ impl fmt::Display for Report {
     }
 }
 
-pub async fn run(paths: &Paths, login_shell: bool) -> Result<Report> {
+pub async fn run(paths: &Paths, login_shell: bool, test_notification: bool) -> Result<Report> {
     // Config errors can contain excerpts of the TOML, including prompts.
     let (configuration, needs_gh) = match config::load(&paths.config) {
         Ok(config) => (
@@ -142,7 +147,8 @@ pub async fn run(paths: &Paths, login_shell: bool) -> Result<Report> {
         database(paths),
     ];
     let observed = launch_agent(paths, &mut checks, needs_gh).await;
-    scheduler(paths, observed, needs_gh, &mut checks).await;
+    let daemon_verified = scheduler(paths, observed, needs_gh, &mut checks).await;
+    checks.push(notification_test(paths, test_notification, daemon_verified).await);
     checks.push(omp(login_shell).await);
     Ok(Report { checks })
 }
@@ -305,7 +311,7 @@ async fn scheduler(
     observed: Option<Option<Value>>,
     needs_gh: Option<bool>,
     checks: &mut Vec<Check>,
-) {
+) -> bool {
     let name = "daemon";
     let status = match observed {
         Some(status) => Ok(status),
@@ -319,13 +325,13 @@ async fn scheduler(
                     .hint("Start it with `reveil daemon run` or `reveil service install`."),
             );
             skip_daemon_tools(checks, needs_gh, "The daemon is stopped.");
-            return;
+            return false;
         }
         Err(_) => {
             checks.push(Check::new(name, Problem, "The daemon did not return status over IPC.")
                 .hint("Check the daemon's log and that the CLI and daemon use compatible reveil versions."));
             skip_daemon_tools(checks, needs_gh, "Daemon status could not be verified.");
-            return;
+            return false;
         }
     };
     let matches_path = |field: &str, path: &Path| {
@@ -351,7 +357,7 @@ async fn scheduler(
             needs_gh,
             "The daemon identity could not be verified.",
         );
-        return;
+        return false;
     }
     checks.push(Check::new(
         name,
@@ -388,7 +394,7 @@ async fn scheduler(
             needs_gh,
             "No diagnostics from this daemon; verify the CLI and daemon versions match.",
         );
-        return;
+        return true;
     };
     checks.push(tool_check("git", probe.git));
     checks.push(tool_check("wt", probe.wt));
@@ -432,6 +438,70 @@ async fn scheduler(
             "Tern answered and the configured session exists.",
         ),
     });
+    true
+}
+
+async fn notification_test(paths: &Paths, opt_in: bool, daemon_verified: bool) -> Check {
+    let name = "notification_test";
+    if !opt_in {
+        return Check::new(name, Unchecked, "No notification test requested.")
+            .hint("Use `reveil doctor --test-notification` to send one sample notification.");
+    }
+    let unavailable = || {
+        Check::new(
+            name,
+            Problem,
+            "No notification sent: a verified daemon is required.",
+        )
+        .hint("Start the daemon for the selected config and state directory, then retry.")
+    };
+    if !daemon_verified {
+        return unavailable();
+    }
+    let no_result = || {
+        Check::new(
+            name,
+            Problem,
+            "The daemon did not report a notification test result.",
+        )
+        .hint("Check the CLI and daemon versions before retrying; the sample may already have been sent.")
+    };
+    let outcome = match timeout(
+        NOTIFICATION_TEST_TIMEOUT,
+        ipc::call_opt(paths, Command::TestNotification),
+    )
+    .await
+    {
+        Ok(Ok(Some(value))) => match notify::test_handoff(&value) {
+            Ok(outcome) => outcome,
+            Err(_) => return no_result(),
+        },
+        Ok(Ok(None)) => return unavailable(),
+        _ => return no_result(),
+    };
+    match outcome {
+        Ok(()) => Check::new(
+            name,
+            Status::Ok,
+            "The daemon handed the sample to macOS; display was not verified.",
+        )
+        .hint("If it did not appear, check macOS notification settings and Focus."),
+        Err(kind) => {
+            let message = match kind {
+                FailureKind::EnvironmentUnavailable => {
+                    "The daemon's notification environment is unavailable."
+                }
+                FailureKind::MissingExecutable => "The daemon could not find osascript.",
+                FailureKind::PermissionDenied => "The daemon was not permitted to run osascript.",
+                FailureKind::SpawnFailed => "The daemon could not run osascript.",
+                FailureKind::Timeout => "osascript did not finish in time.",
+                FailureKind::NonzeroExit => "osascript did not accept the notification handoff.",
+            };
+            let mut check = Check::new(name, Problem, message);
+            check.kind = Some(kind);
+            check
+        }
+    }
 }
 
 fn skip_daemon_tools(checks: &mut Vec<Check>, needs_gh: Option<bool>, reason: &'static str) {

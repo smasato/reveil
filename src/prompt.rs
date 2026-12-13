@@ -1,6 +1,7 @@
 //! Instructions for work inside a daemon-prepared worktree and
 //! business-result reporting.
 
+use chrono::{DateTime, SecondsFormat, Utc};
 use std::path::Path;
 
 use crate::model::{FollowUp, Reschedule, RunRecord, RunTrigger, Task, TaskHold, TaskMemory};
@@ -277,7 +278,8 @@ part of this prompt. If the read output stops early and offers to continue \
 any other work before you have read all of it. If you later lose track of \
 these instructions, for example after context compaction, read the file \
 again. Your final report goes to {result_path} as the file's Reporting \
-section describes.",
+section describes. {timing}",
+        timing = segment_timing(run, Utc::now()),
         task_id = run.task_id,
         run_id = run.id,
         instructions = instructions.display(),
@@ -302,8 +304,9 @@ This is a manual resume of reveil run {run_id} (task {task_id}, segment \
 {initial_prompt} (a short pointer to it, or a read that stopped early, does \
 not count), read the whole file. It is a saved copy for recovery, not a new \
 task. Do not repeat completed external effects such as commits, pushes or PR \
-creation. The report path inside it belongs to the first segment: ignore it \
-and report only to {result_path}, also after any later human reply.\n\
+creation. Ignore the old deadline and report path in the saved instructions. \
+Use this segment's deadline and report only to {result_path}, also after \
+any later human reply.\n\
 - Keep working only in the existing worktree {worktree} on branch {branch}. \
 Never create another branch or worktree, never modify the primary checkout \
 at {repo}, and never move or close this run tab.\n\
@@ -337,14 +340,29 @@ work is still pending is taken as final once you stop:\n\
     )
 }
 
-fn timeout_note(run: &RunRecord) -> String {
-    let budget = humantime::format_duration(std::time::Duration::from_secs(run.timeout_secs));
+fn segment_timing(run: &RunRecord, now: DateTime<Utc>) -> String {
+    let started = run.started_at.expect("prompts require a started segment");
+    let deadline = run.deadline.expect("a started segment has a deadline");
+    let remaining = (deadline - now).num_seconds().max(0) as u64;
+    let timestamp = |at: DateTime<Utc>| at.to_rfc3339_opts(SecondsFormat::AutoSi, true);
     format!(
-        "The scheduler enforces a {budget} budget for this segment \
-externally and may interrupt at any time. If you receive an interrupt or \
+        "Segment {} started at {}. Hard deadline: {}. As of {}, {} remaining \
+(setup time included). The deadline, not this estimate, controls; do not restart the timer.",
+        run.segment,
+        timestamp(started),
+        timestamp(deadline),
+        timestamp(now),
+        humantime::format_duration(std::time::Duration::from_secs(remaining)),
+    )
+}
+
+fn timeout_note(run: &RunRecord) -> String {
+    format!(
+        "{} The scheduler may interrupt at any time. If you receive an interrupt or \
 timeout notice before the final outcome is known, leave the worktree intact \
 and, if you still can, write result.json with outcome needs_attention, \
-summarizing what is done and what remains."
+summarizing what is done and what remains.",
+        segment_timing(run, Utc::now())
     )
 }
 
@@ -369,6 +387,7 @@ mod tests {
             "scheduled_at": "2026-01-02T00:00:00Z", "created_at": "2026-01-02T00:00:00Z",
             "updated_at": "2026-01-02T00:00:00Z", "status": "working", "repo": "/repo",
             "timeout_secs": 1200, "branch": "job/audit", "result_path": "/runs/fresh/result.json",
+            "started_at":"2026-01-02T00:00:00Z", "deadline":"2026-01-02T00:20:00Z",
             "artifacts": [], "released": false, "prompt_submitted": false, "saw_activity": false,
             "tab_closed": false, "segment": 1, "awaiting_stop": false, "interrupt_sent": false,
             "manual": false,
@@ -450,5 +469,20 @@ mod tests {
 
         let resumed = resume(&run, worktree, Path::new("/runs/fresh/instructions"), false);
         assert!(!resumed.contains("memory-source") && !resumed.contains("check-source"));
+
+        run.timeout_secs = 1800;
+        run.segment = 2;
+        let start = "2026-01-03T01:30:00Z".parse::<DateTime<Utc>>().unwrap();
+        run.started_at = Some(start);
+        run.deadline = Some(start + chrono::TimeDelta::minutes(30));
+        let timing = segment_timing(&run, start + chrono::TimeDelta::minutes(8));
+        assert!(timing.contains("2026-01-03T01:30:00Z"));
+        assert!(timing.contains("2026-01-03T02:00:00Z"));
+        assert!(timing.contains("22m remaining"), "{timing}");
+        assert!(segment_timing(&run, start + chrono::TimeDelta::hours(1)).contains("0s remaining"));
+        let resume = resume(&run, worktree, Path::new("/runs/fresh/instructions"), false);
+        assert!(resume.contains("Segment 2 started at 2026-01-03T01:30:00Z"));
+        assert!(!resume.contains("00:20:00Z"));
+        assert!(pointer(&run, worktree).contains("Hard deadline: 2026-01-03T02:00:00Z"));
     }
 }

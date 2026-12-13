@@ -1,4 +1,5 @@
 //! The same list drives buttons, keyboard shortcuts and eligibility checks.
+use super::operations::{self, Recovery};
 use crate::{
     cli, ipc,
     model::{Command, RunAction, RunControls, RunGuard, RunStatus},
@@ -110,6 +111,12 @@ enum Operation {
         key: String,
         reservation: String,
         due_at: DateTime<Utc>,
+    },
+    ResumeDispatch(Recovery),
+    TestNotification,
+    RetryCleanup {
+        run_id: String,
+        worktree: String,
     },
 }
 
@@ -315,6 +322,21 @@ impl Action {
         }))
     }
 
+    pub(super) fn resume_dispatch(recovery: Recovery) -> Self {
+        Self(Operation::ResumeDispatch(recovery))
+    }
+
+    pub(super) fn test_notification() -> Self {
+        Self(Operation::TestNotification)
+    }
+
+    pub(super) fn retry_cleanup(row: &Value) -> Option<Self> {
+        Some(Self(Operation::RetryCleanup {
+            run_id: operations::text(&row["id"])?.into(),
+            worktree: operations::text(&row["worktree"])?.into(),
+        }))
+    }
+
     pub(super) fn from_event(
         key: &str,
         task: Option<&Value>,
@@ -344,7 +366,7 @@ impl Action {
     }
 
     pub(super) fn label(&self) -> &'static str {
-        match self.0 {
+        match &self.0 {
             Operation::Control {
                 kind: Kind::Delay(30),
                 ..
@@ -360,6 +382,9 @@ impl Action {
             Operation::Control { kind, .. } => kind.label(),
             Operation::ClearMemory { .. } => "Clear memory",
             Operation::CancelFollowUp { .. } => "Cancel follow-up",
+            Operation::ResumeDispatch(recovery) => recovery.label(),
+            Operation::TestNotification => "Send test notification",
+            Operation::RetryCleanup { .. } => "Retry cleanup",
         }
     }
 
@@ -377,7 +402,10 @@ impl Action {
     pub(super) fn dangerous(&self) -> bool {
         match self.0 {
             Operation::Control { kind, .. } => kind.dangerous(),
-            Operation::ClearMemory { .. } | Operation::CancelFollowUp { .. } => true,
+            Operation::ClearMemory { .. }
+            | Operation::CancelFollowUp { .. }
+            | Operation::RetryCleanup { .. } => true,
+            Operation::ResumeDispatch(_) | Operation::TestNotification => false,
         }
     }
 
@@ -398,6 +426,20 @@ impl Action {
                 return format!(
                     "Cancel follow-up {key} for {task_id}, due {}? The regular schedule and other follow-ups are kept.",
                     super::local_time(*due_at),
+                );
+            }
+            Operation::ResumeDispatch(recovery) => {
+                return format!(
+                    "Clear the dispatch suspension for {}? Queued runs may start. Other suspensions stay in place.",
+                    recovery.target()
+                );
+            }
+            Operation::TestNotification => {
+                return "Send one sample notification from this daemon? This checks delivery to the notification backend, not whether you saw it.".into();
+            }
+            Operation::RetryCleanup { run_id, worktree } => {
+                return format!(
+                    "Retry cleanup of {worktree} for {run_id}? The daemon will only remove the worktree if its safety checks pass."
                 );
             }
         };
@@ -499,6 +541,72 @@ impl Action {
                         super::field(&result, "key"),
                         super::field(&result, "task_id")
                     ),
+                ));
+            }
+            Operation::ResumeDispatch(recovery) => {
+                let target = recovery.target();
+                let status = ipc::call(paths, Command::Status).await?;
+                if !recovery.is_current(&status) {
+                    return Ok((
+                        Warning,
+                        format!(
+                            "The suspension for {target} changed. Review the current status before resuming."
+                        ),
+                    ));
+                }
+                let result = ipc::call(paths, recovery.command()).await?;
+                return Ok(if result["resumed"] == true {
+                    (Success, format!("Cleared dispatch suspension for {target}"))
+                } else {
+                    (Warning, format!("No suspension remained for {target}"))
+                });
+            }
+            Operation::TestNotification => {
+                let result = ipc::call(paths, Command::TestNotification).await?;
+                return match result["ok"].as_bool() {
+                    Some(true) => Ok((
+                        Success,
+                        "Test accepted by the notification backend (not a display receipt)".into(),
+                    )),
+                    Some(false) => Ok((
+                        ui::Tone::Error,
+                        format!(
+                            "Test notification failed: {}",
+                            operations::failure_label(&result["kind"])
+                                .unwrap_or("Unclassified delivery error")
+                        ),
+                    )),
+                    None => Err(eyre::eyre!(
+                        "Daemon did not report a test notification result"
+                    )),
+                };
+            }
+            Operation::RetryCleanup { run_id, worktree } => {
+                let current = ipc::call(
+                    paths,
+                    Command::CleanupInspect {
+                        run_id: run_id.clone(),
+                    },
+                )
+                .await?;
+                if current["id"] != run_id
+                    || current["retryable"] != true
+                    || current["worktree"] != worktree
+                {
+                    return Ok((
+                        Warning,
+                        "This cleanup record changed. Review the current inventory before retrying.".into(),
+                    ));
+                }
+                let result = ipc::call(paths, Command::CleanupRetry { run_id }).await?;
+                if result["cleanup"] != "pending" {
+                    return Err(eyre::eyre!(
+                        "Daemon did not confirm that cleanup was queued"
+                    ));
+                }
+                return Ok((
+                    Success,
+                    format!("Cleanup queued for {}", super::field(&result, "id")),
                 ));
             }
         };

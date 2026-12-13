@@ -4,7 +4,9 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use reveil::{ipc, model, paths::Paths, store::Store};
-use serde_json::Value;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
 
 const REVEIL: &str = env!("CARGO_BIN_EXE_reveil");
 const TERN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/tern/fake-tern.sh");
@@ -74,9 +76,14 @@ impl Fixture {
     }
 
     fn doctor(&self) -> (ExitStatus, Value) {
+        self.doctor_with(&[])
+    }
+
+    fn doctor_with(&self, flags: &[&str]) -> (ExitStatus, Value) {
         let output = self
             .command(&self.cli_bin)
             .args(["--json", "doctor"])
+            .args(flags)
             .output()
             .unwrap();
         let report = serde_json::from_slice(&output.stdout)
@@ -140,9 +147,27 @@ fn stopped_daemon_leaves_tools_unchecked_without_creating_state() {
             .unwrap()
             .contains("not running")
     );
-    for name in ["database", "git", "wt", "tern_connection", "omp"] {
+    for name in [
+        "database",
+        "git",
+        "wt",
+        "tern_connection",
+        "notification_test",
+        "omp",
+    ] {
         assert_eq!(check(&report, name)["status"], "unchecked", "{report}");
     }
+
+    let (status, report) = fixture.doctor_with(&["--test-notification"]);
+    assert_eq!(status.code(), Some(1));
+    let test = check(&report, "notification_test");
+    assert_eq!(test["status"], "problem", "{report}");
+    assert!(
+        test["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("No notification sent")
+    );
     assert!(!fixture.paths.state_dir.exists());
     assert!(!fixture.tern.join("calls.log").exists());
 
@@ -166,7 +191,73 @@ async fn running_daemon_distinguishes_unreachable_tern_from_missing_tools() {
         assert_eq!(check(&report, name)["status"], "ok", "{report}");
     }
     assert_eq!(check(&report, "tern_connection")["status"], "problem");
+    assert_eq!(check(&report, "notification_test")["status"], "unchecked");
+    let status = ipc::call(&fixture.paths, model::Command::Status)
+        .await
+        .unwrap();
+    assert!(status["outbox"]["last_success_at"].is_null());
+    assert!(status["outbox"]["last_failure_at"].is_null());
     fixture.assert_read_only_tern_probe();
+}
+
+#[tokio::test]
+async fn doctor_requests_one_sample_from_the_daemon_only_when_opted_in() {
+    let fixture = Fixture::new();
+    std::fs::create_dir(&fixture.paths.state_dir).unwrap();
+    let listener = UnixListener::bind(&fixture.paths.socket).unwrap();
+    for opt_in in [false, true] {
+        let mut cli = tokio::process::Command::from(fixture.command(&fixture.cli_bin));
+        cli.kill_on_drop(true).args(["--json", "doctor"]);
+        if opt_in {
+            cli.arg("--test-notification");
+        }
+        let (output, samples) = tokio::time::timeout(Duration::from_secs(5), async {
+            let output = cli.output();
+            tokio::pin!(output);
+            let mut samples = 0;
+            loop {
+                tokio::select! {
+                    output = &mut output => break (output.unwrap(), samples),
+                    accepted = listener.accept() => {
+                        let (stream, _) = accepted.unwrap();
+                        let (reader, mut writer) = stream.into_split();
+                        let mut line = String::new();
+                        BufReader::new(reader).read_line(&mut line).await.unwrap();
+                        let request: Value = serde_json::from_str(&line).unwrap();
+                        let result = match request["command"]["method"].as_str().unwrap() {
+                            "status" => json!({
+                                "pid": 1,
+                                "config": fixture.paths.config,
+                                "state_dir": fixture.paths.state_dir,
+                            }),
+                            "doctor" => Value::Null,
+                            "test_notification" => {
+                                samples += 1;
+                                json!({"ok": true})
+                            }
+                            method => panic!("unexpected doctor request: {method}"),
+                        };
+                        let reply = json!({"id": request["id"], "result": result});
+                        writer.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                    }
+                }
+            }
+        })
+        .await
+        .expect("doctor finished against the stand-in daemon");
+        assert_eq!(samples, if opt_in { 1 } else { 0 });
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let test = check(&report, "notification_test");
+        assert_eq!(test["status"], if opt_in { "ok" } else { "unchecked" });
+        if opt_in {
+            assert!(
+                test["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("display was not verified")
+            );
+        }
+    }
 }
 
 #[tokio::test]

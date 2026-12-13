@@ -89,7 +89,8 @@ static EVENTS: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT at, reason, {KIND}, json_extract(data, '$.status'), \
          json_extract(data, '$.run.released'), json_extract(data, '$.run.segment'), \
-         json_extract(data, '$.run.finished_at') IS NOT NULL \
+         json_extract(data, '$.run.finished_at') IS NOT NULL, \
+         json_extract(data, '$.run.started_at') \
          FROM events WHERE run_id = ?1 ORDER BY id"
     )
 });
@@ -137,7 +138,23 @@ impl Trail {
             if event_segment < last_segment {
                 continue;
             }
+            let new_segment = event_segment > last_segment;
             last_segment = event_segment;
+            // A resume takes its slot at started_at, before saving the event.
+            // The same interval should not count as execution and as waiting.
+            let wait_end = if new_segment
+                && let Some(wait) = open
+                && let Some(start) = row.get_ref(7)?.as_str_or_null()?
+            {
+                let start = start.parse::<DateTime<Utc>>()?;
+                if start >= wait.since {
+                    start.min(at)
+                } else {
+                    at
+                }
+            } else {
+                at
+            };
             if before.is_some_and(|before| at < before) {
                 trail.status_before = Some(status);
             }
@@ -152,8 +169,8 @@ impl Trail {
                 };
                 // The same wait goes on until an event says that the run
                 // now waits for something else.
-                if open.is_none_or(|wait| asks.is_some() && asks != wait.kind) {
-                    close(&mut open, &mut trail.waits, at);
+                if open.is_none_or(|wait| new_segment || asks.is_some() && asks != wait.kind) {
+                    close(&mut open, &mut trail.waits, wait_end);
                     open = Some(Wait {
                         kind: asks,
                         since: at,
@@ -161,7 +178,7 @@ impl Trail {
                     });
                 }
             } else {
-                close(&mut open, &mut trail.waits, at);
+                close(&mut open, &mut trail.waits, wait_end);
             }
             if held && awaits_human(status) {
                 trail.blocked_since.get_or_insert(at);

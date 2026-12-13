@@ -56,7 +56,7 @@ async fn occurrence(engine: &mut Engine, task: &Task) -> (RunRecord, bool) {
         let summary = done.summary.as_deref().unwrap_or_default();
         assert!(summary.contains("worktree setup failed"), "{summary}");
         // The stand-in's failures say nothing about dispatch.
-        engine.startup_failures = 0;
+        engine.store.startup_succeeded(&run).unwrap();
         finish(
             engine,
             &run,
@@ -65,6 +65,24 @@ async fn occurrence(engine: &mut Engine, task: &Task) -> (RunRecord, bool) {
         );
     }
     (done, started)
+}
+
+#[tokio::test]
+async fn checkout_access_failures_are_scoped_at_the_failing_operation() {
+    for (commands, expected) in [(vec!["true".into()], Scope::Task), (vec![], Scope::Repo)] {
+        let (root, mut engine, task) = fixture();
+        let task = configure(&mut engine, &task, |task| {
+            task.repo = root.path().join("missing");
+            task.preflight = commands;
+        });
+        for _ in 0..STARTUP_FAILURE_LIMIT {
+            let run = starting_run(&mut engine, &task);
+            let failed = drive(&mut engine, &run, None).await;
+            assert_eq!(failed.status, RunStatus::Failed);
+        }
+        assert_eq!(engine.task_stop(&task).unwrap().scope, expected);
+        assert!(engine.global_stop().is_none());
+    }
 }
 
 #[tokio::test]

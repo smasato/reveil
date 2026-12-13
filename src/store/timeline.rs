@@ -9,7 +9,7 @@ use rusqlite::{Statement, params};
 
 use super::events::{FOLLOW_UP_KIND, KIND, PULLED_KIND};
 use super::{AGENT_STARTED, Store, decode_json, decode_time, encode_time};
-use crate::model::{FollowUp, NativeSession, RunStatus};
+use crate::model::{FollowUp, NativeSession, RunRecord, RunStatus};
 
 mod calendar;
 
@@ -248,6 +248,32 @@ fn sample(
 }
 
 impl Store {
+    /// Actual execution up to the recorded finish or interruption intent,
+    /// over every segment. Waiting for a reply or for an interrupt to settle
+    /// is not execution, even when the latter still reserves a slot.
+    pub(super) fn execution_time(&self, run: &RunRecord, now: DateTime<Utc>) -> Result<TimeDelta> {
+        let mut segments = self.conn.prepare_cached(SEGMENTS)?;
+        let mut elapsed = 0;
+        let state = closed_slots(&mut segments, &run.id, |slot| {
+            if let Some(end) = slot.sample_end {
+                elapsed += (end - slot.start).max(0);
+            }
+            Ok(())
+        })
+        .wrap_err_with(|| format!("read execution segments for {}", run.id))?;
+        let end = if run.status.holds_slot() {
+            Some(now)
+        } else {
+            run.finished_at
+        };
+        if (state.number != Some(i64::from(run.segment)) || !state.released)
+            && let (Some(start), Some(end)) = (run.started_at, end)
+        {
+            elapsed += (encode_time(end) - encode_time(start)).max(0);
+        }
+        Ok(TimeDelta::microseconds(elapsed))
+    }
+
     /// For each of `task_ids` with history, how its latest `limit` settled
     /// runs of `sampled` since `since` turned out. Manual runs say nothing
     /// about the schedule, and a missed record stands for an interval the

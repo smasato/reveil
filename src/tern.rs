@@ -141,8 +141,13 @@ impl Inspect {
     /// Older launches could be restored directly as omp, outside the guard.
     /// Opening their transcript a second time makes omp fork it on disk.
     fn ensure_unclaimed(&self, transcript: &Path) -> Result<()> {
+        self.ensure_unclaimed_except(transcript, None)
+    }
+
+    fn ensure_unclaimed_except(&self, transcript: &Path, except: Option<u64>) -> Result<()> {
         for pane in &self.panes {
-            if pane.exited.is_none()
+            if Some(pane.pane) != except
+                && pane.exited.is_none()
                 && (pane.omp_session_file.as_deref() == Some(transcript)
                     || pane.args.windows(2).any(|pair| {
                         matches!(pair[0].as_str(), "--restore" | "--resume")
@@ -150,7 +155,7 @@ impl Inspect {
                     }))
             {
                 bail!(
-                    "saved conversation is open in Tern pane {}; inspect and close that pane before resuming",
+                    "saved conversation is open in Tern pane {}; inspect and close that pane first",
                     pane.pane
                 );
             }
@@ -210,8 +215,11 @@ impl Tern {
         }
     }
 
-    /// Show a macOS notification: Tern has no notification command.
-    pub async fn notify(&self, message: &str) -> Result<()> {
+    /// Hand off a macOS notification: Tern has no notification command.
+    pub async fn notify(
+        &self,
+        message: &str,
+    ) -> std::result::Result<(), crate::notify::FailureKind> {
         crate::notify::show(&self.inner.programs.osascript, message).await
     }
 
@@ -696,6 +704,32 @@ impl Tern {
         target: &TernTarget,
         expected: Option<&NativeSession>,
     ) -> Result<()> {
+        self.close_tab_checked(target, expected, false).await
+    }
+
+    /// Cleanup must not close a run that a human started working in again
+    /// after the successful result was recorded.
+    pub(crate) async fn close_idle_tab_for_cleanup(
+        &self,
+        target: &TernTarget,
+        expected: &NativeSession,
+    ) -> Result<()> {
+        self.close_tab_checked(target, Some(expected), true).await
+    }
+
+    pub(crate) async fn verify_cleanup_unclaimed(&self, native: &NativeSession) -> Result<()> {
+        *self.inner.inspected.lock().await = None;
+        self.inspect()
+            .await?
+            .ensure_unclaimed(Path::new(&native.value))
+    }
+
+    async fn close_tab_checked(
+        &self,
+        target: &TernTarget,
+        expected: Option<&NativeSession>,
+        require_idle: bool,
+    ) -> Result<()> {
         // Decide on what Tern holds now, not on a cached inspection.
         *self.inner.inspected.lock().await = None;
         let own = match self.located(target).await? {
@@ -703,11 +737,27 @@ impl Tern {
                 bail!("the run's pane is gone; what remains of its tab cannot be checked")
             }
             Some((_, Seat::Foreign)) => bail!("the run tab's pane runs another command"),
+            Some((pane, Seat::Exited(_))) if require_idle => match observation(target, expected)? {
+                Observation::Live(AgentObservation {
+                    native_session: Some(_),
+                    ..
+                }) => pane,
+                _ => bail!("the exited agent's conversation cannot be confirmed"),
+            },
             Some((pane, Seat::Exited(_))) => pane,
             Some((pane, Seat::Alive)) => match observation(target, expected)? {
                 Observation::IdentityChanged => {
                     bail!("omp runs another conversation than the run's")
                 }
+                Observation::Live(AgentObservation { status, .. })
+                    if require_idle && status != "idle" =>
+                {
+                    bail!(
+                        "the run's agent is not idle; wait for it to finish before retrying cleanup"
+                    )
+                }
+                Observation::Live(_) => pane,
+                _ if require_idle => bail!("the run's agent state cannot be confirmed"),
                 _ => pane,
             },
         };
@@ -723,6 +773,17 @@ impl Tern {
             }
         }
         let inspect = self.inspect().await?;
+        if require_idle
+            && !inspect.sessions.iter().any(|session| {
+                session.name == target.session
+                    && session
+                        .tabs
+                        .iter()
+                        .any(|tab| tab.blocks.iter().any(|block| block.id == own))
+            })
+        {
+            bail!("the run's pane is no longer in its recorded Tern session");
+        }
         let shared = inspect
             .sessions
             .iter()
@@ -733,6 +794,9 @@ impl Tern {
         if shared {
             bail!("the run tab holds a pane reveil did not start; nothing was closed");
         }
+        if require_idle && let Some(expected) = expected {
+            inspect.ensure_unclaimed_except(Path::new(&expected.value), Some(own))?;
+        }
         self.mutate(&["close", "--window", &target.window, &own.to_string()])
             .await?;
         for pane in &ours[1..] {
@@ -740,6 +804,9 @@ impl Tern {
                 .mutate(&["close", "--window", &target.window, &pane.to_string()])
                 .await
             {
+                if require_idle {
+                    return Err(error).wrap_err("another launch pane could not be safely closed");
+                }
                 tracing::warn!(pane, %error, "refused launch pane retained");
             }
         }
@@ -814,7 +881,10 @@ fn resume_key(state: &State) -> Result<&str> {
 
 /// What the launch's omp last reported, as the daemon's observation. Only
 /// meaningful while the launch's pane is alive.
-fn observation(target: &TernTarget, expected: Option<&NativeSession>) -> Result<Observation> {
+pub(crate) fn observation(
+    target: &TernTarget,
+    expected: Option<&NativeSession>,
+) -> Result<Observation> {
     let Some(state) = launch::state(&target.launch_dir, &target.launch_id)? else {
         return Ok(unknown());
     };

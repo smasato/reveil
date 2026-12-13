@@ -3,8 +3,8 @@ use super::{
     attention::{self, ActionFilter, Category, needs_action},
     calendar_time,
     facets::{Repositories, Status, StatusCounts, StatusScope, run_status},
-    field, format_duration, items, layout, local_time, outbox_notice, relative, resources,
-    run_tone, scalar_text, status_label, time_cell, timestamp,
+    field, format_duration, items, layout, local_time, local_time_tz, operations, relative,
+    resources, run_tone, scalar_text, status_label, time_cell, timestamp,
 };
 use crate::model::RunStatus;
 use chrono::{DateTime, Utc};
@@ -101,7 +101,9 @@ fn matches_run_scope(run: &Value, f: &Filters, status: &str) -> bool {
         && (f.matches(
             ["task_id", "id", "branch", "repo", "summary", "status"].map(|k| text(run, k)),
         ) || (status.contains('_') && f.matches([status_label(status).as_str()]))
-            || f.matches([attention::label(run)])
+            || f.matches(
+                std::iter::once(attention::label(run)).chain(run["pr_check"]["reason"].as_str()),
+            )
             || attention::pull_requests(run)
                 .any(|pull_request| f.matches([pull_request.url, pull_request.label().as_str()])))
 }
@@ -241,15 +243,15 @@ fn action_options(live: Option<&[Value]>, action: ActionFilter) -> Vec<SelectOpt
         SelectOption::new("", "Any"),
         SelectOption::new(ActionFilter::NeedsAction.key(), "Needs action"),
     ];
-    let mut present = 0u8;
+    let mut present = [false; Category::ALL.len()];
     if let Some(runs) = live {
         for category in runs.iter().filter_map(Category::of) {
-            present |= 1 << category as u8;
+            present[category as usize] = true;
         }
     }
     for category in Category::ALL {
         if live.is_none()
-            || present & (1 << category as u8) != 0
+            || present[category as usize]
             || action == ActionFilter::Category(category)
         {
             actions.push(SelectOption::new(category.filter(), category.label()));
@@ -470,7 +472,7 @@ pub(super) fn runs(
             blocked.insert(text(run, "task_id"));
         }
     }
-    let paused = !value["dispatch_suspended"].is_null() || !value["config_error"].is_null();
+    let (dispatch, dispatch_tone) = operations::dispatch_state(value, now);
     let blocked = || {
         StatItem::new("Blocked tasks", blocked.len().to_string()).sub("Includes active and queued")
     };
@@ -488,11 +490,7 @@ pub(super) fn runs(
             .child(
                 layout::toolbar()
                     .child(ui::badge(format!("Daemon · PID {}", value["pid"])).tone(Tone::Success))
-                    .child(if paused {
-                        ui::badge("Dispatch paused").tone(Tone::Warning)
-                    } else {
-                        ui::badge("Dispatch enabled").tone(Tone::Success)
-                    }),
+                    .child(ui::badge(format!("Dispatch: {dispatch}")).tone(dispatch_tone.clone())),
             );
     }
     if value["backend_uncertain"] == true {
@@ -500,14 +498,17 @@ pub(super) fn runs(
     }
     for (label, reason) in [
         ("Config error", &value["config_error"]),
-        ("Dispatch suspended", &value["dispatch_suspended"]),
         ("Usage error", &value["usage"]["error"]),
     ] {
         if let Some(message) = reason.as_str() {
             page = page.child(ui::text(format!("{label}: {message}")).tone(Tone::Error));
         }
     }
-    page = page.children(outbox_notice(value, now));
+    page = page
+        .children(operations::observation(value, now))
+        .children(operations::dispatch_suspensions(value, now, !standalone))
+        .children(operations::task_config_errors(value))
+        .children(operations::notifications(value, now, !standalone));
     page = match filters {
         Some(f) => {
             let summary = layout::summary([
@@ -527,14 +528,7 @@ pub(super) fn runs(
                         }),
                     "summary-run-needs",
                 ),
-                (
-                    if paused {
-                        StatItem::new("Dispatch", "Paused").tone(Tone::Warning)
-                    } else {
-                        StatItem::new("Dispatch", "Enabled").tone(Tone::Success)
-                    },
-                    "",
-                ),
+                (StatItem::new("Dispatch", dispatch).tone(dispatch_tone), ""),
             ]);
             let repo = Repositories::new(runs.iter().map(|run| text(run, "repo")), &f.repo);
             let page = filtered_runs(page.child(summary), repo, Vec::new(), runs, f, None, now);
@@ -545,6 +539,9 @@ pub(super) fn runs(
     let mut details = ui::kv()
         .item("Config", field(value, "config"))
         .item("State", field(value, "state_dir"));
+    if let Some(at) = timestamp(&value["last_observed_at"]) {
+        details = details.item("Last Tern observation", local_time_tz(at));
+    }
     if !standalone {
         details = details.item("Daemon PID", field(value, "pid"));
     }

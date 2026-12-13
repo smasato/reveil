@@ -198,8 +198,8 @@ pub(super) fn tasks<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
     let Some(paths) = input.paths() else {
         return Vec::new();
     };
-    let mut tasks = config::load(&paths.config)
-        .map(|c| c.tasks)
+    let mut tasks = config::load_for_scheduler(&paths.config)
+        .map(|(config, _)| config.tasks)
         .unwrap_or_default();
     let command = command(ctx);
     if command == "reschedule" && input.clear {
@@ -260,16 +260,31 @@ pub(super) fn follow_up_keys<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
 
 pub(super) fn runs<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
     let input = Input::at(ctx);
+    let Some(paths) = input.paths() else {
+        return Vec::new();
+    };
     let selection = match command(ctx) {
+        "inspect" | "retry" => {
+            let Ok(serde_json::Value::Array(items)) =
+                Store::open_readonly(&paths.database).and_then(|store| store.cleanup_list())
+            else {
+                return Vec::new();
+            };
+            return items
+                .into_iter()
+                .filter_map(|row| {
+                    let id = row["id"].as_str()?.to_owned();
+                    id.starts_with(ctx.prefix)
+                        .then(|| Candidate::described(id, super::field(&row, "task_id")))
+                })
+                .collect();
+        }
         "show" | "wait" => RunSelection::History,
         "resume" => RunSelection::Action(RunAction::Resume, input.guard),
         "interrupt" => RunSelection::Action(RunAction::Interrupt, input.guard),
         "clear" => RunSelection::Action(RunAction::Clear, input.guard),
         "acquire" => RunSelection::Running,
         _ => return Vec::new(),
-    };
-    let Some(paths) = input.paths() else {
-        return Vec::new();
     };
     Store::open_readonly(&paths.database)
         .and_then(|store| store.run_choices(selection, ctx.prefix))

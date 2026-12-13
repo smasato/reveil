@@ -37,7 +37,7 @@ const CANDIDATE: &str = "auto_clear_candidate";
 const CLOSED: &str = "pr_closed_unmerged";
 
 /// What only a daemon judges of a run.
-const JUDGED: [&str; 2] = [CANDIDATE, CLOSED];
+const JUDGED: [&str; 3] = [CANDIDATE, CLOSED, "pr_check"];
 
 /// When the first event that shows the run finished was saved. A resume
 /// clears `finished_at` and the next result replaces it; this stays.
@@ -98,9 +98,9 @@ pub struct HistoryQuery {
     /// Only runs that still hold their task's lock.
     pub unreleased: bool,
     /// Only these fields of every run, in this order: any field a run has,
-    /// `first_result_at`, and the `auto_clear_candidate` and
-    /// `pr_closed_unmerged` a daemon judges. `None` returns the entire run,
-    /// including `first_result_at` when ordering by that timestamp.
+    /// `first_result_at`, and the `auto_clear_candidate`, `pr_closed_unmerged`
+    /// and `pr_check` a daemon judges. `None` returns the entire run, including
+    /// `first_result_at` when ordering by that timestamp.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fields: Option<Vec<String>>,
     /// Most runs in the page; the page may hold fewer and still continue.
@@ -210,8 +210,8 @@ fn column_json(row: &rusqlite::Row<'_>, index: usize, column: &str) -> Result<Va
 
 /// `run`, rendered whole, cut down to `fields`. What a daemon judges is
 /// spelled out where the run lacks it, so that it can be asked for by name:
-/// both are unknown without a daemon, and a daemon that judged the run names
-/// a closed pull request only if it saw one.
+/// these fields are unknown without a daemon, and a daemon that judged the
+/// run names a closed pull request only if it saw one.
 fn cut(mut run: Value, fields: &[&'static str]) -> Value {
     let judged = run.get(CANDIDATE).is_some();
     let mut kept = Map::with_capacity(fields.len());

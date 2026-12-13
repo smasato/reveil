@@ -38,19 +38,24 @@ const RESTORE_PRESET: &str = "Preset-restore";
 
 /// The task detail remains useful even when saved state or runs cannot be read.
 pub(crate) async fn load(paths: &Paths, id: &str) -> Result<Value> {
-    Ok(with_history(paths, id, task_snapshot(paths, id)?).await)
+    let config = task_config(paths)?;
+    Ok(with_history(paths, id, snapshot_from_config(paths, id, &config)?).await)
 }
 
 pub(super) fn task_snapshot(paths: &Paths, id: &str) -> Result<Value> {
-    let config = task_config(paths)?;
-    let task = configured_task(&config, id)?;
-    snapshot(paths, task, task_json(task, &config, paths), false)
+    let (config, _) = super::dashboard_config(paths)?;
+    snapshot_from_config(paths, id, &config)
+}
+
+fn snapshot_from_config(paths: &Paths, id: &str, config: &crate::config::Config) -> Result<Value> {
+    let task = configured_task(config, id)?;
+    snapshot(paths, task, task_json(task, config, paths), false)
 }
 
 /// Explain the same config resolution used by the daemon, without adding
 /// UI-only provenance or cancellation tokens to `task show --json`.
 pub(super) async fn load_dashboard(paths: &Paths, id: &str) -> Result<Value> {
-    let explanation = explain::load(&paths.config, id)
+    let explanation = explain::load_for_scheduler(&paths.config, id)
         .wrap_err_with(|| format!("cannot explain task {id} from {}", paths.config.display()))
         .map_err(config_error)?;
     let task = &explanation.task;

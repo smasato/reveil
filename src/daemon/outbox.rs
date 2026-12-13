@@ -1,10 +1,27 @@
-//! Only the daemon touches SQLite. One asynchronous osascript invocation may
-//! be in flight; its completion, like a worker result, comes back to the loop.
+//! Only the daemon touches SQLite. One queued osascript handoff may be in
+//! flight; its completion, like a worker result, comes back to the loop.
 
 use super::*;
+use crate::notify::{FailureKind, Handoff};
 use crate::store::outbox::Pending;
 
-pub(super) type Deliveries = JoinSet<(Pending, Result<()>)>;
+pub(super) type Deliveries = JoinSet<(Pending, Handoff)>;
+
+async fn handoff(tern: Result<Tern>, message: &str) -> Handoff {
+    match tern {
+        Ok(tern) => tern.notify(message).await,
+        Err(_) => Err(FailureKind::EnvironmentUnavailable),
+    }
+}
+
+pub(super) async fn test_notification(tern: Result<Tern>) -> Result<Value> {
+    Ok(
+        match handoff(tern, "Test notification from the reveil daemon.").await {
+            Ok(()) => json!({"ok": true}),
+            Err(kind) => json!({"ok": false, "kind": kind}),
+        },
+    )
+}
 
 enum Delivery {
     Send(String),
@@ -40,6 +57,16 @@ impl Engine {
                 }
                 let summary = shorten(run.summary.as_deref().unwrap_or("inspect run history"));
                 format!("reveil {}: {:?}: {summary}", run.task_id, run.status)
+            }
+            Notice::PrCheck { id, .. } => {
+                let run = self.record(id)?;
+                if !notice.applies_to(&run) {
+                    return Ok(Delivery::Stale);
+                }
+                let Some(message) = self.pr_check_message(&run)? else {
+                    return Ok(Delivery::Stale);
+                };
+                message
             }
             Notice::ClosedPr { id, .. } => {
                 let run = self.record(id)?;
@@ -88,11 +115,15 @@ impl Engine {
                 }
                 format!("reveil: Tern does not answer; {queued} queued run(s) wait until it does")
             }
-            Notice::Suspended => {
-                let Some(reason) = &self.dispatch_suspended else {
+            Notice::Suspended | Notice::ScopedSuspended { .. } => {
+                let Some(stop) = self
+                    .suspensions
+                    .iter()
+                    .find(|stop| stop.matches_notice(notice))
+                else {
                     return Ok(Delivery::Stale);
                 };
-                format!("reveil: dispatch suspended until `reveil daemon resume`: {reason}")
+                format!("reveil: dispatch suspended. {}", stop.message())
             }
         };
         Ok(Delivery::Send(message))
@@ -114,13 +145,8 @@ impl Engine {
                     .defer_notice(pending.id, now + TimeDelta::seconds(1))?,
                 Delivery::Send(message) => {
                     let sender = self.tern();
-                    self.notifications.spawn(async move {
-                        let result = match sender {
-                            Ok(tern) => tern.notify(&message).await,
-                            Err(error) => Err(error),
-                        };
-                        (pending, result)
-                    });
+                    self.notifications
+                        .spawn(async move { (pending, handoff(sender, &message).await) });
                     break;
                 }
             }
@@ -128,14 +154,11 @@ impl Engine {
         Ok(())
     }
 
-    pub(super) fn notification_done(&self, (pending, result): (Pending, Result<()>)) -> Result<()> {
-        match result {
-            Ok(()) => self.store.remove_notice(pending.id),
-            Err(error) => {
-                tracing::warn!(id = pending.id, %error, "notification handoff failed");
-                self.store.fail_notice(&pending, Utc::now())
-            }
+    pub(super) fn notification_done(&self, (pending, result): (Pending, Handoff)) -> Result<()> {
+        if let Err(kind) = result {
+            tracing::warn!(id = pending.id, %kind, "notification handoff failed");
         }
+        self.store.finish_notice(&pending, result, Utc::now())
     }
 
     pub(super) async fn stop_notifications(&mut self) {

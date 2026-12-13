@@ -4,13 +4,17 @@
 //! Unsupported schemas and corruption are errors, never empty history.
 
 mod budget;
+pub(crate) mod cleanup;
 mod continuity;
+pub(crate) mod dispatch;
 mod events;
+pub(crate) mod follow_timeline;
 pub(crate) use events::{Baseline, RunEvent};
 pub mod history;
 pub(crate) mod insights;
 pub(crate) mod outbox;
 pub(crate) mod periodic;
+pub(crate) mod pr_watch;
 pub(crate) mod timeline;
 
 use std::collections::HashMap;
@@ -400,6 +404,9 @@ impl Store {
             conn.execute_batch("ALTER TABLE runs ADD COLUMN approval TEXT")?;
         }
         outbox::initialize(&conn)?;
+        dispatch::initialize(&conn)?;
+        pr_watch::initialize(&conn)?;
+        follow_timeline::initialize(&conn)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS budget_alerts (
                 task_id TEXT NOT NULL,
@@ -489,17 +496,6 @@ impl Store {
             .transpose()?;
         let artifacts = json_string(&run.artifacts, "run.artifacts")?;
         let reopened = matches!(event, RunEvent::PrReopened);
-        let event = json_string(
-            &events::Snapshot {
-                version: 1,
-                at: run.updated_at,
-                status: run.status,
-                reason,
-                run,
-                event,
-            },
-            "event",
-        )?;
         // A savepoint, so a save can join a caller's `atomically` block.
         let tx = self.conn.savepoint().wrap_err("begin save transaction")?;
         tx.execute(
@@ -562,11 +558,8 @@ impl Store {
             ],
         )
         .wrap_err("insert run row")?;
-        tx.execute(
-            "INSERT INTO events (run_id, at, reason, data) VALUES (?1, ?2, ?3, ?4)",
-            params![run.id, encode_time(run.updated_at), reason, event],
-        )
-        .wrap_err("insert run event")?;
+        events::append_snapshot(&tx, run, run.updated_at, reason, event)?;
+        pr_watch::reconcile_run(&tx, run)?;
         outbox::reconcile_run(&tx, run, reopened)?;
         // An interrupt records intent before delivery. Withdraw this run's
         // earlier success only once the agent has actually stopped.
