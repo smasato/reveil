@@ -904,10 +904,15 @@ pub(in crate::cli) async fn open(paths: &Paths, start: Start) -> Result<()> {
     let mut session = Session::connect(
         Options::new()
             .app("reveil")
-            .feature(tern_sdk::wire::feature::EDIT),
+            .feature(tern_sdk::wire::feature::EDIT)
+            .feature(tern_sdk::wire::feature::STYLES),
     )?
     .ok_or_else(|| eyre!("interactive mode requires a Tern terminal"))?;
     let surface = session.open(SurfaceOptions::screen().title("reveil").font(Font::Sans))?;
+    if session.caps().has_feature(tern_sdk::wire::feature::STYLES) {
+        // Tern's invisible column measurement row can widen the enclosing scroll pane.
+        session.stylesheet(surface, "layout", Some(".sf-table { overflow-x: clip; }"))?;
+    }
     let (tab, history_filter) = match start {
         Start::Overview => (Tab::Overview, None),
         Start::Tasks => (Tab::Tasks, None),

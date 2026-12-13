@@ -279,7 +279,7 @@ impl Dashboard {
         } else if self.tab == Tab::Schedule {
             self.upcoming.view(page, f, now)
         } else {
-            let list = ui::col();
+            let list = ui::col().gap("md");
             let list = match self.tab {
                 Tab::Overview => self.overview.view(list, &self.status, f, now),
                 Tab::Tasks => self.tasks.view(list, f, now, self.list_cols(cols)),

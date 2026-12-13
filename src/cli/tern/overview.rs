@@ -287,7 +287,7 @@ impl Overview {
             );
         }
         if runs.is_empty() {
-            return card.child(group.empty(filtered));
+            return card.child(group.empty(filtered).variant("inline"));
         }
         let table = if group == Group::Active {
             ui::table()
@@ -321,13 +321,17 @@ impl Overview {
         if let Some(error) = &self.history_error {
             return card.child(
                 ui::empty("History unavailable")
+                    .variant("inline")
                     .icon(Icon::Warn)
                     .text(error),
             );
         }
         if self.counts.is_empty() {
-            return card
-                .child(ui::empty("No runs created in the last 24 hours").icon(Icon::History));
+            return card.child(
+                ui::empty("No runs created in the last 24 hours")
+                    .variant("inline")
+                    .icon(Icon::History),
+            );
         }
         let count = |key: &str| self.counts.get(key).copied().unwrap_or_default();
         let failed = count("failed") + count("timed_out");
@@ -412,7 +416,7 @@ impl Overview {
             if focused {
                 empty = empty.text("Select All overview rows to see planned times.");
             }
-            page = page.child(empty);
+            page = page.child(empty.variant("inline"));
         } else if focused && shown == 0 {
             page = page
                 .child(ui::empty("No matching live runs or task constraints").icon(Icon::Search));
@@ -436,11 +440,12 @@ impl Overview {
                     .head("Task schedule constraints")
                     .icon(Icon::Gauge);
                 page = page.child(if constraint_rows.is_empty() {
-                    card.child(if scheduled_constraints.is_empty() {
+                    let empty = if scheduled_constraints.is_empty() {
                         ui::empty("No budget pauses or usage deferrals reported").icon(Icon::Check)
                     } else {
                         ui::empty("No matching task schedule constraints").icon(Icon::Search)
-                    })
+                    };
+                    card.child(empty.variant("inline"))
                 } else {
                     card.child(
                         ui::table()
@@ -470,11 +475,12 @@ impl Overview {
                         .on_click(()),
                 );
             page = page.child(if plans.is_empty() {
-                card.child(if self.schedule.rows.is_empty() {
+                let empty = if self.schedule.rows.is_empty() {
                     ui::empty("No upcoming occurrences").icon(Icon::Clock)
                 } else {
                     ui::empty("No matching planned occurrences").icon(Icon::Search)
-                })
+                };
+                card.child(empty.variant("inline"))
             } else {
                 card.child(
                     ui::table()
