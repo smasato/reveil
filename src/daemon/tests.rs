@@ -75,6 +75,7 @@ fn engine_for(paths: Paths, config: Config) -> Engine {
         next_due: HashMap::new(),
         overrides: HashMap::new(),
         terns: HashMap::new(),
+        notifications: None,
         workers: HashMap::new(),
         worker_tx,
         backend_uncertain: false,
@@ -488,10 +489,51 @@ async fn a_run_that_starts_waiting_for_an_answer_is_announced_once() {
     }
 
     assert_eq!(engine.record(&run.id).unwrap().status, RunStatus::Attention);
+    engine.stop_notifications().await;
     assert_eq!(
         std::fs::read_to_string(tern_state(root.path()).join("notify.log")).unwrap(),
         "reveil review: Attention: human input required in the run's Tern tab\n"
     );
+}
+
+#[tokio::test]
+async fn a_stalled_notifier_does_not_hold_up_status_or_the_next_occurrence() {
+    let (root, mut engine, task) = fixture();
+    // The stand-in osascript cannot open its output until we open the reader.
+    let log = tern_state(root.path()).join("notify.log");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&log)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let run = active_run(&mut engine, &task);
+    let mut other = task.clone();
+    other.id = "next".into();
+    Arc::make_mut(&mut engine.config)
+        .tasks
+        .insert(other.id.clone(), other.clone());
+    engine
+        .store
+        .set_cursor(&other.id, fixed_time() - TimeDelta::seconds(1))
+        .unwrap();
+    engine.next_due.insert(other.id.clone(), Some(fixed_time()));
+
+    let status = tokio::time::timeout(Duration::from_secs(2), async {
+        engine
+            .apply_observation(&run.id, native("blocked"))
+            .await
+            .unwrap();
+        engine.tick_at(fixed_time()).unwrap();
+        engine.command(Command::Status).await.unwrap()
+    })
+    .await
+    .expect("the scheduler waited for notification delivery");
+    assert_eq!(status["occupied_slots"], 0);
+    assert_eq!(queued(&engine)[0].task_id, other.id);
+    let _reader = OpenOptions::new().read(true).write(true).open(log).unwrap();
+    engine.stop_notifications().await;
 }
 
 #[tokio::test]
@@ -620,6 +662,7 @@ async fn exited_process_retains_terminal_while_lost_target_is_not_reused() {
     assert!(engine.store.blocking(&task.id, None).unwrap().is_some());
     // A Tern tab says nothing itself: the exit is announced once, and the
     // later loss of the already interrupted run is not.
+    engine.stop_notifications().await;
     assert_eq!(
         std::fs::read_to_string(tern_state(root.path()).join("notify.log")).unwrap(),
         "reveil review: Interrupted: omp exited; original terminal and conversation retained for manual resume\n"
@@ -1466,6 +1509,36 @@ async fn next_run_in_a_report_replaces_the_next_occurrence() {
     assert!(event_reasons(&engine, &run).contains(&"next run rescheduled".to_owned()));
 }
 
+#[tokio::test]
+async fn a_run_cannot_replace_a_manual_override_even_after_restart() {
+    let (root, mut engine, task) = fixture();
+    opt_in(&mut engine, &task);
+    let (run, _) = finished_tern_run(&mut engine, &task, root.path(), &[]);
+    let mut manual = human_override(&task, Utc::now() + TimeDelta::days(1));
+    manual.reason = Some("usage: a human typed this".into());
+    engine.set_override(manual).unwrap();
+    let saved = engine.store.overrides().unwrap();
+    std::fs::write(
+        &run.result_path,
+        r#"{"outcome":"success","summary":"done","next_run":{"after":"30m"}}"#,
+    )
+    .unwrap();
+
+    let mut restarted = engine_for(engine.paths.clone(), (*engine.config).clone());
+    restarted.recover().await.unwrap();
+    assert_eq!(
+        restarted.record(&run.id).unwrap().status,
+        RunStatus::Success
+    );
+    assert_eq!(restarted.store.overrides().unwrap(), saved);
+    assert_eq!(restarted.next_due[&task.id], Some(saved[0].due_at));
+    assert!(
+        event_reasons(&restarted, &run)
+            .iter()
+            .any(|reason| reason.starts_with("next_run ignored: manual override"))
+    );
+}
+
 #[test]
 fn an_override_suppresses_regular_occurrences_and_fires_once() {
     let (_root, mut engine, task) = fixture();
@@ -1911,6 +1984,45 @@ async fn low_usage_defers_a_scheduled_run_until_the_window_resets() {
     manual.reason = Some("usage: a human typed this".into());
     engine.set_override(manual).unwrap();
     assert!(!engine.store.overrides().unwrap()[0].usage_deferred);
+}
+
+#[tokio::test]
+async fn usage_deferral_respects_manual_overrides_but_is_not_one_itself() {
+    let (_root, mut engine, mut task) = fixture();
+    task.model = Some("anthropic/claude-opus-5-5".into());
+    let reset = Utc::now() + TimeDelta::hours(1);
+    with_usage(&mut engine, &[&task], 10.0, reset);
+    opt_in(&mut engine, &task);
+    let queued = engine.enqueue(&task, fixed_time(), false).unwrap();
+    let due = reset + TimeDelta::days(1);
+    engine.set_override(human_override(&task, due)).unwrap();
+    engine.dispatch().await.unwrap();
+    assert_eq!(
+        engine.record(&queued.id).unwrap().status,
+        RunStatus::Skipped
+    );
+    assert_eq!(engine.next_due[&task.id], Some(due));
+    assert!(!engine.store.overrides().unwrap()[0].usage_deferred);
+
+    engine
+        .discard_override(&task.id, "cleared by user")
+        .unwrap();
+    engine.enqueue(&task, fixed_time(), false).unwrap();
+    engine.dispatch().await.unwrap();
+    assert!(engine.store.overrides().unwrap()[0].usage_deferred);
+    let run = active_run(&mut engine, &task);
+    let done = report(
+        &mut engine,
+        &run,
+        r#"{"outcome":"no_changes","summary":"wait","next_run":{"after":"3h"}}"#,
+    )
+    .await;
+    let saved = &engine.store.overrides().unwrap()[0];
+    assert_eq!(saved.source_run.as_deref(), Some(done.id.as_str()));
+    assert_eq!(
+        saved.due_at,
+        done.finished_at.unwrap() + TimeDelta::hours(3)
+    );
 }
 
 #[tokio::test]
@@ -2503,6 +2615,7 @@ async fn the_queue_waits_while_tern_is_down_and_starts_once_it_answers() {
         assert!(engine.backend_uncertain);
     }
     // The wait is announced once, not every round.
+    engine.stop_notifications().await;
     assert_eq!(
         std::fs::read_to_string(state.join("notify.log")).unwrap(),
         "reveil: Tern does not answer; 1 queued run(s) wait until it does\n"
@@ -2539,6 +2652,7 @@ async fn the_wait_is_announced_once_when_a_tracked_run_loses_tern() {
         );
     }
 
+    engine.stop_notifications().await;
     assert_eq!(
         std::fs::read_to_string(state.join("notify.log")).unwrap(),
         "reveil: Tern does not answer; 1 queued run(s) wait until it does\n"
@@ -2649,6 +2763,91 @@ async fn only_a_verified_merge_can_release_an_unchanged_pr_wait() {
     assert_eq!(saved.status, RunStatus::Attention);
     assert!(saved.released && !saved.tab_closed);
     assert_eq!(saved.summary, pending.summary);
+}
+
+#[tokio::test]
+async fn closing_a_pr_requires_action_once_until_it_reopens_or_merges() {
+    let (root, mut engine, task) = fixture();
+    Arc::make_mut(&mut engine.config)
+        .tasks
+        .get_mut(&task.id)
+        .unwrap()
+        .auto_clear_merged_pr = true;
+    let (run, _) = finished_tern_run(&mut engine, &task, root.path(), &[]);
+    let url = "https://github.com/example/project/pull/42";
+    let pending = report(
+        &mut engine,
+        &run,
+        &json!({"outcome":"needs_attention","summary":"review","artifacts":[url]}).to_string(),
+    )
+    .await;
+    let mut pr = json!({
+        "url": url, "headRefName": run.branch, "baseRefName": task.base_branch,
+        "isCrossRepository": false, "state": "CLOSED", "mergedAt": null
+    });
+    let check = |pr: &Value| Ok(serde_json::from_value(pr.clone()).unwrap());
+    engine
+        .reconcile_pr(
+            &run.id,
+            pending.updated_at - TimeDelta::seconds(1),
+            check(&pr),
+        )
+        .await
+        .unwrap();
+    let mut wrong = pr.clone();
+    wrong["headRefName"] = json!("another-branch");
+    engine
+        .reconcile_pr(&run.id, pending.updated_at, check(&wrong))
+        .await
+        .unwrap();
+    assert_eq!(candidate_flags(&mut engine, &run).await, [true; 3]);
+
+    engine
+        .reconcile_pr(&run.id, pending.updated_at, check(&pr))
+        .await
+        .unwrap();
+    let closed = engine.record(&run.id).unwrap();
+    assert_eq!(closed.status, RunStatus::Attention);
+    assert_eq!(closed.summary, pending.summary);
+    assert_eq!(
+        engine.store.blocking(&task.id, None).unwrap().unwrap().id,
+        run.id
+    );
+    assert_eq!(candidate_flags(&mut engine, &run).await, [false; 3]);
+    let show = engine
+        .command(Command::Show {
+            run_id: run.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(show["run"]["pr_closed_unmerged"], true);
+    engine.stop_notifications().await;
+
+    let mut engine = engine_for(engine.paths.clone(), (*engine.config).clone());
+    engine.recover().await.unwrap();
+    engine
+        .reconcile_pr(&run.id, closed.updated_at, check(&pr))
+        .await
+        .unwrap();
+    assert_eq!(candidate_flags(&mut engine, &run).await, [false; 3]);
+    engine.stop_notifications().await;
+    let notes = std::fs::read_to_string(tern_state(root.path()).join("notify.log")).unwrap();
+    assert_eq!(notes.matches("PR #42 closed without merging").count(), 1);
+
+    pr["state"] = json!("OPEN");
+    engine
+        .reconcile_pr(&run.id, closed.updated_at, check(&pr))
+        .await
+        .unwrap();
+    assert_eq!(candidate_flags(&mut engine, &run).await, [true; 3]);
+    let reopened = engine.record(&run.id).unwrap();
+    pr["state"] = json!("MERGED");
+    pr["mergedAt"] = json!(pending.finished_at.unwrap() + TimeDelta::minutes(5));
+    engine
+        .reconcile_pr(&run.id, reopened.updated_at, check(&pr))
+        .await
+        .unwrap();
+    assert!(engine.record(&run.id).unwrap().released);
 }
 
 #[tokio::test]

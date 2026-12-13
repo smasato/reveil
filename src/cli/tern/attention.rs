@@ -14,6 +14,8 @@ pub(super) enum Category {
     NeedsReply,
     /// The daemon watches this PR for a qualifying merge.
     WaitingForMerge,
+    /// The watched PR was closed without merging. The task is still locked.
+    PrClosed,
     /// The run stopped without a result to act on.
     NeedsRecovery,
     /// Waits for a reply or for a merge; only the daemon can tell which.
@@ -25,9 +27,10 @@ pub(super) enum Category {
 impl Category {
     /// In the order filters list them. Counts are indexed by discriminant,
     /// so this is the declaration order too.
-    pub(super) const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 6] = [
         Self::NeedsReply,
         Self::WaitingForMerge,
+        Self::PrClosed,
         Self::NeedsRecovery,
         Self::Unclassified,
         Self::Released,
@@ -53,6 +56,7 @@ impl Category {
         }
         Some(match run["auto_clear_candidate"].as_bool() {
             Some(true) => Self::WaitingForMerge,
+            Some(false) if run["pr_closed_unmerged"] == true => Self::PrClosed,
             // Only a report carries the pull request a merge could resolve, and
             // whether the task releases on that merge is the daemon's to say.
             None if !run["finished_at"].is_null() && pull_requests(run).next().is_some() => {
@@ -66,6 +70,7 @@ impl Category {
         match self {
             Self::NeedsReply => "Needs reply",
             Self::WaitingForMerge => "Waiting for merge",
+            Self::PrClosed => "PR closed",
             Self::NeedsRecovery => "Needs recovery",
             Self::Unclassified => "Unclassified",
             Self::Released => "Released",
@@ -77,6 +82,7 @@ impl Category {
         match self {
             Self::NeedsReply => "needs_reply",
             Self::WaitingForMerge => "waiting_for_merge",
+            Self::PrClosed => "pr_closed",
             Self::NeedsRecovery => "needs_recovery",
             Self::Unclassified => "unclassified",
             Self::Released => "released",
@@ -91,7 +97,7 @@ impl Category {
 
     pub(super) fn tone(self) -> Tone {
         match self {
-            Self::NeedsReply => Tone::Warning,
+            Self::NeedsReply | Self::PrClosed => Tone::Warning,
             Self::WaitingForMerge => Tone::Pending,
             Self::NeedsRecovery => Tone::Error,
             Self::Unclassified | Self::Released => Tone::Neutral,
@@ -104,6 +110,9 @@ impl Category {
             Self::NeedsReply => "The agent waits for an answer or a decision.",
             Self::WaitingForMerge => {
                 "PR state unverified here. The daemon releases the task only after verifying a qualifying merge and an unchanged, idle session."
+            }
+            Self::PrClosed => {
+                "The pull request was closed without merging. The task remains locked."
             }
             Self::NeedsRecovery => "The run did not finish cleanly and blocks the task.",
             Self::Unclassified => {
@@ -119,7 +128,12 @@ impl Category {
 pub(super) fn needs_action(run: &Value) -> bool {
     matches!(
         Category::of(run),
-        Some(Category::NeedsReply | Category::NeedsRecovery | Category::Unclassified)
+        Some(
+            Category::NeedsReply
+                | Category::PrClosed
+                | Category::NeedsRecovery
+                | Category::Unclassified
+        )
     )
 }
 

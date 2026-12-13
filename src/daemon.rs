@@ -50,6 +50,26 @@ struct Incoming {
     reply: Reply,
 }
 
+/// One sender process at a time, in the order the daemon raised the alerts.
+struct Notifications {
+    tx: mpsc::Sender<(Tern, String)>,
+    worker: JoinHandle<()>,
+}
+
+impl Notifications {
+    fn start() -> Self {
+        let (tx, mut rx) = mpsc::channel::<(Tern, String)>(64);
+        let worker = tokio::spawn(async move {
+            while let Some((tern, message)) = rx.recv().await {
+                if let Err(error) = tern.notify(&message).await {
+                    tracing::warn!(%error, "notification unavailable");
+                }
+            }
+        });
+        Self { tx, worker }
+    }
+}
+
 enum WorkerEvent {
     Branch {
         run_id: String,
@@ -184,6 +204,7 @@ pub async fn run(paths: Paths) -> Result<()> {
         next_due: HashMap::new(),
         overrides: HashMap::new(),
         terns: HashMap::new(),
+        notifications: None,
         workers: HashMap::new(),
         worker_tx,
         backend_uncertain: false,
@@ -250,7 +271,10 @@ pub async fn run(paths: Paths) -> Result<()> {
     for worker in engine.workers.values() {
         worker.abort();
     }
-    stop_serving(server, stop_tx, requests_rx).await;
+    tokio::join!(
+        stop_serving(server, stop_tx, requests_rx),
+        engine.stop_notifications()
+    );
     // Stopping the scheduler does not interrupt its agents.
     result
 }
@@ -356,6 +380,7 @@ struct Engine {
     store: Store,
     /// Tern clients by session name; runs use the configured session's.
     terns: HashMap<String, Tern>,
+    notifications: Option<Notifications>,
     workers: HashMap<String, JoinHandle<()>>,
     worker_tx: mpsc::Sender<WorkerEvent>,
     backend_uncertain: bool,
@@ -433,6 +458,14 @@ impl Engine {
             Some(value) => Ok(Some(value.due_at)),
             None => schedule::next_after(task, now),
         }
+    }
+
+    /// A usage deferral, like a manual override, has no source run.
+    fn manual_due(&self, task_id: &str) -> Option<DateTime<Utc>> {
+        self.overrides
+            .get(task_id)
+            .filter(|value| value.source_run.is_none() && !value.usage_deferred)
+            .map(|value| value.due_at)
     }
 
     /// Save `value` as the task's next run, replacing any earlier override.
@@ -573,6 +606,9 @@ impl Engine {
             let bounds = task
                 .reschedule
                 .ok_or("task does not set reschedule = true")?;
+            if let Some(due) = self.manual_due(&task.id) {
+                return Err(format!("manual override for {due} takes priority"));
+            }
             let secs = requested.clamp(bounds.min_secs, bounds.max_secs);
             let delay = i64::try_from(secs)
                 .ok()
@@ -1032,10 +1068,23 @@ impl Engine {
         policy.block(&snapshot, main?, now)
     }
 
-    /// Skip the queued `run` and start its task once after `block` ends
-    /// plus the configured margin, replacing any earlier next-run override.
+    /// Skip the queued `run`. Keep a manual schedule set while it waited;
+    /// otherwise run once after `block` ends plus the configured margin.
     fn defer(&mut self, mut run: RunRecord, task: &Task, block: usage::Block) -> Result<()> {
         let now = Utc::now();
+        run.status = RunStatus::Skipped;
+        run.released = true;
+        run.finished_at = Some(now);
+        if let Some(due) = self.manual_due(&task.id) {
+            run.summary = Some(format!(
+                "skipped for usage ({}); manual override for {due} kept",
+                block.why
+            ));
+            return self.persist(
+                &mut run,
+                "usage deferral ignored: manual override takes priority",
+            );
+        }
         let margin = self
             .config
             .settings
@@ -1049,9 +1098,6 @@ impl Engine {
             .checked_add_signed(margin)
             .unwrap_or(block.until);
         self.atomically(|engine| {
-            run.status = RunStatus::Skipped;
-            run.released = true;
-            run.finished_at = Some(now);
             run.summary = Some(format!(
                 "deferred for usage ({}); the task runs next at {due_at}",
                 block.why
@@ -1212,7 +1258,7 @@ impl Engine {
     }
 
     /// Say once that the queue waits because Tern does not answer.
-    async fn announce_wait(&mut self, queued: usize) {
+    fn announce_wait(&mut self, queued: usize) {
         if self.queue_waiting {
             return;
         }
@@ -1220,7 +1266,7 @@ impl Engine {
         tracing::warn!(queued, "Tern unreachable; the queue waits");
         let message =
             format!("reveil: Tern does not answer; {queued} queued run(s) wait until it does");
-        self.send_notification(&message).await;
+        self.send_notification(message);
     }
 
     async fn dispatch(&mut self) -> Result<()> {
@@ -1238,7 +1284,7 @@ impl Engine {
         }
         // A tracked run could not be observed: nothing new starts.
         if self.backend_uncertain {
-            self.announce_wait(queue.len()).await;
+            self.announce_wait(queue.len());
             return Ok(());
         }
         let mut available = self
@@ -1255,7 +1301,7 @@ impl Engine {
         if let Err(error) = self.tern()?.reachable().await {
             tracing::debug!(%error, "Tern probe failed");
             self.backend_uncertain = true;
-            self.announce_wait(queue.len()).await;
+            self.announce_wait(queue.len());
             return Ok(());
         }
         self.queue_waiting = false;
@@ -1331,8 +1377,8 @@ impl Engine {
                 // Nothing outside reveil's state exists yet.
                 run.released = true;
                 self.persist(&mut run, "run preparation failed")?;
-                self.notify(&run).await;
-                self.startup_failed(&run).await?;
+                self.notify(&run);
+                self.startup_failed(&run)?;
             }
         }
         Ok(())
@@ -1565,7 +1611,7 @@ impl Engine {
                 &mut run,
                 "resume refused because the run worktree is missing",
             )?;
-            self.notify(&run).await;
+            self.notify(&run);
             bail!(summary);
         }
         let tern = self.tern()?;
@@ -1677,11 +1723,10 @@ impl Engine {
                             &mut run,
                             "worktree cleanup failed; worktree retained without blocking the task",
                         )?;
-                        self.send_notification(&format!(
+                        self.send_notification(format!(
                             "reveil {}: worktree cleanup failed: {error}",
                             run.task_id
-                        ))
-                        .await;
+                        ));
                     }
                 }
             }
@@ -1762,7 +1807,7 @@ impl Engine {
                             "preflight failed; occurrence skipped",
                             RunEvent::PreflightFailed,
                         )?;
-                        self.notify(&run).await;
+                        self.notify(&run);
                     }
                     preflight::Stop::NothingToDo(summary) => {
                         run.status = RunStatus::NoChanges;
@@ -1897,7 +1942,7 @@ impl Engine {
                         && transcript_has_no_messages(run.native_session.as_ref())
                         && self.close_unstarted(&mut run, &error).await?
                     {
-                        self.startup_failed(&run).await?;
+                        self.startup_failed(&run)?;
                         return Ok(());
                     } else {
                         run.status = if run.prompt_submitted {
@@ -1933,9 +1978,9 @@ impl Engine {
                         "uncertain or failed startup retained for manual recovery"
                     },
                 )?;
-                self.notify(&run).await;
+                self.notify(&run);
                 if run.status != RunStatus::Attention {
-                    self.startup_failed(&run).await?;
+                    self.startup_failed(&run)?;
                 }
             }
         }
@@ -1997,7 +2042,7 @@ impl Engine {
                     self.persist(&mut run, "agent exited without closing the owned terminal")?;
                     // A Tern tab says nothing when its agent exits.
                     if active {
-                        self.notify(&run).await;
+                        self.notify(&run);
                     }
                 }
             }
@@ -2017,7 +2062,7 @@ impl Engine {
                 self.persist(&mut run, "owned target no longer available")?;
                 // A Tern tab that closed or was replaced says nothing.
                 if active {
-                    self.notify(&run).await;
+                    self.notify(&run);
                 }
             }
             Observation::Live(observation) => {
@@ -2066,7 +2111,7 @@ impl Engine {
                     run.summary = Some("human input required in the run's Tern tab".into());
                     self.persist(&mut run, "native lifecycle reconciled")?;
                     // Nothing in Tern says that a tab waits for an answer.
-                    self.notify(&run).await;
+                    self.notify(&run);
                     return Ok(());
                 } else if observation.status == "idle"
                     && run.status.holds_slot()
@@ -2078,8 +2123,7 @@ impl Engine {
                             self.unknown_report(
                                 &mut run,
                                 "report exists but native session identity is unavailable",
-                            )
-                            .await?;
+                            )?;
                             return Ok(());
                         }
                         match read_result(&run.result_path) {
@@ -2115,7 +2159,7 @@ impl Engine {
                                 ) {
                                     // The agent is done and waits for a human;
                                     // nothing in Tern says that.
-                                    self.notify(&run).await;
+                                    self.notify(&run);
                                 }
                                 return Ok(());
                             }
@@ -2123,8 +2167,7 @@ impl Engine {
                                 self.unknown_report(
                                     &mut run,
                                     &format!("invalid result.json: {error:#}"),
-                                )
-                                .await?;
+                                )?;
                                 return Ok(());
                             }
                         }
@@ -2139,7 +2182,7 @@ impl Engine {
                         {
                             return Ok(());
                         }
-                        self.unknown_report(&mut run, "agent settled without a new valid result.json; idle does not establish success").await?;
+                        self.unknown_report(&mut run, "agent settled without a new valid result.json; idle does not establish success")?;
                         return Ok(());
                     }
                 }
@@ -2188,13 +2231,13 @@ impl Engine {
         Ok(true)
     }
 
-    async fn unknown_report(&mut self, run: &mut RunRecord, message: &str) -> Result<()> {
+    fn unknown_report(&mut self, run: &mut RunRecord, message: &str) -> Result<()> {
         run.status = RunStatus::Unknown;
         run.summary = Some(message.into());
         run.finished_at = Some(Utc::now());
         run.deadline = None;
         self.persist(run, "business outcome unknown; manual recovery required")?;
-        self.notify(run).await;
+        self.notify(run);
         Ok(())
     }
 
@@ -2308,7 +2351,7 @@ impl Engine {
             "interruption intent recorded before sending input",
         )?;
         self.signal_interrupt(&mut run).await?;
-        self.notify(&run).await;
+        self.notify(&run);
         Ok(run)
     }
 
@@ -2336,27 +2379,48 @@ impl Engine {
         Ok(())
     }
 
-    async fn notify(&mut self, run: &RunRecord) {
+    fn notify(&mut self, run: &RunRecord) {
         let summary = shorten(run.summary.as_deref().unwrap_or("inspect run history"));
-        let message = format!("reveil {}: {:?}: {summary}", run.task_id, run.status);
-        self.send_notification(&message).await;
+        self.send_notification(format!(
+            "reveil {}: {:?}: {summary}",
+            run.task_id, run.status
+        ));
     }
 
-    /// Show a macOS notification. A failure is logged and changes nothing.
-    async fn send_notification(&mut self, message: &str) {
-        let shown = match self.tern() {
-            Ok(tern) => tern.notify(message).await,
-            Err(error) => Err(error),
+    /// Never wait for osascript or for space in the queue on the scheduler loop.
+    fn send_notification(&mut self, message: String) {
+        let tern = match self.tern() {
+            Ok(tern) => tern,
+            Err(error) => {
+                tracing::warn!(%error, "notification unavailable");
+                return;
+            }
         };
-        if let Err(error) = shown {
-            tracing::warn!(%error, "notification unavailable");
+        let queue = self.notifications.get_or_insert_with(Notifications::start);
+        if let Err(error) = queue.tx.try_send((tern, message)) {
+            tracing::warn!(%error, "notification dropped");
+        }
+    }
+
+    async fn stop_notifications(&mut self) {
+        let Some(Notifications { tx, mut worker }) = self.notifications.take() else {
+            return;
+        };
+        drop(tx);
+        match tokio::time::timeout(STOP_GRACE, &mut worker).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "notification worker failed"),
+            Err(_) => {
+                worker.abort();
+                tracing::warn!("notification queue did not drain before shutdown");
+            }
         }
     }
 
     /// Count a run that failed to start. Enough in a row suspend automatic
     /// dispatch: the queue is cancelled, later occurrences are recorded as
     /// skipped, and one notification says how to resume.
-    async fn startup_failed(&mut self, run: &RunRecord) -> Result<()> {
+    fn startup_failed(&mut self, run: &RunRecord) -> Result<()> {
         self.startup_failures += 1;
         if self.startup_failures < STARTUP_FAILURE_LIMIT || self.dispatch_suspended.is_some() {
             return Ok(());
@@ -2369,10 +2433,9 @@ impl Engine {
         );
         tracing::error!(%reason, "automatic dispatch suspended");
         self.cancel_queue("automatic dispatch suspended after repeated startup failures")?;
-        self.send_notification(&format!(
+        self.send_notification(format!(
             "reveil: dispatch suspended until `reveil daemon resume`: {reason}"
-        ))
-        .await;
+        ));
         self.dispatch_suspended = Some(reason);
         Ok(())
     }
@@ -2401,7 +2464,7 @@ impl Engine {
         ));
         self.persist(run, "prompt never reached omp; run closed without work")?;
         self.start_cleanup(run)?;
-        self.notify(run).await;
+        self.notify(run);
         Ok(true)
     }
 
@@ -2413,12 +2476,15 @@ impl Engine {
             }
             Command::History { task_id, limit } => {
                 let runs = self.store.history(task_id.as_deref(), limit)?;
-                let runs: Vec<_> = runs.iter().map(|run| self.flagged(run)).collect();
+                let runs = runs
+                    .iter()
+                    .map(|run| self.flagged(run))
+                    .collect::<Result<Vec<_>>>()?;
                 Ok(serde_json::to_value(runs)?)
             }
             Command::Show { run_id } => {
                 let run = self.record(&run_id)?;
-                Ok(json!({"run":self.flagged(&run),"events":self.store.events(&run_id)?}))
+                Ok(json!({"run":self.flagged(&run)?,"events":self.store.events(&run_id)?}))
             }
             Command::Reload => {
                 self.reload(true)?;

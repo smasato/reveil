@@ -883,6 +883,27 @@ rrule = "FREQ=DAILY"
     }
 
     #[test]
+    fn a_closed_pr_moves_from_merge_waits_to_actionable_runs() {
+        let mut app = Dashboard {
+            status: json!({"runs":[
+                {"id":"open","task_id":"build","status":"attention","auto_clear_candidate":true},
+                {"id":"closed","task_id":"deps","status":"attention","auto_clear_candidate":false,
+                 "pr_closed_unmerged":true,"artifacts":["https://github.com/example/repo/pull/42"]}
+            ]}),
+            ..Default::default()
+        };
+        app.move_by(0);
+        assert_eq!(app.selected(), "closed");
+        let screen = app.view(200).plain(200);
+        let (actions, rest) = screen.split_once("Running & queued").unwrap();
+        assert!(actions.contains("Needs action") && actions.contains("[PR closed]"));
+        assert!(actions.contains("#42") && !actions.contains("[Waiting for merge]"));
+        assert!(rest.contains("[Waiting for merge]") && !rest.contains("[PR closed]"));
+        app.move_by(1);
+        assert_eq!(app.selected(), "open");
+    }
+
+    #[test]
     fn changing_a_filter_keeps_the_selected_run_only_if_it_is_still_visible() {
         let mut app = Dashboard {
             tab: Tab::History,

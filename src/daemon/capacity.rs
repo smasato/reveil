@@ -56,6 +56,8 @@ pub(super) struct Flagged<'a> {
     /// The daemon releases the run once it verifies that its pull request
     /// was merged.
     auto_clear_candidate: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pr_closed_unmerged: bool,
 }
 
 /// A tracked run as `status` shows it.
@@ -82,14 +84,15 @@ fn resources_of<'a>(
 }
 
 impl Engine {
-    /// `run` with whether it waits for a human only until its pull request
-    /// is merged, judged from the saved run alone.
-    pub(super) fn flagged<'a>(&self, run: &'a RunRecord) -> Flagged<'a> {
-        Flagged {
+    /// Keep watching a closed PR for a reopen, but ask the user to act.
+    pub(super) fn flagged<'a>(&self, run: &'a RunRecord) -> Result<Flagged<'a>> {
+        let watching = self.config_error.is_none() && self.pending_pr(run).is_some();
+        let pr_closed_unmerged = watching && self.store.pr_closed_unmerged(run)?;
+        Ok(Flagged {
             run,
-            // Nothing is released while the configuration is rejected.
-            auto_clear_candidate: self.config_error.is_none() && self.pending_pr(run).is_some(),
-        }
+            auto_clear_candidate: watching && !pr_closed_unmerged,
+            pr_closed_unmerged,
+        })
     }
 
     /// What stops every queued run, whatever room there is.
@@ -246,20 +249,26 @@ impl Engine {
                             block.why
                         ),
                     )),
-                    Admission::Deferred(_, block) => waits.push(Wait::new(
-                        "usage",
-                        format!(
-                            "usage is low ({}); the run is deferred at dispatch until after {}",
-                            block.why, block.until
-                        ),
-                    )),
+                    Admission::Deferred(task, block) => {
+                        let reason = match self.manual_due(&task.id) {
+                            Some(due) => format!(
+                                "usage is low ({}); the run is skipped and the manual override for {due} kept",
+                                block.why
+                            ),
+                            None => format!(
+                                "usage is low ({}); the run is deferred at dispatch until after {}",
+                                block.why, block.until
+                            ),
+                        };
+                        waits.push(Wait::new("usage", reason));
+                    }
                 }
                 Some(waits)
             } else {
                 None
             };
             runs.push(StatusRun {
-                run: self.flagged(run),
+                run: self.flagged(run)?,
                 holds_slot: occupies_slot(run),
                 waiting,
             });

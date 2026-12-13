@@ -35,6 +35,8 @@ pub(crate) enum RunEvent<'a> {
     SourcesUnchanged,
     AgentNoChanges,
     AgentResult,
+    PrClosed,
+    PrReopened,
 }
 
 #[derive(Serialize)]
@@ -93,6 +95,23 @@ impl Store {
                 id: row.get(0)?, base_sha: row.get(1)?, summary: row.get(2)?, reused: row.get(3)?,
             }),
         ).optional().wrap_err("read previous task inputs")
+    }
+
+    /// Only a verified observation of this report counts. A fresh report
+    /// starts a new wait, even when it links the same pull request.
+    pub(crate) fn pr_closed_unmerged(&self, run: &RunRecord) -> Result<bool> {
+        self.conn
+            .prepare_cached(
+                "SELECT json_extract(data, '$.kind') = 'pr_closed' FROM events \
+                 WHERE run_id = ?1 AND json_extract(data, '$.version') = 1 \
+                   AND json_extract(data, '$.kind') IN ('pr_closed', 'pr_reopened', 'agent_result') \
+                   AND json_extract(data, '$.run.report_stamp') = ?2 \
+                 ORDER BY id DESC LIMIT 1",
+            )?
+            .query_row(params![run.id, run.report_stamp], |row| row.get(0))
+            .optional()
+            .map(Option::unwrap_or_default)
+            .wrap_err("read last verified PR state")
     }
 
     pub(crate) fn was_pulled(&self, id: &str) -> Result<bool> {

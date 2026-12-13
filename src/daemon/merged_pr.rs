@@ -88,29 +88,34 @@ impl Engine {
         result: Result<PullRequest>,
     ) -> Result<()> {
         let pr = result?;
-        let Some(merged_at) = pr.merged_at else {
-            return Ok(());
-        };
-        if self.config_error.is_some()
-            || self.backend_uncertain
-            || pr.state != "MERGED"
-            || pr.is_cross_repository
-        {
+        if self.config_error.is_some() || self.backend_uncertain || pr.is_cross_repository {
             return Ok(());
         }
         let mut run = self.record(id)?;
-        let Some((url, _)) = self.pending_pr(&run) else {
+        let Some((url, number)) = self.pending_pr(&run) else {
             return Ok(());
         };
-        // A PR already merged when the agent requested help cannot resolve that request.
         if run.updated_at != updated_at
-            || run.finished_at.is_none_or(|at| at > merged_at)
             || pr.url != url
             || pr.head_ref_name != run.branch
             || pr.base_ref_name != self.config.tasks[&run.task_id].base_branch
         {
             return Ok(());
         }
+        let (event, reason) = match (pr.state.as_str(), pr.merged_at) {
+            // A merge predating the request cannot resolve it.
+            ("MERGED", Some(at)) if run.finished_at.is_some_and(|reported| reported <= at) => {
+                (RunEvent::State, "task lock released after verified merge")
+            }
+            ("CLOSED", None) if !self.store.pr_closed_unmerged(&run)? => (
+                RunEvent::PrClosed,
+                "PR closed without merging; task remains locked",
+            ),
+            ("OPEN", None) if self.store.pr_closed_unmerged(&run)? => {
+                (RunEvent::PrReopened, "PR reopened; waiting for merge")
+            }
+            _ => return Ok(()),
+        };
         // A human can resume directly in Tern while gh is waiting on the network.
         let (Some(target), Some(session)) = (&run.target, &run.native_session) else {
             return Ok(());
@@ -119,11 +124,14 @@ impl Engine {
         if matches!(observation, Observation::Live(agent) if agent.status == "idle")
             && file_stamp(&run.result_path)? == run.report_stamp
         {
-            run.released = true;
-            self.persist(
-                &mut run,
-                &format!("task lock released after verified merge: {}", pr.url),
-            )?;
+            run.released = pr.state == "MERGED";
+            self.persist_event(&mut run, &format!("{reason}: {}", pr.url), event)?;
+            if pr.state == "CLOSED" {
+                self.send_notification(format!(
+                    "reveil {}: PR #{number} closed without merging. Review the run before unblocking the task: reveil show {id}",
+                    run.task_id
+                ));
+            }
         }
         Ok(())
     }

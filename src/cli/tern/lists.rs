@@ -509,14 +509,17 @@ mod tests {
             {"id": "merge", "status": "attention", "finished_at": REPORTED,
                 "artifacts": [PR], "auto_clear_candidate": true},
             {"id": "reply", "status": "attention", "auto_clear_candidate": false},
+            {"id": "closed", "status": "attention", "finished_at": REPORTED,
+                "artifacts": [PR], "auto_clear_candidate": false, "pr_closed_unmerged": true},
             {"id": "unsure", "status": "attention", "finished_at": REPORTED, "artifacts": [PR]},
             {"id": "broken", "status": "failed"},
             {"id": "cleared", "status": "failed", "released": true},
             {"id": "done", "status": "success", "released": true},
         ]);
-        let cases: [(&str, &[&str]); 8] = [
-            ("needs_action", &["reply", "unsure", "broken"]),
+        let cases: [(&str, &[&str]); 9] = [
+            ("needs_action", &["reply", "closed", "unsure", "broken"]),
             ("waiting_for_merge", &["merge"]),
+            ("pr_closed", &["closed"]),
             ("needs_reply", &["reply"]),
             ("unclassified", &["unsure"]),
             ("needs_recovery", &["broken"]),
@@ -524,7 +527,7 @@ mod tests {
             ("released", &["cleared"]),
             // A status still selects by status alone.
             ("failed", &["broken", "cleared"]),
-            ("attention", &["merge", "reply", "unsure"]),
+            ("attention", &["merge", "reply", "closed", "unsure"]),
         ];
         let mut filters = Filters::default();
         for (status, expected) in cases {

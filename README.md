@@ -155,6 +155,8 @@ Tern では `task list`、`task show`、`status`、`history`、`show` を表や�
 
 実行の理由を集計するには、表示文の `events[].reason` ではなく `events[].version` と `events[].kind` を使います。バージョン `1` では、たとえば `usage_pulled_forward` に先取りの判断に使った `window`、残量の百分率 `remaining`、リセット時刻 `resets_at` が付きます。次回の変更が使用量による先送りかどうかは `next_run.override.usage_deferred` で判別できます。
 
+[マージ後の自動解除](#マージ後の自動解除)を使う場合、デーモン稼働中の `status`、`history`、`show` では、マージ待ちの実行に `auto_clear_candidate: true` が付きます。未マージで閉じたことを確認すると `auto_clear_candidate` は `false` になり、`pr_closed_unmerged: true` が付きます。`show` の `events[].kind` には、閉じたときに `pr_closed`、再オープンを確認したときに `pr_reopened` を記録します。
+
 ### シェル補完
 
 `reveil completion SHELL` で補完スクリプトを出力します。対応シェルは `bash`、`elvish`、`fish`、`nu`、`powershell`、`zsh` です。
@@ -366,6 +368,8 @@ reveil task add weekly-check --file checks \
 
 `--after` と `--at` には任意で `--reason` を付けられます。人が指定する場合は `reschedule` の許可も時間の上下限も不要です。`task list` に変更理由が表示されます。
 
+手動で指定した予定が残っている間は、実行中の omp が後から `next_run` を報告しても、手動の予定を優先します。実行結果はそのまま保存し、`reveil show RUN_ID` のイベントに `next_run` を採用しなかった理由を残します。
+
 タスクを無効化・削除したり、`timezone`、`dtstart`、`rrule` を変えたりすると変更は取り消されます。停止中に変更時刻を過ぎた場合も `missed` になり、追いかけ実行しません。
 
 ### omp に次回を指定させる
@@ -508,6 +512,8 @@ pull_min_remaining = 30
 
 予定の実行を始めるとき、メインモデルのどのアカウントにも `defer_below` 未満の枠があれば、その回を `skipped` にします。いずれかのアカウントで不足した枠がすべてリセットされる最も早い時刻に `defer_margin` を足し、[次回の予定](#次回実行の変更)に設定します。`task list` で `usage:` から始まる理由を確認でき、`task reschedule TASK --clear` で取り消せます。
 
+キューで待っている間に `reveil task reschedule` で次回の時刻を指定した場合も、先送りの条件を満たせば待機中の回は `skipped` になります。ただし、手動で指定した次回の時刻は変更しません。
+
 advisor の残量だけでは先送りしません。手動の `run` と `usage_defer = false` のタスクも先送りしません。
 
 ### 先取り
@@ -589,7 +595,11 @@ omp が待機状態になっただけでは成功としません。reveil が指
 
 デーモンは起動時と 5 分ごとに確認します。報告後に同じリポジトリの実行ブランチから `base_branch` にマージされ、PR の URL が一致し、同じ会話が待機したままのときだけ、`clear` と同様にロックを解除します。履歴は `attention` のままで、タブと worktree も残ります。
 
-未マージで閉じた PR、フォークからの PR、成果物が複数ある実行は対象外です。GitHub や Tern に確認できない場合や、確認中に作業を再開した場合も解除しません。
+PR が未マージのまま閉じたことを確認すると、ロックを残して 1 回だけ通知します。Tern の Overview では **Waiting for merge** から **Needs action** に移り、**PR closed** と表示します。PR が閉じたままなら、デーモンを再起動しても再通知しません。
+
+`reveil show RUN_ID` で作業内容を確認し、続けるなら `reveil resume RUN_ID`、次の実行を許可するなら `reveil clear RUN_ID` を使います。PR を再オープンした場合は、デーモンが確認するとマージ待ちに戻ります。
+
+フォークからの PR や成果物が複数ある実行は自動解除の対象外です。GitHub や Tern に確認できない場合や、確認中に作業を再開した場合も解除しません。
 
 ## launchd による常駐
 
@@ -677,9 +687,11 @@ reveil doctor --login-shell
 
 ### 通知
 
-対応待ち、失敗、中断、タイムアウト、結果不明、起動前チェックの失敗、自動実行の停止、Tern への接続待ちの開始、worktree の削除失敗を macOS に通知します。正常終了や作業対象なしでは通知しません。
+対応待ち、失敗、中断、タイムアウト、結果不明、起動前チェックの失敗、自動実行の停止、Tern への接続待ちの開始、worktree の削除失敗を macOS に通知します。[自動解除を待っている PR](#マージ後の自動解除) が未マージのまま閉じたときも通知します。正常終了や作業対象なしでは通知しません。
 
-通知は `osascript` で 1 回だけ送り、再送しません。表示されない場合は「スクリプトエディタ」の通知許可と集中モードを確認してください。常駐時のログは `tail -f "$HOME/.local/state/reveil/daemon.log"` で確認できます。
+デーモンは通知の送信を待たずに、次の予定や CLI からの要求を処理します。通知は `osascript` で順に 1 回ずつ送り、再送しません。送信待ちが 64 件あるときは、新しい通知を破棄してログに記録します。デーモンの終了時は送信を最長 2 秒待ちます。
+
+通知が表示されない場合は「スクリプトエディタ」の通知許可と集中モードを確認してください。常駐時のログは `tail -f "$HOME/.local/state/reveil/daemon.log"` で確認できます。
 
 ## 開発
 
