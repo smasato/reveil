@@ -16,7 +16,11 @@ use super::{
     tasks::Tasks,
     upcoming::{Effect, Upcoming},
 };
-use crate::{cli, ipc, model::Command, paths::Paths};
+use crate::{
+    cli, ipc,
+    model::{Command, CommandError},
+    paths::Paths,
+};
 use chrono::{DateTime, Local, Utc};
 use eyre::{Result, eyre};
 use serde_json::Value;
@@ -85,6 +89,7 @@ struct Dashboard {
     locks: Value,
     task: Option<TaskDetail>,
     run: Option<Value>,
+    more_menu_open: bool,
     pending: Option<Action>,
     preview: Option<Value>,
     blocker: Option<String>,
@@ -129,6 +134,43 @@ impl Dashboard {
             &mut self.insight_filter
         } else {
             &mut self.filters[self.tab as usize]
+        }
+    }
+
+    fn has_active_filters(&self) -> bool {
+        let filter = self.filter();
+        !filter.text().is_empty()
+            || !filter.status.is_empty()
+            || !filter.repo.is_empty()
+            || filter.action != ActionFilter::All
+            || (self.tab == Tab::Tasks && !self.tasks.constraint_filter().is_empty())
+            || (self.tab == Tab::History && self.history_scope_active())
+    }
+
+    async fn clear_list_filters(&mut self, paths: &Paths) {
+        let changed = self.has_active_filters();
+        let filter = self.filter_mut();
+        let mut reload_history = !filter.status.is_empty() || filter.action != ActionFilter::All;
+        filter.clear();
+        filter.status.clear();
+        filter.repo.clear();
+        filter.action = ActionFilter::All;
+        if self.tab == Tab::Tasks {
+            self.tasks.set_constraint_filter("");
+        }
+        if self.tab == Tab::History {
+            reload_history |= self.clear_history_scope();
+        }
+        self.clear_feedback();
+        if self.tab == Tab::History && reload_history {
+            self.error = self
+                .refresh_history(paths)
+                .await
+                .err()
+                .map(|e| format!("Refresh failed: {e:#}"));
+        }
+        if changed {
+            self.move_by(0);
         }
     }
 
@@ -334,6 +376,7 @@ impl Dashboard {
     }
 
     fn clear_feedback(&mut self) {
+        self.more_menu_open = false;
         self.searching = false;
         self.notice = None;
         self.error = None;
@@ -476,10 +519,18 @@ impl Dashboard {
                     return;
                 }
                 Err(error) => {
-                    self.blocker = error
-                        .downcast_ref::<crate::model::CommandError>()
-                        .and_then(|e| e.blocking_run_id.clone());
-                    self.notice = Some((Tone::Error, format!("Cannot queue {task}: {error:#}")));
+                    let message = if let Some(cmd_err) = error.downcast_ref::<CommandError>() {
+                        self.blocker.clone_from(&cmd_err.blocking_run_id);
+                        // IPC adds CLI command context to daemon rejections.
+                        let reason = cmd_err
+                            .message
+                            .strip_prefix("daemon rejected run --dry-run: ")
+                            .unwrap_or(&cmd_err.message);
+                        format!("Cannot queue {task}: {reason}")
+                    } else {
+                        format!("Cannot queue {task}: {error:#}")
+                    };
+                    self.notice = Some((Tone::Error, message));
                     return;
                 }
             }
@@ -525,6 +576,20 @@ impl Dashboard {
             Input::Msg(_, event) => Input::Event(event),
             other => other,
         };
+        match &input {
+            Input::Event(Event::Toggle(t)) if t.id.ends_with(".more-actions") => {
+                self.more_menu_open = t.open.unwrap_or(false);
+                return Ok(true);
+            }
+            Input::Event(Event::Action(a)) if a.id.ends_with(".more-actions") => {
+                self.more_menu_open = false;
+            }
+            Input::Key(k) if self.more_menu_open && k.is("escape") => {
+                self.more_menu_open = false;
+                return Ok(true);
+            }
+            _ => (),
+        }
         if self.picker.is_some() {
             self.picker_input(paths, &input).await?;
             return Ok(true);
@@ -569,6 +634,7 @@ impl Dashboard {
         if matches!(&input, Input::Key(k) if k.is("ctrl+k"))
             || matches!(&input, Input::Event(Event::Action(a)) if a.id == "main.nav.jump" && a.act == "click")
         {
+            self.more_menu_open = false;
             self.searching = false;
             self.picker = Some(picker::Picker::load(paths, &self.status));
             return Ok(true);
@@ -666,7 +732,9 @@ impl Dashboard {
         let mut changed = false;
         match &input {
             Input::Key(k) if self.searching => {
-                if matches!(k.name.as_str(), "escape" | "enter" | "down") {
+                if k.is("escape") && self.insight_task.is_none() {
+                    back = true;
+                } else if matches!(k.name.as_str(), "escape" | "enter" | "down") {
                     self.searching = false;
                 } else {
                     self.filter_mut().key(k);
@@ -857,7 +925,8 @@ impl Dashboard {
         } else if back {
             if self.run.take().is_none() && self.task.take().is_none() {
                 if self.insight_task.is_none() {
-                    return Ok(false);
+                    self.clear_list_filters(paths).await;
+                    return Ok(true);
                 }
                 self.clear_insight_history();
             }
@@ -886,6 +955,7 @@ fn feedback(tone: &Tone, message: &str) -> ui::Row<()> {
     };
     ui::row()
         .gap("sm")
+        .align("center")
         .wrap(true)
         .child(ui::badge(label).tone(tone.clone()))
         .child(ui::text(message).grow(1.))
@@ -1077,6 +1147,110 @@ rrule = "FREQ=DAILY"
     }
 
     #[tokio::test]
+    async fn escape_on_list_screen_clears_filters_and_does_not_quit() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(
+            Some(dir.path().join("config.toml")),
+            Some(dir.path().into()),
+        )
+        .unwrap();
+        let mut app = Dashboard {
+            tab: Tab::Tasks,
+            searching: true,
+            notice: Some((Tone::Warning, "Old feedback".into())),
+            ..Default::default()
+        };
+        app.handle(
+            &paths,
+            Input::Key(Key {
+                text: Some("build".into()),
+                ..Key::named("paste")
+            }),
+        )
+        .await
+        .unwrap();
+        let filter = app.filter_mut();
+        filter.status = "Enabled".into();
+        filter.repo = "/work/build".into();
+        filter.action = ActionFilter::NeedsAction;
+        app.tasks.set_constraint_filter("locked");
+        app.filters[Tab::Runs as usize].status = "queued".into();
+        assert!(app.view(150).plain(150).contains("Clear filters"));
+
+        assert!(
+            app.handle(&paths, Input::Key(Key::named("escape")))
+                .await
+                .unwrap()
+        );
+        assert!(app.filter().text().is_empty());
+        assert!(app.filter().status.is_empty());
+        assert!(app.filter().repo.is_empty());
+        assert!(app.filter().action == ActionFilter::All);
+        assert!(app.tasks.constraint_filter().is_empty());
+        assert_eq!(app.filters[Tab::Runs as usize].status, "queued");
+        assert!(app.notice.is_none());
+        assert!(
+            app.handle(&paths, Input::Key(Key::named("escape")))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !app.handle(&paths, Input::Key(Key::named("q")))
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn escape_closes_open_more_actions_menu_without_leaving_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(
+            Some(dir.path().join("config.toml")),
+            Some(dir.path().into()),
+        )
+        .unwrap();
+        let mut app = Dashboard {
+            task: Some(TaskDetail {
+                value: json!({"task":{"id":"build","enabled":true}}),
+                next_run: detail::NextRun::default(),
+                occurrence: None,
+                selected: String::new(),
+            }),
+            ..Default::default()
+        };
+        let menu_is_open = |app: &Dashboard| {
+            let view = app.view(150);
+            let menu = view.regions()[1]
+                .unwrap()
+                .child_nodes()
+                .iter()
+                .flat_map(|row| row.child_nodes())
+                .find(|node| node.kind() == "menu" && node.props()["key"] == "more-actions")
+                .unwrap();
+            menu.props()["open"] == true
+        };
+        app.handle(
+            &paths,
+            Input::Event(Event::Toggle(tern_sdk::wire::Toggle {
+                id: "dock.0.more-actions".into(),
+                open: Some(true),
+                ..Default::default()
+            })),
+        )
+        .await
+        .unwrap();
+        assert!(menu_is_open(&app));
+
+        assert!(
+            app.handle(&paths, Input::Key(Key::named("escape")))
+                .await
+                .unwrap()
+        );
+        assert!(app.task.is_some());
+        assert!(!menu_is_open(&app));
+    }
+
+    #[tokio::test]
     async fn blocked_manual_run_offers_the_blocker_instead_of_confirmation() {
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt},
@@ -1124,8 +1298,18 @@ rrule = "FREQ=DAILY"
             let view = app.view(150);
             if blocked {
                 assert!(view.regions()[2].is_none());
-                let dock = view.regions()[1].unwrap().to_json().to_string();
-                assert!(dock.contains("Task is locked") && dock.contains("jump-run-build.1"));
+                let dock = view.regions()[1].unwrap();
+                let text = dock.to_json().to_string();
+                assert!(text.contains("Task is locked"));
+                assert!(!text.contains("run --dry-run"));
+                assert!(dock.child_nodes().iter().any(|row| {
+                    row.kind() == "row"
+                        && row.child_nodes().iter().any(|node| {
+                            node.kind() == "button"
+                                && node.props().get("key").and_then(Value::as_str)
+                                    == Some("jump-run-build.1")
+                        })
+                }));
             } else {
                 let sheet = view.regions()[2].unwrap().to_json().to_string();
                 assert!(sheet.contains("/work/checked") && sheet.contains("gpu"));
@@ -1249,7 +1433,8 @@ rrule = "FREQ=DAILY"
         .await
         .unwrap();
         assert_eq!(app.selected(), "");
-        assert_eq!(app.focus(), Some(SEARCH));
+        assert_eq!(app.focus(), Some(SPLIT_SEARCH));
+        assert!(app.view(120).plain(120).contains("No item selected"));
         app.handle(
             &paths,
             Input::Key(Key {

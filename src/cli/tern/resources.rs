@@ -139,13 +139,15 @@ impl Constraints {
         let Some((first, labels)) = self.headline() else {
             return TextCell::new(EMPTY);
         };
-        let cell = TextCell::new(labels.as_ref())
-            .icon(first.icon())
-            .tone(first.tone());
         match labels {
-            Cow::Borrowed(_) => cell,
-            Cow::Owned(title) => cell.title(title),
+            Cow::Borrowed(label) => TextCell::new(label),
+            Cow::Owned(title) => {
+                let extra = self.0.count_ones() - 1;
+                TextCell::new(format!("{} +{extra}", first.label())).title(title)
+            }
         }
+        .icon(first.icon())
+        .tone(first.tone())
     }
 }
 
@@ -840,6 +842,28 @@ mod tests {
         text.lines()
             .find(|line| line.trim_start().starts_with(start))
             .unwrap_or_else(|| panic!("no line starts with {start:?} in:\n{text}"))
+    }
+
+    #[test]
+    fn constraint_cells_show_the_first_label_and_keep_all_labels_on_hover() {
+        let mut constraints = Constraints::default();
+        assert_eq!(constraints.cell(), TextCell::new(EMPTY));
+
+        constraints.insert(Constraint::QueueBlocked);
+        let cell = constraints.cell();
+        assert_eq!(cell.text.plain(), "Queued with blockers");
+        assert_eq!(cell.title, None);
+
+        constraints.insert(Constraint::Run(Category::NeedsRecovery));
+        constraints.insert(Constraint::BudgetReached);
+        let cell = constraints.cell();
+        assert_eq!(cell.text.plain(), "Budget reached +2");
+        assert_eq!(
+            cell.title.as_deref(),
+            Some("Budget reached · Needs recovery · Queued with blockers")
+        );
+        assert_eq!(cell.icon, Some(Icon::Gauge));
+        assert_eq!(cell.tone, Some(Tone::Warning));
     }
 
     #[test]

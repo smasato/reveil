@@ -227,6 +227,14 @@ struct Criteria {
     agent: Agent,
 }
 
+impl Criteria {
+    fn is_default(&self) -> bool {
+        matches!(self.period, Period::All)
+            && self.event_reason.is_none()
+            && matches!(self.agent, Agent::All)
+    }
+}
+
 #[derive(Default)]
 struct Listing {
     criteria: Criteria,
@@ -401,6 +409,27 @@ impl Dashboard {
 
     pub(super) fn history_reading_older(&self) -> bool {
         self.history_ui.listing().reading_older
+    }
+
+    /// Whether the History tab's own scope (period, agent start, event
+    /// reason, or a half-picked date range) differs from its defaults.
+    pub(super) fn history_scope_active(&self) -> bool {
+        self.history_ui.insight.is_none()
+            && (!self.history_ui.main.criteria.is_default() || self.history_ui.date_start.is_some())
+    }
+
+    /// Resets the History tab's scope to its defaults and restarts paging
+    /// from the first page. Returns whether anything changed.
+    pub(super) fn clear_history_scope(&mut self) -> bool {
+        if !self.history_scope_active() {
+            return false;
+        }
+        let listing = &mut self.history_ui.main;
+        listing.criteria = Criteria::default();
+        listing.limit = 0;
+        listing.reading_older = false;
+        self.history_ui.date_start = None;
+        true
     }
 
     pub(super) async fn refresh_history(&mut self, paths: &Paths) -> Result<()> {
@@ -742,7 +771,10 @@ impl Dashboard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{RunEvent, Store, timeline::testing::run};
+    use crate::store::{
+        RunEvent, Store,
+        timeline::testing::{launched, run},
+    };
     use serde_json::json;
     use std::path::Path;
     use tern_sdk::{
@@ -785,6 +817,101 @@ mod tests {
 
     fn ids(app: &Dashboard) -> Vec<&str> {
         app.runs().iter().map(run_id).collect()
+    }
+
+    fn sorted_ids(app: &Dashboard) -> Vec<&str> {
+        let mut ids = ids(app);
+        ids.sort_unstable();
+        ids
+    }
+
+    #[tokio::test]
+    async fn escape_resets_each_history_scope_and_refetches_from_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let mut store = Store::open(&paths.database).unwrap();
+        let now = Utc::now();
+        store
+            .save(
+                &launched("recent", "job", now - TimeDelta::hours(1), 60),
+                "done",
+            )
+            .unwrap();
+        store
+            .save_event(
+                &run(
+                    "closed",
+                    "job",
+                    now - TimeDelta::hours(2),
+                    RunStatus::NoChanges,
+                ),
+                "preflight unchanged",
+                RunEvent::PreflightUnchanged,
+            )
+            .unwrap();
+        store
+            .save(
+                &run("old", "job", now - TimeDelta::days(3), RunStatus::Skipped),
+                "done",
+            )
+            .unwrap();
+        let mut app = Dashboard {
+            tab: Tab::History,
+            ..Dashboard::default()
+        };
+        app.refresh_history(&paths).await.unwrap();
+        let everything = ["closed", "old", "recent"];
+        assert_eq!(sorted_ids(&app), everything);
+        let escape = || tern_sdk::Input::Key(Key::named("escape"));
+
+        for (key, value, expected) in [
+            (PERIOD, json!("24h"), vec!["closed", "recent"]),
+            (AGENT, json!("started"), vec!["recent"]),
+            (REASON, json!("preflight_unchanged"), vec!["closed"]),
+            (
+                DATES,
+                json!([(now - TimeDelta::days(3)).date_naive()]),
+                vec![],
+            ),
+        ] {
+            if key == DATES {
+                app.history_event(&paths, &change(PERIOD, json!("dates")))
+                    .await
+                    .unwrap();
+                app.history_event(&paths, &change(DATES, json!(["2000-01-01", "2000-01-01"])))
+                    .await
+                    .unwrap();
+            }
+            assert!(
+                app.history_event(&paths, &change(key, value))
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(sorted_ids(&app), expected, "{key} narrows the store query");
+            assert!(app.history_scope_active() && app.has_active_filters());
+            assert_eq!(app.history_ui.date_start.is_some(), key == DATES);
+
+            // Rows added after filtering prove Esc reads the store again.
+            let extra = format!("extra-{key}");
+            store
+                .save(
+                    &run(&extra, "job", now - TimeDelta::days(5), RunStatus::Skipped),
+                    "done",
+                )
+                .unwrap();
+            assert!(
+                app.handle(&paths, escape()).await.unwrap(),
+                "Esc must not quit"
+            );
+            assert!(!app.history_scope_active(), "{key} is reset by Esc");
+            assert!(app.history_ui.main.criteria.is_default());
+            assert!(app.history_ui.date_start.is_none());
+            let refreshed = sorted_ids(&app);
+            assert!(refreshed.contains(&extra.as_str()), "{key}: refetched");
+            for id in everything {
+                assert!(refreshed.contains(&id), "{key}: {id} is back");
+            }
+        }
     }
 
     #[tokio::test]

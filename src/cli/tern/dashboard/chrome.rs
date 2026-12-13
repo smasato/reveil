@@ -180,11 +180,20 @@ impl Dashboard {
                 .child(ui::kbd([key]))
                 .child(ui::text(label).tone(Tone::Muted))
         };
+        let can_clear_filters =
+            self.browsing() && self.insight_task.is_none() && self.has_active_filters();
         if self.searching {
             return row
                 .child(hint("enter", "Finish search"))
                 .child(hint("ctrl+u", "Clear"))
-                .child(hint("esc", "Back"));
+                .child(hint(
+                    "esc",
+                    if can_clear_filters {
+                        "Clear filters"
+                    } else {
+                        "Back"
+                    },
+                ));
         } else if let Some(run) = &self.run {
             row = row.child(hint("tab", "Section"));
             if run_detail::has_tab(&run["run"]) {
@@ -247,6 +256,9 @@ impl Dashboard {
             } else {
                 hint("tab", "Switch")
             });
+            if can_clear_filters {
+                row = row.child(hint("esc", "Clear filters"));
+            }
         }
         if cols >= 105 {
             row = row.child(hint("q", "Quit"));
@@ -261,11 +273,20 @@ impl Dashboard {
         let f = self.filter();
         let now = Utc::now();
         let view = if let Some(value) = &self.run {
-            dock = dock.child(actions::run_buttons(&value["run"], online));
+            dock = dock.child(actions::run_buttons(
+                &value["run"],
+                online,
+                self.more_menu_open,
+            ));
             self.timeline.page(page, value)
         } else if let Some(task) = &self.task {
             let config = &task.value["task"];
-            dock = dock.child(actions::task_buttons(config, self.rescheduled(), online));
+            dock = dock.child(actions::task_buttons(
+                config,
+                self.rescheduled(),
+                online,
+                self.more_menu_open,
+            ));
             detail::page(
                 page,
                 &task.value,
@@ -310,15 +331,16 @@ impl Dashboard {
         if let Some((tone, message)) = &self.notice
             && *tone != Tone::Success
         {
-            dock = dock.child(feedback(tone, message));
+            let mut row = feedback(tone, message);
             if let Some(id) = &self.blocker {
-                dock = dock.child(
+                row = row.child(
                     ui::button("View blocking run")
                         .icon(Icon::Lock)
                         .key(format!("jump-run-{id}"))
                         .on_click(()),
                 );
             }
+            dock = dock.child(row);
         }
         if let Some(error) = &self.error {
             dock = dock.child(feedback(&Tone::Error, error));

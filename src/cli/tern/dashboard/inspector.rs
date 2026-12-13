@@ -29,7 +29,6 @@ impl Dashboard {
     pub(super) fn split(&self, cols: u32) -> bool {
         cols >= 120
             && self.browsing()
-            && !self.selected().is_empty()
             && match self.tab {
                 Tab::Overview | Tab::Tasks | Tab::History => true,
                 Tab::Runs => !self.status.is_null(),
@@ -96,6 +95,13 @@ impl Dashboard {
     fn preview_pane(&self, now: DateTime<Utc>) -> ui::Col<()> {
         let mut pane = ui::col().gap("md");
         let id = self.selected();
+        if id.is_empty() {
+            return pane.child(layout::empty(
+                "No item selected",
+                Icon::Search,
+                "Adjust your search or filters to inspect an item.",
+            ));
+        }
         let open = button("Open details", "open-selected")
             .variant("primary")
             .keys(["enter"])

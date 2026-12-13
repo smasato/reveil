@@ -30,7 +30,7 @@ pub(super) const STATUSES: [(&str, RunStatus); 13] = [
 ];
 
 /// A cell never wraps, and a report may be a megabyte long.
-const SUMMARY_CELL: usize = 240;
+const SUMMARY_CELL: usize = 72;
 /// The tooltip holds the rest of a short report.
 const SUMMARY_TITLE: usize = 600;
 
@@ -168,23 +168,21 @@ pub(super) fn run_table<'a>(
             .cell("scheduled", date(timestamp(&run["scheduled_at"])))
             .cell("deadline", date(timestamp(&run["deadline"])))
     });
-    // What a run waits for outranks its timing only where runs are waited on.
-    let lead = if active { 6. } else { 5. };
     ui::table()
         .col(Column::new("task", "Task").priority(8.))
         .col(Column::new("status", "Status").priority(7.))
-        .col(Column::new("action", "Action").priority(lead + 0.75))
-        .col(Column::new("pr", "PR").priority(lead + 0.5))
-        // The one column whose text is cut: it takes the spare width.
+        .col(Column::new("action", "Action").priority(if active { 6.75 } else { 5.8 }))
+        .col(Column::new("pr", "PR").priority(if active { 6.5 } else { 5.6 }))
         .col(
             Column::new("summary", "Summary")
-                .priority(lead + 0.25)
-                .grow(1.),
+                .priority(if active { 6.1 } else { 5.2 })
+                .grow(1.)
+                .truncate(ui::Truncate::End),
         )
         .col(Column::new("started", "Started").priority(if active { 5. } else { 6. }))
         .col(
             Column::new("duration", "Duration")
-                .priority(if active { 6. } else { 5. })
+                .priority(if active { 6.3 } else { 5.5 })
                 .align(ui::TextAlign::End)
                 .mono(true),
         )
@@ -704,11 +702,26 @@ mod tests {
         // Hovering gives the rest of a report the row had to cut.
         let hover = summary_cell(&runs[0]).title.unwrap();
         assert_eq!(hover, "Opened the upgrade PR  \nCI is green; review needed");
-        let hover = summary_cell(&json!({"summary": "é".repeat(SUMMARY_TITLE + 1)}))
-            .title
-            .unwrap();
-        assert_eq!(hover, format!("{}…", "é".repeat(SUMMARY_TITLE)));
+        let cell = summary_cell(&json!({"summary": "é".repeat(SUMMARY_TITLE + 1)}));
+        assert_eq!(cell.text.plain(), format!("{}…", "é".repeat(72)));
+        assert_eq!(
+            cell.title.unwrap(),
+            format!("{}…", "é".repeat(SUMMARY_TITLE))
+        );
         assert_eq!(summary_cell(&runs[1]).title, None);
+    }
+
+    #[test]
+    fn history_keeps_duration_before_dropping_the_summary() {
+        let view = View::new().main(run_table(std::iter::empty(), "none", false, Utc::now()));
+        let json = view.regions()[0].unwrap().to_json();
+        let columns = json["p"]["cols"].as_array().unwrap();
+        let priority = |id: &str| {
+            columns.iter().find(|col| col["id"] == id).unwrap()["priority"]
+                .as_f64()
+                .unwrap()
+        };
+        assert!(priority("duration") > priority("summary"));
     }
 
     #[test]

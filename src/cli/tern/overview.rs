@@ -276,10 +276,19 @@ impl Overview {
         }
         let table = if group == Group::Active {
             ui::table()
-                .col(Column::new("task", "Task").grow(1.).priority(5.))
+                .col(
+                    Column::new("task", "Task")
+                        .grow(1.)
+                        .priority(5.)
+                        .truncate(ui::Truncate::End),
+                )
                 .col(Column::new("state", "Status").priority(4.))
-                .col(Column::new("constraint", "Current constraints").priority(3.))
-                .col(Column::new("since", "Started / queued").priority(2.))
+                .col(
+                    Column::new("constraint", "Current constraints")
+                        .priority(3.)
+                        .truncate(ui::Truncate::End),
+                )
+                .col(Column::new("since", "Started / queued").priority(3.5))
                 .col(Column::new("model", "Configured model").priority(1.))
                 .rows(
                     runs.iter()

@@ -107,8 +107,8 @@ fn table(interactive: bool) -> ui::Table<()> {
             },
             10.,
         ),
-        ("constraint", "Current constraints", 9.),
-        ("next", layout::NEXT_RUN, if interactive { 8. } else { 3. }),
+        ("next", layout::NEXT_RUN, if interactive { 9. } else { 3. }),
+        ("constraint", "Current constraints", 8.),
         ("last", "Last run", 6.),
         ("model", "Model · effort", 5.),
         ("advisor", "Advisor · effort", 4.),
@@ -130,10 +130,11 @@ fn table(interactive: bool) -> ui::Table<()> {
                 let col = Column::new(id, name)
                     .priority(priority)
                     .sortable(interactive);
-                if id == "description" {
-                    col.grow(1.)
-                } else {
-                    col
+                match (id, interactive) {
+                    ("task" | "description", true) => col.grow(1.).truncate(ui::Truncate::End),
+                    ("constraint", true) => col.truncate(ui::Truncate::End),
+                    ("description", false) => col.grow(1.),
+                    _ => col,
                 }
             })
             .collect::<Vec<_>>(),
@@ -200,6 +201,10 @@ impl Tasks {
 
     pub(super) fn set_constraint_filter(&mut self, value: &str) {
         value.clone_into(&mut self.constraint_filter);
+    }
+
+    pub(super) fn constraint_filter(&self) -> &str {
+        &self.constraint_filter
     }
 
     fn constraints(&self, task: &str) -> Constraints {
@@ -475,6 +480,19 @@ mod tests {
     }
 
     #[test]
+    fn the_interactive_table_keeps_next_run_at_least_as_long_as_constraints() {
+        let view = View::new().main(table(true));
+        let json = view.regions()[0].unwrap().to_json();
+        let columns = json["p"]["cols"].as_array().unwrap();
+        let priority = |id: &str| {
+            columns.iter().find(|col| col["id"] == id).unwrap()["priority"]
+                .as_f64()
+                .unwrap()
+        };
+        assert!(priority("next") >= priority("constraint"));
+    }
+
+    #[test]
     fn live_constraints_combine_with_config_filters_and_are_cleared_offline() {
         let mut off = row("disabled-task");
         off.enabled = false;
@@ -500,24 +518,38 @@ mod tests {
             );
         }
         let now = "2026-12-01T00:00:00Z".parse().unwrap();
-        let view = |tasks: &Tasks| {
-            View::new()
-                .main(tasks.view(ui::col(), &f, now, 180))
-                .plain(180)
-        };
-        let online = view(&tasks);
+        let view = |tasks: &Tasks| View::new().main(tasks.view(ui::col(), &f, now, 180));
+        let online_view = view(&tasks);
+        let online = online_view.plain(180);
         assert!(
             online.lines().any(|line| {
                 line.contains("reply-task")
                     && line.contains("Enabled")
-                    && line.contains("Checking budget")
-                    && line.contains("Needs reply")
+                    && line.contains("Needs reply +1")
+                    && !line.contains("Checking budget")
             }),
             "{online}"
         );
+        let json = online_view.regions()[0].unwrap().to_json();
+        let table = json["c"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|child| child["k"] == "table")
+            .unwrap();
+        let reply = table["p"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "reply-task")
+            .unwrap();
+        assert_eq!(
+            reply["cells"]["constraint"]["title"],
+            "Needs reply · Checking budget"
+        );
 
         tasks.update_status(&Value::Null);
-        let offline = view(&tasks);
+        let offline = view(&tasks).plain(180);
         assert!(
             offline.contains("other-task") && offline.contains("unavailable while offline"),
             "{offline}"

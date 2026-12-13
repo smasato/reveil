@@ -148,7 +148,7 @@ pub(super) fn commands(run: &Value, online: bool) -> Vec<&'static str> {
         .collect()
 }
 
-fn buttons(kinds: &[Kind], online: bool) -> Node<()> {
+fn buttons(kinds: &[Kind], online: bool, menu_open: bool) -> Node<()> {
     let row = ui::row().gap("sm").wrap(true);
     let Some((&primary, others)) = kinds.split_first() else {
         return row.into();
@@ -190,16 +190,22 @@ fn buttons(kinds: &[Kind], online: bool) -> Node<()> {
             .key("more-actions")
             .text("More actions")
             .icon(ui::Icon::More)
+            .open(menu_open)
             .items(items),
     )
     .into()
 }
 
-pub(super) fn task_buttons(task: &Value, rescheduled: bool, online: bool) -> Node<()> {
-    buttons(task_kinds(task, rescheduled), online)
+pub(super) fn task_buttons(
+    task: &Value,
+    rescheduled: bool,
+    online: bool,
+    menu_open: bool,
+) -> Node<()> {
+    buttons(task_kinds(task, rescheduled), online, menu_open)
 }
-pub(super) fn run_buttons(run: &Value, online: bool) -> Node<()> {
-    buttons(run_kinds(run), online)
+pub(super) fn run_buttons(run: &Value, online: bool, menu_open: bool) -> Node<()> {
+    buttons(run_kinds(run), online, menu_open)
 }
 
 impl Action {
