@@ -14,6 +14,7 @@ impl Command {
                 | Self::CleanupInspect { .. }
                 | Self::LockList
                 | Self::RunPreview { .. }
+                | Self::PreviewReschedule { .. }
         )
     }
 }
@@ -44,6 +45,9 @@ impl Engine {
                 .map(Value::Array),
             Command::LockList => Ok(json!({"locks": self.store.locks()?})),
             Command::RunPreview { task_id } => self.preview_run(&task_id),
+            Command::PreviewReschedule { task_id, due_at } => Ok(serde_json::to_value(
+                self.preview_reschedule(&task_id, due_at, Utc::now)?,
+            )?),
             _ => bail!("request requires the daemon command loop"),
         }
     }

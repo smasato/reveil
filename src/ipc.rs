@@ -160,7 +160,8 @@ fn method(command: &Command) -> &'static str {
         Command::CancelFollowUp { .. } | Command::CancelFollowUpIfCurrent { .. } => {
             "task follow-up cancel"
         }
-        Command::Reschedule { .. } => "task reschedule",
+        Command::PreviewReschedule { .. } => "task reschedule preview",
+        Command::Reschedule { .. } | Command::RescheduleIfCurrent { .. } => "task reschedule",
     }
 }
 

@@ -1,36 +1,11 @@
-use super::{CommandError, ErrorCode, Settings, Task};
+use super::{CommandError, ErrorCode, Settings, Task, digest};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fmt::Write};
+use std::collections::BTreeMap;
 
 /// Compare resolved settings by field without recording prompts or commands in history.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ManualGuard(BTreeMap<String, String>);
-
-struct HashWriter(Sha256);
-
-impl std::io::Write for HashWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.update(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn digest(value: &(impl Serialize + ?Sized), suffix: &[u8]) -> String {
-    let mut hash = HashWriter(Sha256::new());
-    serde_json::to_writer(&mut hash, value).expect("writing task inputs into a digest cannot fail");
-    hash.0.update(suffix);
-    let mut hex = String::with_capacity(64);
-    for byte in hash.0.finalize() {
-        write!(hex, "{byte:02x}").unwrap();
-    }
-    hex
-}
 
 impl Task {
     /// This tuple and suffix are the v1 continuity key. Capacity and schedule
@@ -88,17 +63,28 @@ impl Task {
 }
 
 impl ManualGuard {
+    /// Only report names known to the daemon, not arbitrary client input.
+    pub(crate) fn changes<'a>(
+        &'a self,
+        current: &'a Self,
+    ) -> impl Iterator<Item = (&'a str, Option<&'a str>, &'a str)> {
+        current.0.iter().filter_map(|(name, digest)| {
+            let before = self.0.get(name);
+            (before != Some(digest)).then_some((
+                name.as_str(),
+                before.map(String::as_str),
+                digest.as_str(),
+            ))
+        })
+    }
+
     pub(crate) fn check(&self, current: &Self) -> Result<(), CommandError> {
         if self == current {
             return Ok(());
         }
-        // Only name keys known by this daemon, not arbitrary client input.
-        let mut changed = current
-            .0
-            .iter()
-            .filter_map(|(name, digest)| {
-                (self.0.get(name) != Some(digest)).then_some(name.as_str())
-            })
+        let mut changed = self
+            .changes(current)
+            .map(|(name, ..)| name)
             .collect::<Vec<_>>();
         if changed.is_empty() {
             changed.push("preview format");

@@ -1,13 +1,65 @@
-//! Live pending reservations on Overview; the Timeline uses the same wait
-//! details and navigation alongside its durable history.
+//! Live pending reservations and shared wait details for Overview, task
+//! details, and the Timeline.
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
 use tern_sdk::ui::{self, Icon, Tone};
 
 use super::{
-    Filters, format_duration, items, local_time_tz, overview::WatchList, resources, timestamp,
+    Filters, format_duration, items, layout, local_time_tz,
+    overview::{FOLLOW_UP_CARD, WATCH_HEADING, WatchList, WatchRow},
+    resources, timestamp,
 };
+
+pub(super) const REQUESTED_BECAUSE: &str = "Requested because";
+
+pub(super) struct CheckRow<'a> {
+    pub reservation: &'a str,
+    source: &'a str,
+    task: &'a str,
+    key: &'a str,
+    expires: DateTime<Utc>,
+    reason: Option<&'a str>,
+    wait: &'a Value,
+}
+
+fn matching_row<'a>(check: &'a Value, status: &Value, filters: &Filters) -> Option<CheckRow<'a>> {
+    let row = CheckRow {
+        reservation: check["reservation"].as_str()?,
+        source: check["source_run"].as_str()?,
+        task: check["task_id"].as_str()?,
+        key: check["key"].as_str()?,
+        expires: timestamp(&check["expires_at"])?,
+        reason: check["reason"].as_str(),
+        wait: &check["wait"],
+    };
+    let mut constraints = resources::Constraints::default();
+    if let Some(reason) = resources::check_constraint(status, check) {
+        constraints.insert(reason);
+    }
+    let fields = [row.task, row.key, row.source]
+        .into_iter()
+        .chain(row.reason)
+        .chain(row.wait["reason"].as_str())
+        .chain(row.wait["resource"].as_str())
+        .chain(row.wait["ahead_source"].as_str())
+        .chain(
+            items(&row.wait["blockers"])
+                .iter()
+                .filter_map(Value::as_str),
+        )
+        .chain(constraints.iter().map(|reason| reason.label()));
+    (constraints.matches(&filters.status) && filters.matches(fields)).then_some(row)
+}
+
+pub(super) fn rows<'a>(
+    status: &'a Value,
+    filters: &Filters,
+) -> impl Iterator<Item = Option<CheckRow<'a>>> {
+    items(&status["follow_ups"])
+        .iter()
+        .map(move |check| matching_row(check, status, filters))
+}
 
 pub(super) fn panel(
     status: &Value,
@@ -15,39 +67,36 @@ pub(super) fn panel(
     filters: &Filters,
     online: bool,
 ) -> WatchList {
-    let rows = items(&status["follow_ups"]).iter().map(|check| {
-        let wait = &check["wait"];
-        let mut constraints = resources::Constraints::default();
-        if let Some(reason) = resources::check_constraint(status, check) {
-            constraints.insert(reason);
-        }
-        let fields = ["task_id", "key", "source_run", "reason"]
-            .into_iter()
-            .filter_map(|key| check[key].as_str())
-            .chain(wait["reason"].as_str())
-            .chain(wait["resource"].as_str())
-            .chain(items(&wait["blockers"]).iter().filter_map(Value::as_str))
-            .chain(constraints.iter().map(|reason| reason.label()));
-        if constraints.matches(&filters.status) && filters.matches(fields) {
-            row(check, now, online)
-        } else {
-            None
-        }
-    });
-    WatchList::new("Pending follow-ups", "pending-follow-ups", rows)
+    WatchList::new(
+        "Pending follow-ups",
+        FOLLOW_UP_CARD,
+        rows(status, filters).map(|row| row.map(|row| row.view(now, filters, online))),
+    )
 }
 
-fn row(check: &Value, now: DateTime<Utc>, online: bool) -> Option<ui::Col<()>> {
-    let task = check["task_id"].as_str()?;
-    let key = check["key"].as_str()?;
-    let source = check["source_run"].as_str()?;
-    let reservation = check["reservation"].as_str()?;
-    let expires = timestamp(&check["expires_at"])?;
-    let wait = &check["wait"];
-    let mut info = ui::kv();
-    if let Some(reason) = check["reason"].as_str() {
-        info = info.item("Requested because", reason);
+impl CheckRow<'_> {
+    fn view(self, now: DateTime<Utc>, filters: &Filters, online: bool) -> ui::Col<()> {
+        let watch = WatchRow::FollowUp(self.reservation);
+        let mut info = ui::kv();
+        if let Some(reason) = self.reason {
+            info = info.item(REQUESTED_BECAUSE, reason);
+        }
+        ui::col()
+            .key(watch.node_key())
+            .gap("xs")
+            .child(
+                layout::toolbar()
+                    .key(WATCH_HEADING)
+                    .child(ui::text(format!("{} · {}", self.task, self.key)))
+                    .child(ui::badge(remaining(self.expires, now)).tone(urgency(self.expires, now)))
+                    .children(watch.marker(filters)),
+            )
+            .child(wait_details(info, self.wait, online))
+            .child(links(Some(self.task), self.source, self.wait, None))
     }
+}
+
+pub(super) fn wait_details(mut info: ui::Kv<()>, wait: &Value, online: bool) -> ui::Kv<()> {
     if let Some(reason) = wait["reason"].as_str() {
         info = info.item(
             if online {
@@ -59,22 +108,9 @@ fn row(check: &Value, now: DateTime<Utc>, online: bool) -> Option<ui::Col<()>> {
         );
     }
     if let Some(until) = wait_until(wait) {
-        info = info.item("Until", until);
+        info = info.item("Waiting until", until);
     }
-    Some(
-        ui::col()
-            .key(format!("check-{reservation}"))
-            .gap("xs")
-            .child(
-                ui::row()
-                    .gap("sm")
-                    .wrap(true)
-                    .child(ui::text(format!("{task} · {key}")))
-                    .child(ui::badge(remaining(expires, now)).tone(urgency(expires, now))),
-            )
-            .child(info)
-            .child(links(Some(task), source, wait, None)),
-    )
+    info
 }
 
 pub(super) fn remaining(expires: DateTime<Utc>, now: DateTime<Utc>) -> String {
@@ -99,15 +135,24 @@ pub(super) fn wait_until(wait: &Value) -> Option<String> {
     timestamp(&wait["until"]).map(local_time_tz)
 }
 
+pub(super) fn reservation<'a>(status: &'a Value, id: &str) -> Option<&'a Value> {
+    items(&status["follow_ups"])
+        .iter()
+        .find(|check| check["reservation"].as_str() == Some(id))
+}
+
+pub(super) fn matching_source<'a>(
+    status: &'a Value,
+    filters: &Filters,
+    id: &str,
+) -> Option<&'a str> {
+    matching_row(reservation(status, id)?, status, filters).map(|check| check.source)
+}
+
 /// A live row can race the SQLite history refresh. Only an exact current
 /// reservation can supply its wait, even when a new check reuses its key.
-pub(super) fn live_wait<'a>(status: &'a Value, reservation: Option<&str>) -> &'a Value {
-    reservation
-        .and_then(|reservation| {
-            items(&status["follow_ups"])
-                .iter()
-                .find(|check| check["reservation"].as_str() == Some(reservation))
-        })
+pub(super) fn live_wait<'a>(status: &'a Value, id: Option<&str>) -> &'a Value {
+    id.and_then(|id| reservation(status, id))
         .map_or(&Value::Null, |check| &check["wait"])
 }
 
@@ -118,7 +163,7 @@ pub(super) fn links(
     selected: Option<&str>,
 ) -> ui::Row<()> {
     let prefix = if selected.is_some() { "jump" } else { "watch" };
-    let mut row = ui::row().gap("sm").wrap(true);
+    let mut row = layout::toolbar();
     if let Some(task) = task {
         row = row.child(
             ui::button("Open task")
@@ -128,6 +173,20 @@ pub(super) fn links(
                 .on_click(()),
         );
     }
+    run_links(row, prefix, source, wait, selected)
+}
+
+pub(super) fn jump_links(source: &str, wait: &Value) -> ui::Row<()> {
+    run_links(layout::toolbar(), "jump", source, wait, None)
+}
+
+fn run_links(
+    mut row: ui::Row<()>,
+    prefix: &str,
+    source: &str,
+    wait: &Value,
+    selected: Option<&str>,
+) -> ui::Row<()> {
     let remains = |id: &str| Some(id) != selected;
     let blockers = items(&wait["blockers"]);
     let blocks = |id| blockers.iter().any(|value| value.as_str() == Some(id));

@@ -1,13 +1,37 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, fmt::Write, path::PathBuf};
 
 mod error;
 mod manual;
 pub(crate) use error::CommandError;
 pub use error::ErrorCode;
 pub use manual::ManualGuard;
+
+struct HashWriter(Sha256);
+
+impl std::io::Write for HashWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn digest(value: &(impl Serialize + ?Sized), suffix: &[u8]) -> String {
+    let mut hash = HashWriter(Sha256::new());
+    serde_json::to_writer(&mut hash, value).expect("writing task inputs into a digest cannot fail");
+    hash.0.update(suffix);
+    let mut hex = String::with_capacity(64);
+    for byte in hash.0.finalize() {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    hex
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
@@ -186,6 +210,46 @@ pub struct Override {
     /// Schedule fields of the task when the override was saved; a mismatch
     /// means the schedule changed and the override no longer applies.
     pub schedule: String,
+}
+
+/// Opaque comparison token for the schedule and action shown in a review.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ScheduleGuard(String);
+
+impl ScheduleGuard {
+    pub(crate) fn for_review(
+        task: &Task,
+        due_at: Option<DateTime<Utc>>,
+        saved: Option<&Override>,
+        times: &impl Serialize,
+    ) -> Self {
+        Self(digest(
+            &(
+                &task.id,
+                task.enabled,
+                &task.timezone,
+                &task.dtstart,
+                &task.rrule,
+                task.reschedule,
+                due_at,
+                saved,
+                times,
+            ),
+            b"reveil-schedule-review-v1",
+        ))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReschedulePreview {
+    pub guard: ScheduleGuard,
+    pub current_at: Option<DateTime<Utc>>,
+    pub proposed_at: Option<DateTime<Utc>>,
+    pub timezone: String,
+    pub skipped: Vec<DateTime<Utc>>,
+    pub more_skipped: bool,
+    pub current_override: Option<Override>,
 }
 
 impl Override {
@@ -614,6 +678,18 @@ pub enum Command {
         task_id: String,
         due_at: Option<DateTime<Utc>>,
         reason: Option<String>,
+    },
+    /// Review a replacement or restoration without modifying the schedule.
+    PreviewReschedule {
+        task_id: String,
+        due_at: Option<DateTime<Utc>>,
+    },
+    /// Apply only the action the user reviewed, while its schedule is current.
+    RescheduleIfCurrent {
+        task_id: String,
+        due_at: Option<DateTime<Utc>>,
+        reason: Option<String>,
+        expected: ScheduleGuard,
     },
 }
 

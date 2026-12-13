@@ -1,5 +1,6 @@
 use super::{
-    EMPTY, Filters, calendar_time, layout, local_time, local_time_tz, overview::WatchList,
+    EMPTY, Filters, calendar_time, layout, local_time, local_time_tz,
+    overview::{UNCHECKED_CARD, WATCH_HEADING, WatchList, WatchRow},
     relative, time_cell,
 };
 use crate::store::freshness::Freshness;
@@ -178,44 +179,78 @@ pub(super) fn details(value: &Value, error: Option<&str>, now: DateTime<Utc>) ->
     body
 }
 
-pub(super) fn panel(status: &Value, now: DateTime<Utc>, filters: &Filters) -> WatchList {
-    let rows = status["freshness"]
+fn needs_check(value: &Value) -> bool {
+    value["overdue"] == true || value["unfulfilled"] == true
+}
+
+fn matching_task(
+    value: &Value,
+    now: DateTime<Utc>,
+    filters: &Filters,
+    id: &str,
+) -> Option<Freshness> {
+    if !filters.status.is_empty() {
+        return None;
+    }
+    let data = Freshness::deserialize(value).ok()?;
+    let fields = [id, state(&data, now)?]
+        .into_iter()
+        .chain(data.not_checked.iter().map(|issue| issue.explanation()));
+    filters.matches(fields).then_some(data)
+}
+
+pub(super) fn matches_task(
+    status: &Value,
+    now: DateTime<Utc>,
+    filters: &Filters,
+    id: &str,
+) -> bool {
+    let value = &status["freshness"][id];
+    needs_check(value) && matching_task(value, now, filters, id).is_some()
+}
+
+pub(super) fn rows<'a>(
+    status: &'a Value,
+    now: DateTime<Utc>,
+    filters: &'a Filters,
+) -> impl Iterator<Item = Option<(&'a str, Freshness)>> {
+    status["freshness"]
         .as_object()
         .into_iter()
         .flatten()
-        .filter(|(_, value)| value["overdue"] == true || value["unfulfilled"] == true)
-        .map(|(id, value)| {
-            if !filters.status.is_empty() {
-                return None;
+        .filter(|(_, value)| needs_check(value))
+        .map(move |(id, value)| {
+            matching_task(value, now, filters, id).map(|data| (id.as_str(), data))
+        })
+}
+
+pub(super) fn panel(status: &Value, now: DateTime<Utc>, filters: &Filters) -> WatchList {
+    let rows = rows(status, now, filters).map(|item| {
+        let (id, data) = item?;
+        let watch = WatchRow::Unchecked(id);
+        let detail = match (data.last_checked_at, data.unchecked_since) {
+            (None, Some(since)) => {
+                format!("{} · first due {}", label(&data, now), relative(since, now))
             }
-            let data = Freshness::deserialize(value).ok()?;
-            let fields = [id.as_str(), state(&data, now)?]
-                .into_iter()
-                .chain(data.not_checked.iter().map(|issue| issue.explanation()));
-            if !filters.matches(fields) {
-                return None;
-            }
-            let detail = match (data.last_checked_at, data.unchecked_since) {
-                (None, Some(since)) => {
-                    format!("{} · first due {}", label(&data, now), relative(since, now))
-                }
-                _ => label(&data, now),
-            };
-            let row = layout::toolbar()
-                .child(
-                    ui::button(id.as_str())
-                        .key(format!("watch-task-{id}"))
-                        .title(format!("Open task {id}"))
-                        .on_click(()),
-                )
-                .child(ui::badge(detail).tone(Tone::Warning));
-            let mut entry = ui::col().gap("xs").child(row);
-            if let Some(issue) = data.not_checked.first() {
-                entry = entry.child(ui::text(issue.explanation()).tone(Tone::Muted));
-            }
-            Some(entry)
-        });
-    WatchList::new("Tasks needing a check", "overview-freshness", rows)
+            _ => label(&data, now),
+        };
+        let row = layout::toolbar()
+            .key(WATCH_HEADING)
+            .child(
+                ui::button(id)
+                    .key(format!("watch-task-{id}"))
+                    .title(format!("Open task {id}"))
+                    .on_click(()),
+            )
+            .child(ui::badge(detail).tone(Tone::Warning))
+            .children(watch.marker(filters));
+        let mut entry = ui::col().key(watch.node_key()).gap("xs").child(row);
+        if let Some(issue) = data.not_checked.first() {
+            entry = entry.child(ui::text(issue.explanation()).tone(Tone::Muted));
+        }
+        Some(entry)
+    });
+    WatchList::new("Tasks needing a check", UNCHECKED_CARD, rows)
 }
 
 #[cfg(test)]

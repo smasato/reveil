@@ -301,7 +301,7 @@ struct TaskFollowUpCmd {
 
 #[derive(Debug, Subcommands)]
 enum TaskFollowUpSub {
-    /// List pending follow-ups for a task, even when the daemon is stopped.
+    /// List a task's pending follow-ups and reservation IDs, even when the daemon is stopped.
     List(TaskRef),
     /// Cancel one pending follow-up without changing the regular schedule. Needs the running daemon.
     Cancel(FollowUpRef),
@@ -329,6 +329,9 @@ struct FollowUpRef {
     /// Key shown by `task follow-up list`.
     #[usage(value_name = "KEY", complete = completion::follow_up_keys)]
     key: String,
+    /// Only cancel the reservation ID shown by `task follow-up list`. Fails if it changed or expired.
+    #[usage(long, value_name = "ID", complete = completion::follow_up_reservations)]
+    if_reservation: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1464,16 +1467,34 @@ async fn task_follow_up_command(command: TaskFollowUpCmd, paths: &Paths, json: b
     match command.command {
         None => Ok(()),
         Some(TaskFollowUpSub::List(TaskRef { task })) => {
-            let follow_ups =
-                serde_json::to_value(read_task_state(paths, &task, Store::follow_ups)?)?;
+            let follow_ups = serde_json::to_value(read_task_state(
+                paths,
+                &task,
+                Store::follow_up_reservations,
+            )?)?;
             emit(json, &follow_ups, || print_follow_ups(&follow_ups))
         }
-        Some(TaskFollowUpSub::Cancel(FollowUpRef { task, key })) => {
-            let result = ipc::call(
-                paths,
-                crate::model::Command::CancelFollowUp { task_id: task, key },
-            )
-            .await?;
+        Some(TaskFollowUpSub::Cancel(FollowUpRef {
+            task,
+            key,
+            if_reservation,
+        })) => {
+            let command = match if_reservation {
+                Some(reservation) if reservation.trim().is_empty() => {
+                    return Err(CommandError::new(
+                        ErrorCode::InvalidArguments,
+                        "--if-reservation requires a non-empty ID",
+                    )
+                    .into());
+                }
+                Some(reservation) => Rpc::CancelFollowUpIfCurrent {
+                    task_id: task,
+                    key,
+                    reservation,
+                },
+                None => Rpc::CancelFollowUp { task_id: task, key },
+            };
+            let result = ipc::call(paths, command).await?;
             emit(json, &result, || {
                 let task = field(&result, "task_id");
                 let key = field(&result, "key");
@@ -1565,6 +1586,9 @@ fn print_follow_ups(follow_ups: &Value) {
         }
         if let Some(reference) = item["ref"].as_str() {
             outln!("    Ref: {reference}");
+        }
+        if let Some(reservation) = item["reservation"].as_str() {
+            outln!("    Reservation ID: {reservation}");
         }
         outln!("    Source run: {}", field(item, "source_run"));
         outln!("    Expires: {}", local_time(&field(item, "expires_at")));

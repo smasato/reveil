@@ -94,6 +94,7 @@ struct Input<'a> {
     scope: &'a str,
     field: &'a str,
     task: &'a str,
+    follow_up_key: &'a str,
     lock: &'a str,
     run: Option<&'a str>,
     guard: RunGuard,
@@ -135,6 +136,8 @@ impl<'a> Input<'a> {
                         input.field = value;
                     } else if arg.name.eq_ignore_ascii_case("task") {
                         input.task = value;
+                    } else if arg.name.eq_ignore_ascii_case("key") {
+                        input.follow_up_key = value;
                     } else if arg.name.eq_ignore_ascii_case("name") {
                         input.lock = value;
                     }
@@ -255,6 +258,25 @@ pub(super) fn follow_up_keys<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
         .into_iter()
         .filter(|pending| pending.key.starts_with(ctx.prefix))
         .map(|pending| Candidate::described(pending.key, pending.reason))
+        .collect()
+}
+
+pub(super) fn follow_up_reservations<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
+    let input = Input::at(ctx);
+    if input.follow_up_key.is_empty() {
+        return Vec::new();
+    }
+    let Some(paths) = input.paths() else {
+        return Vec::new();
+    };
+    read_task_state(&paths, input.task, Store::follow_up_reservations)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|saved| saved.check.key == input.follow_up_key)
+        .and_then(|saved| saved.reservation)
+        .filter(|id| id.starts_with(ctx.prefix))
+        .map(Candidate::new)
+        .into_iter()
         .collect()
 }
 

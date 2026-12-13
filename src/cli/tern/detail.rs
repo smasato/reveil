@@ -3,8 +3,8 @@
 use super::{
     EMPTY, OMP_DEFAULT,
     actions::{Action, OFFLINE},
-    field, format_duration, freshness, items, layout, local_time, model_name, relative, run_table,
-    run_tone, status_label, timestamp,
+    checks, field, format_duration, freshness, items, layout, local_time, model_name, relative,
+    run_table, run_tone, status_label, timestamp,
     upcoming::Origin,
 };
 use crate::{
@@ -30,9 +30,9 @@ pub(super) const CLEAR_MEMORY: &str = "Clear-memory";
 const SECTION: &str = "detail-section";
 const CANCEL_FOLLOW_UP: &str = "cancel-follow-up-";
 const DELAY_PRESETS: [(&str, &str, i64); 3] = [
-    ("Preset-delay-30", "+30m", 30),
-    ("Preset-delay-60", "+1h", 60),
-    ("Preset-delay-1440", "+1d", 1440),
+    ("Preset-delay-30", "In 30m", 30),
+    ("Preset-delay-60", "In 1h", 60),
+    ("Preset-delay-1440", "In 1d", 1440),
 ];
 const RESTORE_PRESET: &str = "Preset-restore";
 
@@ -241,7 +241,9 @@ fn schedule_presets(task: &Value, next: &Value, online: bool) -> ui::Row<()> {
             None => button.on_click(()),
         }
     };
-    let mut row = layout::toolbar().key("schedule-presets");
+    let mut row = layout::toolbar()
+        .key("schedule-presets")
+        .child(ui::text("From now:").tone(Tone::Muted));
     for (key, label, _) in DELAY_PRESETS {
         row = row.child(button(key, label));
     }
@@ -260,6 +262,13 @@ impl NextRun {
 
     pub(super) fn shows_runs(&self) -> bool {
         matches!(self.section, Section::Overview | Section::Runs)
+    }
+
+    pub(super) fn reset_form(&mut self) {
+        *self = Self {
+            section: self.section,
+            ..Self::default()
+        };
     }
 
     /// The fields as shown on `tz`'s clock.
@@ -732,8 +741,12 @@ fn hold_card(value: &Value, interactive: bool) -> ui::Card<()> {
         .children(interactive.then(|| source_run_button(hold)).flatten())
 }
 
-fn follow_ups_card(value: &Value, online: Option<bool>) -> ui::Card<()> {
-    let interactive = online.is_some();
+fn follow_ups_card(
+    value: &Value,
+    connection: Option<Connection<'_>>,
+    now: DateTime<Utc>,
+) -> ui::Card<()> {
+    let interactive = connection.is_some();
     let card = detail_card("Pending follow-ups", Icon::Repeat, interactive).key("follow-ups");
     if let Some(error) = state_error(value, "follow_ups_error") {
         return card.child(ui::text(format!("Follow-ups unavailable: {error}")).tone(Tone::Error));
@@ -756,34 +769,53 @@ fn follow_ups_card(value: &Value, online: Option<bool>) -> ui::Card<()> {
                 Some(id) => check.key(format!("follow-up-{id}")),
                 None => check,
             };
-            let mut check = check.child(
-                ui::kv()
-                    .item("Key", field(item, "key"))
-                    .item("Due", super::run_field(item, "due_at"))
-                    .item("Expires", super::run_field(item, "expires_at"))
-                    .item("Source run", field(item, "source_run"))
-                    .item("Attempt", field(item, "attempt"))
-                    .item("Reason", field(item, "reason"))
-                    .item("Ref", reference(item["ref"].as_str().unwrap_or(EMPTY))),
-            );
-            if let Some(online) = online {
-                let button = ui::button("Cancel follow-up")
-                    .icon(Icon::X)
-                    .variant("danger");
-                let button = match (online, reservation) {
-                    (true, Some(id)) => button.key(format!("{CANCEL_FOLLOW_UP}{id}")).on_click(()),
-                    (true, None) => {
-                        button.disabled("Restart the daemon to enable guarded cancellation.")
-                    }
-                    (false, _) => button.disabled("Start the daemon to cancel follow-ups."),
-                };
-                check = check.child(
-                    layout::toolbar()
-                        .children(source_run_button(item))
-                        .child(button),
-                );
+            let info = ui::kv()
+                .item("Key", field(item, "key"))
+                .item("Due", super::run_field(item, "due_at"))
+                .item("Expires", super::run_field(item, "expires_at"))
+                .item("Source run", field(item, "source_run"))
+                .item("Attempt", field(item, "attempt"))
+                .item(
+                    if interactive {
+                        checks::REQUESTED_BECAUSE
+                    } else {
+                        "Reason"
+                    },
+                    field(item, "reason"),
+                )
+                .item("Ref", reference(item["ref"].as_str().unwrap_or(EMPTY)));
+            let Some(connection) = connection else {
+                return check.child(info);
+            };
+            let (wait, unavailable) = match connection {
+                Connection::Offline => (&Value::Null, "Unavailable while offline"),
+                Connection::Online(None) => (&Value::Null, "No fresh daemon status"),
+                Connection::Online(Some(status)) => (
+                    checks::live_wait(status, reservation),
+                    "Unavailable for this reservation",
+                ),
+            };
+            let mut info = checks::wait_details(info, wait, true);
+            if !wait["reason"].is_string() {
+                info = info.item("Wait status", unavailable);
             }
-            check
+            if let Some(expires) = timestamp(&item["expires_at"]) {
+                info = info.item("Time to expiry", checks::remaining(expires, now));
+            }
+            let button = ui::button("Cancel follow-up")
+                .icon(Icon::X)
+                .variant("danger");
+            let button = match (connection.online(), reservation) {
+                (true, Some(id)) => button.key(format!("{CANCEL_FOLLOW_UP}{id}")).on_click(()),
+                (true, None) => {
+                    button.disabled("Restart the daemon to enable guarded cancellation.")
+                }
+                (false, _) => button.disabled("Start the daemon to cancel follow-ups."),
+            };
+            let links = item["source_run"]
+                .as_str()
+                .map_or_else(layout::toolbar, |source| checks::jump_links(source, wait));
+            check.child(info).child(links.child(button))
         }))
 }
 
@@ -953,13 +985,26 @@ pub(crate) fn view(value: &Value, selected: Option<&str>) -> View {
     View::new().main(render(ui::col(), value, selected, None, None, None))
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Connection<'a> {
+    Offline,
+    /// The status snapshot is absent if it is stale or unavailable.
+    Online(Option<&'a Value>),
+}
+
+impl Connection<'_> {
+    fn online(self) -> bool {
+        matches!(self, Self::Online(_))
+    }
+}
+
 pub(super) fn page(
     page: ui::Col<()>,
     value: &Value,
     selected: Option<&str>,
     occurrence: Option<DateTime<Utc>>,
     next_run: &NextRun,
-    online: bool,
+    connection: Connection<'_>,
     state: Option<Node<()>>,
 ) -> View {
     let body = render(
@@ -967,7 +1012,7 @@ pub(super) fn page(
         value,
         selected,
         occurrence,
-        Some((next_run, online)),
+        Some((next_run, connection)),
         state,
     );
     layout::screen(page, body)
@@ -979,12 +1024,13 @@ fn render(
     value: &Value,
     selected: Option<&str>,
     occurrence: Option<DateTime<Utc>>,
-    controls: Option<(&NextRun, bool)>,
+    controls: Option<(&NextRun, Connection<'_>)>,
     state: Option<Node<()>>,
 ) -> ui::Col<()> {
     let shown = |section| controls.is_none_or(|(form, _)| form.section == section);
-    let interactive = controls.is_some();
-    let online = controls.map(|(_, online)| online);
+    let connection = controls.map(|(_, connection)| connection);
+    let interactive = connection.is_some();
+    let online = connection.map(Connection::online);
     let task = &value["task"];
     let next = &value["next_run"];
     let runs = items(&value["history"]);
@@ -1038,9 +1084,13 @@ fn render(
                             .flatten(),
                     )
                     .children(online.map(|online| schedule_presets(task, next, online)))
-                    .children(controls.map(|(form, online)| form.form(task, next, online, now))),
+                    .children(
+                        controls.map(|(form, connection)| {
+                            form.form(task, next, connection.online(), now)
+                        }),
+                    ),
             )
-            .child(follow_ups_card(value, online));
+            .child(follow_ups_card(value, connection, now));
     }
     if shown(Section::Overview) || shown(Section::Context) {
         page = page.child(memory_card(value, online));
@@ -1082,6 +1132,8 @@ mod tests {
     use chrono_tz::{America::New_York, Asia::Tokyo};
     use tern_sdk::wire::{Change, Select};
 
+    const ONLINE: Connection<'static> = Connection::Online(None);
+
     fn at(text: &str) -> DateTime<Utc> {
         text.parse().unwrap()
     }
@@ -1122,7 +1174,7 @@ mod tests {
     fn task_section_tabs_show_counts_and_schedule_status_when_present() {
         let form = NextRun::default();
         let tabs = |value: &Value, expected: &str| {
-            let text = page(ui::col(), value, None, None, &form, true, None).plain(240);
+            let text = page(ui::col(), value, None, None, &form, ONLINE, None).plain(240);
             assert!(text.lines().any(|line| line.trim() == expected), "{text}");
         };
         let mut value = json!({"task": {"id": "report"}, "history": [], "follow_ups": []});
@@ -1185,7 +1237,7 @@ mod tests {
             },
         });
         let mut form = NextRun::default();
-        let text = page(ui::col(), &value, None, Some(selected), &form, true, None).plain(240);
+        let text = page(ui::col(), &value, None, Some(selected), &form, ONLINE, None).plain(240);
 
         assert!(text.contains("[Enabled]"));
         assert!(!text.contains("[Rescheduled]"));
@@ -1197,7 +1249,7 @@ mod tests {
         assert!(!text.contains("Agent reschedule"));
 
         form.switch(false);
-        let runs = page(ui::col(), &value, None, Some(selected), &form, true, None).plain(240);
+        let runs = page(ui::col(), &value, None, Some(selected), &form, ONLINE, None).plain(240);
         assert!(runs.contains("[Runs]"));
         assert!(runs.contains("[Enabled]"));
         assert!(runs.contains("tasks/reports.toml"));
@@ -1356,7 +1408,10 @@ mod tests {
         let Step::Confirm(action) = form.event(&submit(), &value, true, now) else {
             panic!("a future next run must ask for confirmation");
         };
-        assert!(action.prompt(None).starts_with("Run report next at "));
+        assert_eq!(
+            action.prompt(None),
+            "Set the next run for report to the selected time?"
+        );
         // Nothing can run it while the daemon is away or the task is off.
         assert!(matches!(
             form.event(&submit(), &value, false, now),
@@ -1378,7 +1433,7 @@ mod tests {
             form.event(&submit(), &value, true, now),
             Step::Edited
         ));
-        let text = page(ui::col(), &value, None, None, &form, true, None).plain(240);
+        let text = page(ui::col(), &value, None, None, &form, ONLINE, None).plain(240);
         assert!(text.contains("Pick a time in the future."));
         assert!(text.contains("2001-06-15"));
         assert!(matches!(
@@ -1386,8 +1441,13 @@ mod tests {
             Step::Edited
         ));
         assert_eq!(form.hour, Some(7));
-        let text = page(ui::col(), &value, None, None, &form, true, None).plain(240);
+        let text = page(ui::col(), &value, None, None, &form, ONLINE, None).plain(240);
         assert!(!text.contains("Pick a time in the future."));
+
+        form.reset_form();
+        let text = page(ui::col(), &value, None, None, &form, ONLINE, None).plain(240);
+        assert!(text.contains("Next run at"));
+        assert!(!text.contains("2001-06-15"));
     }
 
     #[test]
@@ -1408,22 +1468,27 @@ mod tests {
             form.event(&pick_section(Section::Schedule), &value, true, now),
             Step::Edited
         ));
-        let text = page(ui::col(), &value, None, None, &form, true, None).plain(240);
+        let text = page(ui::col(), &value, None, None, &form, ONLINE, None).plain(240);
         let picker = text.find("Next run at").unwrap();
-        for label in ["+30m", "+1h", "+1d", "Restore schedule"] {
+        for label in ["From now:", "In 30m", "In 1h", "In 1d", "Restore schedule"] {
             assert!(text.find(label).is_some_and(|position| position < picker));
         }
-        for (key, label) in [
-            ("Preset-delay-30", "Reschedule in 30m"),
-            ("Preset-delay-60", "Reschedule in 1h"),
-            ("Preset-delay-1440", "Reschedule in 1d"),
-            ("Preset-restore", "Restore schedule"),
+        for (key, label, prompt) in [
+            ("Preset-delay-30", "Set next run", "to 30m from now"),
+            ("Preset-delay-60", "Set next run", "to 1h from now"),
+            ("Preset-delay-1440", "Set next run", "to 1d from now"),
+            (
+                "Preset-restore",
+                "Restore schedule",
+                "Remove the next-run override",
+            ),
         ] {
             let event = preset_click(key);
             let Step::Confirm(action) = form.event(&event, &value, true, now) else {
                 panic!("{key} must ask for confirmation");
             };
             assert_eq!(action.label(), label);
+            assert!(action.prompt(None).contains(prompt));
         }
 
         for (enabled, online, reason) in [
@@ -1435,6 +1500,7 @@ mod tests {
             let keys: Vec<_> = row
                 .child_nodes()
                 .iter()
+                .filter(|node| node.kind() == "button")
                 .map(|button| {
                     assert_eq!(button.props()["disabled"], reason);
                     button.props()["key"].as_str().unwrap().to_owned()
@@ -1450,7 +1516,7 @@ mod tests {
         }
         value["task"]["enabled"] = json!(true);
         value["next_run"]["rescheduled"] = json!(false);
-        let text = page(ui::col(), &value, None, None, &form, true, None).plain(240);
+        let text = page(ui::col(), &value, None, None, &form, ONLINE, None).plain(240);
         assert!(!text.contains("Restore schedule"));
         assert!(matches!(
             form.event(&preset_click("Preset-restore"), &value, true, now),
@@ -1487,7 +1553,16 @@ mod tests {
             form.event(&pick_section(Section::Context), &value, false, Utc::now()),
             Step::Edited
         ));
-        let context = page(ui::col(), &value, None, None, &form, false, None).plain(240);
+        let context = page(
+            ui::col(),
+            &value,
+            None,
+            None,
+            &form,
+            Connection::Offline,
+            None,
+        )
+        .plain(240);
         assert!(context.contains("Waiting for release"));
         assert!(context.contains("Open source run"));
         assert!(!context.contains("/opt/check"));
@@ -1511,7 +1586,7 @@ mod tests {
             section: Section::Schedule,
             ..NextRun::default()
         };
-        let text = page(ui::col(), &value, None, None, &form, true, None).plain(240);
+        let text = page(ui::col(), &value, None, None, &form, ONLINE, None).plain(240);
         assert!(text.contains("Next run at"));
         assert!(text.lines().any(|line| line.trim() == fields));
         assert!(text.contains("2030-04-07 18:03:12 +09:00 (Asia/Tokyo)"));
@@ -1525,7 +1600,7 @@ mod tests {
             "task": {"id": "report", "enabled": true},
             "next_run": {"at": null, "label": "never"},
         });
-        let text = page(ui::col(), &never, None, None, &form, true, None).plain(240);
+        let text = page(ui::col(), &never, None, None, &form, ONLINE, None).plain(240);
         assert!(
             text.lines()
                 .any(|line| line.trim() == "Date Hour : Minute [Set next run]")
@@ -1537,7 +1612,10 @@ mod tests {
         let value = json!({
             "task": {"id": "report", "enabled": true},
             "follow_ups": [{
+                "task_id": "report",
                 "key": "ci:build.v2",
+                "reason": "Check the replacement build",
+                "attempt": 1,
                 "reservation": "replacement",
                 "source_run": "2026-12-13T09:05:43.123Z.report",
                 "due_at": "2030-04-07T09:03:12Z",
@@ -1569,7 +1647,7 @@ mod tests {
                 .prompt(None)
                 .starts_with("Cancel follow-up ci:build.v2 for report")
         );
-        let text = page(ui::col(), &value, None, None, &form, true, None).plain(240);
+        let text = page(ui::col(), &value, None, None, &form, ONLINE, None).plain(240);
         assert!(text.contains("2026-12-13T09:05:43.123Z.report"));
         assert!(text.contains("Expires"));
 
@@ -1582,6 +1660,84 @@ mod tests {
             form.event(&current, &value, true, now),
             Step::Ignored
         ));
+    }
+
+    #[test]
+    fn schedule_matches_wait_by_exact_reservation_and_keeps_saved_details_without_it() {
+        let now = at("2026-12-13T12:00:00Z");
+        let until = now + TimeDelta::minutes(30);
+        let old = json!({"follow_ups": [{
+            "task_id": "report",
+            "key": "ci:build.v2",
+            "source_run": "request.run",
+            "reservation": "old-reservation",
+            "wait": {"reason": "The old wait", "blockers": ["obsolete.run"]}
+        }]});
+        let status = json!({"follow_ups": [{
+            "task_id": "report",
+            "key": "ci:build.v2",
+            "source_run": "request.run",
+            "reservation": "saved-reservation",
+            "wait": {
+                "reason": "Waiting for a resource",
+                "until": until,
+                "blockers": ["blocking.run"],
+                "ahead_source": "earlier.check"
+            }
+        }]});
+        let value = json!({
+            "task": {"id": "report"},
+            "follow_ups": [{
+                "key": "ci:build.v2",
+                "source_run": "request.run",
+                "reservation": "saved-reservation",
+                "reason": "Confirm the deployment",
+                "expires_at": now + TimeDelta::hours(2)
+            }]
+        });
+        let show = |connection: Connection<'_>| {
+            View::new().main(follow_ups_card(&value, Some(connection), now))
+        };
+        let current = show(Connection::Online(Some(&status)));
+        let text = current.plain(240);
+        for expected in [
+            checks::REQUESTED_BECAUSE,
+            "Confirm the deployment",
+            "Current wait",
+            "Waiting for a resource",
+            "Waiting until",
+            &super::super::local_time_tz(until),
+            "2h left",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        let node = current.regions()[0].unwrap().to_json().to_string();
+        for id in ["request.run", "blocking.run", "earlier.check"] {
+            assert!(node.contains(&format!("jump-run-{id}")), "{node}");
+        }
+
+        for (connection, unavailable) in [
+            (
+                Connection::Online(Some(&old)),
+                "Unavailable for this reservation",
+            ),
+            (Connection::Online(None), "No fresh daemon status"),
+            (Connection::Offline, "Unavailable while offline"),
+        ] {
+            let text = show(connection).plain(240);
+            assert!(text.contains(unavailable) && text.contains("Confirm the deployment"));
+            assert!(text.contains("2h left") && text.contains("Open source run"));
+            assert!(!text.contains("Current wait") && !text.contains("Open blocking run"));
+            assert!(!text.contains("The old wait"));
+        }
+
+        let cli = view(&value, None).plain(240);
+        assert!(
+            cli.lines()
+                .any(|line| line.trim_start().starts_with("Reason"))
+        );
+        assert!(cli.contains("Confirm the deployment") && cli.contains("request.run"));
+        assert!(!cli.contains("Time to expiry") && !cli.contains("Wait status"));
     }
 
     #[tokio::test]
@@ -1604,7 +1760,16 @@ mod tests {
             section: Section::Configuration,
             ..NextRun::default()
         };
-        let text = page(ui::col(), &value, None, None, &form, false, None).plain(240);
+        let text = page(
+            ui::col(),
+            &value,
+            None,
+            None,
+            &form,
+            Connection::Offline,
+            None,
+        )
+        .plain(240);
         for (label, value, origin) in [
             ("Repo", "/tmp", "config.toml:2 (main defaults)"),
             (

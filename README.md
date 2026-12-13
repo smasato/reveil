@@ -174,8 +174,8 @@ reveil task list
 | `reveil task memory show TASK` | [次の実行への引き継ぎ](#引き継ぎと追加確認)を見る |
 | `reveil task memory clear TASK` | 実行履歴を残して引き継ぎを削除する。[確認した世代だけを削除](#次の実行に判断を残す)するには `--if-source` と `--if-revision` を併用 |
 | `reveil task hold show TASK` | [保留中の PR](#保留中の-pr-を引き継ぐ) の URL、コミット、理由を見る |
-| `reveil task follow-up list TASK` | 予約済みの追加確認とそのキーを見る |
-| `reveil task follow-up cancel TASK KEY` | 指定したキーの追加確認だけを取り消す |
+| `reveil task follow-up list TASK` | 予約済みの追加確認のキーと予約 ID を見る |
+| `reveil task follow-up cancel TASK KEY --if-reservation ID` | [一覧で確認した予約だけを取り消す](#追加確認を予約する) |
 | `reveil wait RUN_ID --timeout 30m` | 実行が完了するか、人の対応待ちになるまで待つ |
 | `reveil insights --days 7 --compare previous` | 直近 7 日間の実績と費用を前の 7 日間と比べる |
 | `reveil schedule --next 24h --group-by hour --estimate-load` | 今後 24 時間の予定と時間帯ごとの負荷を見る |
@@ -215,7 +215,7 @@ Tern では `task list`、`task show`、`status`、`history`、`show` を表や�
 | `reveil --json task list` | タスクキーごとの設定。次回を変更したタスクには `next_run_override` が付く |
 | `reveil --json task show TASK` | `task.prompt`、`next_run.at`、`next_run.override`、[`freshness`](#タスクの最終確認)、`memory`、`hold`、`follow_ups`、`history`。履歴の取得失敗時は `history_error` |
 | `reveil --json task memory show TASK` | 引き継ぎの内容と `source_run`、`revision`、`updated_at`。未保存なら `null` |
-| `reveil --json task follow-up list TASK` | `key`、`due_at`、`expires_at`、`attempt`、`reason`、`ref`、`source_run` などを含む配列。予約がなければ `[]` |
+| `reveil --json task follow-up list TASK` | `key`、予約 ID の `reservation`、`due_at`、`expires_at`、`attempt`、`reason`、`ref`、`source_run` などを含む配列。予約がなければ `[]` |
 | `reveil --json task show TASK --explain` | `task` はタスクキー。`fields.<設定名>.value` と `source`、順序付きの `prompt_parts`。時間の値は秒単位 |
 | `reveil --json doctor` | `checks` の各項目に `name`、`status`、`message`。必要に応じて `path`、`hint` |
 | `reveil --json run TASK --dry-run` | `would_enqueue`、実行先やモデル、実行枠の使用状況、[設定を照合する `guard`](#実行前の確認と条件付き操作) |
@@ -408,7 +408,7 @@ compinit
 
 - `task enable` は無効なタスク、`task disable` は有効なタスクを候補にします。`run` は両方、`history` は設定から削除したタスクも対象です。
 - `task reschedule --clear` の後では、現在も有効な変更があるタスクだけを候補にします。
-- `task follow-up cancel TASK` の後では、そのタスクで予約中のキーを補完します。
+- `task follow-up cancel TASK` の後では予約中のキーを、`TASK KEY --if-reservation` の後ではその予約 ID を補完します。
 - `resume`、`interrupt`、`clear` は操作に応じて実行 ID を絞ります。`lock release NAME --run` ではそのロックの保持者を補完します。
 - `config set` / `task set` は編集できるキーと、真偽値や `thinking` の候補を表示します。`task add --file` は既存のタスクファイル名を補完します。`repo` に相対パスを入力して補完すると、設定に保存できる絶対パスを提示します。
 
@@ -460,9 +460,15 @@ Overview と Runs では、Tern の応答待ち、起動を停止した範囲と
 ツールの承認待ちだけを探すには、Runs または History の **Action** で **Needs approval** を選びます。実行詳細の **Tool approval pending** で操作と待ち時間を確認し、**Open Tern tab** で元のタブを開いて回答します。**Needs reply** フィルターには通常の返答待ちと承認待ちの両方が含まれます。`reveil ui` から承認を代行することはありません。
 
 - `Tab` / `Shift+Tab` またはクリックでタブを切り替えます。`/` で検索し、`Ctrl+U` で検索欄を空にします。`Enter` または `Esc` で検索欄から一覧に戻ります。検索条件はタブごとに保持します。
-- `↑` / `↓` と `Enter`、または行のクリックで詳細を開きます。`Esc` で戻り、一覧での `Esc`、`q` または **Quit** で終了します。手動更新は **Refresh** です。
-- タスクの詳細では **Run now**（`r`）、**Enable** / **Disable**（`e`）を使えます。**Disable** の確認画面には取り消す追加確認のキーが表示されます。引き継ぎは残ります。有効なタスクは次回を確認時点の 30 分後・1 時間後・1 日後に変更でき、**Restore schedule** で元に戻せます。
-- 実行の詳細では状態に応じて **Cancel run**、**Interrupt**、**Resume**、**Unblock task**（`clear`）を選べます。**Confirm** で実行し、**Cancel** または `Esc` で取り消します。確認中は自動更新が止まります。確認画面を開いたときと実行の状態や `segment` が違えば、操作を取りやめます。
+- `↑` / `↓` で選び、`Enter` で詳細を開きます。Overview の **Pending follow-ups** では予約元の実行、**Tasks needing a check** では対象タスクを開きます。横幅が広いときは、行をクリックすると右側に詳細のプレビューが出ます。
+- `Esc` は手前の画面を閉じるか、前の画面に戻ります。一覧では終了しません。終了は `q` または **Quit** です。検索や理由などの入力中は `q` も文字として扱います。
+- `?` は現在の画面のショートカット、`Ctrl+K` は **Quick open**、`Ctrl+R` は **Refresh**、`p` は自動更新の一時停止・再開です。
+- タスク詳細では **Run now**（`r`）、**Enable** / **Disable**（`e`）を使えます。**Disable** の確認画面には取り消す追加確認のキーが表示されます。引き継ぎは残ります。有効なタスクの[次回だけを変更](#次回実行の変更)するには **Schedule** または **More actions** を開きます。
+- 実行詳細では、状態に応じて **Cancel run** / **Interrupt**（`x`）、**Resume**（`r`）、**Unblock task**（`u`、CLI の `clear`）を選べます。`o` は実行元の Tern タブを開きます。
+
+確認画面では自動更新が止まります。操作名のボタンまたは `Ctrl+Enter` で確定します。例えば追加確認を残すなら **Keep follow-up** または `Esc`、取り消すなら **Cancel follow-up** です。確定後の **In progress** 表示中も画面を移動できます。移動しても処理は止まりません。完了までは別の変更を送信できません。
+
+**State changed** は、確認後に予定や実行の状態などが変わり、操作を見送ったことを示します。**Reviewed** と **Latest** を比べ、同じ操作がまだ可能なら **Review latest** または `Enter` で確認画面を開き直せます。改めて確定するまで実行しません。例えばキューから取り消そうとした実行がすでに始まっていても、自動で中断に切り替わることはありません。
 
 通常の一覧は 5 秒ごとに更新します。**Refreshing…** の間も、検索、スクロール、タブの切り替え、終了ができます。**Updated** は最後に取得した時刻です。**Stale** と出ているときは前回の情報が残っているため、現在の状態は接続が戻ってから確認してください。
 
@@ -690,6 +696,10 @@ reveil --json task list --fields id,freshness
 
 `--after` と `--at` には任意で `--reason` を付けられます。人が指定する場合は `reschedule` の許可も時間の上下限も不要です。`task list` に変更理由が表示されます。
 
+`reveil ui` の **In 30m**、**In 1h**、**In 1d** は現在の予定に時間を足す操作ではありません。確認画面を開く時点からそれぞれ 30 分後、1 時間後、24 時間後に設定します。例えば 10:00 に **In 30m** を選ぶと、18:00 の予定は 10:30 に早まります。確定まで待っても指定時刻はずれません。
+
+変更前後の日時、どれだけ早まるか・遅くなるか、飛ばす通常予定の先頭 3 件と続きの有無を確認できます。必要なら **Reason** に理由を入力し、**Set next run** で確定します。**Keep schedule** は変更せずに閉じます。**Restore schedule** は次回だけの指定を取り消し、通常の予定に戻します。
+
 手動で指定した予定が残っている間は、実行中の omp が後から `next_run` を報告しても、手動の予定を優先します。実行結果はそのまま保存し、`reveil show RUN_ID` のイベントに `next_run` を採用しなかった理由を残します。
 
 タスクを無効化・削除したり、`timezone`、`dtstart`、`rrule` を変えたりすると変更は取り消されます。デーモンの停止中に変更時刻を過ぎた場合は、再起動時にその予定を `missed` として記録してから、新しい `next_run` を受け付けます。過ぎた分は実行しません。
@@ -799,7 +809,16 @@ reveil --json task memory clear TASK --if-source RUN_ID --if-revision REVISION
 
 追加確認は新しい実行です。デーモンの停止中に予定時刻を過ぎても、未開始の予約は期限内なら再起動後に実行できます。人が指定した次回の予定が残っている間や、同じタスクのロック、実行枠、使用量の制限で開始できない間は、期限まで待ちます。承認待ちの作業を自動で再開することはありません。
 
-`reveil ui` の Overview にある **Pending follow-ups** では、依頼理由（**Requested because**）と現在の待機理由（**Current wait**）を分けて表示します。残り時間を確認し、予約元の実行、タスク、開始を妨げている実行を開けます。予約を取り消すにはタスク詳細の **Schedule** で **Cancel follow-up** を選びます。
+`reveil ui` の Overview とタスク詳細の **Schedule** では、**Pending follow-ups** で依頼理由（**Requested because**）と現在の待機理由（**Current wait**）を分けて表示します。失効までの残り時間を確認し、予約元や開始を妨げている実行を開けます。タスク詳細では、最新の状態と予約 ID が一致しなければ待機理由を表示しません。
+
+取り消すには **Schedule** の **Cancel follow-up** を選ぶか、CLI で一覧の **Reservation ID** を指定します。
+
+```sh
+reveil task follow-up list TASK
+reveil task follow-up cancel TASK KEY --if-reservation ID
+```
+
+キーは再利用できますが、予約 ID は予約ごとに変わります。UI と `--if-reservation` 付きの CLI は、確認した予約が失効・終了したり、別の予約に置き換わったりすると `state_changed` を返し、新しい予約を残します。`--if-reservation` を省くと、操作時点でそのキーに該当する予約を取り消します。古いデータに予約 ID がない場合は、更新後のデーモンを起動して一覧を読み直してください。
 
 `reveil --json status` の `follow_ups` は失効が近い順です。`reason` は依頼理由、`wait.kind` と `wait.reason` は現在の状態と理由、`remaining_seconds` は失効までの秒数です。たとえば `wait.kind` が `task_lock` なら `wait.blockers` にロックを保持する実行 ID が入ります。
 

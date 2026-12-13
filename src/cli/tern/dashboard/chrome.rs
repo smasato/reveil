@@ -2,8 +2,12 @@ use super::{
     ANALYSIS_REFRESH, Action, Dashboard, Dialog, EMPTY, REFRESH, TABS, Tab, actions, button,
     detail, feedback, field, items, lists, needs_action, operations, resources, run_detail,
 };
-use crate::cli::tern::{layout, local_time_tz, model_name, timestamp};
-use chrono::Utc;
+use crate::{
+    cli::tern::{format_duration, layout, local_time_tz, model_name, timestamp},
+    model::ReschedulePreview,
+};
+use chrono::{DateTime, Local, Utc};
+use chrono_tz::Tz;
 use serde_json::Value;
 use tern_sdk::{
     View,
@@ -296,25 +300,53 @@ impl Dashboard {
         };
         if !full && let Some(dialog) = &self.dialog {
             return match dialog {
-                Dialog::Help => row.child(hint("esc", "Close shortcuts")),
+                Dialog::Help => row
+                    .child(hint("esc", "Close shortcuts"))
+                    .child(hint("q", "Quit")),
+                Dialog::Views(form) if form.deleting.is_some() => row
+                    .child(hint("ctrl+enter", "Delete view"))
+                    .child(hint("esc", "Keep view"))
+                    .child(hint("q", "Quit")),
                 Dialog::Views(_) => row
-                    .child(hint("enter", "Save view"))
-                    .child(hint("esc", "Cancel")),
+                    .child(hint("enter", "Save or update view"))
+                    .child(hint("esc", "Close")),
                 Dialog::Display(_) => row
                     .child(hint("ctrl+enter", "Apply"))
-                    .child(hint("esc", "Cancel")),
+                    .child(hint("esc", "Discard changes"))
+                    .child(hint("q", "Quit")),
             };
         }
-        if self.pending.is_some() {
-            return row
-                .child(hint("ctrl+enter", "Confirm"))
-                .child(hint("esc", "Cancel"));
+        if let Some(conflict) = self.visible_conflict() {
+            if conflict.latest.is_some() {
+                row = row.child(hint("enter", "Review latest"));
+            }
+            return row.child(hint("esc", "Close")).child(hint("q", "Quit"));
+        }
+        if let Some(action) = &self.pending {
+            row = row
+                .child(hint("ctrl+enter", action.label()))
+                .child(hint("esc", action.dismiss_label()));
+            return if action.accepts_reason() {
+                row
+            } else {
+                row.child(hint("q", "Quit"))
+            };
         }
         if self.picker.is_some() {
             return row
                 .child(hint("↑↓", "Select"))
                 .child(hint("enter", "Open"))
                 .child(hint("esc", "Close"));
+        }
+        if self.more_menu_open && !full {
+            return row
+                .child(hint("esc", "Close menu"))
+                .child(hint("q", "Quit"));
+        }
+        if self.reads.checking() && !full {
+            return row
+                .child(hint("esc", "Stop review"))
+                .child(hint("q", "Quit"));
         }
         if self.searching {
             return row
@@ -323,11 +355,13 @@ impl Dashboard {
                 .child(hint("esc", "Keep search"));
         } else if let Some(run) = &self.run {
             row = row.child(hint("tab", "Section"));
-            if run_detail::has_tab(&run["run"]) {
-                row = row.child(hint("o", "Open tab"));
-            }
-            for (key, label) in actions::run_shortcut_hints(&run["run"], self.online()) {
-                row = row.child(hint(key, label));
+            if self.mutation.is_none() {
+                if run_detail::has_tab(&run["run"]) {
+                    row = row.child(hint("o", "Open tab"));
+                }
+                for (key, label) in actions::run_shortcut_hints(&run["run"], self.online()) {
+                    row = row.child(hint(key, label));
+                }
             }
             row = row.child(hint("esc", "Back"));
         } else if let Some(task) = &self.task {
@@ -335,19 +369,20 @@ impl Dashboard {
             if task.next_run.shows_runs() && !task.selected.is_empty() {
                 row = row.child(hint("enter", "Open run"));
             }
-            if self.online() {
-                row = row.child(hint("r", "Run now"));
-            }
-            row = row
-                .child(hint(
+            if self.mutation.is_none() {
+                if self.online() {
+                    row = row.child(hint("r", "Run now"));
+                }
+                row = row.child(hint(
                     "e",
                     if task.value["task"]["enabled"] == true {
                         "Disable"
                     } else {
                         "Enable"
                     },
-                ))
-                .child(hint("esc", "Back"));
+                ));
+            }
+            row = row.child(hint("esc", "Back"));
         } else if self.reports_open() && self.reports.focus().is_some() {
             return row
                 .child(hint("enter", "Compare"))
@@ -399,6 +434,13 @@ impl Dashboard {
                             "View history"
                         } else if self.tab == Tab::Cleanup {
                             "Inspect cleanup"
+                        } else if self.tab == Tab::Overview
+                            && self
+                                .overview
+                                .selected_check(&self.status, self.selected())
+                                .is_some()
+                        {
+                            "Open source run"
                         } else {
                             "Open details"
                         },
@@ -448,10 +490,7 @@ impl Dashboard {
         } else if cols >= 85 {
             row = row.child(hint("?", "Shortcuts"));
         }
-        if full || cols >= 105 {
-            row = row.child(hint("q", "Quit"));
-        }
-        row
+        row.child(hint("q", "Quit"))
     }
 
     fn shortcuts(&self, cols: u32) -> ui::Overlay<()> {
@@ -480,12 +519,21 @@ impl Dashboard {
         let page = self.header(cols);
         let f = self.filter();
         let now = self.paused_at.unwrap_or_else(Utc::now);
+        if let Some(work) = &self.mutation {
+            dock = dock.child(
+                layout::toolbar()
+                    .child(ui::badge("In progress").tone(Tone::Info))
+                    .child(ui::text(&work.label).grow(1.)),
+            );
+        }
         let view = if let Some(value) = &self.run {
-            dock = dock.child(actions::run_buttons(
-                &value["run"],
-                online,
-                self.more_menu_open,
-            ));
+            if self.mutation.is_none() {
+                dock = dock.child(actions::run_buttons(
+                    &value["run"],
+                    online,
+                    self.more_menu_open,
+                ));
+            }
             self.timeline.page(
                 page,
                 value,
@@ -493,19 +541,31 @@ impl Dashboard {
             )
         } else if let Some(task) = &self.task {
             let config = &task.value["task"];
-            dock = dock.child(actions::task_buttons(
-                config,
-                self.rescheduled(),
-                online,
-                self.more_menu_open,
-            ));
+            if self.mutation.is_none() {
+                dock = dock.child(actions::task_buttons(
+                    config,
+                    self.rescheduled(),
+                    online,
+                    self.more_menu_open,
+                ));
+            }
+            let connection = if online {
+                let fresh = self.refresh_error.is_none()
+                    && self.paused_at.is_none()
+                    && self.tab_updates[Tab::Runs as usize].is_none_or(|last| {
+                        (now - last.to_utc()).num_seconds() <= 2 * REFRESH.as_secs() as i64
+                    });
+                detail::Connection::Online(fresh.then_some(&self.status))
+            } else {
+                detail::Connection::Offline
+            };
             detail::page(
                 page,
                 &task.value,
                 Some(&task.selected),
                 task.occurrence,
                 &task.next_run,
-                online,
+                connection,
                 config["id"].as_str().and_then(|id| {
                     let pause = operations::task_dispatch_notice(
                         &self.status,
@@ -586,6 +646,8 @@ impl Dashboard {
             view.layer([self.confirmation(action)])
         } else if let Some(picker) = &self.picker {
             view.layer([picker.view()])
+        } else if let Some(conflict) = self.visible_conflict() {
+            view.layer([conflict_sheet(conflict)])
         } else if let Some((Tone::Success, message)) = &self.notice {
             view.layer([ui::toast(message)
                 .key("success")
@@ -608,12 +670,30 @@ impl Dashboard {
             .child(ui::text(
                 action.prompt(self.task.as_ref().map(|task| &task.value)),
             ));
-        if let Some(preview) = &self.preview {
+        if let Some(details) = action.context_details() {
+            sheet = sheet.child(details);
+        }
+        if let Some(preview) = action.manual_preview() {
             sheet = sheet.child(preview_details(preview));
+        }
+        if let Some(plan) = action.schedule() {
+            sheet = sheet.child(schedule_details(plan));
+            if action.accepts_reason() {
+                sheet = sheet.child(ui::text("Reason (optional)")).child(
+                    ui::input()
+                        .key("reason")
+                        .aria("Reason for changing the next run")
+                        .placeholder("Why change this run?")
+                        .text(self.reason.text())
+                        .cursor(self.reason.caret())
+                        .clear(true)
+                        .on_focus(()),
+                );
+            }
         }
         sheet.foot(
             layout::toolbar()
-                .child(button("Cancel", "cancel").keys(["esc"]))
+                .child(button(action.dismiss_label(), "cancel").keys(["esc"]))
                 .child(
                     button(action.label(), "confirm")
                         .icon(if danger { Icon::Warn } else { Icon::Check })
@@ -622,6 +702,121 @@ impl Dashboard {
                 ),
         )
     }
+}
+
+fn conflict_sheet(conflict: &actions::Conflict) -> ui::Overlay<()> {
+    fn value(text: &str) -> &str {
+        if text.is_empty() { "None" } else { text }
+    }
+
+    let mut sheet = ui::overlay()
+        .key("changed")
+        .modal(true)
+        .size("md")
+        .head("State changed")
+        .tone(Tone::Warning)
+        .icon(Icon::Warn)
+        .child(ui::text(&conflict.title))
+        .child(ui::text(&conflict.message));
+    for actions::Change {
+        label,
+        before,
+        after,
+    } in &conflict.changes
+    {
+        sheet = sheet.child(
+            ui::col()
+                .gap("sm")
+                .child(ui::text(ui::Span::new(label).style("bold")))
+                .child(
+                    ui::kv()
+                        .item("Reviewed", value(before))
+                        .item("Latest", value(after)),
+                ),
+        );
+    }
+    let mut foot = layout::toolbar().child(button("Close", "close").keys(["esc"]));
+    if conflict.latest.is_some() {
+        foot = foot.child(
+            button("Review latest", "review")
+                .variant("primary")
+                .keys(["enter"]),
+        );
+    }
+    sheet.foot(foot)
+}
+
+fn schedule_details(plan: &ReschedulePreview) -> ui::Col<()> {
+    let zone = plan.timezone.parse::<Tz>().ok();
+    let when = |at: DateTime<Utc>| {
+        let local = local_time_tz(at);
+        match zone {
+            Some(zone)
+                if at.with_timezone(&zone).naive_local()
+                    != at.with_timezone(&Local).naive_local() =>
+            {
+                format!(
+                    "{local} local\n{} ({zone})",
+                    at.with_timezone(&zone).format("%Y-%m-%d %H:%M:%S %:z")
+                )
+            }
+            _ => local,
+        }
+    };
+    let change = match (plan.current_at, plan.proposed_at) {
+        (Some(old), Some(new)) if old != new => {
+            let seconds = (new - old).num_seconds().unsigned_abs();
+            let direction = if new < old { "earlier" } else { "later" };
+            format!("{} {direction}", format_duration(seconds))
+        }
+        (None, Some(_)) => "One-time run".into(),
+        (Some(_), None) => "No remaining occurrences".into(),
+        _ => "Same time".into(),
+    };
+    let mut info = ui::kv()
+        .item(
+            "Current schedule",
+            plan.current_at.map_or_else(|| "None".into(), when),
+        )
+        .item(
+            "New schedule",
+            plan.proposed_at.map_or_else(|| "None".into(), when),
+        )
+        .item("Change", change);
+    if let Some(current) = &plan.current_override {
+        info = info.item(
+            "Current override",
+            current
+                .source_run
+                .as_deref()
+                .unwrap_or(if current.usage_deferred {
+                    "Usage policy"
+                } else {
+                    "Manual"
+                }),
+        );
+        if let Some(reason) = &current.reason {
+            info = info.item("Current reason", reason);
+        }
+    }
+    if plan.skipped.is_empty() {
+        info = info.item("Skipped occurrences", "None");
+    } else {
+        for (index, &at) in plan.skipped.iter().enumerate() {
+            info = info.item(
+                if index == 0 {
+                    "Skipped occurrences"
+                } else {
+                    ""
+                },
+                when(at),
+            );
+        }
+        if plan.more_skipped {
+            info = info.item("", "Additional occurrences will be skipped");
+        }
+    }
+    ui::col().child(info)
 }
 
 fn preview_details(preview: &Value) -> ui::Col<()> {

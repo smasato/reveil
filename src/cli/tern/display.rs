@@ -454,7 +454,7 @@ impl Editor {
                 .child(
                     ui::row()
                         .gap("sm")
-                        .child(button("Cancel", "display-cancel").keys(["esc"]))
+                        .child(button("Discard changes", "display-cancel").keys(["esc"]))
                         .child(
                             button("Apply", "display-apply")
                                 .variant("primary")

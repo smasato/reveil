@@ -78,7 +78,7 @@ impl Settings {
 #[derive(Default)]
 pub(super) struct ViewDialog {
     name: LineInput,
-    deleting: Option<usize>,
+    pub(super) deleting: Option<usize>,
 }
 
 pub(super) enum Dialog {
@@ -228,6 +228,27 @@ impl Dashboard {
 
     pub(super) fn saved_views(&self, form: &ViewDialog) -> ui::Overlay<()> {
         let views = self.settings.0.get(self.screen_key()).map(|s| &s.views);
+        if let Some(name) = form.deleting.and_then(|i| views?.keys().nth(i)) {
+            return ui::overlay()
+                .key("saved")
+                .modal(true)
+                .size("md")
+                .head("Delete view")
+                .tone(Tone::Warning)
+                .icon(Icon::Warn)
+                .child(ui::text(format!(
+                    "Delete saved view {name}? Your tasks and current filters are kept."
+                )))
+                .foot(
+                    layout::toolbar()
+                        .child(button("Keep view", "views-cancel").keys(["esc"]))
+                        .child(
+                            button("Delete view", "views-confirm")
+                                .variant("danger")
+                                .keys(["ctrl+enter"]),
+                        ),
+                );
+        }
         let mut sheet = ui::overlay()
             .key("saved")
             .modal(true)
@@ -267,26 +288,19 @@ impl Dashboard {
             );
         if let Some(views) = views {
             for (i, name) in views.keys().enumerate() {
-                let mut row = layout::toolbar().key(format!("view-{i}"));
-                if form.deleting == Some(i) {
-                    row = row
-                        .child(ui::text(format!("Delete {name}? ")).grow(1.))
-                        .child(button("Cancel", "views-cancel"))
-                        .child(button("Delete view", "views-confirm").variant("danger"));
-                } else {
-                    row = row
-                        .child(
-                            button(name, &format!("views-open-{i}"))
-                                .grow(1.)
-                                .title("Apply this view"),
-                        )
-                        .child(
-                            button("", &format!("views-remove-{i}"))
-                                .icon(Icon::Trash)
-                                .aria(format!("Delete {name}"))
-                                .title("Delete view"),
-                        );
-                }
+                let row = layout::toolbar()
+                    .key(format!("view-{i}"))
+                    .child(
+                        button(name, &format!("views-open-{i}"))
+                            .grow(1.)
+                            .title("Apply this view"),
+                    )
+                    .child(
+                        button("", &format!("views-remove-{i}"))
+                            .icon(Icon::Trash)
+                            .aria(format!("Delete {name}"))
+                            .title("Delete view"),
+                    );
                 sheet = sheet.child(row);
             }
         }
@@ -299,7 +313,7 @@ impl Dashboard {
                 a.id.rsplit('.').next().unwrap_or_default()
             }
             Input::Key(k) if k.is("escape") => "escape",
-            Input::Key(k) if k.is("ctrl+enter") => "display-apply",
+            Input::Key(k) if k.is("ctrl+enter") => "confirm",
             Input::Key(k) if k.is("enter") => "views-save",
             _ => "",
         };
@@ -317,7 +331,7 @@ impl Dashboard {
             }
             Dialog::Display(mut editor) => match key {
                 "escape" | "display-cancel" => (),
-                "display-apply" => {
+                "display-apply" | "confirm" => {
                     let display = editor.finish();
                     self.settings
                         .update(paths, screen, |s| s.display = display)?;
@@ -358,7 +372,7 @@ impl Dashboard {
                             return Ok(());
                         }
                     }
-                    "views-confirm" => {
+                    "views-confirm" | "confirm" => {
                         if let Some(name) = form.deleting.take().and_then(name_at) {
                             self.settings.update(paths, screen, |s| {
                                 s.views.remove(&name);
@@ -382,6 +396,7 @@ impl Dashboard {
                         if let Some(i) = key
                             .strip_prefix("views-remove-")
                             .and_then(|s| s.parse().ok())
+                            && name_at(i).is_some()
                         {
                             form.deleting = Some(i);
                         } else if form.deleting.is_none() {

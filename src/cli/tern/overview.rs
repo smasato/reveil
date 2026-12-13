@@ -1,7 +1,7 @@
 use super::{
     EMPTY, Filters,
     attention::{self, Category},
-    dashboard_config, items, layout, lists, model_label, operations,
+    checks, dashboard_config, freshness, items, layout, lists, model_label, operations,
     resources::{self, Constraints},
     run_tone, status_label, time_cell, timestamp,
     upcoming::{Occurrence, Upcoming},
@@ -10,10 +10,16 @@ use crate::{cli, paths::Paths, store::Store};
 use chrono::{DateTime, TimeDelta, Utc};
 use eyre::Result;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+};
 use tern_sdk::ui::{self, Column, Icon, StatItem, TableRow, TextCell, Tone};
 
 const OUTCOME_WINDOW: TimeDelta = TimeDelta::days(1);
+pub(super) const FOLLOW_UP_CARD: &str = "pending-follow-ups";
+pub(super) const UNCHECKED_CARD: &str = "overview-freshness";
+pub(super) const WATCH_HEADING: &str = "heading";
 
 #[derive(Default)]
 pub(super) struct Overview {
@@ -32,6 +38,119 @@ pub(super) struct Overview {
 struct TaskSettings {
     enabled: bool,
     model: Option<String>,
+}
+
+/// The link target isn't the row identity. Several reservations can point to
+/// the same run, and a task may also have a row outside the watch lists.
+#[derive(Clone, Copy)]
+pub(super) enum WatchRow<'a> {
+    FollowUp(&'a str),
+    Unchecked(&'a str),
+}
+
+impl<'a> WatchRow<'a> {
+    // A leading colon cannot occur in a task, occurrence or time-prefixed run ID.
+    const FOLLOW_UP_PREFIX: &str = ":follow-up:";
+    const UNCHECKED_PREFIX: &str = ":unchecked:";
+    const NODE_PREFIX: &str = "row-";
+
+    fn from_selection(key: &'a str) -> Option<Self> {
+        if let Some(id) = key.strip_prefix(Self::FOLLOW_UP_PREFIX) {
+            Some(Self::FollowUp(id))
+        } else {
+            key.strip_prefix(Self::UNCHECKED_PREFIX)
+                .map(Self::Unchecked)
+        }
+    }
+
+    fn id(self) -> &'a str {
+        match self {
+            Self::FollowUp(id) | Self::Unchecked(id) => id,
+        }
+    }
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::FollowUp(_) => Self::FOLLOW_UP_PREFIX,
+            Self::Unchecked(_) => Self::UNCHECKED_PREFIX,
+        }
+    }
+
+    fn matches(self, key: &str) -> bool {
+        key.strip_prefix(self.prefix()) == Some(self.id())
+    }
+
+    fn card(self) -> &'static str {
+        match self {
+            Self::FollowUp(_) => FOLLOW_UP_CARD,
+            Self::Unchecked(_) => UNCHECKED_CARD,
+        }
+    }
+
+    fn push_node_key(self, key: &mut String) {
+        key.push_str(Self::NODE_PREFIX);
+        // Dots separate Tern node path components, not characters of the task ID.
+        key.extend(self.id().chars().map(|c| if c == '.' { ':' } else { c }));
+    }
+
+    pub fn node_key(self) -> String {
+        let mut key = String::with_capacity(Self::NODE_PREFIX.len() + self.id().len());
+        self.push_node_key(&mut key);
+        key
+    }
+
+    pub fn marker(self, filters: &Filters) -> Option<ui::Badge<()>> {
+        self.matches(&filters.selected)
+            .then(|| ui::badge("Selected").tone(Tone::Accent))
+    }
+}
+
+pub(super) fn watch_anchor(key: &str, split: bool) -> Option<String> {
+    let row = WatchRow::from_selection(key)?;
+    let root = if split {
+        "main.browser.list."
+    } else {
+        "main.body."
+    };
+    let section = row.card();
+    let mut path = String::with_capacity(
+        root.len()
+            + section.len()
+            + WatchRow::NODE_PREFIX.len()
+            + row.id().len()
+            + WATCH_HEADING.len()
+            + 2,
+    );
+    path.push_str(root);
+    path.push_str(section);
+    path.push('.');
+    row.push_node_key(&mut path);
+    // Even if the full row cannot fit in the viewport, show its selection marker.
+    path.push('.');
+    path.push_str(WATCH_HEADING);
+    Some(path)
+}
+
+#[derive(Clone, Copy)]
+enum Selectable<'a> {
+    Watch(WatchRow<'a>),
+    Table(&'a str),
+}
+
+impl<'a> Selectable<'a> {
+    fn matches(self, key: &str) -> bool {
+        match self {
+            Self::Watch(row) => row.matches(key),
+            Self::Table(id) => id == key,
+        }
+    }
+
+    fn key(self) -> Cow<'a, str> {
+        match self {
+            Self::Watch(row) => Cow::Owned(format!("{}{}", row.prefix(), row.id())),
+            Self::Table(id) => Cow::Borrowed(id),
+        }
+    }
 }
 
 /// A hidden row still counts toward the search total, but builds no controls.
@@ -233,8 +352,8 @@ impl Overview {
             )
     }
 
-    pub(super) fn constrained_task(&self, status: &Value, f: &Filters, id: &str) -> bool {
-        let now = self.observed_at.unwrap_or_else(Utc::now);
+    fn constrained_task(&self, status: &Value, f: &Filters, now: DateTime<Utc>, id: &str) -> bool {
+        let now = self.observed_at.unwrap_or(now);
         if !self.settings.contains_key(id) {
             return false;
         }
@@ -247,25 +366,127 @@ impl Overview {
         constraints.matches("constrained") && self.task_matches(id, constraints, f)
     }
 
-    pub fn ids<'a>(&'a self, status: &'a Value, f: &'a Filters) -> impl Iterator<Item = &'a str> {
-        let now = self.observed_at.unwrap_or_else(Utc::now);
+    fn selectable<'a>(
+        &'a self,
+        status: &'a Value,
+        f: &'a Filters,
+        now: DateTime<Utc>,
+    ) -> impl Iterator<Item = Selectable<'a>> {
         let runs = items(&status["runs"]);
-        Group::ALL
-            .into_iter()
-            .flat_map(move |group| {
-                runs.iter()
-                    .filter(move |run| Group::of(run) == Some(group) && run_matches(status, run, f))
-                    .filter_map(|run| run["id"].as_str())
-            })
+        let run_ids = Group::ALL.into_iter().flat_map(move |group| {
+            runs.iter()
+                .filter(move |run| Group::of(run) == Some(group) && run_matches(status, run, f))
+                .filter_map(|run| run["id"].as_str())
+        });
+        let constrained =
+            std::iter::once_with(move || schedule_tasks(status, self.observed_at.unwrap_or(now)))
+                .flatten()
+                .filter_map(move |(id, constraints)| {
+                    (self.settings.contains_key(id) && self.task_matches(id, constraints, f))
+                        .then_some(id)
+                });
+        checks::rows(status, f)
+            .flatten()
+            .map(|check| Selectable::Watch(WatchRow::FollowUp(check.reservation)))
             .chain(
-                schedule_tasks(status, now)
-                    .into_iter()
-                    .filter_map(move |(id, constraints)| {
-                        (self.settings.contains_key(id) && self.task_matches(id, constraints, f))
-                            .then_some(id)
-                    }),
+                freshness::rows(status, now, f)
+                    .flatten()
+                    .map(|(id, _)| Selectable::Watch(WatchRow::Unchecked(id))),
             )
-            .chain(self.upcoming(f).map(|r| r.id.as_str()))
+            .chain(
+                run_ids
+                    .chain(constrained)
+                    .chain(self.upcoming(f).map(|r| r.id.as_str()))
+                    .map(Selectable::Table),
+            )
+    }
+
+    pub(super) fn move_selection<'a>(
+        &'a self,
+        status: &'a Value,
+        f: &'a Filters,
+        now: DateTime<Utc>,
+        step: isize,
+    ) -> Cow<'a, str> {
+        let mut rows = self.selectable(status, f, now);
+        let Some(first) = rows.next() else {
+            return Cow::Borrowed("");
+        };
+        if f.selected.is_empty() {
+            return first.key();
+        }
+        let mut current = first;
+        let mut previous = first;
+        while !current.matches(&f.selected) {
+            previous = current;
+            let Some(next) = rows.next() else {
+                return first.key();
+            };
+            current = next;
+        }
+        let next = match step {
+            -1 => previous,
+            1 => rows.next().unwrap_or(current),
+            _ => current,
+        };
+        if next.matches(&f.selected) {
+            Cow::Borrowed(&f.selected)
+        } else {
+            next.key()
+        }
+    }
+
+    pub(super) fn task_row<'a>(
+        &'a self,
+        status: &Value,
+        f: &Filters,
+        now: DateTime<Utc>,
+        id: &'a str,
+    ) -> Option<(&'a str, Option<DateTime<Utc>>)> {
+        match WatchRow::from_selection(id) {
+            Some(WatchRow::Unchecked(task)) => {
+                freshness::matches_task(status, now, f, task).then_some((task, None))
+            }
+            Some(WatchRow::FollowUp(_)) => None,
+            None if self.constrained_task(status, f, now, id) => Some((id, None)),
+            None => self
+                .upcoming(f)
+                .find(|row| row.id == id)
+                .map(|row| (row.task.as_str(), Some(row.at))),
+        }
+    }
+
+    pub(super) fn run_row<'a>(
+        &self,
+        status: &'a Value,
+        f: &Filters,
+        now: DateTime<Utc>,
+        id: &str,
+    ) -> Option<&'a str> {
+        match WatchRow::from_selection(id) {
+            Some(WatchRow::FollowUp(reservation)) => {
+                checks::matching_source(status, f, reservation)
+            }
+            Some(WatchRow::Unchecked(_)) => None,
+            None => {
+                if self.task_row(status, f, now, id).is_some() {
+                    return None;
+                }
+                items(&status["runs"])
+                    .iter()
+                    .find(|run| {
+                        run["id"] == id && Group::of(run).is_some() && run_matches(status, run, f)
+                    })
+                    .and_then(|run| run["id"].as_str())
+            }
+        }
+    }
+
+    pub(super) fn selected_check<'a>(&self, status: &'a Value, id: &str) -> Option<&'a Value> {
+        let WatchRow::FollowUp(reservation) = WatchRow::from_selection(id)? else {
+            return None;
+        };
+        checks::reservation(status, reservation)
     }
 
     fn active_row(&self, status: &Value, run: &Value, now: DateTime<Utc>) -> TableRow {
@@ -448,8 +669,8 @@ impl Overview {
         let plans = self.upcoming(f).collect::<Vec<_>>();
         let focused = !f.status.is_empty();
         let cached = !online && !status.is_null();
-        let checks = super::checks::panel(status, now, f, online);
-        let freshness = super::freshness::panel(status, now, f);
+        let checks = checks::panel(status, now, f, online);
+        let freshness = freshness::panel(status, now, f);
         let total = totals.iter().sum::<usize>()
             + scheduled_constraints.len()
             + self.schedule.len()
@@ -748,7 +969,7 @@ rrule = "FREQ=DAILY;COUNT=1"
         });
         let mut f = Filters::default();
         f.status = "Budget reached".into();
-        assert_eq!(overview.ids(&status, &f).collect::<Vec<_>>(), ["report"]);
+        assert_eq!(overview.move_selection(&status, &f, now, 0), "report");
         let text = View::new()
             .main(overview.view(ui::col(), &status, &f, now, true))
             .plain(160);
@@ -760,10 +981,131 @@ rrule = "FREQ=DAILY;COUNT=1"
         );
 
         f.status = "Usage deferred".into();
-        assert_eq!(overview.ids(&status, &f).collect::<Vec<_>>(), ["deploy"]);
-        assert!(overview.constrained_task(&status, &f, "deploy"));
-        assert!(!overview.constrained_task(&status, &f, "expired"));
-        assert!(!overview.constrained_task(&Value::Null, &f, "deploy"));
+        assert_eq!(overview.move_selection(&status, &f, now, 0), "deploy");
+        assert_eq!(
+            overview.task_row(&status, &f, now, "deploy"),
+            Some(("deploy", None))
+        );
+        assert_eq!(overview.task_row(&status, &f, now, "expired"), None);
+        assert_eq!(overview.task_row(&Value::Null, &f, now, "deploy"), None);
+    }
+
+    #[test]
+    fn watch_selection_tracks_reservations_and_follows_visible_section_order() {
+        let now = DateTime::UNIX_EPOCH;
+        let expires = now + TimeDelta::hours(2);
+        let task = "review.watch-run-docs";
+        let mut status = json!({
+            "follow_ups": [
+                {"task_id": task, "key": "ci", "source_run": "build.1", "reservation": "a", "expires_at": expires},
+                {"task_id": task, "key": "docs", "source_run": "build.2", "reservation": "b", "expires_at": expires,
+                 "wait": {"kind": "task_lock", "reason": "Blocked by docs", "blockers": ["build.1"]}},
+            ],
+            "freshness": {
+                (task): crate::store::freshness::Freshness {
+                    unfulfilled: true, unchecked_since: Some(now), ..Default::default()
+                }
+            },
+            "runs": [{"id": "build.1", "task_id": task, "status": "working"}]
+        });
+        let overview = Overview::default();
+        let mut f = Filters::default();
+        let step = |f: &mut Filters, status: &Value, delta| {
+            f.selected = overview.move_selection(status, f, now, delta).into_owned();
+        };
+
+        step(&mut f, &status, 0);
+        assert_eq!(
+            overview.run_row(&status, &f, now, &f.selected),
+            Some("build.1")
+        );
+        assert_eq!(overview.task_row(&status, &f, now, &f.selected), None);
+        step(&mut f, &status, 1);
+        assert_eq!(
+            overview.run_row(&status, &f, now, &f.selected),
+            Some("build.2")
+        );
+        let docs_selection = f.selected.clone();
+        let text = View::new()
+            .main(overview.view(ui::col(), &status, &f, now, true))
+            .plain(160);
+        assert!(
+            text.lines()
+                .any(|line| line.contains(" · docs") && line.contains("Selected")),
+            "{text}"
+        );
+
+        step(&mut f, &status, 1);
+        assert_eq!(
+            overview.task_row(&status, &f, now, &f.selected),
+            Some((task, None))
+        );
+        let doc = tern_sdk::reconcile::Doc::from_view(layout::screen(
+            ui::col(),
+            overview.view(ui::col(), &status, &f, now, true),
+        ))
+        .unwrap();
+        let target = watch_anchor(&f.selected, false).unwrap();
+        let watch = doc.regions()[0].as_ref().unwrap().children()[0]
+            .children()
+            .iter()
+            .find(|node| node.props().get("key").and_then(Value::as_str) == Some(UNCHECKED_CARD))
+            .unwrap();
+        let heading = watch
+            .children()
+            .iter()
+            .flat_map(|row| row.children())
+            .find(|heading| heading.id() == target)
+            .unwrap();
+        assert!(
+            heading
+                .children()
+                .iter()
+                .any(|node| { node.kind() == "badge" && node.props()["text"] == "Selected" })
+        );
+        step(&mut f, &status, 1);
+        assert_eq!(f.selected, "build.1");
+        step(&mut f, &status, -1);
+        assert_eq!(
+            overview.task_row(&status, &f, now, &f.selected),
+            Some((task, None))
+        );
+
+        f.selected = docs_selection;
+        status["follow_ups"].as_array_mut().unwrap().swap(0, 1);
+        step(&mut f, &status, 0);
+        assert_eq!(
+            overview.run_row(&status, &f, now, &f.selected),
+            Some("build.2")
+        );
+        f.set_text("Blocked by docs");
+        f.status = "constrained".into();
+        step(&mut f, &status, 1);
+        assert_eq!(
+            overview.run_row(&status, &f, now, &f.selected),
+            Some("build.2")
+        );
+        assert_eq!(overview.run_row(&status, &f, now, "build.1"), None);
+
+        // A refresh can replace a reservation while reusing both its task and check key.
+        status["follow_ups"][0]["reservation"] = json!("replacement");
+        status["follow_ups"][0]["source_run"] = json!("build.3");
+        assert_eq!(overview.run_row(&status, &f, now, &f.selected), None);
+        assert!(overview.selected_check(&status, &f.selected).is_none());
+        step(&mut f, &status, 0);
+        assert_eq!(
+            overview.run_row(&status, &f, now, &f.selected),
+            Some("build.3")
+        );
+        f.set_text("Unfulfilled");
+        step(&mut f, &status, 0);
+        assert!(f.selected.is_empty());
+        f.status.clear();
+        step(&mut f, &status, 0);
+        assert_eq!(
+            overview.task_row(&status, &f, now, &f.selected),
+            Some((task, None))
+        );
     }
 
     #[test]

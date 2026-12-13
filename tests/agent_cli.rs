@@ -1,5 +1,7 @@
 use reveil::{ipc, model, paths::Paths, store::Store};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -328,6 +330,174 @@ fn partial_review_guards_are_never_treated_as_unconditional_requests() {
             "{args:?}"
         );
     }
+    for value in ["", " \t"] {
+        assert_eq!(
+            fixture.json(
+                &[
+                    "task",
+                    "follow-up",
+                    "cancel",
+                    "review",
+                    "ci",
+                    "--if-reservation",
+                    value
+                ],
+                1,
+            )["error"]["code"],
+            "invalid_arguments"
+        );
+    }
+    assert_eq!(
+        fixture.json(
+            &[
+                "task",
+                "follow-up",
+                "cancel",
+                "review",
+                "ci",
+                "--if-reservation"
+            ],
+            2,
+        )["error"]["code"],
+        "invalid_arguments"
+    );
+}
+
+#[tokio::test]
+async fn guarded_follow_up_cancel_rejects_reused_keys_and_expired_reservations() {
+    let fixture = Fixture::new();
+    let config = std::fs::read_to_string(&fixture.paths.config)
+        .unwrap()
+        .replace("enabled = false", "enabled = true\nfollow_up = true")
+        .replace("2026-01-01T00:00:00", "2099-01-01T00:00:00");
+    std::fs::write(&fixture.paths.config, config).unwrap();
+    fixture.save("source", "success", true);
+
+    // Seed one saved check using the v1 continuity key, without launching Tern or omp.
+    let config = reveil::config::load(&fixture.paths.config).unwrap();
+    let task = &config.tasks["review"];
+    let definition = serde_json::to_vec(&(
+        "reveil-task-v1",
+        &task.prompt,
+        task.repo.as_os_str().as_encoded_bytes(),
+        &task.base_remote,
+        &task.base_branch,
+        &task.model,
+        &task.thinking,
+        &task.advisor_model,
+        &task.preflight,
+        &task.worktree_preflight,
+        &task.sources,
+        task.timeout_secs,
+        task.reschedule,
+    ))
+    .unwrap();
+    let mut fingerprint = String::new();
+    for byte in Sha256::new()
+        .chain_update(definition)
+        .chain_update(b"follow_up")
+        .finalize()
+    {
+        write!(fingerprint, "{byte:02x}").unwrap();
+    }
+
+    let db = rusqlite::Connection::open(&fixture.paths.database).unwrap();
+    db.busy_timeout(Duration::from_secs(2)).unwrap();
+    let now = chrono::Utc::now();
+    let reserve = || {
+        db.execute(
+            "INSERT INTO follow_ups
+             (task_id, key, fingerprint, source_run, due_at, expires_at, attempt, reason)
+             VALUES ('review', 'ci', ?1, 'source', ?2, ?3, 1, 'Wait for CI')",
+            rusqlite::params![
+                fingerprint,
+                (now + chrono::TimeDelta::hours(1)).timestamp_micros(),
+                (now + chrono::TimeDelta::days(2)).timestamp_micros(),
+            ],
+        )
+        .unwrap();
+    };
+
+    // The read-only CLI can still show a v8 check saved before reservations.
+    db.execute_batch(
+        "DROP TRIGGER follow_up_reservation;
+         ALTER TABLE follow_ups DROP COLUMN reservation;
+         ALTER TABLE follow_ups DROP COLUMN expiry_warned;",
+    )
+    .unwrap();
+    reserve();
+    let list = ["task", "follow-up", "list", "review"];
+    let human_list = || {
+        let output = fixture.cli().args(list).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let legacy_list = fixture.json(&list, 0);
+    assert_eq!(legacy_list[0]["key"], "ci");
+    assert!(legacy_list[0].get("reservation").is_none());
+    assert!(human_list().contains("Wait for CI"));
+
+    let _daemon = fixture.start().await;
+    let listed = fixture.json(&list, 0);
+    let old_id = listed[0]["reservation"].as_str().unwrap();
+    assert!(human_list().contains(&format!("Reservation ID: {old_id}")));
+
+    let cancel = ["task", "follow-up", "cancel", "review", "ci"];
+    let guarded = |key: &str, id: &str, exit| {
+        fixture.json(
+            &[
+                "task",
+                "follow-up",
+                "cancel",
+                "review",
+                key,
+                "--if-reservation",
+                id,
+            ],
+            exit,
+        )
+    };
+    assert_eq!(fixture.json(&cancel, 0)["cancelled"], true);
+
+    reserve();
+    let current = fixture.json(&list, 0);
+    let id = current[0]["reservation"].as_str().unwrap();
+    assert_ne!(old_id, id);
+    assert_eq!(guarded("ci", old_id, 1)["error"]["code"], "state_changed");
+    assert_eq!(guarded("other", id, 1)["error"]["code"], "state_changed");
+    assert_eq!(fixture.json(&list, 0), current);
+
+    for (line, value) in [
+        ("reveil task follow-up cancel review c", "ci"),
+        (
+            "reveil task follow-up cancel review ci --if-reservation ",
+            id,
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_reveil"))
+            .env("REVEIL_CONFIG", &fixture.paths.config)
+            .env("REVEIL_STATE_DIR", &fixture.paths.state_dir)
+            .args(["__complete_word__", "--shell", "bash", "--line", line])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), value);
+    }
+
+    assert_eq!(guarded("ci", id, 0)["cancelled"], true);
+    assert_eq!(fixture.json(&list, 0), json!([]));
+    assert_eq!(fixture.json(&cancel, 0)["cancelled"], false);
+
+    reserve();
+    let expiring = fixture.json(&list, 0);
+    let expiring_id = expiring[0]["reservation"].as_str().unwrap();
+    db.execute("UPDATE follow_ups SET expires_at=0 WHERE key='ci'", [])
+        .unwrap();
+    assert_eq!(
+        guarded("ci", expiring_id, 1)["error"]["code"],
+        "state_changed"
+    );
+    assert_eq!(fixture.json(&list, 0), json!([]));
 }
 
 #[tokio::test]

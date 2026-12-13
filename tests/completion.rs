@@ -319,6 +319,21 @@ fn task_choices_follow_the_action_without_excluding_disabled_manual_runs() {
     assert_choices(path, "reveil task reschedule ", &["bare", "nightly"]);
     assert_choices(path, "reveil task reschedule --clear ", &[]);
     assert_choices(path, "reveil task follow-up cancel nightly ", &[]);
+    assert_choices(
+        path,
+        "reveil task follow-up cancel nightly ci --if-res",
+        &["--if-reservation"],
+    );
+    assert_choices(
+        path,
+        "reveil task follow-up cancel nightly ci --if-reservation ",
+        &[],
+    );
+    assert_choices(
+        path,
+        "reveil task follow-up cancel nightly --if-reservation ID ",
+        &[],
+    );
     assert_eq!(
         complete(path, "zsh", "reveil task disable ni"),
         "nightly\tRun nightly maintenance\tnightly\n"

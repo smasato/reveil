@@ -41,6 +41,7 @@ mod outbox;
 mod queries;
 mod queue;
 mod report;
+mod schedule_review;
 mod suspension;
 use report::{Report, read_result};
 
@@ -636,11 +637,33 @@ impl Engine {
     /// Drop the task's override and return it to its regular schedule from
     /// now. The requesting run's history records why.
     fn discard_override(&mut self, task_id: &str, why: &str) -> Result<()> {
+        if !self.overrides.contains_key(task_id) {
+            return Ok(());
+        }
+        let now = Utc::now();
+        let regular = self
+            .config
+            .tasks
+            .get(task_id)
+            .map(|task| schedule::next_after(task, now))
+            .transpose()?;
+        self.discard_override_at(task_id, why, now, regular)?;
+        Ok(())
+    }
+
+    /// Use the already resolved next occurrence; the outer `None` means the
+    /// task was removed rather than its rule exhausted.
+    fn discard_override_at(
+        &mut self,
+        task_id: &str,
+        why: &str,
+        now: DateTime<Utc>,
+        regular: Option<Option<DateTime<Utc>>>,
+    ) -> Result<bool> {
         self.atomically(|engine| {
             let Some(old) = engine.take_override(task_id)? else {
-                return Ok(());
+                return Ok(false);
             };
-            let now = Utc::now();
             tracing::info!(task = %task_id, due = %old.due_at, %why, "next-run override discarded");
             if let Some(run_id) = &old.source_run {
                 engine.store.note(
@@ -650,18 +673,16 @@ impl Engine {
                     json!({"override": old}),
                 )?;
             }
-            match engine.config.tasks.get(task_id).cloned() {
-                Some(task) => {
+            match regular {
+                Some(next) => {
                     engine.store.set_cursor(task_id, now)?;
-                    engine
-                        .next_due
-                        .insert(task_id.to_owned(), schedule::next_after(&task, now)?);
+                    engine.next_due.insert(task_id.to_owned(), next);
                 }
                 None => {
                     engine.next_due.remove(task_id);
                 }
             }
-            Ok(())
+            Ok(true)
         })
     }
 
@@ -2932,44 +2953,13 @@ impl Engine {
                 task_id,
                 due_at,
                 reason,
-            } => {
-                self.reload_checked()?;
-                let config = Arc::clone(&self.config);
-                let task = config
-                    .tasks
-                    .get(&task_id)
-                    .ok_or_else(|| CommandError::task_not_found(&task_id))?;
-                let Some(due_at) = due_at else {
-                    let cleared = self.overrides.contains_key(&task_id);
-                    self.discard_override(&task_id, "cleared by `reveil task reschedule --clear`")?;
-                    return Ok(json!({
-                        "task": task_id,
-                        "cleared": cleared,
-                        "next_due": self.next_due.get(&task_id).copied().flatten(),
-                    }));
-                };
-                if !task.enabled {
-                    bail!("task {task_id} is disabled; enable it before rescheduling");
-                }
-                let now = Utc::now();
-                if due_at <= now {
-                    bail!("the next run must be in the future, got {due_at}");
-                }
-                let value = Override {
-                    task_id: task_id.clone(),
-                    due_at,
-                    source_run: None,
-                    usage_deferred: false,
-                    reason: reason
-                        .map(|reason| reason.trim().to_owned())
-                        .filter(|reason| !reason.is_empty()),
-                    created_at: now,
-                    schedule: task.schedule_fingerprint(),
-                };
-                self.set_override(value.clone())?;
-                tracing::info!(task = %task_id, due = %due_at, "next run rescheduled by hand");
-                Ok(json!({"task": task_id, "override": value}))
-            }
+            } => self.reschedule(&task_id, due_at, reason),
+            Command::RescheduleIfCurrent {
+                task_id,
+                due_at,
+                reason,
+                expected,
+            } => self.reschedule_if_current(&task_id, due_at, reason, &expected, Utc::now),
             query => self.query(query),
         }
     }

@@ -4,7 +4,8 @@ use super::{
 };
 use crate::cli::tern::{
     attention::{Category, pull_request_links},
-    calendar_time, layout, local_time, model_label, relative, run_tone, status_label, timestamp,
+    calendar_time, checks, layout, local_time, model_label, relative, run_tone, status_label,
+    timestamp,
 };
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -110,6 +111,41 @@ impl Dashboard {
                 cleanup::details(row, self.online(), self.refresh_error.is_none(), true, now)
             });
         }
+        if self.tab == Tab::Overview
+            && let Some(check) = self.overview.selected_check(&self.status, id)
+        {
+            let task = field(check, "task_id");
+            let source = field(check, "source_run");
+            let mut info = ui::kv()
+                .item("Task", &task)
+                .item(checks::REQUESTED_BECAUSE, field(check, "reason"))
+                .item("Source run", &source);
+            info = checks::wait_details(info, &check["wait"], self.online());
+            pane = pane
+                .child(title(
+                    Icon::Clock,
+                    &format!("Follow-up · {}", field(check, "key")),
+                ))
+                .child(
+                    button("Open source run", "open-selected")
+                        .keys(["enter"])
+                        .variant("primary"),
+                )
+                .child(checks::links(
+                    Some(&task),
+                    &source,
+                    &check["wait"],
+                    Some(&source),
+                ))
+                .child(info);
+            if let Some(at) = timestamp(&check["due_at"]) {
+                pane = pane.child(when("Due", at, now));
+            }
+            if let Some(at) = timestamp(&check["expires_at"]) {
+                pane = pane.child(when("Expires", at, now));
+            }
+            return pane;
+        }
         let open = button("Open details", "open-selected")
             .variant("primary")
             .keys(["enter"])
@@ -127,7 +163,7 @@ impl Dashboard {
                 }
             };
             let mut actions = layout::toolbar().child(open);
-            if self.online() {
+            if self.online() && self.mutation.is_none() {
                 actions = actions.child(button("Run now", "run-selected").icon(Icon::Play));
             }
             let config = &task["task"];

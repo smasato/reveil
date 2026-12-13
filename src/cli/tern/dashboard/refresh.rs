@@ -55,8 +55,22 @@ impl Reads {
         self.wake = wake;
     }
 
-    pub(super) fn needs_polling(&self) -> bool {
-        self.work.is_some() && self.wake.is_none()
+    pub(super) fn needs_polling(&self, writing: bool) -> bool {
+        (self.work.is_some() || writing) && self.wake.is_none()
+    }
+
+    pub(super) fn checking(&self) -> bool {
+        self.work
+            .as_ref()
+            .is_some_and(|work| work.kind == Kind::Preview)
+    }
+
+    pub(super) fn cancel_preview(&mut self) -> bool {
+        if self.checking() {
+            self.cancel();
+            return true;
+        }
+        false
     }
 
     pub(super) fn label(&self) -> Option<&'static str> {
@@ -95,6 +109,23 @@ impl Reads {
         }
     }
 
+    pub(super) fn spawn<T: Send + 'static>(
+        &self,
+        job: impl Future<Output = T> + Send + 'static,
+    ) -> (JoinHandle<()>, oneshot::Receiver<T>) {
+        let (send, reply) = oneshot::channel();
+        let wake = self.wake.clone();
+        let task = tokio::spawn(async move {
+            let result = job.await;
+            if send.send(result).is_ok()
+                && let Some(wake) = wake
+            {
+                wake.wake();
+            }
+        });
+        (task, reply)
+    }
+
     fn start<F>(
         &mut self,
         paths: &Paths,
@@ -104,16 +135,7 @@ impl Reads {
         F: Future<Output = Result<Update>> + Send + 'static,
     {
         self.cancel();
-        let (send, reply) = oneshot::channel();
-        let (paths, wake) = (paths.clone(), self.wake.clone());
-        let task = tokio::spawn(async move {
-            let result = load(paths).await;
-            if send.send(result).is_ok()
-                && let Some(wake) = wake
-            {
-                wake.wake();
-            }
-        });
+        let (task, reply) = self.spawn(load(paths.clone()));
         self.sequence += 1;
         self.work = Some(Work { kind, task, reply });
     }
@@ -269,7 +291,7 @@ struct Snapshot {
 }
 
 enum Preview {
-    Ready(Action, Value),
+    Ready(Action),
     Blocked(String, Option<String>),
 }
 
@@ -290,6 +312,8 @@ impl Dashboard {
         if self.paused_at.is_some()
             || self.dialog.is_some()
             || self.pending.is_some()
+            || self.conflict.is_some()
+            || self.mutation.is_some()
             || self.picker.is_some()
             || self.reads.work.is_some()
         {
@@ -343,43 +367,30 @@ impl Dashboard {
     }
 
     pub(super) fn begin_action(&mut self, paths: &Paths, action: Action) {
+        if self.mutation.is_some() || self.conflict.is_some() {
+            return;
+        }
         self.reads.cancel();
         self.clear_feedback();
-        self.preview = None;
-        let Some(task_id) = action.manual_task().map(str::to_owned) else {
+        self.reason.clear();
+        let Some(request) = action.preview_request() else {
             self.pending = Some(action);
             return;
         };
         self.reads
             .start(paths, Kind::Preview, move |paths| async move {
-                let request = Command::RunPreview {
-                    task_id: task_id.clone(),
-                };
-                let preview = match ipc::call(&paths, request).await {
-                    Ok(value) if value["would_enqueue"] == true => match action.reviewed(&value) {
-                        Ok(guarded) => Preview::Ready(guarded, value),
-                        Err(error) => {
-                            Preview::Blocked(format!("Cannot queue {task_id}: {error:#}"), None)
-                        }
-                    },
-                    Ok(_) => Preview::Blocked(
-                        "The daemon did not confirm this run can queue.".into(),
-                        None,
-                    ),
+                let result = ipc::call(&paths, request).await;
+                let preview = match result.and_then(|value| action.reviewed(value)) {
+                    Ok(action) => Preview::Ready(action),
                     Err(error) => {
-                        if let Some(error) = error.downcast_ref::<CommandError>() {
-                            // IPC adds CLI command context to daemon rejections.
-                            let reason = error
-                                .message
-                                .strip_prefix("daemon rejected run --dry-run: ")
-                                .unwrap_or(&error.message);
-                            Preview::Blocked(
-                                format!("Cannot queue {task_id}: {reason}"),
-                                error.blocking_run_id.clone(),
-                            )
-                        } else {
-                            Preview::Blocked(format!("Cannot queue {task_id}: {error:#}"), None)
-                        }
+                        let command = error.downcast_ref::<CommandError>();
+                        let reason = command
+                            .and_then(|e| e.message.strip_prefix("daemon rejected run --dry-run: "))
+                            .map_or_else(|| format!("{error:#}"), str::to_owned);
+                        Preview::Blocked(
+                            format!("Cannot prepare confirmation: {reason}"),
+                            command.and_then(|e| e.blocking_run_id.clone()),
+                        )
                     }
                 };
                 Ok(Update::Preview(preview))
@@ -455,10 +466,7 @@ impl Dashboard {
                 self.timeline
                     .apply_read(self.run.as_mut().expect("reading the open run"), *update);
             }
-            Ok(Update::Preview(Preview::Ready(action, preview))) => {
-                self.pending = Some(action);
-                self.preview = Some(preview);
-            }
+            Ok(Update::Preview(Preview::Ready(action))) => self.pending = Some(action),
             Ok(Update::Preview(Preview::Blocked(message, blocker))) => {
                 self.notice = Some((Tone::Error, message));
                 self.blocker = blocker;

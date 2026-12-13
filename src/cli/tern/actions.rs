@@ -1,12 +1,19 @@
 //! The same list drives buttons, keyboard shortcuts and eligibility checks.
+mod review;
+
 use super::operations::{self, Recovery};
 use crate::{
     cli, ipc,
-    model::{Command, ManualGuard, MemoryGuard, RunAction, RunControls, RunGuard, RunStatus},
+    model::{
+        Command, CommandError, ErrorCode, FollowUp, Memory, MemoryGuard, RunAction, RunControls,
+        RunGuard, RunStatus,
+    },
     paths::Paths,
 };
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use eyre::Result;
+use review::Review;
+pub(super) use review::{Change, Conflict, Outcome};
 use serde::Deserialize;
 use serde_json::Value;
 use tern_sdk::{Node, ui};
@@ -34,9 +41,9 @@ impl Kind {
             Self::Run => "Run now",
             Self::Enable => "Enable",
             Self::Disable => "Disable",
-            Self::Delay(30) => "Delay 30m",
-            Self::Delay(60) => "Delay 1h",
-            Self::Delay(_) => "Delay 1d",
+            Self::Delay(30) => "In 30m",
+            Self::Delay(60) => "In 1h",
+            Self::Delay(_) => "In 1d",
             Self::At(_) => "Set next run",
             Self::Restore => "Restore schedule",
             Self::Resume => "Resume",
@@ -101,17 +108,16 @@ enum Operation {
         kind: Kind,
         id: String,
         expected: Option<RunGuard>,
-        manual: Option<ManualGuard>,
+        review: Option<Box<Review>>,
     },
     ClearMemory {
         task_id: String,
         expected: MemoryGuard,
+        memory: Box<Memory>,
     },
     CancelFollowUp {
-        task_id: String,
-        key: String,
+        check: Box<FollowUp>,
         reservation: String,
-        due_at: DateTime<Utc>,
     },
     ResumeDispatch(Recovery),
     TestNotification,
@@ -228,7 +234,7 @@ pub(super) fn task_buttons(
     }
 
     let mut items = Vec::with_capacity(others.len() + 2);
-    items.push(ui::MenuEntry::header("Reschedule"));
+    items.push(ui::MenuEntry::header("Next run from now"));
     for &kind in others {
         let mut item = ui::MenuItem::new(kind.key(), kind.label()).icon(kind.icon());
         if kind.dangerous() {
@@ -301,43 +307,39 @@ impl Action {
             kind,
             id: task["id"].as_str()?.into(),
             expected: None,
-            manual: None,
+            review: None,
         }))
-    }
-
-    pub(super) fn reviewed(mut self, preview: &Value) -> Result<Self> {
-        let Operation::Control {
-            kind: Kind::Run,
-            manual,
-            ..
-        } = &mut self.0
-        else {
-            eyre::bail!("Only a manual run can be previewed");
-        };
-        *manual = Some(ManualGuard::deserialize(&preview["guard"]).map_err(|_| {
-            eyre::eyre!(
-                "The daemon did not return a run guard. Restart it and review the task again."
-            )
-        })?);
-        Ok(self)
     }
 
     pub(super) fn clear_memory(value: &Value, online: bool) -> Option<Self> {
         if !online {
             return None;
         }
+        let saved = &value["memory"];
         Some(Self(Operation::ClearMemory {
             task_id: value["task"]["id"].as_str()?.into(),
-            expected: MemoryGuard::deserialize(&value["memory"]).ok()?,
+            expected: MemoryGuard::deserialize(saved).ok()?,
+            memory: Box::new(Memory {
+                decision: saved["decision"].as_str().unwrap_or_default().into(),
+                next_check: saved["next_check"].as_str().unwrap_or_default().into(),
+                watch: super::items(&saved["watch"])
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+            }),
         }))
     }
 
     pub(super) fn cancel_follow_up(task: &Value, check: &Value) -> Option<Self> {
+        let reservation = check["reservation"].as_str()?;
+        let check = FollowUp::deserialize(check).ok()?;
+        if check.task_id != task["id"].as_str()? {
+            return None;
+        }
         Some(Self(Operation::CancelFollowUp {
-            task_id: task["id"].as_str()?.into(),
-            key: check["key"].as_str()?.into(),
-            reservation: check["reservation"].as_str()?.into(),
-            due_at: super::timestamp(&check["due_at"])?,
+            check: Box::new(check),
+            reservation: reservation.into(),
         }))
     }
 
@@ -369,7 +371,7 @@ impl Action {
             Some(Self(Operation::Control {
                 kind,
                 id: run["id"].as_str()?.into(),
-                manual: None,
+                review: None,
                 expected: Some(RunGuard(
                     Some(RunStatus::deserialize(&run["status"]).ok()?),
                     Some(u32::deserialize(&run["segment"]).ok()?),
@@ -388,17 +390,9 @@ impl Action {
     pub(super) fn label(&self) -> &'static str {
         match &self.0 {
             Operation::Control {
-                kind: Kind::Delay(30),
-                ..
-            } => "Reschedule in 30m",
-            Operation::Control {
-                kind: Kind::Delay(60),
-                ..
-            } => "Reschedule in 1h",
-            Operation::Control {
                 kind: Kind::Delay(_),
                 ..
-            } => "Reschedule in 1d",
+            } => "Set next run",
             Operation::Control { kind, .. } => kind.label(),
             Operation::ClearMemory { .. } => "Clear memory",
             Operation::CancelFollowUp { .. } => "Cancel follow-up",
@@ -408,14 +402,32 @@ impl Action {
         }
     }
 
-    pub(super) fn manual_task(&self) -> Option<&str> {
+    pub(super) fn dismiss_label(&self) -> &'static str {
         match &self.0 {
-            Operation::Control {
-                kind: Kind::Run,
-                id,
-                ..
-            } => Some(id),
-            _ => None,
+            Operation::Control { kind, .. } => match kind {
+                Kind::Run => "Don't run",
+                Kind::Enable => "Keep disabled",
+                Kind::Disable => "Keep enabled",
+                Kind::Delay(_) | Kind::At(_) | Kind::Restore => "Keep schedule",
+                Kind::Resume => "Keep stopped",
+                Kind::Cancel => "Keep queued",
+                Kind::Interrupt => "Keep running",
+                Kind::Unblock => "Keep blocked",
+            },
+            Operation::ClearMemory { .. } => "Keep memory",
+            Operation::CancelFollowUp { .. } => "Keep follow-up",
+            Operation::ResumeDispatch(_) => "Keep suspended",
+            Operation::TestNotification => "Don't send",
+            Operation::RetryCleanup { .. } => "Keep worktree",
+        }
+    }
+
+    pub(super) fn target(&self) -> Option<&str> {
+        match &self.0 {
+            Operation::Control { id, .. } | Operation::RetryCleanup { run_id: id, .. } => Some(id),
+            Operation::ClearMemory { task_id, .. } => Some(task_id),
+            Operation::CancelFollowUp { check, .. } => Some(&check.task_id),
+            Operation::TestNotification | Operation::ResumeDispatch(_) => None,
         }
     }
 
@@ -429,24 +441,50 @@ impl Action {
         }
     }
 
+    pub(super) fn context_details(&self) -> Option<ui::Col<()>> {
+        let mut info = ui::kv();
+        match &self.0 {
+            Operation::ClearMemory { memory, .. } => {
+                if !memory.decision.is_empty() {
+                    info = info.item("Decision", &memory.decision);
+                }
+                if !memory.next_check.is_empty() {
+                    info = info.item("Next check", &memory.next_check);
+                }
+                for watch in &memory.watch {
+                    info = info.item("Watch", watch);
+                }
+            }
+            Operation::CancelFollowUp { check, .. } => {
+                info = info
+                    .item(super::checks::REQUESTED_BECAUSE, &check.reason)
+                    .item("Source run", &check.source_run);
+                if let Some(reference) = &check.reference {
+                    info = info.item("Ref", reference);
+                }
+            }
+            _ => return None,
+        }
+        Some(ui::col().child(info))
+    }
+
     pub(super) fn prompt(&self, task_detail: Option<&Value>) -> String {
         let (kind, id) = match &self.0 {
             Operation::Control { kind, id, .. } => (*kind, id),
-            Operation::ClearMemory { task_id, expected } => {
+            Operation::ClearMemory {
+                task_id, expected, ..
+            } => {
                 return format!(
                     "Clear task memory for {task_id} (revision {} from run {})? Future runs won't receive this saved context. Run history is kept.",
                     expected.revision, expected.source_run
                 );
             }
-            Operation::CancelFollowUp {
-                task_id,
-                key,
-                due_at,
-                ..
-            } => {
+            Operation::CancelFollowUp { check, .. } => {
                 return format!(
-                    "Cancel follow-up {key} for {task_id}, due {}? The regular schedule and other follow-ups are kept.",
-                    super::local_time(*due_at),
+                    "Cancel follow-up {} for {}, due {}? The regular schedule and other follow-ups are kept.",
+                    check.key,
+                    check.task_id,
+                    super::local_time_tz(check.due_at),
                 );
             }
             Operation::ResumeDispatch(recovery) => {
@@ -486,23 +524,10 @@ impl Action {
                 text
             }
             Kind::Delay(minutes) => format!(
-                "Run {id} in {}? Earlier scheduled occurrences will be skipped.",
+                "Set the next run for {id} to {} from now? The time is fixed when this review opens.",
                 super::format_duration(minutes as u64 * 60)
             ),
-            Kind::At(at) => {
-                let when = format!(
-                    "{} ({})",
-                    super::local_time(at),
-                    super::relative(at, Utc::now())
-                );
-                let when = match task_detail
-                    .and_then(|detail| super::detail::task_time(&detail["task"], at))
-                {
-                    Some(task_at) => format!("{when} local / {task_at} task time"),
-                    None => when,
-                };
-                format!("Run {id} next at {when}? Earlier scheduled occurrences will be skipped.")
-            }
+            Kind::At(_) => format!("Set the next run for {id} to the selected time?"),
             Kind::Restore => format!("Remove the next-run override for {id}?"),
             Kind::Resume => format!("Resume {id} with a new time budget?"),
             Kind::Cancel => format!("Cancel queued run {id}?"),
@@ -511,40 +536,37 @@ impl Action {
         }
     }
 
-    pub(super) async fn execute(self, paths: &Paths) -> Result<(ui::Tone, String)> {
+    async fn apply(&self, paths: &Paths, reason: Option<String>) -> Result<(ui::Tone, String)> {
         use ui::Tone::{Success, Warning};
 
-        let (kind, id, expected, manual) = match self.0 {
+        let (kind, id, expected, review) = match &self.0 {
             Operation::Control {
                 kind,
                 id,
                 expected,
-                manual,
-            } => (kind, id, expected, manual),
-            Operation::ClearMemory { task_id, expected } => {
+                review,
+            } => (*kind, id, *expected, review.as_deref()),
+            Operation::ClearMemory {
+                task_id, expected, ..
+            } => {
                 let result = ipc::call(
                     paths,
                     Command::ClearMemory {
-                        task_id,
-                        expected: Some(expected),
+                        task_id: task_id.clone(),
+                        expected: Some(expected.clone()),
                     },
                 )
                 .await?;
                 let task = super::field(&result, "task_id");
                 return Ok((Success, format!("Cleared task memory for {task}")));
             }
-            Operation::CancelFollowUp {
-                task_id,
-                key,
-                reservation,
-                ..
-            } => {
+            Operation::CancelFollowUp { check, reservation } => {
                 let result = ipc::call(
                     paths,
                     Command::CancelFollowUpIfCurrent {
-                        task_id,
-                        key,
-                        reservation,
+                        task_id: check.task_id.clone(),
+                        key: check.key.clone(),
+                        reservation: reservation.clone(),
                     },
                 )
                 .await?;
@@ -561,12 +583,11 @@ impl Action {
                 let target = recovery.target();
                 let status = ipc::call(paths, Command::Status).await?;
                 if !recovery.is_current(&status) {
-                    return Ok((
-                        Warning,
-                        format!(
-                            "The suspension for {target} changed. Review the current status before resuming."
-                        ),
-                    ));
+                    return Err(CommandError::new(
+                        ErrorCode::StateChanged,
+                        format!("The suspension for {target} changed."),
+                    )
+                    .into());
                 }
                 let result = ipc::call(paths, recovery.command()).await?;
                 return Ok(if result["resumed"] == true {
@@ -603,16 +624,23 @@ impl Action {
                     },
                 )
                 .await?;
-                if current["id"] != run_id
+                if current["id"] != run_id.as_str()
                     || current["retryable"] != true
-                    || current["worktree"] != worktree
+                    || current["worktree"] != worktree.as_str()
                 {
-                    return Ok((
-                        Warning,
-                        "This cleanup record changed. Review the current inventory before retrying.".into(),
-                    ));
+                    return Err(CommandError::new(
+                        ErrorCode::StateChanged,
+                        format!("The cleanup record for {run_id} changed."),
+                    )
+                    .into());
                 }
-                let result = ipc::call(paths, Command::CleanupRetry { run_id }).await?;
+                let result = ipc::call(
+                    paths,
+                    Command::CleanupRetry {
+                        run_id: run_id.clone(),
+                    },
+                )
+                .await?;
                 if result["cleanup"] != "pending" {
                     return Err(eyre::eyre!(
                         "Daemon did not confirm that cleanup was queued"
@@ -627,7 +655,7 @@ impl Action {
         let command = match kind {
             Kind::Enable | Kind::Disable => {
                 let enabled = kind == Kind::Enable;
-                cli::write_enabled(&id, enabled, paths)?;
+                cli::write_enabled(id, enabled, paths)?;
                 let state = if enabled { "enabled" } else { "disabled" };
                 return Ok(match ipc::call_opt(paths, Command::Reload).await {
                     Ok(Some(_)) => (
@@ -646,40 +674,53 @@ impl Action {
                     ),
                 });
             }
-            Kind::Run => Command::RunIfCurrent {
-                task_id: id,
-                guard: manual.ok_or_else(|| eyre::eyre!("Review the task before running it."))?,
-            },
-            Kind::Delay(_) | Kind::At(_) | Kind::Restore => Command::Reschedule {
-                task_id: id,
-                reason: None,
-                due_at: match kind {
-                    Kind::Delay(minutes) => Some(Utc::now() + TimeDelta::minutes(minutes)),
-                    Kind::At(at) => Some(at),
-                    _ => None,
-                },
-            },
+            Kind::Run => {
+                let Some(Review::Run { guard, .. }) = review else {
+                    eyre::bail!("Review the task before running it.");
+                };
+                Command::RunIfCurrent {
+                    task_id: id.clone(),
+                    guard: guard.clone(),
+                }
+            }
+            Kind::Delay(_) | Kind::At(_) | Kind::Restore => {
+                let Some(Review::Schedule(schedule)) = review else {
+                    eyre::bail!("Review the schedule before changing it.");
+                };
+                Command::RescheduleIfCurrent {
+                    task_id: id.clone(),
+                    due_at: if kind == Kind::Restore {
+                        None
+                    } else {
+                        schedule.proposed_at
+                    },
+                    reason,
+                    expected: schedule.guard.clone(),
+                }
+            }
             Kind::Resume => Command::Resume {
-                run_id: id,
+                run_id: id.clone(),
                 expected,
             },
             Kind::Unblock => Command::Clear {
-                run_id: id,
+                run_id: id.clone(),
                 expected,
             },
             Kind::Cancel | Kind::Interrupt => Command::Interrupt {
-                run_id: id,
+                run_id: id.clone(),
                 expected,
             },
         };
         let result = ipc::call(paths, command).await?;
         let message = match kind {
             Kind::Run => format!("Queued run {}", super::field(&result, "id")),
-            Kind::Delay(_) => format!("Rescheduled next run for {}", super::field(&result, "task")),
-            Kind::At(at) => format!(
-                "Next run for {} set to {}",
-                super::field(&result, "task"),
-                super::local_time(at)
+            Kind::Delay(_) | Kind::At(_) => format!(
+                "Next run for {id} set to {}",
+                super::local_time_tz(
+                    self.schedule()
+                        .and_then(|p| p.proposed_at)
+                        .expect("a reviewed replacement has a due time")
+                )
             ),
             Kind::Restore if result["cleared"] != true => {
                 return Ok((
@@ -718,13 +759,14 @@ impl Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeDelta;
     use serde_json::json;
 
     #[test]
     fn confirmation_never_downgrades_to_an_unguarded_request() {
         let task = json!({"id":"review", "enabled":true});
         let run = Action::from_event("Run-now", Some(&task), None, false, true).unwrap();
-        assert!(run.reviewed(&json!({"would_enqueue":true})).is_err());
+        assert!(run.reviewed(json!({"would_enqueue":true})).is_err());
         let mut value = json!({"task":task,"memory":{"source_run":"r1","decision":"Keep"}});
         assert!(Action::clear_memory(&value, true).is_none());
         value["memory"]["revision"] = json!(3);
@@ -798,15 +840,15 @@ mod tests {
         else {
             panic!("expected a reschedule group followed by a separated Disable item");
         };
-        assert_eq!(header["header"], "Reschedule");
+        assert_eq!(header["header"], "Next run from now");
         assert_eq!(separator, "-");
         assert_eq!(disable["label"], "Disable");
         assert_eq!(disable["danger"], true);
         assert_eq!(disable["keys"], json!(["e"]));
         for (entry, label) in [
-            (delay_30, "Delay 30m"),
-            (delay_60, "Delay 1h"),
-            (delay_day, "Delay 1d"),
+            (delay_30, "In 30m"),
+            (delay_60, "In 1h"),
+            (delay_day, "In 1d"),
             (restore, "Restore schedule"),
         ] {
             assert_eq!(entry["label"], label);
@@ -917,12 +959,10 @@ mod tests {
         assert!(Action::at(&json!({"enabled": true}), at, true).is_none());
         let action = Action::at(&enabled, at, true).unwrap();
         assert!(!action.dangerous());
-        let prompt = action.prompt(None);
-        assert!(prompt.starts_with(&format!(
-            "Run job next at {} (in ",
-            super::super::local_time(at)
-        )));
-        assert!(prompt.ends_with("? Earlier scheduled occurrences will be skipped."));
+        assert!(matches!(
+            action.preview_request(),
+            Some(Command::PreviewReschedule { due_at: Some(due), .. }) if due == at
+        ));
         // A different instant is a different action, even for the same task.
         assert!(action != Action::at(&enabled, at + TimeDelta::minutes(1), true).unwrap());
         // Its label is no key of the lists that buttons and shortcuts share.

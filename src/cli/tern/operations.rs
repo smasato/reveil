@@ -247,12 +247,30 @@ impl Recovery {
         self.scope.target(&self.key)
     }
 
-    pub(super) fn command(self) -> Command {
+    pub(super) fn latest(&self, status: &Value) -> Option<Self> {
+        let row = suspensions(status).find(|row| row.scope == self.scope && row.key == self.key)?;
+        Some(Self {
+            scope: self.scope,
+            key: self.key.clone(),
+            since: row.since,
+            reason: row.reason.map(str::to_owned),
+        })
+    }
+
+    pub(super) fn description(&self) -> String {
+        let reason = self.reason.as_deref().unwrap_or("Suspended");
+        match self.since {
+            Some(at) => format!("{reason} · {}", local_time_tz(at)),
+            None => reason.to_owned(),
+        }
+    }
+
+    pub(super) fn command(&self) -> Command {
         match self.scope {
             Scope::Global => Command::ResumeDispatch,
             scope => Command::ResumeScope {
                 scope: scope.key().into(),
-                key: self.key,
+                key: self.key.clone(),
             },
         }
     }

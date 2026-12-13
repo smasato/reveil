@@ -456,22 +456,20 @@ fn tab(run: &Value) -> Result<(TernTarget, Option<NativeSession>)> {
     ))
 }
 
-async fn focus_tab(paths: &Paths, run: &Value) -> Result<()> {
+async fn focus_tab(paths: &Paths, run_id: &str) -> Result<String> {
     // The page may be older than a resume that moved the run to a new tab.
-    let shown = show::state(paths, &field(run, "id")).await?;
+    let shown = show::state(paths, run_id).await?;
     let (target, session) = tab(&shown)?;
     Tern::new(&target.session, &paths.runs_dir)?
         .focus(&target, session.as_ref())
-        .await
+        .await?;
+    Ok(field(&shown, "task_id"))
 }
 
 /// Show the run's Tern tab in its window, and say how that went.
-pub(super) async fn open_tab(paths: &Paths, run: &Value) -> (Tone, String) {
-    match focus_tab(paths, run).await {
-        Ok(()) => (
-            Tone::Success,
-            format!("Opened the Tern tab of {}", field(run, "task_id")),
-        ),
+pub(super) async fn open_tab(paths: &Paths, run_id: &str) -> (Tone, String) {
+    match focus_tab(paths, run_id).await {
+        Ok(task) => (Tone::Success, format!("Opened the Tern tab of {task}")),
         Err(error) => (Tone::Error, format!("Cannot open the Tern tab: {error:#}")),
     }
 }
@@ -1642,7 +1640,7 @@ mod tests {
         let shown = json!({"id": "r1", "task_id": "report", "target": target()});
         assert!(has_tab(&shown));
 
-        let (tone, message) = open_tab(&paths, &shown).await;
+        let (tone, message) = open_tab(&paths, shown["id"].as_str().unwrap()).await;
         assert_eq!(tone, Tone::Error);
         assert!(
             message.starts_with("Cannot open the Tern tab: "),
@@ -1677,7 +1675,7 @@ mod tests {
             .save(&closed, "owned target no longer available")
             .unwrap();
 
-        let (tone, message) = open_tab(&paths, &shown).await;
+        let (tone, message) = open_tab(&paths, shown["id"].as_str().unwrap()).await;
         assert_eq!(tone, Tone::Error);
         assert!(message.contains("no open Tern tab"), "{message}");
     }
