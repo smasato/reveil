@@ -128,7 +128,7 @@ enum Commands {
     /// not remove the run from history.
     Clear(RunRef),
     /// Show scheduler status: tracked runs, occupancy and config health.
-    Status,
+    Status(StatusCmd),
     /// List tracked runs that need a reply or recovery, with possible actions.
     Attention(AttentionCmd),
     /// Report outcomes and cost by task and model over recent days.
@@ -184,8 +184,8 @@ enum ConfigSub {
     Affected(ConfigAffected),
     /// Set one field in the settings or defaults table.
     ///
-    /// FIELD is the TOML key: settings accepts max_concurrent and
-    /// tern_session; defaults accepts repo, base_remote, base_branch,
+    /// FIELD is the TOML key: settings accepts max_concurrent, tern_session,
+    /// worker_id and worker_name; defaults accepts repo, base_remote, base_branch,
     /// timezone, timeout, max_start_delay, max_unchecked, model, thinking,
     /// reschedule, reschedule_min, reschedule_max and follow_up.
     /// Durations take humantime ("2h") or seconds ("7200"); an empty VALUE
@@ -608,6 +608,16 @@ struct ScheduleCmd {
 }
 
 #[derive(Debug, Args)]
+struct StatusCmd {
+    /// With --json, emit only worker identity, aggregate counts and health flags.
+    #[usage(long)]
+    worker: bool,
+    /// With --json --worker, stream one JSON line every five seconds.
+    #[usage(long)]
+    watch: bool,
+}
+
+#[derive(Debug, Args)]
 struct ListCmd {
     /// Search, filter and sort in Tern.
     #[usage(short = 'i', long)]
@@ -823,7 +833,16 @@ pub async fn run() -> Result<()> {
         }
     };
     let json = cli.json;
+    let worker = matches!(&cli.command, Some(Commands::Status(cmd)) if cmd.worker);
     if let Err(error) = execute(cli).await {
+        // A fleet reader may be on another machine. IPC errors can contain
+        // local paths or arbitrary daemon messages, even before the first row.
+        if worker && json {
+            json_error(
+                CommandError::new(ErrorCode::CommandFailed, "worker_status_unavailable"),
+                1,
+            );
+        }
         let timed_out = error
             .downcast_ref::<CommandError>()
             .is_some_and(|e| matches!(e.code, ErrorCode::WaitTimeout));
@@ -949,7 +968,26 @@ async fn execute(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Some(Commands::Status) => {
+        Some(Commands::Status(cmd)) => {
+            if cmd.watch && !cmd.worker {
+                bail!("status --watch requires --worker");
+            }
+            if cmd.worker {
+                if !json {
+                    bail!("status --worker requires --json");
+                }
+                loop {
+                    let snapshot = match ipc::call_opt(&paths, Rpc::Status).await? {
+                        Some(status) => tern::worker_snapshot(&status)?,
+                        None => json!({"online": false}),
+                    };
+                    outln!("{snapshot}");
+                    if !cmd.watch || STDOUT_CLOSED.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+            }
             let result = ipc::call(&paths, crate::model::Command::Status).await?;
             tern::emit(json, &result, tern::status)
         }

@@ -1,0 +1,5 @@
+schema = 1
+id = "reveil"
+name = "Reveil"
+version = "0.2.0"
+host = "host.luau"

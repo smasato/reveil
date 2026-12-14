@@ -369,6 +369,8 @@ pub(super) fn fields<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
             let help = match field {
                 "max_concurrent" => "Maximum concurrent runs",
                 "tern_session" => "Tern session for run tabs",
+                "worker_id" => "Unique Tern worker widget id",
+                "worker_name" => "Worker display name",
                 "description" => "Task description",
                 "prompt" => "Instructions for the agent",
                 "enabled" => "Enable scheduled runs",

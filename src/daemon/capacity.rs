@@ -312,6 +312,8 @@ impl Engine {
             "config_error": self.config_error,
             "max_concurrent": max,
             "occupied_slots": occupied,
+            "worker_id": config.settings.worker_id,
+            "worker_name": config.settings.worker_name,
             "backend_uncertain": self.backend_uncertain(),
             "dispatch_suspended": self.global_stop().map(|stop| &stop.reason),
             "dispatch_suspensions": self.suspension_status(),

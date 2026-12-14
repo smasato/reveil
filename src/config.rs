@@ -107,7 +107,8 @@ const SNIPPETS_DIR: &str = "snippets";
 const INCLUDE_MARK: &str = "{{include";
 
 /// Fields accepted in `[settings]`.
-pub(crate) const SETTINGS_FIELDS: &[&str] = &["max_concurrent", "tern_session"];
+pub(crate) const SETTINGS_FIELDS: &[&str] =
+    &["max_concurrent", "tern_session", "worker_id", "worker_name"];
 
 /// Fields accepted in `[defaults]` and also overridable per task.
 pub(crate) const COMMON_FIELDS: &[&str] = &[
@@ -218,6 +219,8 @@ struct RawPrompt {
 struct RawSettings {
     max_concurrent: Option<i64>,
     tern_session: Option<String>,
+    worker_id: Option<String>,
+    worker_name: Option<String>,
     #[serde(default)]
     resource_limits: BTreeMap<String, i64>,
 }
@@ -830,7 +833,29 @@ fn build_settings(raw: &RawSettings, usage: Option<&RawUsage>) -> Result<Setting
         resource_limits.insert(name.clone(), limit);
     }
     let usage = usage.map(build_usage).transpose()?;
+    // Tern widget ids are ASCII, at most 32 bytes. Keep the default and fleet slots distinct.
+    if let Some(id) = &raw.worker_id
+        && (id.len() > 32
+            || !id.starts_with(|c: char| c.is_ascii_lowercase())
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+            || matches!(id.as_str(), "status" | "fleet"))
+    {
+        return Err(eyre!(
+            "settings.worker_id must match [a-z][a-z0-9-]{{0,31}} and cannot be status or fleet"
+        ));
+    }
+    if let Some(name) = &raw.worker_name
+        && (name.trim().is_empty() || name.chars().count() > 64 || name.contains(char::is_control))
+    {
+        return Err(eyre!(
+            "settings.worker_name must be 1–64 printable characters"
+        ));
+    }
     Ok(Settings {
+        worker_id: raw.worker_id.clone(),
+        worker_name: raw.worker_name.clone(),
         max_concurrent,
         tern_session: match &raw.tern_session {
             None => "reveil".to_string(),
@@ -2295,6 +2320,27 @@ dtstart = "2025-01-01T08:00:04"
         ] {
             assert!(parse(text).is_err(), "expected error: {name}");
         }
+    }
+
+    #[test]
+    fn worker_identity_reserves_widget_slots_and_limits_labels() {
+        for id in [
+            "",
+            "fleet",
+            "status",
+            "Studio",
+            "-a",
+            "a/b",
+            &"x".repeat(33),
+        ] {
+            assert!(parse(&format!("[settings]\nworker_id = '{id}'")).is_err());
+        }
+        for name in [" ", "two\\nlines", &"x".repeat(65)] {
+            assert!(parse(&format!("[settings]\nworker_name = \"{name}\"")).is_err());
+        }
+        let config = parse("[settings]\nworker_id='studio-2'\nworker_name='開発機'").unwrap();
+        assert_eq!(config.settings.worker_id.as_deref(), Some("studio-2"));
+        assert_eq!(config.settings.worker_name.as_deref(), Some("開発機"));
     }
 
     #[test]

@@ -43,6 +43,67 @@ fn save_state(path: &std::path::Path, text: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&partial, path)
 }
 
+/// Allow-list the only fields sent over a fleet connection. Never forward run
+/// contents, task names, config paths or the text of a suspension or error.
+pub(super) fn worker_snapshot(status: &Value) -> Result<Value> {
+    let runs = status["runs"]
+        .as_array()
+        .ok_or_else(|| eyre::eyre!("missing runs in daemon status"))?;
+    let (mut queued, mut blocked, mut recovery, mut merging) = (0, 0, 0, 0);
+    for run in runs {
+        if run["status"] == "queued" {
+            queued += 1;
+        }
+        match attention::Category::of(run) {
+            None | Some(attention::Category::Released) => continue,
+            Some(attention::Category::NeedsRecovery) => recovery += 1,
+            Some(attention::Category::WaitingForMerge) => merging += 1,
+            _ => {}
+        }
+        blocked += 1;
+    }
+    Ok(serde_json::json!({
+        "online": true,
+        "worker_id": status["worker_id"],
+        "worker_name": status["worker_name"],
+        "occupied_slots": status["occupied_slots"],
+        "max_concurrent": status["max_concurrent"],
+        "queued": queued, "blocked": blocked, "recovery": recovery, "merging": merging,
+        "config_error": !status["config_error"].is_null()
+            || status["task_config_errors"].as_object().is_some_and(|errors| !errors.is_empty()),
+        "suspended": !status["dispatch_suspended"].is_null(),
+        "partial": !items(&status["dispatch_suspensions"]).is_empty(),
+        "backend_uncertain": status["backend_uncertain"] == true,
+        "retrying": status["outbox"]["retrying"].as_u64().unwrap_or(0) > 0,
+    }))
+}
+
+#[test]
+fn worker_counts_exclude_released_and_stopping_runs_and_omit_private_data() {
+    let snapshot = worker_snapshot(&serde_json::json!({
+        "worker_id": "studio", "worker_name": "Studio",
+        "occupied_slots": 1, "max_concurrent": 4,
+        "config_error": "private", "dispatch_suspensions": [{"scope": "task", "key": "private"}],
+        "runs": [
+            {"status": "queued"}, {"status": "working"},
+            {"status": "failed", "summary": "private"},
+            {"status": "attention", "auto_clear_candidate": true},
+            {"status": "attention", "approval": {"tool": "private"}},
+            {"status": "interrupted", "awaiting_stop": true},
+            {"status": "timed_out", "released": true}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(snapshot["blocked"], 3);
+    assert_eq!(snapshot["recovery"], 1);
+    assert_eq!(snapshot["merging"], 1);
+    assert_eq!(snapshot["queued"], 1);
+    assert_eq!(snapshot["partial"], true);
+    assert_eq!(snapshot["suspended"], false);
+    assert_eq!(snapshot["config_error"], true);
+    assert!(!snapshot.to_string().contains("private"));
+}
+
 /// Use exactly the dashboard's attention filters and run action eligibility.
 pub(super) fn attention_rows(runs: &[Value], online: bool, all: bool) -> Value {
     Value::Array(

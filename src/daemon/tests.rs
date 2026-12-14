@@ -72,6 +72,8 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         settings: Settings {
             max_concurrent: 2,
             tern_session: "reveil".into(),
+            worker_id: None,
+            worker_name: None,
             usage: None,
             resource_limits: BTreeMap::new(),
         },

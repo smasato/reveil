@@ -196,6 +196,7 @@ CLI はデーモンを暗黙に起動しません。停止中も設定の確認�
 | 目的 | 関連する項目 |
 | --- | --- |
 | 日々の作業を確認する | [Tern のダッシュボード](#tern-のダッシュボード) · [対応待ち](#対応が必要な実行を調べる) · [履歴の絞り込み](#履歴を絞り込む) · [実績と予定の分析](#実績と予定を分析する) |
+| 複数の端末を監視する | [Tern の Worker と Fleet](#tern-の-worker-と-fleet) |
 | タスクを書く | [設定](#設定) · [設定項目](#設定項目) · [タスクファイルとスニペット](#タスクファイルとスニペット) · [検証と編集](#検証と編集) |
 | 実行時刻を決める | [スケジュール](#スケジュール) · [開始期限](#キューの開始期限) · [最終確認](#タスクの最終確認) · [次回だけの変更](#次回実行の変更) · [引き継ぎと追加確認](#引き継ぎと追加確認) |
 | 実行回数や負荷を抑える | [起動前チェック](#起動前チェック) · [同時実行とロック](#同時実行とロック) · [タスクごとの費用予算](#タスクごとの費用予算) · [使用量に合わせた先送りと先取り](#使用量に合わせた先送りと先取り) |
@@ -219,7 +220,8 @@ Tern では `task list`、`task show`、`status`、`history`、`show` を表や�
 | `reveil --json task show TASK --explain` | `task` はタスクキー。`fields.<設定名>.value` と `source`、順序付きの `prompt_parts`。時間の値は秒単位 |
 | `reveil --json doctor` | `checks` の各項目に `name`、`status`、`message`。必要に応じて `path`、`hint` |
 | `reveil --json run TASK --dry-run` | `would_enqueue`、実行先やモデル、実行枠の使用状況、[設定を照合する `guard`](#実行前の確認と条件付き操作) |
-| `reveil --json status` | `runs`、`occupied_slots`、`max_concurrent`、`resources`、`overrides`、[`follow_ups`](#追加確認を予約する)、[`freshness`](#タスクの最終確認)、`usage`、`budgets`、[`outbox`](#通知)、`config_error`、`task_config_errors`、`dispatch_suspensions`、`dispatch_suspended`、`backend_uncertain`、`observing_since`、`last_observed_at` |
+| `reveil --json status` | `worker_id`、`worker_name`、`runs`、`occupied_slots`、`max_concurrent`、`resources`、`overrides`、[`follow_ups`](#追加確認を予約する)、[`freshness`](#タスクの最終確認)、`usage`、`budgets`、[`outbox`](#通知)、`config_error`、`task_config_errors`、`dispatch_suspensions`、`dispatch_suspended`、`backend_uncertain`、`observing_since`、`last_observed_at` |
+| `reveil --json status --worker` | [Worker](#tern-の-worker-と-fleet) の識別情報、実行枠、件数、異常の有無。`--watch` を付けると、初回と以後 5 秒ごとに JSON を 1 行ずつ出力 |
 | `reveil --json show RUN_ID` | `run.status`、`run.summary`、`run.approval`、`run.pr_check`、`run.artifacts`、`run.cleanup`、`run.rescheduled`、`events` |
 | `reveil --json cleanup list` | 残った worktree ごとの `id`、`task_id`、`worktree`、`branch`、`age_seconds`、`reason`、`pull_requests`、`retryable` など。該当なしなら `[]` |
 
@@ -474,6 +476,60 @@ Overview と Runs では、Tern の応答待ち、起動を停止した範囲と
 
 デーモンの停止中も Tasks、Schedule、保存済みの History、Timeline、Cleanup を参照でき、定期実行の有効・無効を変更できます。Runs と Locks のライブ情報は取得できません。切断前の情報が残っていても、デーモンが必要な操作はできません。
 
+## Tern の Worker と Fleet
+
+タスクを実行する端末を **Worker** と呼びます。端末ごとに確認するなら個別ウィジェット、複数台の実行枠や復旧待ちをまとめて確認するなら **Reveil Fleet** を使います。Fleet は監視専用です。各 Worker が独立してスケジュールとロックを管理します。
+
+### 個別の Worker を表示する
+
+各 Worker で reveil の CLI と常駐版を更新します。複数台を使う場合は、各端末の `config.toml` の `[settings]` に異なる ID を設定してください。
+
+```toml
+[settings]
+worker_id = "studio"
+worker_name = "Studio"
+```
+
+設定を反映したら、`reveil --json status --worker` で `online` が `true`、`worker_id` が指定した値になっていることを確認します。個別表示する Worker で、リポジトリのルートから次を実行します。
+
+```sh
+tern plugin install ./plugins/reveil
+```
+
+Tern の Widget Bar の編集画面で **Studio**（`reveil/studio`）を追加します。1 台だけなら ID と名前を省略し、**Reveil**（`reveil/status`）を選べます。Tern Remote で接続しているウィンドウにも表示できます。個別表示だけなら SSH は不要です。
+
+### Fleet で集計する
+
+集計端末に同じプラグインをインストールします。Tern デーモンが読む `~/.config/reveil/fleet.json`（`XDG_CONFIG_HOME` 設定時はその下の `reveil/fleet.json`）に、監視対象を 1〜27 台指定します。
+
+```json
+[
+  { "id": "mini", "local": true },
+  { "id": "studio", "ssh": "smasato-studio" }
+]
+```
+
+この例では集計端末自身も `worker_id = "mini"` の Worker です。監視だけに使う端末では `local` の行を除きます。各 `id` は接続先の `worker_id` と一致させ、ID と接続先を重複させないでください。
+
+Fleet は Tern Remote とは別に各リモート Worker へ SSH 接続を維持します。事前にホスト鍵を照合して登録し、Tern デーモンの実行ユーザーが対話なしで接続できることを確認してください。
+
+```sh
+ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes smasato-studio \
+  '"$HOME/.local/bin/reveil" --json status --worker'
+```
+
+リモートの実行ファイルが別の場所にある場合は、該当する行に `"binary": "/opt/homebrew/bin/reveil"` のように絶対パスを指定します。集計用の JSON にプロンプト、会話、承認内容、エラーの詳細は含みません。
+
+`fleet.json` を作成・変更したら `tern plugin reload reveil` を実行し、Widget Bar に **Reveil Fleet**（`reveil/fleet`）を追加します。集計端末のプラグインは Fleet だけを提供します。個別表示に戻すには `fleet.json` を別の場所へ移し、再読み込みします。
+
+`Fleet 2/2 online · 1/6` は、2 台とも接続中で、合計 6 枠のうち 1 枠を使用中という意味です。ポインターを重ねると、キュー、タスクをブロックする実行、復旧待ちの件数と各端末の状態を確認できます。復旧待ちはブロック件数の内数です。
+
+- **Daemon offline**：CLI は応答していますが、reveil デーモンが停止しています。
+- **Worker ID mismatch**：接続先の ID が設定と異なります。SSH の接続先と両端末の設定を確認します。
+- **Disconnected** / **Stale**：SSH 接続が切れたか、15 秒を超えて更新がありません。プラグインが再接続を試みます。
+
+これらの端末は、正常な応答が戻るまで実行枠と件数の合計から除外します。
+
 ## 設定
 
 既定の設定ファイルは `~/.config/reveil/config.toml` です。リポジトリ内の設定は自動探索しません。設定を分ける場合も、ファイルの基準は `config.toml` のあるディレクトリです。
@@ -493,6 +549,8 @@ Overview と Runs では、Tern の応答待ち、起動を停止した範囲と
 | キー | 既定値 | 意味 |
 | --- | --- | --- |
 | `tern_session` | `"reveil"` | 実行タブを置く Tern セッション。なければ作成 |
+| `worker_id` | なし | [Worker](#tern-の-worker-と-fleet) の識別子。英小文字で始まり、英小文字・数字・`-` で 32 文字以内。`status` と `fleet` は予約済み |
+| `worker_name` | なし | Widget Bar の表示名。空白のみ・制御文字を除き 64 文字以内。省略時は `worker_id`、両方なければ `Reveil` |
 | `max_concurrent` | `2` | 全体の同時実行数。1 以上 |
 | `resource_limits` | `{}` | [リソースごとの同時実行数](#同時実行とロック)。各値は 1 以上 |
 

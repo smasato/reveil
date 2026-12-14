@@ -39,6 +39,10 @@ pub struct Settings {
     /// The Tern session whose tabs hold the runs.
     #[serde(default = "tern_session_default")]
     pub tern_session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_name: Option<String>,
     /// Usage-aware deferral and pull-forward; `None` when `[usage]` is absent.
     #[serde(default)]
     pub usage: Option<crate::usage::UsagePolicy>,
