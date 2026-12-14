@@ -1,0 +1,471 @@
+//! Read-only fan-out. Worker payloads must never contain raw daemon or schedule data.
+mod forecast;
+mod transport;
+
+use super::{FleetSub, STDOUT_CLOSED, field, print_table, tern, write_stdout};
+use crate::{ipc, model::Command, paths::Paths};
+use chrono::{DateTime, Utc};
+use eyre::{Result, bail};
+use serde_json::{Value, json};
+use std::{io::IsTerminal, sync::atomic::Ordering, time::Duration};
+use tokio::task::JoinSet;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub(super) async fn local_snapshot(paths: &Paths, next: Option<&str>) -> Result<Value> {
+    let Some(status) = ipc::call_opt(paths, Command::Status).await? else {
+        return Ok(json!({"online": false, "cli_version": VERSION}));
+    };
+    if let Some(next) = next {
+        let mut snapshot = forecast::snapshot(paths, next)?;
+        snapshot["online"] = true.into();
+        snapshot["worker_id"] = status["worker_id"].clone();
+        return Ok(snapshot);
+    }
+    let mut snapshot = tern::worker_snapshot(&status)?;
+    snapshot["cli_version"] = VERSION.into();
+    snapshot["daemon_version"] = status["daemon_version"].clone();
+    Ok(snapshot)
+}
+
+const COUNTS: [&str; 6] = [
+    "occupied_slots",
+    "max_concurrent",
+    "queued",
+    "blocked",
+    "recovery",
+    "merging",
+];
+const CATEGORIES: [&str; 5] = [
+    "needs_reply",
+    "manual_review",
+    "check_unavailable",
+    "pr_closed",
+    "unclassified",
+];
+const HEALTH: [(&str, &str); 5] = [
+    ("config_error", "Config error"),
+    ("suspended", "Dispatch suspended"),
+    ("backend_uncertain", "Waiting for Tern"),
+    ("partial", "Partially paused"),
+    ("retrying", "Notification retry"),
+];
+
+fn version(v: &Value) -> Option<&str> {
+    v.as_str().filter(|s| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+    })
+}
+
+fn count(v: &Value, key: &str) -> Option<u64> {
+    v[key].as_u64().filter(|n| *n <= u32::MAX as u64)
+}
+
+// Normalize older workers without making an unknown breakdown look like zero.
+fn status_row(v: &Value) -> Option<Value> {
+    let mut row = json!({"online": true, "worker_id": v["worker_id"],
+        "cli_version": version(&v["cli_version"]), "daemon_version": version(&v["daemon_version"])});
+    for key in COUNTS {
+        row[key] = count(v, key)?.into();
+    }
+    let actions = count(v, "blocked")?.checked_sub(count(v, "merging")?)?;
+    let recovery = count(v, "recovery")?;
+    if recovery > actions || count(v, "max_concurrent")? == 0 {
+        return None;
+    }
+    row["needs_action"] = actions.into();
+    if v.get("needs_action").is_some() {
+        let mut total = recovery;
+        for key in CATEGORIES {
+            let n = count(v, key)?;
+            row[key] = n.into();
+            total += n;
+        }
+        if actions != total || actions != count(v, "needs_action")? {
+            return None;
+        }
+        row["oldest_action_secs"] = v["oldest_action_secs"].as_u64().into();
+    }
+    for (key, _) in HEALTH {
+        row[key] = v[key].as_bool()?.into();
+    }
+    Some(row)
+}
+
+#[derive(Default)]
+struct Observation {
+    last_seen: Option<DateTime<Utc>>,
+    disconnected: bool,
+    reconnects: u64,
+}
+
+impl Observation {
+    fn record(&mut self, row: &mut Value, now: DateTime<Utc>) {
+        if row["online"] == true {
+            if self.disconnected && self.last_seen.is_some() {
+                self.reconnects += 1;
+            }
+            self.last_seen = Some(now);
+            self.disconnected = false;
+        } else {
+            self.disconnected = true;
+        }
+        row["last_seen"] = json!(self.last_seen);
+        row["reconnects"] = self.reconnects.into();
+    }
+}
+
+fn checked(id: &str, result: Result<Value, &'static str>, schedule: bool) -> Value {
+    let failed = |reason: &str| json!({"online":false, "worker_id":id, "problem":reason});
+    let v = match result {
+        Ok(v) => v,
+        Err(reason) => return failed(reason),
+    };
+    if v["online"] == false {
+        let mut row = failed("Daemon offline");
+        row["cli_version"] = json!(version(&v["cli_version"]));
+        return row;
+    }
+    if v["online"] != true {
+        return failed("Invalid response");
+    }
+    if v["worker_id"] != id {
+        let mut row = failed("Worker ID mismatch");
+        row["cli_version"] = json!(version(&v["cli_version"]));
+        row["daemon_version"] = json!(version(&v["daemon_version"]));
+        return row;
+    }
+    if schedule {
+        if forecast::validate(&v) {
+            return v;
+        }
+    } else if let Some(row) = status_row(&v) {
+        return row;
+    }
+    failed("Invalid response")
+}
+
+fn diagnose(row: &mut Value, remote: bool) {
+    let problem = row["problem"].as_str();
+    let mut checks = Vec::new();
+    let mut check = |name: &str, result: &str, detail: &str| {
+        checks.push(json!({"name":name,"result":result,"detail":detail}));
+    };
+    if remote && !problem.is_some_and(|p| p.starts_with("SSH") || p == "Timed out") {
+        check("SSH", "OK", "");
+    }
+    match problem {
+        Some("Timed out") if remote => check("SSH / CLI", "FAIL", "Timed out"),
+        Some(p) if p.starts_with("SSH") => check("SSH", "FAIL", p),
+        Some(p) if !matches!(p, "Daemon offline" | "Worker ID mismatch") => check("CLI", "FAIL", p),
+        _ => {
+            let cli = version(&row["cli_version"]);
+            let daemon = version(&row["daemon_version"]);
+            check(
+                "CLI",
+                if cli == Some(VERSION) { "OK" } else { "WARN" },
+                cli.unwrap_or("version unknown"),
+            );
+            if problem == Some("Daemon offline") {
+                check("Daemon", "FAIL", "offline");
+            } else {
+                check("Daemon", "OK", daemon.unwrap_or("version unknown"));
+                if let Some(p) = problem {
+                    check("Identity", "FAIL", p);
+                } else {
+                    check("Identity", "OK", "");
+                }
+                match (cli, daemon) {
+                    (Some(a), Some(b)) if a == b => check("CLI / daemon", "OK", "same version"),
+                    (Some(_), Some(_)) => check("CLI / daemon", "FAIL", "version mismatch"),
+                    _ => check("CLI / daemon", "WARN", "cannot compare versions"),
+                }
+                for (key, label) in HEALTH {
+                    if row[key] == true {
+                        check("Health", "WARN", label);
+                    }
+                }
+            }
+        }
+    }
+    row["checks"] = Value::Array(checks);
+}
+
+fn summary(rows: &[Value]) -> Value {
+    let online = rows.iter().filter(|r| r["online"] == true);
+    let mut totals = json!({"workers":rows.len(),"online":online.clone().count()});
+    for key in COUNTS.into_iter().chain(["needs_action"]) {
+        totals[key] = online
+            .clone()
+            .filter_map(|r| r[key].as_u64())
+            .sum::<u64>()
+            .into();
+    }
+    totals["oldest_action_secs"] = online
+        .filter_map(|r| r["oldest_action_secs"].as_u64())
+        .max()
+        .into();
+    totals
+}
+
+fn render(rows: &[Value], totals: &Value, command: &FleetSub) {
+    let available = totals["online"] != 0;
+    let actions = if available {
+        field(totals, "needs_action")
+    } else {
+        "-".into()
+    };
+    outln!(
+        "Reveil Fleet   {}/{} online   Needs action: {actions}   {}",
+        totals["online"],
+        rows.len(),
+        chrono::Local::now().format("%H:%M:%S")
+    );
+    if matches!(command, FleetSub::Doctor(_)) {
+        outln!("Collector CLI {VERSION} · reconnects since watch started");
+        for row in rows {
+            outln!(
+                "\n{}   last seen: {}   reconnects: {}",
+                field(row, "worker_id"),
+                field(row, "last_seen"),
+                row["reconnects"]
+            );
+            for check in row["checks"].as_array().unwrap() {
+                outln!(
+                    "  {:4}  {:16} {}",
+                    field(check, "result"),
+                    field(check, "name"),
+                    field(check, "detail")
+                );
+            }
+        }
+        return;
+    }
+    if !matches!(command, FleetSub::Attention(_)) {
+        let entries = rows
+            .iter()
+            .map(|row| {
+                let status = row["problem"]
+                    .as_str()
+                    .or_else(|| {
+                        HEALTH
+                            .iter()
+                            .find(|(k, _)| row[*k] == true)
+                            .map(|(_, s)| *s)
+                    })
+                    .unwrap_or("Online");
+                let slots = if row["online"] == true {
+                    format!("{}/{}", row["occupied_slots"], row["max_concurrent"])
+                } else {
+                    "-".into()
+                };
+                let seen = row["last_seen"]
+                    .as_str()
+                    .and_then(|s| s.parse::<DateTime<Utc>>().ok())
+                    .map(|t| format!("{}s ago", (Utc::now() - t).num_seconds().max(0)))
+                    .unwrap_or_else(|| "-".into());
+                vec![
+                    field(row, "worker_id"),
+                    status.into(),
+                    slots,
+                    field(row, "queued"),
+                    field(row, "needs_action"),
+                    seen,
+                ]
+            })
+            .collect::<Vec<_>>();
+        if available {
+            outln!(
+                "\nSlots {}/{} · {} queued",
+                totals["occupied_slots"],
+                totals["max_concurrent"],
+                totals["queued"]
+            );
+        } else {
+            outln!("\nNo worker data available");
+        }
+        print_table(
+            &["WORKER", "STATUS", "SLOTS", "QUEUE", "ACTION", "LAST SEEN"],
+            &entries,
+            "",
+        );
+    }
+    outln!("\nAttention · merge waits excluded from actions");
+    let mut entries = Vec::new();
+    for row in rows {
+        if let Some(problem) = row["problem"].as_str() {
+            if matches!(command, FleetSub::Attention(_)) {
+                outln!("{}: {problem}", field(row, "worker_id"));
+            }
+            continue;
+        }
+        let mut cells: Vec<_> = [
+            "worker_id",
+            "needs_reply",
+            "recovery",
+            "manual_review",
+            "check_unavailable",
+            "pr_closed",
+            "unclassified",
+            "merging",
+        ]
+        .into_iter()
+        .map(|key| field(row, key))
+        .collect();
+        cells.push(
+            row["oldest_action_secs"]
+                .as_u64()
+                .map(|s| humantime::format_duration(Duration::from_secs(s)).to_string())
+                .unwrap_or_else(|| "-".into()),
+        );
+        entries.push(cells);
+    }
+    if !entries.is_empty() {
+        print_table(
+            &[
+                "WORKER", "REPLY", "RECOVERY", "REVIEW", "CHECK", "CLOSED", "UNKNOWN", "MERGE",
+                "OLDEST",
+            ],
+            &entries,
+            "",
+        );
+    }
+}
+
+pub(super) async fn run(paths: &Paths, command: FleetSub, json: bool) -> Result<()> {
+    let watch = match &command {
+        FleetSub::Dashboard => true,
+        FleetSub::Status(c) | FleetSub::Attention(c) | FleetSub::Doctor(c) => c.watch,
+        FleetSub::Schedule(_) => false,
+    };
+    let next = if let FleetSub::Schedule(c) = &command {
+        let duration = tern::upcoming::ahead(&c.next)?;
+        if duration.subsec_nanos() != 0 {
+            bail!("fleet schedule requires a whole number of seconds");
+        }
+        Some(format!("{}s", duration.num_seconds()))
+    } else {
+        None
+    };
+    let workers = transport::load(paths)?;
+    let mut history: Vec<_> = workers.iter().map(|_| Observation::default()).collect();
+    let mut interval = tokio::time::interval(Duration::from_secs(5));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let mut tasks = JoinSet::new();
+        for (i, worker) in workers.iter().enumerate() {
+            let (worker, paths, next) = (worker.clone(), paths.clone(), next.clone());
+            tasks.spawn(async move {
+                let result = transport::probe(&worker, &paths, next.as_deref()).await;
+                (i, checked(&worker.id, result, next.is_some()), Utc::now())
+            });
+        }
+        let mut rows = vec![Value::Null; workers.len()];
+        while let Some(result) = tasks.join_next().await {
+            let (i, mut row, now) = result?;
+            if next.is_none() {
+                history[i].record(&mut row, now);
+                if matches!(command, FleetSub::Doctor(_)) {
+                    diagnose(&mut row, workers[i].ssh.is_some());
+                }
+            }
+            rows[i] = row;
+        }
+        let failed = matches!(command, FleetSub::Doctor(_))
+            && rows.iter().any(|r| {
+                r["checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["result"] == "FAIL")
+            });
+        if watch && !json && std::io::stdout().is_terminal() {
+            out!("\x1b[H\x1b[2J");
+        }
+        if next.is_some() {
+            if json {
+                outln!("{}", json!({"workers":rows}));
+            } else {
+                outln!("{}", forecast::render(&rows));
+            }
+        } else {
+            let totals = summary(&rows);
+            if json {
+                outln!("{}", json!({"summary":totals,"workers":rows}));
+            } else {
+                render(&rows, &totals, &command);
+            }
+        }
+        if !watch || STDOUT_CLOSED.load(Ordering::Relaxed) {
+            if failed {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_counts_never_survive_a_disconnect_or_identity_change() {
+        let mut history = Observation::default();
+        let now = Utc::now();
+        let legacy = json!({
+            "worker_id":"mini", "online":true, "occupied_slots":1, "max_concurrent":2,
+            "blocked":4, "merging":3, "recovery":1, "queued":2, "config_error":false,
+            "suspended":false, "partial":false, "retrying":false, "backend_uncertain":false,
+            "private":"hidden"
+        });
+        let mut row = checked("mini", Ok(legacy.clone()), false);
+        history.record(&mut row, now);
+        assert_eq!(row["needs_action"], 1);
+        assert!(row["needs_reply"].is_null());
+        assert!(row.get("private").is_none());
+        let mut offline = checked("mini", Err("SSH connection failed"), false);
+        history.record(&mut offline, now + chrono::TimeDelta::seconds(5));
+        assert_eq!(offline["last_seen"], json!(now));
+        let wrong = checked("studio", Ok(legacy.clone()), false);
+        let totals = summary(&[offline, wrong]);
+        assert_eq!(totals["max_concurrent"], 0);
+        assert_eq!(totals["needs_action"], 0);
+        history.record(&mut row, now + chrono::TimeDelta::seconds(10));
+        history.record(&mut row, now + chrono::TimeDelta::seconds(15));
+        assert_eq!(row["reconnects"], 1);
+        let mut bad = legacy;
+        bad["merging"] = 5.into();
+        assert_eq!(
+            checked("mini", Ok(bad), false)["problem"],
+            "Invalid response"
+        );
+    }
+
+    #[test]
+    fn doctor_distinguishes_missing_cli_ssh_failure_and_version_skew() {
+        for (reason, stage) in [
+            ("SSH authentication failed", "SSH"),
+            ("Remote CLI missing", "CLI"),
+        ] {
+            let mut row = checked("mini", Err(reason), false);
+            diagnose(&mut row, true);
+            let last = row["checks"].as_array().unwrap().last().unwrap();
+            assert_eq!(last["name"], stage);
+            assert_eq!(last["result"], "FAIL");
+        }
+        let mut row = json!({"cli_version":VERSION, "daemon_version":"0.0.0"});
+        diagnose(&mut row, false);
+        assert!(
+            row["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["detail"] == "version mismatch" && c["result"] == "FAIL")
+        );
+    }
+}

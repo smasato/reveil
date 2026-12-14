@@ -45,30 +45,71 @@ fn save_state(path: &std::path::Path, text: &[u8]) -> std::io::Result<()> {
 
 /// Allow-list the only fields sent over a fleet connection. Never forward run
 /// contents, task names, config paths or the text of a suspension or error.
+/// A run appears only in the counts and as a token that does not name it.
 pub(super) fn worker_snapshot(status: &Value) -> Result<Value> {
+    worker_snapshot_at(status, Utc::now())
+}
+
+fn worker_snapshot_at(status: &Value, now: DateTime<Utc>) -> Result<Value> {
+    use attention::Category;
     let runs = status["runs"]
         .as_array()
         .ok_or_else(|| eyre::eyre!("missing runs in daemon status"))?;
-    let (mut queued, mut blocked, mut recovery, mut merging) = (0, 0, 0, 0);
+    let (mut queued, mut merging, mut recovery) = (0u64, 0u64, 0u64);
+    let (mut needs_reply, mut manual_review, mut check_unavailable) = (0u64, 0u64, 0u64);
+    let (mut pr_closed, mut unclassified) = (0u64, 0u64);
+    let mut oldest: Option<DateTime<Utc>> = None;
+    let mut action_tokens = Vec::new();
     for run in runs {
         if run["status"] == "queued" {
             queued += 1;
         }
-        match attention::Category::of(run) {
-            None | Some(attention::Category::Released) => continue,
-            Some(attention::Category::NeedsRecovery) => recovery += 1,
-            Some(attention::Category::WaitingForMerge) => merging += 1,
-            _ => {}
+        let Some(category) = Category::of(run) else {
+            continue;
+        };
+        // Every category is named: a new one cannot leave the totals apart.
+        let count = match category {
+            Category::Released => continue,
+            Category::WaitingForMerge => {
+                merging += 1;
+                continue;
+            }
+            // As in the CLI's reply filter, a permission request is a reply.
+            Category::NeedsApproval | Category::NeedsReply => &mut needs_reply,
+            Category::ManualReview => &mut manual_review,
+            Category::CheckUnavailable => &mut check_unavailable,
+            Category::PrClosed => &mut pr_closed,
+            Category::Unclassified => &mut unclassified,
+            Category::NeedsRecovery => &mut recovery,
+        };
+        *count += 1;
+        action_tokens.push(action_token(run, category));
+        if let Some(since) = action_since(run) {
+            oldest = Some(oldest.map_or(since, |at| at.min(since)));
         }
-        blocked += 1;
     }
+    // The order of the runs says nothing a reader needs.
+    action_tokens.sort_unstable();
+    // Fleet readers reject a worker whose totals disagree:
+    // needs_action = blocked - merging = recovery + the five kinds below.
+    let needs_action =
+        recovery + needs_reply + manual_review + check_unavailable + pr_closed + unclassified;
+    // The daemon's clock may run ahead of this one; a wait is never negative.
+    let oldest_action_secs =
+        oldest.map(|since| u64::try_from((now - since).num_seconds()).unwrap_or(0));
     Ok(serde_json::json!({
         "online": true,
         "worker_id": status["worker_id"],
         "worker_name": status["worker_name"],
         "occupied_slots": status["occupied_slots"],
         "max_concurrent": status["max_concurrent"],
-        "queued": queued, "blocked": blocked, "recovery": recovery, "merging": merging,
+        "queued": queued, "blocked": needs_action + merging,
+        "recovery": recovery, "merging": merging,
+        "needs_action": needs_action, "needs_reply": needs_reply,
+        "manual_review": manual_review, "check_unavailable": check_unavailable,
+        "pr_closed": pr_closed, "unclassified": unclassified,
+        "oldest_action_secs": oldest_action_secs,
+        "action_tokens": action_tokens,
         "config_error": !status["config_error"].is_null()
             || status["task_config_errors"].as_object().is_some_and(|errors| !errors.is_empty()),
         "suspended": !status["dispatch_suspended"].is_null(),
@@ -76,6 +117,44 @@ pub(super) fn worker_snapshot(status: &Value) -> Result<Value> {
         "backend_uncertain": status["backend_uncertain"] == true,
         "retrying": status["outbox"]["retrying"].as_u64().unwrap_or(0) > 0,
     }))
+}
+
+/// Since when the run has waited for a human: its report or failure, the
+/// oldest pending approval of a live wait, or else its last change.
+fn action_since(run: &Value) -> Option<DateTime<Utc>> {
+    timestamp(&run["finished_at"])
+        .or_else(|| timestamp(&attention::approval(run)?["requested_at"]))
+        .or_else(|| timestamp(&run["updated_at"]))
+}
+
+/// Name one wait of one run without revealing the run, so a fleet reader can
+/// tell a new request from one it has already shown, also when the counts
+/// stay the same. A resume, another category, a final report and another
+/// approval request each start a new wait.
+fn action_token(run: &Value, category: attention::Category) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let requested_at = attention::approval(run)
+        .and_then(|approval| approval["requested_at"].as_str())
+        .unwrap_or_default();
+    let mut hash = Sha256::new();
+    hash.update(b"reveil-fleet-action-v1");
+    for field in [
+        run["id"].as_str().unwrap_or_default(),
+        category.filter(),
+        requested_at,
+    ] {
+        hash.update((field.len() as u64).to_le_bytes());
+        hash.update(field);
+    }
+    hash.update(run["segment"].as_u64().unwrap_or(0).to_le_bytes());
+    hash.update([u8::from(!run["finished_at"].is_null())]);
+    // 64 bits tell the few waits of one worker apart; more would only add bytes.
+    let mut token = String::with_capacity(16);
+    for byte in hash.finalize().into_iter().take(8) {
+        write!(token, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    token
 }
 
 #[test]
@@ -98,10 +177,180 @@ fn worker_counts_exclude_released_and_stopping_runs_and_omit_private_data() {
     assert_eq!(snapshot["recovery"], 1);
     assert_eq!(snapshot["merging"], 1);
     assert_eq!(snapshot["queued"], 1);
+    // The merge wait blocks its task but asks nothing of anyone.
+    assert_eq!(snapshot["needs_action"], 2);
+    assert_eq!(snapshot["needs_reply"], 1);
+    assert_eq!(items(&snapshot["action_tokens"]).len(), 2);
+    // No run says when it stopped.
+    assert_eq!(snapshot["oldest_action_secs"], Value::Null);
     assert_eq!(snapshot["partial"], true);
     assert_eq!(snapshot["suspended"], false);
     assert_eq!(snapshot["config_error"], true);
     assert!(!snapshot.to_string().contains("private"));
+}
+
+#[test]
+fn worker_action_counts_follow_the_attention_categories_and_add_up() {
+    use serde_json::json;
+    const PR: &str = "https://github.com/acme/app/pull/12";
+    let runs = json!([
+        {"id": "reply", "status": "attention"},
+        {"id": "approval", "status": "attention",
+            "approval": {"requested_at": "2030-04-07T09:00:00Z"}},
+        {"id": "manual", "status": "attention", "auto_clear_candidate": true,
+            "pr_check": {"state": "manual"}},
+        {"id": "check", "status": "attention", "auto_clear_candidate": true,
+            "pr_check": {"state": "unavailable"}},
+        {"id": "closed", "status": "attention", "auto_clear_candidate": false,
+            "pr_closed_unmerged": true},
+        {"id": "unsure", "status": "attention", "finished_at": "2030-04-07T09:00:00Z",
+            "artifacts": [PR]},
+        {"id": "unknown", "status": "unknown"},
+        {"id": "timed-out", "status": "timed_out"},
+        {"id": "merge", "status": "attention", "auto_clear_candidate": true,
+            "pr_check": {"state": "waiting"}},
+        {"id": "released", "status": "failed", "released": true},
+        {"id": "stopping", "status": "interrupted", "awaiting_stop": true},
+        {"id": "working", "status": "working"},
+    ]);
+    let snapshot = worker_snapshot(&json!({"runs": runs})).unwrap();
+    for (key, expected) in [
+        ("needs_reply", 2),
+        ("manual_review", 1),
+        ("check_unavailable", 1),
+        ("pr_closed", 1),
+        ("unclassified", 1),
+        ("recovery", 2),
+        ("merging", 1),
+        ("needs_action", 8),
+        ("blocked", 9),
+    ] {
+        assert_eq!(snapshot[key], expected, "{key}");
+    }
+    // What a fleet reader checks before it trusts a worker's counts.
+    let count = |key: &str| snapshot[key].as_u64().unwrap();
+    assert_eq!(count("needs_action"), count("blocked") - count("merging"));
+    let kinds = [
+        "recovery",
+        "needs_reply",
+        "manual_review",
+        "check_unavailable",
+        "pr_closed",
+        "unclassified",
+    ];
+    assert_eq!(
+        count("needs_action"),
+        kinds.into_iter().map(count).sum::<u64>()
+    );
+    // The dashboard's own filter selects the same runs, one token each.
+    let needing = items(&runs).iter().filter(|run| needs_action(run)).count();
+    assert_eq!(count("needs_action"), needing as u64);
+    assert_eq!(items(&snapshot["action_tokens"]).len(), needing);
+}
+
+#[test]
+fn action_tokens_tell_a_new_wait_from_a_known_one_without_naming_its_run() {
+    use serde_json::json;
+    let tokens = |runs: Value| -> Vec<String> {
+        let snapshot = worker_snapshot(&json!({"runs": runs})).unwrap();
+        serde_json::from_value(snapshot["action_tokens"].clone()).unwrap()
+    };
+    let failed =
+        |id: &str| json!({"id": id, "status": "failed", "segment": 0, "task_id": "private"});
+    let (first, second) = ("01jprivate0000000000000001", "01jprivate0000000000000002");
+    let known = tokens(json!([failed(first)]));
+    assert_eq!(known.len(), 1);
+    assert!(known[0].len() == 16 && known[0].bytes().all(|byte| byte.is_ascii_hexdigit()));
+    // Neither the run nor its task can be read from what a worker sends.
+    let sent = worker_snapshot(&json!({"runs": [failed(first)]})).unwrap();
+    assert!(!sent.to_string().contains("private"));
+
+    // The same wait keeps its token, whatever else the run records meanwhile.
+    let mut later = failed(first);
+    later["summary"] = json!("retried cleanup");
+    later["updated_at"] = json!("2030-04-07T09:03:12Z");
+    assert_eq!(tokens(json!([later])), known);
+
+    // One run was cleared while another stopped: the count is the same.
+    let replaced = tokens(json!([failed(second)]));
+    assert_eq!(replaced.len(), known.len());
+    assert_ne!(replaced, known);
+
+    // The order of the runs is not part of what a reader compares.
+    let both = tokens(json!([failed(first), failed(second)]));
+    assert_eq!(both, tokens(json!([failed(second), failed(first)])));
+    assert!(both.contains(&known[0]) && both.contains(&replaced[0]));
+
+    // A resume, another category, a final report and another approval request
+    // each ask for something new of the same run.
+    let wait = |change: Value| {
+        let mut run = json!({"id": first, "status": "attention", "segment": 0});
+        for (key, value) in change.as_object().unwrap() {
+            run[key] = value.clone();
+        }
+        tokens(json!([run])).remove(0)
+    };
+    let waits = [
+        wait(json!({})),
+        wait(json!({"segment": 1})),
+        wait(json!({"status": "failed"})),
+        wait(json!({"finished_at": "2030-04-07T09:03:12Z"})),
+        wait(json!({"approval": {"requested_at": "2030-04-07T09:03:12Z"}})),
+        wait(json!({"approval": {"requested_at": "2030-04-07T09:04:00Z"}})),
+    ];
+    let distinct: std::collections::BTreeSet<_> = waits.iter().collect();
+    assert_eq!(distinct.len(), waits.len());
+
+    // A merge wait and a released run ask nothing, so they have no token.
+    assert!(
+        tokens(json!([
+            {"id": first, "status": "attention", "auto_clear_candidate": true},
+            {"id": second, "status": "failed", "released": true},
+        ]))
+        .is_empty()
+    );
+}
+
+#[test]
+fn the_oldest_action_counts_from_when_its_run_stopped_for_a_human() {
+    use serde_json::json;
+    let now: DateTime<Utc> = "2030-04-07T12:00:00Z".parse().unwrap();
+    let oldest = |runs: Value| {
+        worker_snapshot_at(&json!({"runs": runs}), now).unwrap()["oldest_action_secs"].clone()
+    };
+    assert_eq!(oldest(json!([])), Value::Null);
+    // Older runs that ask nothing of anyone do not count.
+    assert_eq!(
+        oldest(json!([
+            {"status": "attention", "auto_clear_candidate": true,
+                "finished_at": "2030-04-01T00:00:00Z"},
+            {"status": "failed", "released": true, "finished_at": "2030-04-01T00:00:00Z"},
+            {"status": "working", "updated_at": "2030-04-01T00:00:00Z"},
+        ])),
+        Value::Null
+    );
+    // A report or failure, the oldest pending approval, else the last change.
+    assert_eq!(
+        oldest(json!([
+            {"status": "failed", "finished_at": "2030-04-07T11:00:00Z",
+                "updated_at": "2030-04-07T11:59:00Z"},
+            {"status": "attention", "updated_at": "2030-04-07T11:59:30Z",
+                "approval": {"requested_at": "2030-04-07T10:00:00Z"}},
+            {"status": "attention", "updated_at": "2030-04-07T11:30:00Z"},
+        ])),
+        7200
+    );
+    assert_eq!(
+        oldest(json!([{"status": "attention", "updated_at": "2030-04-07T11:30:00Z"}])),
+        1800
+    );
+    // The daemon's clock runs ahead of the reader's.
+    assert_eq!(
+        oldest(json!([{"status": "failed", "finished_at": "2030-04-07T12:00:05Z"}])),
+        0
+    );
+    // A run that does not say when it stopped is counted, not timed.
+    assert_eq!(oldest(json!([{"status": "failed"}])), Value::Null);
 }
 
 /// Use exactly the dashboard's attention filters and run action eligibility.

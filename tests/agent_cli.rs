@@ -108,6 +108,48 @@ dtstart = "2026-01-01T00:00:00"
 }
 
 #[tokio::test]
+async fn fleet_reports_unavailable_workers_and_keeps_run_details_local() {
+    let f = Fixture::new();
+    let fleet = f.paths.config.with_file_name("fleet.json");
+    std::fs::write(&fleet, r#"[{"id":"mini","local":true}]"#).unwrap();
+    let offline = f.json(&["fleet", "doctor"], 1);
+    assert_eq!(offline["workers"][0]["problem"], "Daemon offline");
+    assert_eq!(offline["summary"]["online"], 0);
+
+    let config = std::fs::read_to_string(&f.paths.config).unwrap();
+    std::fs::write(
+        &f.paths.config,
+        format!("[settings]\nworker_id = 'mini'\n{config}"),
+    )
+    .unwrap();
+    f.paths.ensure_state().unwrap();
+    f.save("private-run", "failed", false);
+    let _daemon = f.start().await;
+    let doctor = f.json(&["fleet", "doctor"], 0);
+    assert_eq!(
+        doctor["workers"][0]["daemon_version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    for command in ["status", "attention"] {
+        let data = f.json(&["fleet", command], 0);
+        assert_eq!(data["summary"]["online"], 1);
+        assert_eq!(data["summary"]["needs_action"], 1);
+        assert_eq!(data["workers"][0]["recovery"], 1);
+        assert!(!data.to_string().contains("private-run"));
+        assert!(!data.to_string().contains("action_tokens"));
+    }
+    let forecast = f.json(&["fleet", "schedule", "--next", "12h"], 0);
+    assert_eq!(forecast["workers"][0]["online"], true, "{forecast}");
+    assert!(!forecast.to_string().contains("private-run"));
+    assert!(!forecast.to_string().contains("review"));
+    assert!(f.json(&["fleet", "schedule", "--next", "0s"], 1)["error"].is_object());
+    std::fs::write(&fleet, r#"[{"id":"wrong","local":true}]"#).unwrap();
+    let wrong = f.json(&["fleet", "doctor"], 1);
+    assert_eq!(wrong["workers"][0]["problem"], "Worker ID mismatch");
+    assert_eq!(wrong["summary"]["recovery"], 0);
+}
+
+#[tokio::test]
 async fn retained_work_is_inspectable_offline_but_never_removed_for_a_failed_run() {
     let fixture = Fixture::new();
     assert_eq!(fixture.json(&["cleanup", "list"], 0), json!([]));

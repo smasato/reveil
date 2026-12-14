@@ -1409,7 +1409,7 @@ fn invalid(message: String) -> eyre::Report {
 
 /// How far ahead `--next` looks. A window outside the bounds is refused,
 /// not clamped: the caller would take the cut list for the one it asked for.
-fn ahead(next: &str) -> Result<TimeDelta> {
+pub(in crate::cli) fn ahead(next: &str) -> Result<TimeDelta> {
     humantime::parse_duration(next.trim())
         .ok()
         .and_then(|ahead| TimeDelta::from_std(ahead).ok())

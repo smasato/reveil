@@ -307,6 +307,7 @@ impl Engine {
             .collect();
         Ok(json!({
             "pid": std::process::id(),
+            "daemon_version": env!("CARGO_PKG_VERSION"),
             "config": self.paths.config,
             "state_dir": self.paths.state_dir,
             "config_error": self.config_error,

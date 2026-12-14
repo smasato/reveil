@@ -6,6 +6,10 @@ local fleet = tern.fs.exists(fleetPath)
 local host = "Local"
 local workers = {}
 local fleetView
+local announcing = false
+local macos = tern.runtime and tern.runtime.os == "macos"
+local COUNTS = { "occupied_slots", "max_concurrent", "queued", "blocked", "recovery", "merging" }
+local ACTIONS = { "needs_reply", "manual_review", "check_unavailable", "pr_closed", "unclassified" }
 
 local function validId(id)
 	return type(id) == "string" and #id <= 32 and id ~= "status" and id ~= "fleet"
@@ -44,51 +48,134 @@ if fleet then
 		assert(not destinations[destination], "Duplicate worker destination")
 		ids[entry.id], destinations[destination] = true, true
 		table.insert(workers, {
-			id = entry.id, problem = "Connecting",
+			id = entry.id, problem = "Connecting", reconnects = 0, remote = not localWorker,
 			command = if localWorker then localCommand() else remoteCommand(entry),
 		})
 	end
 	tern.chrome.widget("fleet", {
 		name = "Reveil Fleet",
-		description = "Online workers, execution slots and blocked tasks",
+		description = "Runs that need action, online workers and execution slots",
 		render = function() return fleetView end,
 	})
 else
 	-- Keep the last slot across a restart while the local daemon is unavailable.
 	local saved = tern.kv.get("identity") or {}
-	workers[1] = { id = saved.id or "status", name = saved.name, problem = "Connecting", command = localCommand() }
+	workers[1] = {
+		id = saved.id or "status", name = saved.name, problem = "Connecting", reconnects = 0,
+		command = localCommand(),
+	}
 end
 
 local function refresh(worker)
 	-- Only the worker's own host may offer its individual widget. Otherwise
 	-- Tern switches providers on focus and can hide a disconnected stream.
 	if fleet then
-		fleetView = views.fleet(workers)
+		fleetView = views.fleet(workers, tern.now())
 		tern.chrome.refresh()
 		return
 	end
-	worker.view = views.worker(worker, host)
+	worker.view = views.worker(worker, host, tern.now())
 	if worker.slot ~= worker.id or worker.label ~= worker.name then
 		if worker.slot and worker.slot ~= worker.id then tern.chrome.widget(worker.slot, nil) end
 		worker.slot, worker.label = worker.id, worker.name
 		tern.chrome.widget(worker.id, {
 			name = worker.name or (if worker.id == "status" then "Reveil" else worker.id),
-			description = "Scheduler slots, blocked tasks and recovery on this host",
+			description = "Runs that need action, scheduler slots and the queue on this host",
 			render = function() return worker.view end,
 		})
 	end
 	tern.chrome.refresh()
 end
 
+-- The last good sample's time, the reconnect count and the known action
+-- tokens outlive an outage: a stream that comes back is compared with them.
 local function unavailable(worker, reason)
 	if worker.problem == reason then return end
 	worker.snapshot, worker.problem, worker.last = nil, reason, nil
 	refresh(worker)
 end
 
+local function count(value)
+	return type(value) == "number" and value >= 0 and value % 1 == 0
+end
+
+-- A worker older than the action breakdown sends blocked, recovery and merging
+-- alone: its needs_action is derived and its breakdown stays unknown, not zero.
+-- A newer one must agree with itself. False for counts that do not add up.
+local function actionable(s)
+	local action = s.blocked - s.merging
+	if action < s.recovery then return false end
+	if s.needs_action == nil then
+		s.needs_action, s.oldest_action_secs, s.action_tokens = action, nil, nil
+		for _, key in ACTIONS do s[key] = nil end
+		return true
+	end
+	local total = s.recovery
+	for _, key in ACTIONS do
+		if not count(s[key]) then return false end
+		total += s[key]
+	end
+	local oldest, tokens = s.oldest_action_secs, s.action_tokens
+	if s.needs_action ~= action or total ~= action or (oldest ~= nil and not count(oldest)) then return false end
+	if tokens == nil then return true end
+	if type(tokens) ~= "table" or #tokens ~= action then return false end
+	for index = 1, action do
+		if type(tokens[index]) ~= "string" then return false end
+	end
+	return true
+end
+
+-- A token names one wait of one run, so a run that replaces another at the same
+-- count is new. The first sample only sets what is known, and a stream that
+-- comes back is compared with what it showed before: neither announces a wait
+-- again. A worker without tokens starts over once it sends them.
+local function newActions(worker, tokens)
+	if not tokens then
+		worker.known = nil
+		return 0
+	end
+	local known, seen, new = worker.known, {}, 0
+	for index = 1, #tokens do
+		local token = tokens[index]
+		if known and not known[token] and not seen[token] then new += 1 end
+		seen[token] = true
+	end
+	worker.known = seen
+	return new
+end
+
+-- Streams that report in the same moment, as after a wake, share one notification.
+local function announce(worker, new)
+	worker.unannounced = (worker.unannounced or 0) + new
+	if announcing then return end
+	announcing = true
+	tern.timer(2000, function()
+		announcing = false
+		local total, from, label = 0, 0, nil
+		for _, other in workers do
+			if other.unannounced then
+				total, from, label = total + other.unannounced, from + 1, other.name or other.id
+				other.unannounced = nil
+			end
+		end
+		local text = if total == 1 then "1 new run needs action" else `{total} new runs need action`
+		text = if from == 1 then `Worker {label}: {text}` else `{text} on {from} workers`
+		-- As the daemon hands over its own notices: the text is an argument, never script source.
+		pcall(tern.process.run, {
+			"/usr/bin/osascript", "-e", "on run argv",
+			"-e", 'display notification (item 1 of argv) with title "Reveil Fleet" sound name "Glass"',
+			"-e", "end run", text,
+		}, { timeout_ms = 10000 }, function() end)
+	end)
+end
+
 local function accept(worker, line)
-	worker.received = tern.now()
-	if worker.last == line then return end
+	local now = tern.now()
+	worker.received = now
+	if worker.last == line then
+		worker.sampled = now
+		return
+	end
 	local ok, s = pcall(tern.json.decode, line)
 	if not ok or type(s) ~= "table" or type(s.online) ~= "boolean" then
 		return unavailable(worker, "Invalid response")
@@ -98,12 +185,18 @@ local function accept(worker, line)
 	if (s.worker_id and not validId(s.worker_id)) or (s.worker_name and type(s.worker_name) ~= "string") then
 		return unavailable(worker, "Invalid identity")
 	end
-	for _, key in { "occupied_slots", "max_concurrent", "queued", "blocked", "recovery", "merging" } do
-		local value = s[key]
-		if type(value) ~= "number" or value < 0 or value % 1 ~= 0 then
-			return unavailable(worker, "Invalid counts")
-		end
+	for _, key in COUNTS do
+		if not count(s[key]) then return unavailable(worker, "Invalid counts") end
 	end
+	if not actionable(s) then return unavailable(worker, "Invalid counts") end
+	-- A worker's own daemon announces its runs on its machine. Only the runs of
+	-- remote workers are unheard of here.
+	if worker.remote and macos then
+		local new = newActions(worker, s.action_tokens)
+		if new > 0 then announce(worker, new) end
+	end
+	if worker.problem and worker.sampled then worker.reconnects += 1 end
+	worker.sampled = now
 	local id, name = s.worker_id or "status", s.worker_name or s.worker_id
 	if not fleet and (worker.id ~= id or worker.name ~= name) then
 		tern.kv.set("identity", { id = id, name = name })
@@ -132,6 +225,7 @@ end
 -- Streams emit a heartbeat every five seconds, even when counts are unchanged.
 -- Drop stale counts before reconnecting; never sum two streams for one worker.
 local function tick()
+	local aging
 	for _, worker in workers do
 		if not worker.child then
 			start(worker)
@@ -139,7 +233,10 @@ local function tick()
 			unavailable(worker, "Stale")
 			worker.child:kill()
 		end
+		-- The age of its last good sample grows while a worker stays unavailable.
+		if worker.problem and worker.sampled then aging = worker end
 	end
+	if aging then refresh(aging) end
 	tern.timer(5000, tick)
 end
 

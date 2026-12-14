@@ -53,6 +53,8 @@ macro_rules! outln {
     };
 }
 
+mod fleet;
+
 static STDOUT_CLOSED: AtomicBool = AtomicBool::new(false);
 static STDOUT_FAILED: AtomicBool = AtomicBool::new(false);
 
@@ -129,6 +131,8 @@ enum Commands {
     Clear(RunRef),
     /// Show scheduler status: tracked runs, occupancy and config health.
     Status(StatusCmd),
+    /// Monitor workers listed in fleet.json beside the configuration file.
+    Fleet(FleetCmd),
     /// List tracked runs that need a reply or recovery, with possible actions.
     Attention(AttentionCmd),
     /// Report outcomes and cost by task and model over recent days.
@@ -595,6 +599,41 @@ struct SimulateCmd {
 }
 
 #[derive(Debug, Args)]
+#[usage(arg_required_else_help)]
+struct FleetCmd {
+    #[usage(subcommand)]
+    command: Option<FleetSub>,
+}
+
+#[derive(Debug, Subcommands)]
+enum FleetSub {
+    /// Show worker health, capacity and outstanding actions.
+    Status(FleetWatch),
+    /// Keep the fleet dashboard open (Ctrl-C to exit).
+    Dashboard,
+    /// Show reply, recovery and review counts separately from merge waits.
+    Attention(FleetWatch),
+    /// Diagnose SSH, CLI, daemon and identity. Exit 1 on failure.
+    Doctor(FleetWatch),
+    /// Compare hourly slot forecasts and expected waits per worker.
+    Schedule(FleetSchedule),
+}
+
+#[derive(Debug, Args)]
+struct FleetWatch {
+    /// Refresh every five seconds; --json prints one object per refresh.
+    #[usage(long)]
+    watch: bool,
+}
+
+#[derive(Debug, Args)]
+struct FleetSchedule {
+    /// How far ahead to forecast, such as 12h or 7d.
+    #[usage(long, default = "24h")]
+    next: String,
+}
+
+#[derive(Debug, Args)]
 struct ScheduleCmd {
     /// How far ahead to look, such as 24h or 7d.
     #[usage(long, default = "24h")]
@@ -605,6 +644,9 @@ struct ScheduleCmd {
     /// Estimate omp load using recent launch frequency and duration.
     #[usage(long)]
     estimate_load: bool,
+    /// With --json, emit only the worker identity and hourly forecast totals.
+    #[usage(long)]
+    worker: bool,
 }
 
 #[derive(Debug, Args)]
@@ -833,7 +875,8 @@ pub async fn run() -> Result<()> {
         }
     };
     let json = cli.json;
-    let worker = matches!(&cli.command, Some(Commands::Status(cmd)) if cmd.worker);
+    let worker = matches!(&cli.command, Some(Commands::Status(cmd)) if cmd.worker)
+        || matches!(&cli.command, Some(Commands::Schedule(cmd)) if cmd.worker);
     if let Err(error) = execute(cli).await {
         // A fleet reader may be on another machine. IPC errors can contain
         // local paths or arbitrary daemon messages, even before the first row.
@@ -947,6 +990,18 @@ async fn execute(cli: Cli) -> Result<()> {
             json,
             tern::upcoming::simulate(&paths, &cmd.against, &cmd.next)?,
         ),
+        Some(Commands::Fleet(cmd)) => match cmd.command {
+            Some(command) => fleet::run(&paths, command, json).await,
+            None => Ok(()),
+        },
+        Some(Commands::Schedule(cmd)) if cmd.worker => {
+            if !json || cmd.estimate_load || cmd.group_by.is_some() {
+                bail!("schedule --worker requires --json and only accepts --next");
+            }
+            let snapshot = fleet::local_snapshot(&paths, Some(&cmd.next)).await?;
+            outln!("{snapshot}");
+            Ok(())
+        }
         Some(Commands::Schedule(cmd)) => report(
             json,
             tern::upcoming::schedule_json(
@@ -977,10 +1032,7 @@ async fn execute(cli: Cli) -> Result<()> {
                     bail!("status --worker requires --json");
                 }
                 loop {
-                    let snapshot = match ipc::call_opt(&paths, Rpc::Status).await? {
-                        Some(status) => tern::worker_snapshot(&status)?,
-                        None => json!({"online": false}),
-                    };
+                    let snapshot = fleet::local_snapshot(&paths, None).await?;
                     outln!("{snapshot}");
                     if !cmd.watch || STDOUT_CLOSED.load(Ordering::Relaxed) {
                         return Ok(());
