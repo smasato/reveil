@@ -1,5 +1,6 @@
 schema = 1
 id = "reveil"
 name = "Reveil"
-version = "0.3.0"
+version = "0.4.0"
 host = "host.luau"
+window = "host.luau"

@@ -90,29 +90,6 @@ local function offline(worker, now)
 	return text
 end
 
-function views.worker(worker, host, now)
-	local s = worker.snapshot
-	local name = worker.name or "Reveil"
-	if not s then
-		return {
-			text = `{name} · {worker.problem}`, tone = "error",
-			card = { { label = "Status", text = offline(worker, now), tone = "error" }, { label = "Host", text = host } },
-		}
-	end
-	local text, tone = summary(s)
-	local rows = {}
-	attention(rows, s)
-	table.insert(rows, { label = "Slots", text = `{s.occupied_slots}/{s.max_concurrent}` })
-	table.insert(rows, { label = "Queued", text = tostring(s.queued) })
-	table.insert(rows, { label = "Host", text = host })
-	local problem, severity = issue(s)
-	if problem then table.insert(rows, { label = "Status", text = problem, tone = severity }) end
-	if worker.reconnects > 0 then
-		table.insert(rows, { label = "Reconnects", text = tostring(worker.reconnects) })
-	end
-	return { text = `{name} {text}`, tone = tone, card = rows }
-end
-
 function views.fleet(workers, now)
 	local online, used, capacity, queued = 0, 0, 0, 0
 	local all = {}

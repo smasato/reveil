@@ -1,9 +1,12 @@
-local views = require("./views")
 local home = tern.getenv("HOME")
 local config = tern.getenv("XDG_CONFIG_HOME") or home .. "/.config"
 local fleetPath = config .. "/reveil/fleet.json"
-local fleet = tern.fs.exists(fleetPath)
-local host = "Local"
+local configured = tern.fs.exists(fleetPath)
+-- Tern prefers the focused remote host's widget. Keep an implicit local
+-- fleet in its own window so it cannot replace another host's aggregate.
+if configured ~= (tern.context == "host") then return end
+
+local views = require("./views")
 local workers = {}
 local fleetView
 local announcing = false
@@ -35,7 +38,7 @@ local function remoteCommand(entry)
 	}
 end
 
-if fleet then
+if configured then
 	local entries = tern.json.decode(tern.fs.read(fleetPath, 65536))
 	-- Five summary rows leave 27 rows in a Tern widget card.
 	assert(type(entries) == "table" and #entries >= 1 and #entries <= 27, "Expected 1–27 workers in fleet.json")
@@ -52,38 +55,19 @@ if fleet then
 			command = if localWorker then localCommand() else remoteCommand(entry),
 		})
 	end
-	tern.chrome.widget("fleet", {
-		name = "Reveil Fleet",
-		description = "Runs that need action, online workers and execution slots",
-		render = function() return fleetView end,
-	})
 else
-	-- Keep the last slot across a restart while the local daemon is unavailable.
-	local saved = tern.kv.get("identity") or {}
-	workers[1] = {
-		id = saved.id or "status", name = saved.name, problem = "Connecting", reconnects = 0,
-		command = localCommand(),
-	}
+	-- Only explicitly configured workers pin the identity returned by the daemon.
+	workers[1] = { name = "Local", problem = "Connecting", reconnects = 0, command = localCommand() }
 end
 
-local function refresh(worker)
-	-- Only the worker's own host may offer its individual widget. Otherwise
-	-- Tern switches providers on focus and can hide a disconnected stream.
-	if fleet then
-		fleetView = views.fleet(workers, tern.now())
-		tern.chrome.refresh()
-		return
-	end
-	worker.view = views.worker(worker, host, tern.now())
-	if worker.slot ~= worker.id or worker.label ~= worker.name then
-		if worker.slot and worker.slot ~= worker.id then tern.chrome.widget(worker.slot, nil) end
-		worker.slot, worker.label = worker.id, worker.name
-		tern.chrome.widget(worker.id, {
-			name = worker.name or (if worker.id == "status" then "Reveil" else worker.id),
-			description = "Runs that need action, scheduler slots and the queue on this host",
-			render = function() return worker.view end,
-		})
-	end
+tern.chrome.widget("fleet", {
+	name = "Reveil Fleet",
+	description = "Runs that need action, online workers and execution slots",
+	render = function() return fleetView end,
+})
+
+local function refresh()
+	fleetView = views.fleet(workers, tern.now())
 	tern.chrome.refresh()
 end
 
@@ -92,7 +76,7 @@ end
 local function unavailable(worker, reason)
 	if worker.problem == reason then return end
 	worker.snapshot, worker.problem, worker.last = nil, reason, nil
-	refresh(worker)
+	refresh()
 end
 
 local function count(value)
@@ -181,7 +165,7 @@ local function accept(worker, line)
 		return unavailable(worker, "Invalid response")
 	end
 	if not s.online then return unavailable(worker, "Daemon offline") end
-	if fleet and s.worker_id ~= worker.id then return unavailable(worker, "Worker ID mismatch") end
+	if worker.id and s.worker_id ~= worker.id then return unavailable(worker, "Worker ID mismatch") end
 	if (s.worker_id and not validId(s.worker_id)) or (s.worker_name and type(s.worker_name) ~= "string") then
 		return unavailable(worker, "Invalid identity")
 	end
@@ -197,13 +181,9 @@ local function accept(worker, line)
 	end
 	if worker.problem and worker.sampled then worker.reconnects += 1 end
 	worker.sampled = now
-	local id, name = s.worker_id or "status", s.worker_name or s.worker_id
-	if not fleet and (worker.id ~= id or worker.name ~= name) then
-		tern.kv.set("identity", { id = id, name = name })
-	end
-	worker.id, worker.name = id, name
+	worker.name = s.worker_name or s.worker_id or "Local"
 	worker.snapshot, worker.problem, worker.last = s, nil, line
-	refresh(worker)
+	refresh()
 end
 
 local function start(worker)
@@ -236,7 +216,7 @@ local function tick()
 		-- The age of its last good sample grows while a worker stays unavailable.
 		if worker.problem and worker.sampled then aging = worker end
 	end
-	if aging then refresh(aging) end
+	if aging then refresh() end
 	tern.timer(5000, tick)
 end
 
@@ -245,11 +225,5 @@ tern.on("unload", function()
 		if worker.child then worker.child:kill() end
 	end
 end)
-refresh(workers[1])
-if not fleet then
-	tern.process.run({ "/bin/hostname", "-s" }, { timeout_ms = 4000 }, function(result)
-		host = string.match(result.stdout, "^%S+") or host
-		refresh(workers[1])
-	end)
-end
+refresh()
 tick()
