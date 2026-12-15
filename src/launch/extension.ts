@@ -188,8 +188,10 @@ export default function reveilLaunch(pi: ExtensionAPI) {
 		publish(event, ctx, change);
 	}
 
-	// Esc can return an aborted prompt to the editor, even across --resume.
-	// A resume is a new user message, not an edit to that draft. Watch only
+	// reveil's prompts arrive here, not through the editor: the composer drops
+	// input that arrives before it can send, and Esc can return an aborted
+	// prompt to it, even across --resume. Each prompt is a new user message,
+	// never an edit to that draft. Watch only
 	// for this instance's one-use file, never replay an earlier request.
 	let inbox: FSWatcher | undefined;
 	pi.on("session_start", (_event, ctx) => {
@@ -211,11 +213,11 @@ export default function reveilLaunch(pi: ExtensionAPI) {
 					if (state.moved.length || approvals.size) return;
 					state.resume_key = randomUUID();
 					void pi.sendUserMessage(prompt).catch(error => {
-						ctx.ui.notify(`reveil: cannot resume: ${error}`, "error");
+						ctx.ui.notify(`reveil: cannot submit the prompt: ${error}`, "error");
 					});
 				} catch (error) {
 					if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
-					ctx.ui.notify(`reveil: cannot take resume request: ${error}`, "error");
+					ctx.ui.notify(`reveil: cannot take the prompt request: ${error}`, "error");
 				}
 			});
 			state.resume_key = randomUUID();

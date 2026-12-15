@@ -37,9 +37,8 @@ use crate::paths::private_dir;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the extension gets to take a prompt.
 const PROMPT_GATE_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long omp gets to report activity before Enter is sent again.
-const ENTER_INTERVAL: Duration = Duration::from_secs(3);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// How long one `tern inspect` answers every run's observation.
 const INSPECT_TTL: Duration = Duration::from_millis(500);
@@ -166,11 +165,11 @@ impl Inspect {
     }
 }
 
-/// Revokes an unclaimed resume even when the daemon aborts its worker.
+/// Revokes an unclaimed prompt even when the daemon aborts its worker.
 /// The extension must win the unlink before it can submit the message.
-struct PendingResume(PathBuf);
+struct PendingPrompt(PathBuf);
 
-impl Drop for PendingResume {
+impl Drop for PendingPrompt {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
@@ -567,78 +566,13 @@ impl Tern {
         }
     }
 
-    /// Submit a prompt to the run agent and wait until omp reports activity
-    /// for it. The text is pasted once. Enter is repeated while omp reports
-    /// nothing: in a Tern window omp's composer takes a paste as soon as it
-    /// can be edited but drops Enter until it can send, which is some time
-    /// after omp starts. A repeated Enter cannot submit twice, since the
-    /// first one that works empties the composer and Enter on an empty
-    /// composer sends nothing. When no activity shows in time, the
-    /// submission is uncertain and is reported.
-    pub async fn prompt(&self, target: &TernTarget, prompt: &str) -> Result<()> {
-        let pane = self.live_pane(target, None).await?;
-        let before = launch::state(&target.launch_dir, &target.launch_id)?
-            .ok_or_else(|| eyre!("omp has not reported its state"))?;
-        if !before.approvals.is_empty() {
-            bail!("omp is waiting for an approval and is not ready for prompts");
-        }
-        let block = pane.to_string();
-        self.mutate(&["send", "--window", &target.window, &block, "paste", prompt])
-            .await?;
-        self.mutate(&["send", "--window", &target.window, &block, "keys", "Enter"])
-            .await?;
-        let submitted = tokio::time::Instant::now();
-        let deadline = submitted + PROMPT_GATE_TIMEOUT;
-        let mut again = submitted + ENTER_INTERVAL;
-        let mut repeats = 0u32;
-        // Set once the pane was checked for a repeated Enter. Checking asks
-        // Tern and can take seconds, so the state and the deadline are read
-        // again before that Enter goes out.
-        let mut checked = false;
-        loop {
-            let state = launch::state(&target.launch_dir, &target.launch_id)?;
-            if state.is_some_and(|state| state.seq > before.seq) {
-                if repeats > 0 {
-                    tracing::info!(
-                        launch = %target.launch_dir.display(),
-                        repeats,
-                        waited = ?submitted.elapsed(),
-                        "omp took the prompt after Enter was repeated"
-                    );
-                }
-                return Ok(());
-            }
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                bail!(
-                    "omp reported no activity within {PROMPT_GATE_TIMEOUT:?} of the submission (Enter repeated {repeats} times)"
-                );
-            }
-            if checked {
-                self.mutate(&["send", "--window", &target.window, &block, "keys", "Enter"])
-                    .await?;
-                checked = false;
-                repeats += 1;
-                again = tokio::time::Instant::now() + ENTER_INTERVAL;
-            } else if now >= again {
-                if self.live_pane(target, None).await? != pane {
-                    bail!("the run's pane changed during the submission");
-                }
-                checked = true;
-                continue;
-            }
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-    }
-
-    /// Submit a resume to the verified extension, not to the editor: omp
-    /// may have put a withdrawn prompt there, alongside the user's draft.
-    pub async fn prompt_resume(
-        &self,
-        target: &TernTarget,
-        run: &RunRecord,
-        prompt: &str,
-    ) -> Result<()> {
+    /// Submit a prompt to the run's conversation through the launch's
+    /// extension, never through the pane. Typed input is unreliable: omp's
+    /// composer drops a paste or an Enter that arrives before it can send,
+    /// and Esc can leave a withdrawn prompt or a draft in it. The extension
+    /// takes a one-use file named after the key it last reported and sends
+    /// the text as a user message; a new key acknowledges it.
+    pub async fn prompt(&self, target: &TernTarget, run: &RunRecord, prompt: &str) -> Result<()> {
         self.live_pane(target, Some(saved_session(run)?)).await?;
         let dir = &target.launch_dir;
         let before = launch::state(dir, &target.launch_id)?
@@ -648,21 +582,21 @@ impl Tern {
         let latest = now + TimeDelta::from_std(PROMPT_GATE_TIMEOUT)?;
         let expires = run.deadline.map_or(latest, |end| end.min(latest));
         if expires <= now {
-            bail!("run deadline passed before resume submission");
+            bail!("run deadline passed before prompt submission");
         }
         let deadline = tokio::time::Instant::now() + (expires - now).to_std()?;
         let request = dir.join(format!("resume-{key}-{}", expires.timestamp_millis()));
         let partial = dir.join(format!(".resume-{key}.tmp"));
         std::fs::write(&partial, prompt)?;
         std::fs::rename(&partial, &request)?;
-        let _pending = PendingResume(request);
+        let _pending = PendingPrompt(request);
         loop {
             let state = launch::state(dir, &target.launch_id)?;
             if state.is_some_and(|s| s.resume_key.is_some() && s.resume_key != before.resume_key) {
                 return Ok(());
             }
             if tokio::time::Instant::now() >= deadline {
-                bail!("omp did not acknowledge the resume before its deadline");
+                bail!("omp did not take the prompt within {PROMPT_GATE_TIMEOUT:?}");
             }
             tokio::time::sleep(POLL_INTERVAL).await;
         }
@@ -876,14 +810,14 @@ fn saved_session(run: &RunRecord) -> Result<&NativeSession> {
 
 fn resume_key(state: &State) -> Result<&str> {
     if state.phase != Phase::Idle || !state.approvals.is_empty() {
-        bail!("omp is not idle; inspect its Tern tab before resuming");
+        bail!("omp is not idle; inspect its Tern tab");
     }
     state
         .resume_key
         .as_deref()
         .filter(|key| !key.is_empty() && !key.contains('/'))
         .ok_or_else(|| {
-            eyre!("this launch cannot receive a direct resume; close its idle tab and resume again")
+            eyre!("this launch cannot receive a prompt through its extension; close its idle tab and resume again")
         })
 }
 

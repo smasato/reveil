@@ -1284,18 +1284,22 @@ async fn setup_failure_after_the_worktree_exists_keeps_the_task_locked() {
     );
 }
 
-/// A starting run whose prompt submission failed against an idle agent with
-/// the given omp transcript. Returns the run and the commands `tern`
-/// received.
+/// A starting run in `segment` whose prompt submission failed against an
+/// idle agent with the given omp transcript, `None` when there is no file.
+/// Returns the run and the commands `tern` received.
 async fn stalled_submission(
     root: &Path,
     engine: &mut Engine,
     task: &Task,
-    transcript: &str,
+    segment: u32,
+    transcript: Option<&str>,
 ) -> (RunRecord, String) {
     let path = root.join("native.jsonl");
-    std::fs::write(&path, transcript).unwrap();
+    if let Some(transcript) = transcript {
+        std::fs::write(&path, transcript).unwrap();
+    }
     let mut run = starting_run(engine, task);
+    run.segment = segment;
     run.native_session = Some(NativeSession {
         source: "reveil:omp".into(),
         agent: "omp".into(),
@@ -1311,7 +1315,7 @@ async fn stalled_submission(
         .worker_event(WorkerEvent::Failed {
             run_id: run.id.clone(),
             scope: Scope::Global,
-            error: "omp reported no activity within 30s of the submission".into(),
+            error: "omp did not take the prompt within 30s".into(),
         })
         .await
         .unwrap();
@@ -1323,14 +1327,17 @@ const HEADER_ONLY: &str = "{\"type\":\"session\",\"version\":3}\n{\"type\":\"mod
 
 #[tokio::test]
 async fn a_prompt_that_never_reached_omp_closes_the_run_without_locking_the_task() {
-    let (root, mut engine, task) = fixture();
-    let (run, calls) = stalled_submission(root.path(), &mut engine, &task, HEADER_ONLY).await;
-    assert_eq!(run.status, RunStatus::Failed);
-    assert!(run.tab_closed);
-    assert!(run.summary.unwrap().contains("prompt never reached omp"));
-    assert!(calls.contains("close --window  101"), "{calls}");
-    assert_eq!(engine.slots().unwrap(), 0);
-    assert!(engine.store.blocking(&task.id, None).unwrap().is_none());
+    // omp writes no transcript before the first message, or only its header.
+    for transcript in [None, Some(HEADER_ONLY)] {
+        let (root, mut engine, task) = fixture();
+        let (run, calls) = stalled_submission(root.path(), &mut engine, &task, 0, transcript).await;
+        assert_eq!(run.status, RunStatus::Failed, "{transcript:?}");
+        assert!(run.tab_closed);
+        assert!(run.summary.unwrap().contains("prompt never reached omp"));
+        assert!(calls.contains("close --window  101"), "{calls}");
+        assert_eq!(engine.slots().unwrap(), 0);
+        assert!(engine.store.blocking(&task.id, None).unwrap().is_none());
+    }
 }
 
 #[tokio::test]
@@ -1339,7 +1346,21 @@ async fn a_stalled_submission_with_a_recorded_prompt_is_kept_for_recovery() {
     let transcript = format!(
         "{HEADER_ONLY}{{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"run\"}}}}\n"
     );
-    let (run, calls) = stalled_submission(root.path(), &mut engine, &task, &transcript).await;
+    let (run, calls) =
+        stalled_submission(root.path(), &mut engine, &task, 0, Some(&transcript)).await;
+    assert_eq!(run.status, RunStatus::Unknown);
+    assert!(!run.tab_closed);
+    assert!(!calls.contains("close"), "{calls}");
+    assert_eq!(
+        engine.store.blocking(&task.id, None).unwrap().unwrap().id,
+        run.id
+    );
+}
+
+#[tokio::test]
+async fn a_failed_resume_whose_transcript_vanished_is_kept_for_recovery() {
+    let (root, mut engine, task) = fixture();
+    let (run, calls) = stalled_submission(root.path(), &mut engine, &task, 1, None).await;
     assert_eq!(run.status, RunStatus::Unknown);
     assert!(!run.tab_closed);
     assert!(!calls.contains("close"), "{calls}");

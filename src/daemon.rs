@@ -1895,9 +1895,10 @@ impl Engine {
                     let observation = tern
                         .start_agent(&target, task, &prepared.path, &overlay, settings.as_ref())
                         .await?;
+                    run.native_session = observation.native_session.clone();
                     persist_ready(&sender, &id, observation).await?;
                     persist_fence(&sender, &id).await?;
-                    tern.prompt(&target, &prompt::pointer(&run, &instructions))
+                    tern.prompt(&target, &run, &prompt::pointer(&run, &instructions))
                         .await?;
                     Ok(None)
                 }
@@ -2017,7 +2018,7 @@ impl Engine {
                         &instructions,
                         initial_not_submitted,
                     );
-                    tern.prompt_resume(&target, &worker_run, &text).await
+                    tern.prompt(&target, &worker_run, &text).await
                 }
                 .await;
                 report_worker(&sender, id, outcome).await;
@@ -2320,7 +2321,7 @@ impl Engine {
                         return Ok(());
                     } else if run.prompt_submitted
                         && observation.status == "idle"
-                        && transcript_has_no_messages(run.native_session.as_ref())
+                        && transcript_has_no_messages(run.native_session.as_ref(), run.segment == 0)
                         && self.close_unstarted(&mut run, &error, scope).await?
                     {
                         return Ok(());
@@ -3028,17 +3029,22 @@ fn shorten(summary: &str) -> String {
     }
 }
 
-/// Whether omp's transcript proves that no prompt was ever accepted: it can
-/// be read and holds entries, none of them a message. Anything unreadable or
-/// unrecognized counts as possible work.
-fn transcript_has_no_messages(native: Option<&NativeSession>) -> bool {
+/// Whether omp's transcript proves that no prompt was ever accepted: it
+/// holds entries, none of them a message, or, when `fresh`, it does not
+/// exist. omp writes it with the first message, so a conversation that began
+/// in this segment may have none yet. A resumed conversation's transcript
+/// held earlier work, and its loss proves nothing. Anything else unreadable
+/// or unrecognized counts as possible work.
+fn transcript_has_no_messages(native: Option<&NativeSession>, fresh: bool) -> bool {
     use std::io::BufRead;
     let Some(native) = native.filter(|native| native.agent == "omp" && native.kind == "path")
     else {
         return false;
     };
-    let Ok(file) = File::open(&native.value) else {
-        return false;
+    // omp creates the transcript with its first message.
+    let file = match File::open(&native.value) {
+        Ok(file) => file,
+        Err(error) => return fresh && error.kind() == std::io::ErrorKind::NotFound,
     };
     let mut entries = 0;
     for line in std::io::BufReader::new(file).lines() {

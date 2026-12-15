@@ -1,9 +1,9 @@
 #!/bin/sh
 # Stand-in for omp with reveil's launch extension loaded, run in a pane of
 # fake-tern.sh. It reports to $REVEIL_LAUNCH_DIR/state.json as the extension
-# does and reacts to what `tern send` delivered:
+# does. A prompt file in the extension's inbox starts a loop ("working") and
+# moves to panes/ID/prompts. Of what `tern send` delivers, it reacts to:
 #
-#   keys Enter    a loop starts ("working")
 #   keys Escape   the loop ends aborted
 #
 # The test steers the rest through files in $FAKE_TERN:
@@ -56,19 +56,12 @@ while :; do
 		[ -f "$request" ] && [ ! -e "$pane/hold-resume" ] || continue
 		mv "$request" "$pane/prompts"
 		report working null '[]'
+		[ -e "$FAKE_TERN/omp-approval" ] && report working null '["call-1"]'
 	done
 	if [ -s "$pane/input" ]; then
 		mv "$pane/input" "$pane/input.read"
 		while IFS= read -r line; do
 			case $line in
-			"keys Enter")
-				if [ -e "$FAKE_TERN/omp-unsendable" ]; then
-					rm "$FAKE_TERN/omp-unsendable"
-				else
-					report working null '[]'
-					[ -e "$FAKE_TERN/omp-approval" ] && report working null '["call-1"]'
-				fi
-				;;
 			"keys Escape")
 				turns=$((turns + 1))
 				report idle '"aborted"' '[]'

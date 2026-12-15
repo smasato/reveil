@@ -105,6 +105,11 @@ impl World {
         String::from_utf8(output.stdout).unwrap().trim().to_string()
     }
 
+    /// The prompt the stand-in omp last took from its extension inbox.
+    fn delivered(&self, target: &TernTarget) -> String {
+        self.read(&format!("panes/{}/prompts", self.pane(target)))
+    }
+
     /// The pane the launch of `target` runs in.
     fn pane(&self, target: &TernTarget) -> String {
         reveil::launch::started(&target.launch_dir)
@@ -223,6 +228,13 @@ fn task() -> Task {
     }
 }
 
+/// A run whose conversation is `native`, as when a prompt is submitted.
+fn prompted(native: &NativeSession) -> RunRecord {
+    let mut record = run("prompted");
+    record.native_session = Some(native.clone());
+    record
+}
+
 fn run(id: &str) -> RunRecord {
     let now = chrono::Utc::now();
     RunRecord {
@@ -282,12 +294,14 @@ async fn a_run_goes_from_a_new_tab_to_a_closed_one() {
 
     world
         .tern
-        .prompt(&target, "read the instructions")
+        .prompt(&target, &prompted(&native), "read the instructions")
         .await
         .unwrap();
     assert_eq!(world.status(&target, Some(&native)).await, "working");
     let pane = world.pane(&target);
-    assert_eq!(world.sent(), ["paste read the instructions", "keys Enter"]);
+    // The prompt went through the extension; nothing was typed.
+    assert_eq!(world.delivered(&target), "read the instructions");
+    assert!(world.sent().is_empty());
 
     world.steer(&target, "finish");
     world.reaches(&target, Some(&native), "idle").await;
@@ -347,40 +361,6 @@ async fn one_run_model_and_effort_replace_task_flags_without_leaking() {
 }
 
 #[tokio::test]
-async fn enter_is_repeated_until_the_composer_can_send() {
-    let world = World::new();
-    let (target, native) = world.start(&run("run-1")).await;
-    // The composer takes the paste but drops the first Enter.
-    std::fs::write(world.state().join("omp-unsendable"), "").unwrap();
-
-    world.tern.prompt(&target, "work").await.unwrap();
-
-    assert_eq!(world.status(&target, Some(&native)).await, "working");
-    assert_eq!(world.sent(), ["paste work", "keys Enter", "keys Enter"]);
-}
-
-#[tokio::test]
-async fn enter_is_not_repeated_once_omp_started_during_the_pane_check() {
-    let world = World::new();
-    let (target, native) = world.start(&run("run-1")).await;
-    std::fs::write(world.state().join("omp-unsendable"), "").unwrap();
-    // After the dropped Enter and before the repeat, arrange for a human to
-    // press Enter while reveil asks Tern about the pane.
-    let hook = world.state().join("inspect-enter");
-    let pane = world.pane(&target);
-    let human = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(1500));
-        std::fs::write(hook, pane).unwrap();
-    });
-
-    world.tern.prompt(&target, "work").await.unwrap();
-
-    human.join().unwrap();
-    assert_eq!(world.status(&target, Some(&native)).await, "working");
-    assert_eq!(world.sent(), ["paste work", "keys Enter"]);
-}
-
-#[tokio::test]
 async fn a_tern_restart_leaves_the_run_exited_until_reveil_resumes_it() {
     let world = World::new();
     let mut record = run("run-1");
@@ -389,15 +369,27 @@ async fn a_tern_restart_leaves_the_run_exited_until_reveil_resumes_it() {
         thinking: Some("high".into()),
     };
     let (target, native) = world.start_with_settings(&record, Some(&settings)).await;
-    world.tern.prompt(&target, "work").await.unwrap();
+    world
+        .tern
+        .prompt(&target, &prompted(&native), "work")
+        .await
+        .unwrap();
     let old_pane = world.pane(&target);
 
     world.fake(&["fake-restart"]);
+    // Let the inspection cached while the prompt was submitted expire.
+    tokio::time::sleep(Duration::from_millis(600)).await;
     // Tern ran the pane's command again; the guard refused it, so omp
     // started once and nothing resumed the conversation.
     assert_eq!(world.status(&target, Some(&native)).await, "exited");
     assert_eq!(world.read("omp-starts.log").lines().count(), 1);
-    assert!(world.tern.prompt(&target, "again").await.is_err());
+    assert!(
+        world
+            .tern
+            .prompt(&target, &prompted(&native), "again")
+            .await
+            .is_err()
+    );
     assert!(world.tern.interrupt(&target, Some(&native)).await.is_err());
 
     record.target = Some(target.clone());
@@ -449,7 +441,11 @@ async fn resume_after_escape_never_enters_the_restored_draft() {
     let world = World::new();
     let mut record = run("interrupted");
     let (target, native) = world.start(&record).await;
-    world.tern.prompt(&target, "first").await.unwrap();
+    world
+        .tern
+        .prompt(&target, &prompted(&native), "first")
+        .await
+        .unwrap();
     world.tern.interrupt(&target, Some(&native)).await.unwrap();
     world.reaches(&target, Some(&native), "idle").await;
     record.target = Some(target.clone());
@@ -457,13 +453,12 @@ async fn resume_after_escape_never_enters_the_restored_draft() {
     let resumed = world.tern.resume_target(&record).await.unwrap();
     world
         .tern
-        .prompt_resume(&resumed, &record, "continue")
+        .prompt(&resumed, &record, "continue")
         .await
         .unwrap();
     assert_eq!(world.status(&target, Some(&native)).await, "working");
-    let pane = world.pane(&target);
-    assert_eq!(world.read(&format!("panes/{pane}/prompts")), "continue");
-    assert_eq!(world.sent(), ["paste first", "keys Enter", "keys Escape"]);
+    assert_eq!(world.delivered(&target), "continue");
+    assert_eq!(world.sent(), ["keys Escape"]);
 }
 
 #[tokio::test]
@@ -481,7 +476,7 @@ async fn aborting_a_resume_worker_withdraws_the_unclaimed_prompt() {
             .any(|entry| entry.file_name().to_string_lossy().starts_with("resume-"))
     };
     let tern = world.tern.clone();
-    let worker = tokio::spawn(async move { tern.prompt_resume(&target, &record, "late").await });
+    let worker = tokio::spawn(async move { tern.prompt(&target, &record, "late").await });
     tokio::time::timeout(Duration::from_secs(2), async {
         while !pending() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -532,7 +527,24 @@ async fn omp_without_the_extension_never_receives_the_prompt() {
         format!("{error:#}").contains("did not report its conversation"),
         "{error:#}"
     );
-    assert!(world.tern.prompt(&target, "work").await.is_err());
+    let unreported = NativeSession {
+        source: "reveil:omp".into(),
+        agent: "omp".into(),
+        kind: "path".into(),
+        value: world
+            .root
+            .path()
+            .join("conversation.jsonl")
+            .display()
+            .to_string(),
+    };
+    assert!(
+        world
+            .tern
+            .prompt(&target, &prompted(&unreported), "work")
+            .await
+            .is_err()
+    );
     assert!(world.calls("send").is_empty());
     // The tab is still the run's and can be closed.
     world.tern.close_tab(&target, None).await.unwrap();
@@ -551,7 +563,13 @@ async fn a_second_conversation_in_the_run_changes_its_identity() {
         "identity changed"
     );
     assert!(world.tern.interrupt(&target, Some(&native)).await.is_err());
-    assert!(world.tern.prompt(&target, "work").await.is_err());
+    assert!(
+        world
+            .tern
+            .prompt(&target, &prompted(&native), "work")
+            .await
+            .is_err()
+    );
     assert!(world.tern.close_tab(&target, Some(&native)).await.is_err());
     assert!(world.calls("send").is_empty());
     assert!(world.calls("close").is_empty());
@@ -580,7 +598,11 @@ async fn an_approval_wait_is_blocked_and_escape_ends_the_loop() {
     let world = World::new();
     std::fs::write(world.state().join("omp-approval"), "").unwrap();
     let (target, native) = world.start(&run("run-1")).await;
-    world.tern.prompt(&target, "work").await.unwrap();
+    world
+        .tern
+        .prompt(&target, &prompted(&native), "work")
+        .await
+        .unwrap();
     world.reaches(&target, Some(&native), "blocked").await;
     let approval = || async {
         let Observation::Live(agent) = world.tern.observe(&target, Some(&native)).await.unwrap()
@@ -626,12 +648,18 @@ async fn an_approval_wait_is_blocked_and_escape_ends_the_loop() {
     assert!(approval().await.is_none());
 
     // No prompt goes into an open approval.
-    assert!(world.tern.prompt(&target, "more").await.is_err());
-    assert_eq!(world.calls("send").len(), 2);
+    assert!(
+        world
+            .tern
+            .prompt(&target, &prompted(&native), "more")
+            .await
+            .is_err()
+    );
+    assert_eq!(world.delivered(&target), "work");
 
     world.tern.interrupt(&target, Some(&native)).await.unwrap();
     world.reaches(&target, Some(&native), "idle").await;
-    assert!(world.calls("send")[2].ends_with("keys Escape"));
+    assert_eq!(world.sent(), ["keys Escape"]);
 }
 
 #[tokio::test]

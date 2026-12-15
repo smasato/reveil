@@ -104,7 +104,7 @@ pub struct State {
     pub session_id: Option<String>,
     /// Finished agent loops.
     pub turns: u64,
-    /// One-use address for delivering a resume without touching the editor.
+    /// One-use address for delivering a prompt without touching the editor.
     pub resume_key: Option<String>,
     /// How the last finished loop ended, e.g. `stop` or `aborted`.
     pub stop_reason: Option<String>,
