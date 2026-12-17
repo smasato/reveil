@@ -69,7 +69,31 @@ struct Incoming {
     reply: Reply,
 }
 
+/// The worker keeps its check state across the wait, never the repository
+/// guard or a slot. A cancelled queue entry drops its continuation.
+enum Probe {
+    Running,
+    Passed {
+        guard: ManualGuard,
+        check_expires: Option<DateTime<Utc>>,
+        elapsed: TimeDelta,
+        resume: oneshot::Sender<RunRecord>,
+    },
+}
+
 enum WorkerEvent {
+    Candidates {
+        run_id: String,
+        scope: String,
+        items: Vec<preflight::candidates::Candidate>,
+        ack: oneshot::Sender<Result<Vec<preflight::candidates::Candidate>, String>>,
+    },
+    Probed {
+        run_id: String,
+        guard: ManualGuard,
+        check_expires: Option<DateTime<Utc>>,
+        resume: oneshot::Sender<RunRecord>,
+    },
     Branch {
         run_id: String,
         branch: String,
@@ -231,6 +255,7 @@ pub async fn run(paths: Paths) -> Result<()> {
         terns: HashMap::new(),
         notifications: JoinSet::new(),
         workers: HashMap::new(),
+        probes: HashMap::new(),
         worker_tx,
         observation_failed: false,
         queue_waiting: 0,
@@ -463,6 +488,7 @@ struct Engine {
     terns: HashMap<String, Tern>,
     notifications: outbox::Deliveries,
     workers: HashMap<String, JoinHandle<()>>,
+    probes: HashMap<String, Probe>,
     worker_tx: mpsc::Sender<WorkerEvent>,
     /// A tracked session could not be observed, so even probing to start
     /// more work must wait for the next observation pass.
@@ -547,6 +573,12 @@ impl Engine {
         }
         run.updated_at = Utc::now();
         self.store.save_event(run, reason, event)?;
+        if !matches!(run.status, RunStatus::Queued | RunStatus::Starting)
+            && let Some(Probe::Passed { .. }) = self.probes.remove(&run.id)
+            && let Some(worker) = self.workers.remove(&run.id)
+        {
+            worker.abort();
+        }
         if !run.status.holds_slot() {
             if run.prompt_submitted || run.segment > 0 {
                 self.budgets.invalidate(&run.task_id);
@@ -1406,12 +1438,14 @@ impl Engine {
         // A queued run takes its resources once it starts, so an early run
         // leaves room for it too. A task without room stays unmarked and is
         // pulled once its resources are free.
-        let mut resources = ResourceUse::new(&config, busy());
+        let mut resources = self.resource_use(&config, busy());
         for (_, task, surplus, mark) in picks {
             if available == 0 {
                 break;
             }
-            if self.store.blocking(&task.id, None)?.is_some() || resources.full(task).is_some() {
+            if self.store.blocking(&task.id, None)?.is_some()
+                || (task.probe.is_empty() && resources.full(task).is_some())
+            {
                 continue;
             }
             let mut record = new_record(task, &self.paths, now, false);
@@ -1428,7 +1462,9 @@ impl Engine {
             tracing::info!(task = %task.id, run = %record.id, %reason, "run pulled forward for usage");
             self.pulled.insert(mark);
             available -= 1;
-            resources.hold(task);
+            if task.probe.is_empty() {
+                resources.hold(task);
+            }
         }
         Ok(())
     }
@@ -1471,6 +1507,32 @@ impl Engine {
         }
         self.queue_waiting = queued;
         Ok(())
+    }
+
+    fn needs_probe(&self, run: &RunRecord, task: &Task) -> bool {
+        run.status == RunStatus::Queued
+            && !task.probe.is_empty()
+            && !self.probes.contains_key(&run.id)
+    }
+
+    fn claims_resources(&self, run: &RunRecord) -> bool {
+        !matches!(self.probes.get(&run.id), Some(Probe::Running))
+            && !self
+                .config
+                .tasks
+                .get(&run.task_id)
+                .is_some_and(|task| self.needs_probe(run, task))
+    }
+
+    fn resource_use<'a, 'r>(
+        &self,
+        config: &'a Config,
+        holders: impl IntoIterator<Item = &'r RunRecord>,
+    ) -> ResourceUse<'a> {
+        ResourceUse::new(
+            config,
+            holders.into_iter().filter(|run| self.claims_resources(run)),
+        )
     }
 
     async fn dispatch(&mut self) -> Result<()> {
@@ -1522,7 +1584,7 @@ impl Engine {
             .settings
             .max_concurrent
             .saturating_sub(batch.holders.len());
-        let mut resources = ResourceUse::new(&config, &batch.holders);
+        let mut resources = self.resource_use(&config, &batch.holders);
         for mut run in batch.queue {
             // A failure in this loop may suspend dispatch and cancel the queue.
             if available == 0 || self.global_stop().is_some() {
@@ -1613,9 +1675,11 @@ impl Engine {
             run.repo = task.repo.clone();
             run.timeout_secs = task.timeout_secs;
             run.summary = None;
+            if !self.needs_probe(&run, task) {
+                resources.hold(task);
+            }
             self.reserve_slot(&mut run, task, now)?;
             available -= 1;
-            resources.hold(task);
             self.start_reserved(run, None).await?;
         }
         // A follow-up uses spare capacity only after the ordinary queue.
@@ -1630,14 +1694,27 @@ impl Engine {
             }
             let run = self.start_check(task, &check, now)?;
             available -= 1;
-            resources.hold(task);
+            if task.probe.is_empty() {
+                resources.hold(task);
+            }
             self.start_reserved(run, Some(check)).await?;
         }
         Ok(())
     }
 
     fn reserve_slot(&mut self, run: &mut RunRecord, task: &Task, now: DateTime<Utc>) -> Result<()> {
+        let probe = self.needs_probe(run, task);
         begin_segment(run, now)?;
+        if probe {
+            return self.persist_event(
+                run,
+                "checking for work before named resources",
+                RunEvent::ProbeStarted,
+            );
+        }
+        if let Some(Probe::Passed { elapsed, .. }) = self.probes.get(&run.id) {
+            run.deadline = run.deadline.map(|at| at - *elapsed);
+        }
         self.persist_event(
             run,
             "execution slot reserved before the tab exists",
@@ -1648,6 +1725,20 @@ impl Engine {
     }
 
     async fn start_reserved(&mut self, mut run: RunRecord, check: Option<FollowUp>) -> Result<()> {
+        if let Some(Probe::Passed { resume, .. }) = self.probes.remove(&run.id) {
+            if let Err(mut run) = resume.send(run) {
+                self.workers.remove(&run.id);
+                run.status = RunStatus::Failed;
+                run.released = true;
+                run.finished_at = Some(Utc::now());
+                run.deadline = None;
+                self.startup_failed(&mut run, Scope::Task, "probe worker disappeared")?;
+            }
+            return Ok(());
+        }
+        if !self.config.tasks[&run.task_id].probe.is_empty() {
+            self.probes.insert(run.id.clone(), Probe::Running);
+        }
         if let Err(error) = self
             .launch(run.clone(), Arc::clone(&self.config), check)
             .await
@@ -1700,7 +1791,26 @@ impl Engine {
         {
             return Ok(Admission::Budget(block));
         }
-        if let Some((name, limit)) = resources.full(task) {
+        if let Some(Probe::Passed {
+            guard,
+            check_expires,
+            ..
+        }) = self.probes.get(&run.id)
+        {
+            if *guard != task.manual_guard(&config.settings) {
+                return Ok(Admission::Changed(
+                    "Task settings changed after probe; queued run cancelled".into(),
+                ));
+            }
+            if check_expires.is_some() && (!task.follow_up || self.manual_due(&task.id).is_some()) {
+                return Ok(Admission::Suspended(
+                    "follow-up superseded after probe".into(),
+                ));
+            }
+        }
+        if !self.needs_probe(run, task)
+            && let Some((name, limit)) = resources.full(task)
+        {
             return Ok(Admission::Full(name, limit));
         }
         if !run.manual
@@ -1712,6 +1822,15 @@ impl Engine {
                 return Ok(Admission::Dropped(block));
             }
             if task.usage_defer {
+                if matches!(
+                    self.probes.get(&run.id),
+                    Some(Probe::Passed {
+                        check_expires: Some(_),
+                        ..
+                    })
+                ) {
+                    return Ok(Admission::Dropped(block));
+                }
                 return Ok(Admission::Deferred(task, block));
             }
         }
@@ -1781,6 +1900,42 @@ impl Engine {
                         &directory,
                         memory.as_ref(),
                     )?;
+                    if !task.probe.is_empty() {
+                        {
+                            let _guard = worktree::repository_guard(&run.repo).await;
+                            if let Some(stop) = checks
+                                .run(
+                                    &task.probe,
+                                    &run.repo,
+                                    &directory.join("probe.log"),
+                                    preflight::COMMAND_TIMEOUT,
+                                )
+                                .await
+                                .wrap_err(Scope::Task)?
+                            {
+                                return Ok(Some(stop));
+                            }
+                        }
+                        if task.preflight.is_empty()
+                            && task.worktree_preflight.is_empty()
+                            && task.sources.is_empty()
+                            && let Some(stop) =
+                                compare_inputs(&sender, &id, task, &mut checks, None, &tools, &log)
+                                    .await?
+                        {
+                            return Ok(Some(stop));
+                        }
+                        let (resume, ready) = oneshot::channel();
+                        sender
+                            .send(WorkerEvent::Probed {
+                                run_id: id.clone(),
+                                guard: task.manual_guard(&config.settings),
+                                check_expires: check.as_ref().map(|check| check.expires_at),
+                                resume,
+                            })
+                            .await?;
+                        run = ready.await?;
+                    }
                     if !task.preflight.is_empty() {
                         // Checks may fetch the base themselves; keep them
                         // apart from every other fetch of this repository.
@@ -1805,7 +1960,8 @@ impl Engine {
                         && task.sources.is_empty()
                         && !task.preflight.is_empty()
                         && let Some(stop) =
-                            compare_inputs(&sender, &id, task, &checks, None, &tools, &log).await?
+                            compare_inputs(&sender, &id, task, &mut checks, None, &tools, &log)
+                                .await?
                     {
                         return Ok(Some(stop));
                     }
@@ -1820,9 +1976,16 @@ impl Engine {
                     let source_sha = (!task.sources.is_empty()).then_some(revision.as_str());
                     if source_sha.is_some()
                         && task.worktree_preflight.is_empty()
-                        && let Some(stop) =
-                            compare_inputs(&sender, &id, task, &checks, source_sha, &tools, &log)
-                                .await?
+                        && let Some(stop) = compare_inputs(
+                            &sender,
+                            &id,
+                            task,
+                            &mut checks,
+                            source_sha,
+                            &tools,
+                            &log,
+                        )
+                        .await?
                     {
                         return Ok(Some(stop));
                     }
@@ -1860,14 +2023,21 @@ impl Engine {
                         {
                             return Ok(Some(stop));
                         }
-                        if let Some(stop) =
-                            compare_inputs(&sender, &id, task, &checks, source_sha, &tools, &log)
-                                .await?
+                        if let Some(stop) = compare_inputs(
+                            &sender,
+                            &id,
+                            task,
+                            &mut checks,
+                            source_sha,
+                            &tools,
+                            &log,
+                        )
+                        .await?
                         {
                             return Ok(Some(stop));
                         }
                     }
-                    let text = prompt::initial(
+                    let mut text = prompt::initial(
                         task,
                         &run,
                         &prepared.path,
@@ -1876,6 +2046,9 @@ impl Engine {
                         check.as_ref(),
                         pulled,
                     );
+                    if let Some(path) = &checks.pending {
+                        prompt::append_candidates(&mut text, path);
+                    }
                     let instructions = directory.join("initial-prompt.txt");
                     let mut payload = OpenOptions::new()
                         .write(true)
@@ -1935,7 +2108,7 @@ impl Engine {
         if let Some(task) = self.config.tasks.get(&run.task_id) {
             let tracked = self.store.tracked()?;
             let holders = tracked.iter().filter(|other| occupies_slot(other));
-            if let Some((name, limit)) = ResourceUse::new(&self.config, holders).full(task) {
+            if let Some((name, limit)) = self.resource_use(&self.config, holders).full(task) {
                 return Err(CommandError::new(
                     ErrorCode::ResourceExhausted,
                     format!("resource '{name}' is at its limit of {limit}; resume later"),
@@ -2142,6 +2315,43 @@ impl Engine {
                 })();
                 let _ = ack.send(result.map_err(|error: eyre::Report| format!("{error:#}")));
             }
+            WorkerEvent::Probed {
+                run_id,
+                guard,
+                check_expires,
+                resume,
+            } => {
+                let mut run = self.record(&run_id)?;
+                if run.status != RunStatus::Starting {
+                    return Ok(());
+                }
+                let now = Utc::now();
+                if run.deadline.is_some_and(|at| at <= now) {
+                    self.interrupt_run(run, true).await?;
+                    return Ok(());
+                }
+                let elapsed = (now - run.started_at.take().expect("a probe has a start"))
+                    .max(TimeDelta::zero());
+                run.first_started_at = None;
+                run.deadline = None;
+                run.status = RunStatus::Queued;
+                self.persist_event(
+                    &mut run,
+                    "probe passed; queued for execution",
+                    RunEvent::ProbePassed {
+                        probe_micros: elapsed.num_microseconds().unwrap_or(i64::MAX),
+                    },
+                )?;
+                self.probes.insert(
+                    run_id,
+                    Probe::Passed {
+                        guard,
+                        check_expires,
+                        elapsed,
+                        resume,
+                    },
+                );
+            }
             WorkerEvent::Preflight { run_id, stop } => {
                 self.workers.remove(&run_id);
                 let mut run = self.record(&run_id)?;
@@ -2196,6 +2406,25 @@ impl Engine {
                 // A worktree preflight leaves a worktree nobody will use.
                 self.start_cleanup(&mut run)?;
             }
+            WorkerEvent::Candidates {
+                run_id,
+                scope,
+                items,
+                ack,
+            } => {
+                let result = self.atomically(|engine| {
+                    let mut run = engine.record(&run_id)?;
+                    if run.status != RunStatus::Starting {
+                        bail!("run no longer permits startup");
+                    }
+                    run.preflight_key = Some(String::new());
+                    engine.persist(&mut run, "candidate list supersedes whole-run comparisons")?;
+                    engine
+                        .store
+                        .offer_candidates(&run, &scope, items, Utc::now())
+                });
+                let _ = ack.send(result.map_err(|error| format!("{error:#}")));
+            }
             WorkerEvent::Inputs {
                 run_id,
                 key,
@@ -2234,6 +2463,7 @@ impl Engine {
                     if run.status != RunStatus::Starting {
                         bail!("run no longer permits startup");
                     }
+                    self.store.forget_candidates(&run.task_id)?;
                     // A non-null key makes this the latest keyed attempt.
                     // No valid check key can match the empty string.
                     run.preflight_key = Some(String::new());
@@ -2563,6 +2793,7 @@ impl Engine {
                                 memory,
                                 follow_up,
                                 hold,
+                                candidates,
                             }) => {
                                 run.status = match result.outcome {
                                     Outcome::Success => RunStatus::Success,
@@ -2588,7 +2819,7 @@ impl Engine {
                                     if alert {
                                         engine.store.enqueue_notice(&Notice::run(&run))?;
                                     }
-                                    engine.apply_context(&run, next_run, memory, follow_up)?;
+                                    engine.apply_context(&run, next_run, memory, follow_up, candidates)?;
                                     engine.apply_hold(&run, hold)
                                 })?;
                                 if run.status.is_success() {
@@ -3312,7 +3543,7 @@ async fn compare_inputs(
     sender: &mpsc::Sender<WorkerEvent>,
     id: &str,
     task: &Task,
-    checks: &preflight::Checks<'_>,
+    checks: &mut preflight::Checks<'_>,
     revision: Option<&str>,
     tools: &Tools,
     log: &Path,
@@ -3329,6 +3560,37 @@ async fn compare_inputs(
                 })
                 .await?;
             response.await?.map_err(|error| eyre!(error))?;
+            return Ok(None);
+        }
+        preflight::Seen::Candidates { items, fingerprint } => {
+            let total = items.len();
+            let (ack, response) = oneshot::channel();
+            let scope = match revision {
+                Some(sha) => format!("{fingerprint}:{sha}"),
+                None => fingerprint,
+            };
+            sender
+                .send(WorkerEvent::Candidates {
+                    run_id: id.into(),
+                    scope,
+                    items,
+                    ack,
+                })
+                .await?;
+            let pending = response.await?.map_err(|error| eyre!(error))?;
+            if pending.is_empty() {
+                return Ok(Some(preflight::Stop::NothingToDo(format!(
+                    "No pending candidates ({total} already reviewed)"
+                ))));
+            }
+            let path = log.with_file_name("pending-candidates.json");
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+            serde_json::to_writer(file, &pending)?;
+            checks.pending = Some(path);
             return Ok(None);
         }
         preflight::Seen::Inputs { key, fingerprint } => (key, fingerprint),

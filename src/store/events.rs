@@ -31,6 +31,10 @@ pub(crate) enum RunEvent<'a> {
     FollowUpQueued {
         follow_up: &'a crate::model::FollowUp,
     },
+    ProbeStarted,
+    ProbePassed {
+        probe_micros: i64,
+    },
     Launch {
         fingerprint: &'a str,
     },
@@ -159,13 +163,15 @@ impl RunEvent<'_> {
 
 /// Every `kind` an event carries: the [`RunEvent`] variants, and `note` for
 /// what [`Store::note`] appends.
-pub(super) const KINDS: [&str; 28] = [
+pub(super) const KINDS: [&str; 30] = [
     "state",
     "manual_queued",
     "missed_interval",
     "start_deadline_exceeded",
     PULLED_KIND,
     FOLLOW_UP_KIND,
+    "probe_started",
+    "probe_passed",
     "launch",
     "worktree_prepared",
     "agent_launch_requested",
@@ -409,6 +415,8 @@ mod tests {
             RunEvent::FollowUpQueued {
                 follow_up: &follow_up,
             },
+            RunEvent::ProbeStarted,
+            RunEvent::ProbePassed { probe_micros: 123 },
             RunEvent::Launch {
                 fingerprint: "fingerprint",
             },
@@ -456,6 +464,8 @@ mod tests {
                 | RunEvent::StartDeadlineExceeded
                 | RunEvent::UsagePulledForward { .. }
                 | RunEvent::FollowUpQueued { .. }
+                | RunEvent::ProbeStarted
+                | RunEvent::ProbePassed { .. }
                 | RunEvent::Launch { .. }
                 | RunEvent::WorktreePrepared { .. }
                 | RunEvent::AgentLaunchRequested { .. }

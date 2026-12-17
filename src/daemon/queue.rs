@@ -146,7 +146,7 @@ impl Engine {
         run.summary = Some(summary);
         self.persist_alert(
             &mut run,
-            "manual run settings changed before dispatch",
+            "run settings changed before dispatch",
             RunEvent::State,
         )
     }
@@ -159,6 +159,13 @@ impl Engine {
         {
             return None;
         }
+        if let Some(Probe::Passed {
+            check_expires: Some(expires),
+            ..
+        }) = self.probes.get(&run.id)
+        {
+            return Some(*expires);
+        }
         deadline(self.config.tasks.get(&run.task_id)?, run.scheduled_at)
     }
 
@@ -169,6 +176,7 @@ impl Engine {
             .tasks
             .values()
             .any(|task| task.max_start_delay_secs.is_some())
+            && self.probes.is_empty()
         {
             return Ok(());
         }

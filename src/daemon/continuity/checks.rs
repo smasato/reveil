@@ -141,6 +141,7 @@ struct Capacity<'a> {
     occupied: usize,
     ordinary: usize,
     config: &'a Config,
+    engine: &'a Engine,
 }
 
 impl<'a> Capacity<'a> {
@@ -156,13 +157,15 @@ impl<'a> Capacity<'a> {
             .map(Slot::Run)
             .collect();
         let occupied = slots.len();
-        let resources = ResourceUse::new(config, tracked.iter().filter(|run| occupies_slot(run)));
+        let resources =
+            engine.resource_use(config, tracked.iter().filter(|run| occupies_slot(run)));
         let mut result = Self {
             resources,
             slots,
             occupied,
             ordinary: 0,
             config,
+            engine,
         };
         for run in tracked
             .iter()
@@ -180,8 +183,17 @@ impl<'a> Capacity<'a> {
     }
 
     fn hold(&mut self, task: &'a Task, slot: Slot<'a>) {
-        self.resources.hold(task);
+        if self.claims(slot) {
+            self.resources.hold(task);
+        }
         self.slots.push(slot);
+    }
+
+    fn claims(&self, slot: Slot<'_>) -> bool {
+        match slot {
+            Slot::Run(run) => self.engine.claims_resources(run),
+            Slot::Check(check) => self.config.tasks[&check.task_id].probe.is_empty(),
+        }
     }
 
     fn wait(&self, task: &'a Task) -> Option<Wait> {
@@ -219,16 +231,20 @@ impl<'a> Capacity<'a> {
                 ..Wait::new(WaitKind::Global, reason)
             });
         }
+        if !task.probe.is_empty() {
+            return None;
+        }
         let (name, limit) = self.resources.full(task)?;
         let (mut held, mut queued) = (0, 0);
         let mut blockers = Vec::new();
         let mut ahead_source = None;
         for (index, slot) in self.slots.iter().enumerate() {
-            if !self
-                .config
-                .tasks
-                .get(slot.task())
-                .is_some_and(|task| task.resources.iter().any(|resource| resource == name))
+            if !self.claims(*slot)
+                || !self
+                    .config
+                    .tasks
+                    .get(slot.task())
+                    .is_some_and(|task| task.resources.iter().any(|resource| resource == name))
             {
                 continue;
             }
@@ -324,7 +340,7 @@ impl Engine {
         now: DateTime<Utc>,
     ) -> Result<bool> {
         Ok(check.expires_at > now
-            && resources.full(task).is_none()
+            && (!task.probe.is_empty() || resources.full(task).is_none())
             && matches!(
                 self.follow_up_policy(&check.task_id, now)?,
                 Policy::Eligible

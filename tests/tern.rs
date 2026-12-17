@@ -215,6 +215,7 @@ fn task() -> Task {
         rrule: "FREQ=DAILY".into(),
         dtstart: "2026-01-01T00:00:00".into(),
         preflight: Vec::new(),
+        probe: Vec::new(),
         worktree_preflight: Vec::new(),
         sources: Vec::new(),
         inputs: Vec::new(),

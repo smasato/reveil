@@ -125,7 +125,7 @@ enum Metric {
     /// Scheduled occurrences.
     #[default]
     Count,
-    /// The omp time they are expected to take.
+    /// The slot time they are expected to take.
     Load,
 }
 
@@ -311,8 +311,9 @@ struct Tally {
     known: usize,
     /// How many of those are expected to start omp.
     launches: f64,
-    /// Expected seconds of omp time.
+    /// Expected seconds of slot time, including preparation.
     load: f64,
+    preparation: f64,
 }
 
 impl Tally {
@@ -328,6 +329,7 @@ impl Tally {
             self.known += 1;
             self.launches += estimate.rate;
             self.load += estimate.load_secs();
+            self.preparation += estimate.preparation_secs;
         }
     }
 
@@ -349,7 +351,7 @@ impl Tally {
         (!parts.is_empty()).then(|| parts.join(" · "))
     }
 
-    /// The expected omp time, unless no task in the set has an estimate.
+    /// The expected slot time, unless no task in the set has an estimate.
     fn load_text(&self) -> Option<String> {
         (self.known > 0).then(|| span(self.load))
     }
@@ -372,6 +374,7 @@ impl Tally {
             value["unestimated"] = (self.count - self.known).into();
             value["expected_launches"] = known.map(|tally| tally.launches).into();
             value["expected_secs"] = known.map(|tally| tally.load).into();
+            value["expected_preparation_secs"] = known.map(|tally| tally.preparation).into();
         }
         value
     }
@@ -1394,7 +1397,13 @@ fn sampled(
             .filter(|estimate| estimate.launched > 0)
             .map(|estimate| estimate.run_secs),
         "expected_secs": estimate.map(|estimate| count as f64 * estimate.load_secs()),
+        "expected_preparation_secs": estimate.map(|e| count as f64 * e.preparation_secs),
     });
+    if let Some(e) = estimate.filter(|e| e.preparation_secs > 0.0) {
+        entry["expected_probe_secs"] = (count as f64 * e.probe.load()).into();
+        entry["expected_worktree_secs"] = (count as f64 * e.worktree_secs).into();
+        entry["expected_stopped_secs"] = (count as f64 * e.stopped.load()).into();
+    }
     if estimate.is_none() {
         entry["missing"] = missing(sample, unreadable).into();
     }
@@ -2675,6 +2684,38 @@ rrule = "FREQ=HOURLY"
     }
 
     #[test]
+    fn a_probe_only_task_uses_a_slot_without_a_launch_or_named_resource() {
+        let mut config = config(&[("scan", "2026-01-01T00:05:00", "FREQ=DAILY")]);
+        config.settings.resource_limits.insert("device".into(), 1);
+        let task = config.tasks.get_mut("scan").unwrap();
+        task.resources.push("device".into());
+        task.probe.push("exit 10".into());
+        let now = at("2026-01-01T00:00:00Z");
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let mut store = Store::open(&paths.database).unwrap();
+        let mut stopped = run(
+            "scan1",
+            "scan",
+            now - TimeDelta::hours(3),
+            RunStatus::Starting,
+        );
+        stopped.started_at = Some(stopped.created_at);
+        store
+            .save_event(&stopped, "probe", crate::store::RunEvent::ProbeStarted)
+            .unwrap();
+        stopped.status = RunStatus::NoChanges;
+        stopped.finished_at = Some(stopped.created_at + TimeDelta::seconds(12));
+        store.save(&stopped, "empty").unwrap();
+        let value = day_ahead(&paths, &config, &BTreeMap::new(), now, None, true);
+        assert_eq!(value["total"]["expected_launches"], 0.);
+        assert_eq!(value["total"]["expected_secs"], 12.);
+        assert_eq!(value["load"]["tasks"]["scan"]["expected_probe_secs"], 12.);
+        assert_eq!(value["forecast"]["slots"]["busy_secs"], 12.);
+        assert_eq!(value["forecast"]["resources"]["device"]["busy_secs"], 0.);
+    }
+
+    #[test]
     fn a_load_estimate_says_what_it_rests_on_and_what_it_lacks() {
         let config = config(&[
             ("busy", "2026-01-01T00:05:00", "FREQ=HOURLY;INTERVAL=2"),
@@ -2742,6 +2783,7 @@ rrule = "FREQ=HOURLY"
                 "unestimated": 2,
                 "expected_launches": 7.0,
                 "expected_secs": 18000.0,
+                "expected_preparation_secs": 0.0,
             })
         );
         let load = &value["load"];
@@ -2759,6 +2801,7 @@ rrule = "FREQ=HOURLY"
                 "launch_rate": 0.5,
                 "run_secs": 1800.0,
                 "expected_secs": 10800.0,
+                "expected_preparation_secs": 0.0,
             })
         );
         // Never starting omp costs nothing, and leaves no run to average.
@@ -2772,6 +2815,7 @@ rrule = "FREQ=HOURLY"
                 "launch_rate": 0.0,
                 "run_secs": null,
                 "expected_secs": 0.0,
+                "expected_preparation_secs": 0.0,
             })
         );
         assert_eq!(
@@ -2784,6 +2828,7 @@ rrule = "FREQ=HOURLY"
                 "launch_rate": null,
                 "run_secs": null,
                 "expected_secs": null,
+                "expected_preparation_secs": null,
                 "missing": "no_history",
             })
         );
@@ -2797,6 +2842,7 @@ rrule = "FREQ=HOURLY"
                 "launch_rate": null,
                 "run_secs": null,
                 "expected_secs": null,
+                "expected_preparation_secs": null,
                 "missing": "no_finished_run",
             })
         );
@@ -3015,6 +3061,7 @@ rrule = "FREQ=HOURLY"
                 "launch_rate": 1.0,
                 "run_secs": 300.0,
                 "expected_secs": 300.0,
+                "expected_preparation_secs": 0.0,
             })
         );
         assert_eq!(load["long"]["resources"], json!(["browser"]));
@@ -3129,6 +3176,94 @@ rrule = "FREQ=HOURLY"
         assert_eq!(value["follow_ups"]["count"], 0);
         assert_eq!(value["follow_ups"]["expected_secs"], 0.0);
         assert_eq!(value["follow_ups"]["pending"], json!([]));
+    }
+
+    #[test]
+    fn a_passed_probe_keeps_its_full_resource_share_from_queue_to_submission() {
+        use crate::store::RunEvent;
+        let config = limited(&[
+            (
+                "first",
+                "2026-01-03T00:00:00",
+                "FREQ=DAILY",
+                "resources = ['browser']\nprobe = ['true']\n",
+            ),
+            (
+                "second",
+                "2026-01-03T00:00:00",
+                "FREQ=DAILY",
+                "resources = ['browser']\n",
+            ),
+        ]);
+        let now = at("2026-01-01T00:00:00Z");
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let mut store = Store::open(&paths.database).unwrap();
+        let previous = now - TimeDelta::days(1);
+        for index in 0..9 {
+            let mut stop = run(
+                &format!("empty-{index}"),
+                "first",
+                previous,
+                RunStatus::NoChanges,
+            );
+            stop.started_at = Some(previous);
+            stop.finished_at = Some(previous + TimeDelta::seconds(5));
+            store
+                .save_event(&stop, "probe", RunEvent::ProbeStarted)
+                .unwrap();
+            store.save(&stop, "empty").unwrap();
+        }
+        store
+            .save(&launched("a", "first", previous, 600), "finished")
+            .unwrap();
+        store
+            .save(&launched("b", "second", previous, 60), "finished")
+            .unwrap();
+        let mut first = run(
+            "one",
+            "first",
+            now - TimeDelta::minutes(2),
+            RunStatus::Queued,
+        );
+        first.released = false;
+        store
+            .save_event(
+                &first,
+                "passed",
+                RunEvent::ProbePassed {
+                    probe_micros: 5_000_000,
+                },
+            )
+            .unwrap();
+        let mut second = run(
+            "two",
+            "second",
+            now - TimeDelta::minutes(1),
+            RunStatus::Queued,
+        );
+        second.released = false;
+        store.save(&second, "queued").unwrap();
+
+        let assert_contention = || {
+            let value = day_ahead(&paths, &config, &BTreeMap::new(), now, None, true);
+            let pool = &value["forecast"]["resources"]["browser"];
+            assert_eq!(pool["busy_secs"], 660.0);
+            assert_eq!(pool["waiting_secs"], 600.0);
+        };
+        assert_contention();
+        first.status = RunStatus::Starting;
+        first.started_at = Some(now);
+        store
+            .save_event(
+                &first,
+                "reserved",
+                RunEvent::Launch {
+                    fingerprint: "task",
+                },
+            )
+            .unwrap();
+        assert_contention();
     }
 
     #[test]
@@ -3264,7 +3399,9 @@ rrule = "FREQ=HOURLY"
         let mut k1 = launched("k1", "keep", ago(30), 1800);
         k1.native_session = Some(transcript(dir.path(), "k1", 0.5));
         store.save(&k1, "finished").unwrap();
-        let k2 = run("k2", "keep", ago(31), RunStatus::NoChanges);
+        let mut k2 = run("k2", "keep", ago(31), RunStatus::NoChanges);
+        k2.started_at = Some(k2.created_at);
+        k2.finished_at = Some(k2.created_at + TimeDelta::seconds(60));
         store.save(&k2, "preflight").unwrap();
         let mut g1 = launched("g1", "gone", ago(30), 600);
         g1.native_session = Some(transcript(dir.path(), "g1", 2.0));
@@ -3278,9 +3415,10 @@ rrule = "FREQ=HOURLY"
         assert_eq!(before["occurrences"], 3);
         assert_eq!(before["unestimated"], 0);
         assert_eq!(before["expected_launches"], 2.0);
-        assert_eq!(before["expected_secs"], 2400.0);
+        assert_eq!(before["expected_secs"], 2460.0);
+        assert_eq!(before["expected_preparation_secs"], 60.0);
         assert_eq!(before["expected_usd"], 2.5);
-        assert_eq!(before["forecast"]["slots"]["busy_secs"], 2400.0);
+        assert_eq!(before["forecast"]["slots"]["busy_secs"], 2460.0);
         // The candidate runs keep twice as often, drops gone and adds a
         // task that never ran: its load is a floor, and says so.
         assert_eq!(after["occurrences"], 5);
@@ -3296,10 +3434,11 @@ rrule = "FREQ=HOURLY"
                 "occurrences": 2,
                 "follow_ups": 0,
                 "expected_launches": 0.0,
-                "expected_secs": 1200.0,
+                "expected_secs": 1260.0,
+                "expected_preparation_secs": 60.0,
                 "expected_usd": -1.5,
-                "slot_busy_secs": 1200.0,
-                "slot_peak": -0.5,
+                "slot_busy_secs": 1260.0,
+                "slot_peak": 0.0,
                 "delayed_runs": 0.0,
                 "waiting_secs": 0.0,
                 "skipped": 0.0,
@@ -3322,14 +3461,16 @@ rrule = "FREQ=HOURLY"
                     "occurrences": 2,
                     "follow_ups": 0,
                     "expected_launches": 1.0,
-                    "expected_secs": 1800.0,
+                    "expected_secs": 1860.0,
+                    "expected_preparation_secs": 60.0,
                     "expected_usd": 0.5,
                 },
                 "candidate": {
                     "occurrences": 4,
                     "follow_ups": 0,
                     "expected_launches": 2.0,
-                    "expected_secs": 3600.0,
+                    "expected_secs": 3720.0,
+                    "expected_preparation_secs": 120.0,
                     "expected_usd": 1.0,
                 },
             })
@@ -3350,6 +3491,7 @@ rrule = "FREQ=HOURLY"
                 "follow_ups": 0,
                 "expected_launches": null,
                 "expected_secs": null,
+                "expected_preparation_secs": null,
                 "expected_usd": null,
             })
         );

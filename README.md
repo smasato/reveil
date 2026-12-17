@@ -313,9 +313,12 @@ reveil --json schedule --next 7d --group-by hour --estimate-load
 
 予定が集中する時間と、実際に枠が埋まりそうな時間は区別してください。
 
-- `expected_secs` と `slot_use` は、その時間帯に予定した実行の全所要時間と、利用可能な枠に対する割合です。`unestimated` があれば推定できた分だけを集計し、全件が推定不能なら `null` です。
+- `expected_secs` は、その時間帯に予定した実行が枠を使う合計秒数です。`slot_use` は利用可能な枠に対する割合です。`unestimated` があれば推定できた分だけを集計し、全件が推定不能なら `null` です。
+- `expected_preparation_secs` は `expected_secs` のうち、omp の起動前に使う秒数です。チェックだけで終了する回も含みます。たとえば 10 回とも 6 秒のチェックで対象なしなら、起動予測は 0 回でも全体の枠は合計 60 秒使います。`probe` で終了するなら、その間は名前付きリソースを使いません。
 - `buckets[].forecast.slots.use` は、実行中の作業、キュー、追加確認、時間帯をまたぐ作業を反映した枠の使用率です。たとえば 9:50 開始で 30 分かかる実行は、9 時台に 10 分、10 時台に 20 分を計上します。10 時台に新しい予定がなくても枠を使います。
 - `forecast.resources` はリソース別の稼働秒数、最大同時使用数、満杯の時間などを示します。`forecast.waits.longest` には待ち時間が長い順に最大 5 件、`forecast.beyond` には期間内に終わらない作業を載せます。
+
+起動前の負荷があるタスクでは、`load.tasks` に `expected_probe_secs`（リソース確保前）、`expected_stopped_secs`（確保後に omp を起動せず終了した回）、`expected_worktree_secs`（worktree の準備段階）も表示します。これらは範囲が重なります。合計には `expected_secs` を使ってください。リソースを待つ時間は枠の使用時間に含めません。
 
 起動率を使った予測であり、開始時刻の保証ではありません。推定から除いた件数は `forecast.unknown`、今後の使用量や人によるロック解除など予測に織り込めない条件は `forecast.not_projected` で確認します。
 
@@ -328,6 +331,8 @@ reveil --json simulate --against ./candidate/config.toml --next 7d
 `simulate` は同じ時刻と履歴を使い、現在の設定 `current` と候補 `candidate` を比較します。候補の隣の `tasks/` と `snippets/` も読みます。ファイルや予約を変更せず、タスクも起動しません。`--next` は 1 秒〜366 日、既定は `7d` です。
 
 `delta` は候補から現在の値を引いた差です。`expected_launches`、`expected_usd`、`waiting_secs` で起動数、費用、待ち時間を比べられます。`tasks` にはタスク別の差分と推定の根拠、`unknown` には実績や単価が不足したタスクなどを返します。
+
+`simulate` も起動前の負荷を含めます。チェックを `preflight` から `probe` に移す場合、`expected_preparation_secs` とリソースの使用時間は別に見てください。新しい段階の所要時間は、その段階の実績がたまるまで予測に反映されません。
 
 費用は直近の起動最大 20 件の実績を使います。`null` は不明、`unestimated` や `unpriced_launches` があれば合計は推定できた分だけです。`budget_usd` は期間にかかる暦日・週の予算額で、すでに使った分を引いた残額ではありません。`over_budget` は目安です。予算による停止を仮定して起動数や費用を切り下げることはありません。
 
@@ -438,7 +443,7 @@ Insights では過去 7・14・30 日を切り替えられます。`no_changes` 
 | 理由 | イベントの `kind` | 結果 |
 | --- | --- | --- |
 | omp が変更不要と報告 | `agent_no_changes` | `no_changes` |
-| 起動前チェックが終了コード 10 を返した | `preflight_empty` | `no_changes` |
+| 起動前チェックが終了コード 10 を返した、または[未調査の候補](#候補ごとに調査結果を記録する)がない | `preflight_empty` | `no_changes` |
 | 起動前チェックのキーと実行内容が前回と同じ | `preflight_unchanged` | `no_changes` |
 | `sources` に該当する変更なし | `sources_unchanged` | `no_changes` |
 | 使用量が少ないため先送り | `usage_deferred` | `skipped` |
@@ -611,7 +616,8 @@ reveil fleet schedule --next 12h
 | `thinking` | omp の設定 | `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`auto` |
 | `advisor_model` | omp の設定 | advisor のモデル。`provider/model:high` のように推論レベルも指定可 |
 | `resources` | `[]` | 実行中に各 1 枠を使うリソース名の配列 |
-| `preflight` | `[]` | worktree 作成前の[起動前チェック](#起動前チェック) |
+| `probe` | `[]` | `resources` の確保前の[起動前チェック](#起動前チェック) |
+| `preflight` | `[]` | `resources` の確保後、worktree 作成前の起動前チェック |
 | `worktree_preflight` | `[]` | worktree 作成後の起動前チェック |
 | `sources` | `[]` | [変更を調べるファイル](#対象ファイルに変更があるときだけ実行する)の glob 配列。空なら判定しない |
 | `inputs` | `[]` | [再判定の対象にする外部ファイル](#外部ファイルの変更で再判定する)のパスの配列 |
@@ -711,7 +717,7 @@ reveil task add weekly-check --file checks \
 
 `task set`、`task enable`、`task disable`、`task remove` は定義元のファイルを更新します。`reveil task remove TASK` は確認後に設定だけを削除し、履歴は残します。非対話で削除する場合は `--yes` が必要です。
 
-`config set` と `task set` はコメントを保持し、全ファイルを合わせて検証してから書き込みます。`model`、`thinking`、`max_start_delay`、`max_unchecked` は値に `""` を渡すと個別指定を外せます。継承元に値があればその値に戻ります。`[usage]`、`resource_limits`、`resources`、`advisor_model`、両方の起動前チェック、`sources`、`usage_defer`、`pull`、`auto_clear_merged_pr` は TOML を直接編集してください。
+`config set` と `task set` はコメントを保持し、全ファイルを合わせて検証してから書き込みます。`model`、`thinking`、`max_start_delay`、`max_unchecked` は値に `""` を渡すと個別指定を外せます。継承元に値があればその値に戻ります。`[usage]`、`resource_limits`、`resources`、`advisor_model`、各段階の起動前チェック、`sources`、`usage_defer`、`pull`、`auto_clear_merged_pr` は TOML を直接編集してください。
 
 デーモンはファイルの追加・削除も含めて設定を再読み込みします。`[tasks.TASK]` の中の誤字、値の型違い、無効な予定などは、そのタスクだけを停止します。`status` の `task_config_errors` にタスク名と理由が出ます。設定を直すと再読み込みで復帰します。修正中は、保存済みの引き継ぎや追加確認をタスク削除として破棄しません。
 
@@ -943,7 +949,7 @@ measurement = 1
 
 テストだけなら `resources = ["tests"]`、計測も行うタスクなら `resources = ["tests", "measurement"]` を指定します。名前は ASCII 英数字と `._-` で付けます。未定義の名前や配列内の重複は設定エラーです。
 
-- 全体と必要なリソースの両方に空きがあるタスクから、予定時刻順に起動します。特定のリソースを待つ間も、ほかのタスクは先に進めます。
+- 全体と必要なリソースの両方に空きがあるタスクから、予定時刻順に起動します。特定のリソースを待つ間も、ほかのタスクは先に進めます。[`probe`](#起動前チェック) だけは全体の枠が空けば実行できます。
 - `run` は空きを待ちます。`resume` は空きがなければエラーになるため、後で再開してください。
 - 人の対応待ちは全体とリソースの枠を解放しますが、同じタスクのロックは保持します。人がタブで作業を続けると再び実行数に含め、上限に達している間は新しい自動実行を始めません。
 
@@ -967,12 +973,23 @@ omp に依頼する前に、実行できる状態か、作業対象があるか�
 
 | 設定 | 実行場所とタイミング | 1 コマンドの上限 | 実行ディレクトリ内のログ |
 | --- | --- | --- | --- |
-| `preflight` | `repo`。fetch と worktree 作成の前 | 60 秒 | `preflight.log` |
+| `probe` | `repo`。全体の枠を使い、`resources` の確保前 | 60 秒 | `probe.log` |
+| `preflight` | `repo`。`resources` の確保後、fetch と worktree 作成の前 | 60 秒 | `preflight.log` |
 | `worktree_preflight` | 新しい worktree。`wt` のフック完了後、タブ作成前 | 5 分 | `worktree-preflight.log` |
 
-たとえば `README.md` があるときだけ確認するには、タスクに `worktree_preflight = ["test -f README.md || exit 10"]` を追加します。最新のリモートの内容で判断するには、元のチェックアウトで動く `preflight` ではなく `worktree_preflight` を使います。
+たとえば、更新候補があるときだけ共有ブラウザを使う場合は、候補を探す処理とブラウザの確認を分けます。
 
-各コマンドはデーモンの環境で `/bin/sh -c` により順に実行します。同じリポジトリの `preflight` と reveil の fetch は同時に実行しません。`worktree_preflight` にはこの排他がないため、その中で起点のブランチを fetch しないでください。
+```toml
+resources = ["browser"]
+probe = ["$HOME/.config/reveil/bin/find-updates"]
+preflight = ["$HOME/.config/reveil/bin/check-browser"]
+```
+
+`find-updates` が `10` を返せばブラウザを確保せずに終了します。通過したら全体の枠をいったん返し、全体と `browser` の両方が空くのを待ちます。`probe` の結果は待つ間に古くなることがあります。共有リソースを使う操作や、作業直前に再確認したい条件は `preflight` に残してください。
+
+`probe` と `preflight` は元のチェックアウトで動きます。最新のリモートの内容で判断するには、たとえば `worktree_preflight = ["test -f README.md || exit 10"]` とします。
+
+各コマンドはデーモンの環境で `/bin/sh -c` により順に実行します。同じリポジトリの `probe`、`preflight`、reveil の fetch は同時に実行しません。`worktree_preflight` にはこの排他がないため、その中で起点のブランチを fetch しないでください。
 
 | 終了コード | その回の扱い |
 | --- | --- |
@@ -985,7 +1002,7 @@ omp に依頼する前に、実行できる状態か、作業対象があるか�
 
 外部 API から対象を取得できず、omp に判断を任せたい場合は `exit 11` を使います。後続のチェックが `10` やエラーを返した場合は、その結果で止まります。以前 `11` をエラーとして使っていたチェックは、停止させるなら `1` などに変更してください。
 
-両段階のチェックで次の環境変数を使えます。該当する情報がない変数は未設定です。
+どの段階のチェックでも次の環境変数を使えます。該当する情報がない変数は未設定です。
 
 | 環境変数 | 内容 |
 | --- | --- |
@@ -994,6 +1011,40 @@ omp に依頼する前に、実行できる状態か、作業対象があるか�
 | `REVEIL_FOLLOW_UP_KEY` / `REVEIL_FOLLOW_UP_REF` | 追加確認のキーと、指定があれば参照先 |
 | `REVEIL_MEMORY_PATH` | 引き継ぎがある場合に、起動時点の `task memory show` の内容を JSON で保存したファイル |
 | `REVEIL_PREFLIGHT_KEY` | チェックが比較用のキーを書き込むファイルのパス |
+| `REVEIL_CANDIDATES` | チェックが個別に調べる候補の JSON 配列を書き込むファイルのパス |
+
+### 候補ごとに調査結果を記録する
+
+一覧から毎回一部だけ調べる場合は、一覧全体を 1 つのキーにせず、候補ごとに識別子 `key` と、再調査が必要な変化を表す `fingerprint` を渡します。次の例では、チェックが `$REVEIL_CANDIDATES` に 2 件を書き、`0` で終了します。
+
+```json
+[
+  {"key":"src/a.ts","fingerprint":"v3"},
+  {"key":"src/b.ts","fingerprint":"v1"}
+]
+```
+
+配列は UTF-8 で 64 KiB、512 件まで。`key` は一覧内で一意にします。両方の文字列は各 1〜256 バイトで、前後の空白と制御文字は使えません。たとえばファイルの内容と CI の結果に基づいて判断するなら、両方を `fingerprint` に含めてください。
+
+reveil は未調査の候補だけを元の順序で `pending-candidates.json` に書き、ファイルの場所を omp に伝えます。チェックのログには調査済みの候補も含まれます。omp は `success` または `no_changes` の `result.json` に、判断が済んだ分だけを報告します。
+
+```json
+{
+  "outcome": "no_changes",
+  "summary": "a.ts は修正不要。b.ts は未調査。",
+  "artifacts": [],
+  "candidates": [
+    {"key":"src/a.ts","decision":"入力の上限は呼び出し側で検証済み","recheck_after":"7d"}
+  ]
+}
+```
+
+この例では次回も `b.ts` が残ります。`a.ts` は内容が変わるか 7 日経つと再び対象になります。`decision` は理由を含む 1 行（1〜1,024 バイト）、`recheck_after` は `1s`〜`30d` です。重複や今回の一覧にないキーなどの誤りがあると、`candidates` 全体を採用せず、実行結果は保存します。
+
+- `[]` または全件が調査済みなら、omp を起動せず `no_changes` になります。`probe` だけを設定し `sources` を使わない場合、リソース確保前に比較できます。後続のチェックがあれば、それらが通った後に比較します。
+- 一覧を書かなければ従来のキーや `sources` で比較します。一覧があれば全体のキーより優先します。読めない一覧や不正な形式は「対象なし」ではなく判定不能です。
+- 実行内容や `inputs` が変わると再評価します。`sources` も指定した場合は、作業の起点のコミットも比較に使います。手動実行と次回変更による実行では調査済みの候補も渡し、追加確認では一覧による絞り込みをしません。
+- `reveil --json show RUN_ID --events-only` の `preflight candidates selected` という記録で、今回渡す候補 `data.pending_candidates` と再利用した件数 `data.reused` を確認できます。
 
 ### 前回と同じ状態なら omp を起動しない
 
@@ -1005,7 +1056,7 @@ printf '%s\n' 'pino 10.4.0>10.4.1' > "$REVEIL_PREFLIGHT_KEY"
 
 すべてのチェックに通った後、同じタスクでキーを記録した直前の実行と比較します。前回が `no_changes` で、**キーと実行内容の両方が同じ**なら、omp を起動せず前回の結論を引き継ぎます。日数で採用条件が変わる場合は、その判定もキーに含めてください。
 
-実行内容は展開後のプロンプト、モデルと推論レベル、advisor、リポジトリと起点、両方の起動前チェック、`sources`、制限時間、omp に許可した次回変更の範囲、`follow_up` の設定から判定します。スニペットの内容を変えると再評価します。説明文や実行予定だけを変えても再評価しません。
+実行内容は展開後のプロンプト、モデルと推論レベル、advisor、リポジトリと起点、各段階の起動前チェック、`sources`、制限時間、omp に許可した次回変更の範囲、`follow_up` の設定から判定します。スニペットの内容を変えると再評価します。説明文や実行予定だけを変えても再評価しません。
 
 最後に書かれた内容を使います。空または空白だけならキーなしです。UTF-8 として読めないキーや、改行を含めて 64 KiB（65,536 バイト）を超えるキーは、`sources` だけで判断せず判定不能として扱います。比較時の判定不能は `history --reason preflight_inconclusive` で確認できます。次の比較でも、それ以前の判断は使いません。
 
@@ -1022,7 +1073,7 @@ inputs = ["~/.config/reveil/bin/check-deps", "~/.config/reveil/deps.toml"]
 
 `inputs` は絶対パスまたは `~/` で始まるパスの配列です。glob は展開しません。パスや内容が変わると、キーや `sources` が前回と同じでも再判定します。ファイルの作成・削除も変更です。読めないファイル、ディレクトリ、チェック中に変わった内容は判定不能として扱います。
 
-`inputs` だけでは起動を省きません。キーまたは `sources` と組み合わせてください。`inputs` の変更で引き継ぎ、追加確認、次回指定は失われません。
+`inputs` だけでは起動を省きません。候補一覧、キー、`sources` のいずれかと組み合わせてください。`inputs` の変更で引き継ぎ、追加確認、次回指定は失われません。
 
 ### 対象ファイルに変更があるときだけ実行する
 
@@ -1164,7 +1215,7 @@ omp が待機状態になっただけでは成功としません。reveil が指
 
 レポートは作業の完了時に書きます。途中の報告を残すと、omp が止まった時点で最終結果として扱われます。再開や人の返信後にも新しい報告が必要です。報告の欠落、必須項目の不備、JSON の構文エラー、1 MiB を超えるレポートは `unknown` になります。報告済みの対応待ちに advisor の返答だけが続いた場合は、未解決の `attention` を維持します。
 
-`success` / `no_changes` のときだけ、任意の [`next_run`](#omp-に次回を指定させる)、[`memory` と `follow_up`](#引き継ぎと追加確認)、[`hold`](#保留中の-pr-を引き継ぐ) を使えます。いずれかの値が不正でも、その項目だけを無視し、結果とほかの有効な項目を保存します。採用しなかった理由は `reveil show RUN_ID` のイベントで確認できます。
+`success` / `no_changes` のときだけ、任意の [`next_run`](#omp-に次回を指定させる)、[`memory` と `follow_up`](#引き継ぎと追加確認)、[`candidates`](#候補ごとに調査結果を記録する)、[`hold`](#保留中の-pr-を引き継ぐ) を使えます。いずれかの値が不正でも、その項目だけを無視し、結果とほかの有効な項目を保存します。採用しなかった理由は `reveil show RUN_ID` のイベントで確認できます。
 
 `success` / `no_changes` では結果と会話参照を保存し、実行タブを閉じて `wt remove` で worktree を片付けます。
 
@@ -1302,7 +1353,9 @@ reveil doctor --test-notification
 | `daemon.log` | LaunchAgent の標準出力と標準エラー |
 | `runs/RUN_ID/initial-prompt.txt` | 作業場所や報告方法を含む初回の指示全文 |
 | `runs/RUN_ID/memory.json` | 起動前チェックに渡す引き継ぎの写し。引き継ぎとチェックがある場合のみ作成 |
-| `runs/RUN_ID/*.log` | `preflight.log`、`setup.log`、`worktree-preflight.log`、`cleanup.log` |
+| `runs/RUN_ID/candidates.json` | 起動前チェックが書いた候補一覧 |
+| `runs/RUN_ID/pending-candidates.json` | 調査済みの候補を除いて omp に渡した一覧 |
+| `runs/RUN_ID/*.log` | `probe.log`、`preflight.log`、`setup.log`、`worktree-preflight.log`、`cleanup.log` |
 | `runs/RUN_ID/result.json` | 初回の結果レポート。`resume` 後は `segment-N/result.json` |
 | `runs/RUN_ID/sessions/` | omp が保存する実行の会話ファイル。SQLite には参照を保存 |
 | `runs/RUN_ID/launches/` | 起動ごとの記録、拡張が報告する `state.json`、拒否した再起動の `refusals.jsonl` |

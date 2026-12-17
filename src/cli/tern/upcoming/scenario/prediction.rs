@@ -830,6 +830,7 @@ rrule = "FREQ=DAILY;COUNT=1"
                 launched: 1,
                 rate: 1.0,
                 run_secs: 300.0,
+                ..Default::default()
             });
         }
         let mut queued = run("queued-12345678", "second", now, RunStatus::Queued);

@@ -156,6 +156,9 @@ impl Engine {
         let mut slots = Vec::new();
         for run in tracked.iter().filter(|run| occupies_slot(run)) {
             slots.push(run.id.as_str());
+            if !self.claims_resources(run) {
+                continue;
+            }
             for name in resources_of(config, run) {
                 if let Some(pool) = pools.get_mut(name) {
                     pool.holders.push(RunRef {
@@ -167,7 +170,7 @@ impl Engine {
         }
         let occupied = slots.len();
         let mut resources =
-            ResourceUse::new(config, tracked.iter().filter(|run| occupies_slot(run)));
+            self.resource_use(config, tracked.iter().filter(|run| occupies_slot(run)));
         let gates = self.gates();
         let mut runs = Vec::with_capacity(tracked.len());
         for run in &tracked {
@@ -193,6 +196,8 @@ impl Engine {
                     Admission::Start(task) => {
                         if room {
                             slots.push(run.id.as_str());
+                        }
+                        if room && !self.needs_probe(run, task) {
                             resources.hold(task);
                             for name in &task.resources {
                                 if let Some(pool) = pools.get_mut(name.as_str()) {

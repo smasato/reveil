@@ -50,7 +50,7 @@ impl Task {
     /// This tuple and suffix are the v1 continuity key. Capacity and schedule
     /// changes must not invalidate saved memory or pending follow-ups.
     pub(crate) fn execution_fingerprint(&self) -> String {
-        digest(
+        let existing = digest(
             &(
                 "reveil-task-v1",
                 &self.prompt,
@@ -67,7 +67,12 @@ impl Task {
                 self.reschedule,
             ),
             if self.follow_up { b"follow_up" } else { b"" },
-        )
+        );
+        if self.probe.is_empty() {
+            existing
+        } else {
+            digest(&("probe", existing, &self.probe), &[])
+        }
     }
 
     /// A manual run also commits to its launch destination and resource claims.
@@ -87,6 +92,7 @@ impl Task {
         field!("model", &self.model);
         field!("thinking", &self.thinking);
         field!("advisor_model", &self.advisor_model);
+        field!("probe", &self.probe);
         field!("preflight", &self.preflight);
         field!("worktree_preflight", &self.worktree_preflight);
         field!("sources", &self.sources);

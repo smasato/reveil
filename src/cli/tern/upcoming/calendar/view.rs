@@ -70,7 +70,9 @@ impl Totals {
                 if let Some(e) = estimate {
                     // Apportion expected load across civil days, not the
                     // unweighted height of the card or the wall-clock gap.
-                    self.load += entry.seconds() * e.rate;
+                    if e.duration() > 0. {
+                        self.load += entry.seconds() / e.duration() * e.load_secs();
+                    }
                 } else {
                     self.unknown += 1;
                 }
@@ -455,9 +457,9 @@ impl Calendar {
                     .child(html::div().class("cal-counts").children(count_buttons)),
             );
         }
-        let summary = ui::text(totals.summary()).tone(Tone::Muted).title(
-            "Matching slots in the displayed hours · expected load at the observed launch rate",
-        );
+        let summary = ui::text(totals.summary())
+            .tone(Tone::Muted)
+            .title("Matching slots in the displayed hours · expected load including preparation");
         let mut page = self.filters.toolbar(
             page.child(summary),
             placeholder,

@@ -117,6 +117,7 @@ fn a_zero_launch_rate_is_a_known_zero_not_a_missing_estimate() {
         launched: 0,
         rate: 0.,
         run_secs: 0.,
+        ..Default::default()
     }));
     calendar.push(&week, &skipped, week.start, week.start);
     calendar.refilter(false);
@@ -152,6 +153,7 @@ rrule = "FREQ=DAILY;COUNT=1"
         launched: 1,
         rate: 0.25,
         run_secs: 3600.,
+        ..Default::default()
     };
     calendar
         .add_plans(&week, &config.tasks["check"], None, Some(estimate))

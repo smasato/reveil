@@ -60,6 +60,7 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
         && has_check_column(conn, "reservation")?
         && has_check_column(conn, "expiry_warned")?
         && has_table(conn, "task_memory_fences")?
+        && has_table(conn, "candidate_memory")?
     {
         return Ok(());
     }
@@ -71,6 +72,17 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
             source_run TEXT NOT NULL REFERENCES runs(id),
             updated_at INTEGER NOT NULL,
             memory TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS candidate_memory (
+            task_id TEXT NOT NULL,
+            key TEXT NOT NULL,
+            definition TEXT NOT NULL,
+            scope TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            decision TEXT NOT NULL,
+            expires_at INTEGER NOT NULL,
+            source_run TEXT NOT NULL REFERENCES runs(id),
+            PRIMARY KEY (task_id, key)
         );
         CREATE TABLE IF NOT EXISTS follow_ups (
             task_id TEXT NOT NULL,
@@ -161,6 +173,10 @@ pub(super) fn withdraw(
     {
         record_memory_discard(conn, task_id, Some(run))?;
     }
+    conn.execute(
+        "DELETE FROM candidate_memory WHERE task_id=?1 AND source_run=?2",
+        params![task_id, run],
+    )?;
     checks::withdraw(conn, task_id, run, at)?;
     conn.execute(
         "UPDATE task_holds SET pr=NULL, head=NULL, reason=NULL, recorded_event=(SELECT max(id) FROM events)
@@ -487,6 +503,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         let states = tx.prepare(
             "SELECT task_id, fingerprint FROM task_memory
+             UNION SELECT task_id, definition FROM candidate_memory
              UNION SELECT task_id, fingerprint FROM follow_ups
              UNION SELECT json_extract(notice, '$.task_id'), json_extract(notice, '$.fingerprint')
              FROM notification_outbox WHERE notice IS NOT NULL AND
@@ -500,6 +517,12 @@ impl Store {
             }
             let task = tasks.get(&id);
             let (memory, follow_ups) = context_discard(task, &saved);
+            if memory {
+                tx.execute(
+                    "DELETE FROM candidate_memory WHERE task_id=?1 AND definition=?2",
+                    params![id, saved],
+                )?;
+            }
             if memory
                 && tx.execute(
                     "DELETE FROM task_memory WHERE task_id=?1 AND fingerprint=?2",

@@ -641,7 +641,7 @@ struct ScheduleCmd {
     /// Aggregate occurrences by local clock hour or day.
     #[usage(long, choices("hour", "day"))]
     group_by: Option<String>,
-    /// Estimate omp load using recent launch frequency and duration.
+    /// Estimate slot and resource use, including checks that stopped before omp.
     #[usage(long)]
     estimate_load: bool,
     /// With --json, emit only the worker identity and hourly forecast totals.

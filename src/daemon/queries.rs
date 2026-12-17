@@ -65,6 +65,7 @@ impl Engine {
             "base_remote": task.base_remote, "tern_session": config.settings.tern_session,
             "model": task.model, "thinking": task.thinking, "advisor_model": task.advisor_model,
             "timeout_secs": task.timeout_secs,
+            "probe_checks": task.probe.len(),
             "preflight_checks": task.preflight.len(),
             "worktree_preflight_checks": task.worktree_preflight.len(),
             "resources": task.resources, "occupied_slots": self.slots()?,

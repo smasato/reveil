@@ -18,6 +18,7 @@ impl Engine {
         next_run: Option<Result<NextRun, String>>,
         memory: Option<Result<Memory, String>>,
         request: Option<Result<FollowUpRequest, String>>,
+        candidates: Option<Result<Vec<preflight::candidates::Decision>, String>>,
     ) -> Result<()> {
         let at = run.finished_at.expect("committed report has a timestamp");
         let origin = self.store.run_follow_up(&run.id)?;
@@ -25,10 +26,10 @@ impl Engine {
             self.store
                 .resolve_follow_up_case(&run.task_id, &run.id, at)?;
         }
-        if next_run.is_none() && memory.is_none() && request.is_none() {
+        if next_run.is_none() && memory.is_none() && request.is_none() && candidates.is_none() {
             return Ok(());
         }
-        // All three fields affect future runs. Only the definition that
+        // All these fields affect future runs. Only the definition that
         // actually launched this run may receive those effects.
         let config = Arc::clone(&self.config);
         let task = match config.tasks.get(&run.task_id) {
@@ -45,6 +46,23 @@ impl Engine {
             }
             _ => Err("task definition changed or is unavailable"),
         };
+        if let Some(decisions) = candidates {
+            match task
+                .map_err(str::to_owned)
+                .and_then(|task| decisions.map(|items| (task, items)))
+            {
+                Ok((task, items)) => {
+                    self.store
+                        .decide_candidates(run, &task.execution_fingerprint(), items, at)?
+                }
+                Err(reason) => self.store.note(
+                    &run.id,
+                    at,
+                    &format!("candidates ignored: {reason}"),
+                    json!({}),
+                )?,
+            }
+        }
         let pulled = (next_run.is_some() || request.is_some()) && self.store.was_pulled(&run.id)?;
         let trigger = RunTrigger::from_launch(run, pulled, origin.is_some());
         if let Some(next) = next_run {

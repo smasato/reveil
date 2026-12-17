@@ -38,6 +38,27 @@ pub(crate) struct LaunchHistory {
     /// Total time those runs held an execution slot, over all their
     /// segments.
     pub busy: TimeDelta,
+    pub startup: Startup,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Startup {
+    /// A probe holds a slot but never a named resource.
+    pub probes: u32,
+    pub probing: TimeDelta,
+    /// Time holding resources in attempts that did not submit a prompt.
+    pub stops: u32,
+    pub stopped: TimeDelta,
+    /// Already included in `busy`: never add it to the total again.
+    pub before_prompt: TimeDelta,
+    /// Portion after worktree creation, up to submission or early stop.
+    pub worktree: TimeDelta,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeProgress {
+    Running,
+    Passed,
 }
 
 /// The runs a history samples.
@@ -71,7 +92,7 @@ fn sample_sql(sampled: Sampled) -> String {
          EXISTS (SELECT 1 FROM events WHERE run_id = runs.id \
           AND {KIND} = '{PULLED_KIND}'), \
          started_at, finished_at, segment, \
-         status IN ('success', 'no_changes', 'failed', 'timed_out'), native_session \
+         status IN ('success', 'no_changes', 'failed', 'timed_out'), native_session, first_started_at \
          FROM runs WHERE task_id = ?1 AND manual = 0 AND created_at >= ?2 \
          AND status NOT IN ('queued', 'starting', 'working', 'missed') \
          AND {check} (SELECT 1 FROM events WHERE run_id = runs.id \
@@ -203,11 +224,21 @@ fn slot_time(segments: &mut Statement<'_>, run_id: &str) -> Result<Option<i64>> 
     Ok(total)
 }
 
+/// Boundaries from the first startup only. A passed probe has its own
+/// elapsed duration because the wait before the next reservation is idle.
+const STAGES: &str = "SELECT
+    coalesce(max(CASE WHEN kind='probe_started' THEN 1 ELSE 0 END),0),
+    max(CASE WHEN kind='probe_passed' THEN json_extract(data,'$.probe_micros') END),
+    min(CASE WHEN kind='worktree_prepared' THEN at END),
+    min(CASE WHEN kind='prompt_submission_intent' THEN at END)
+    FROM (SELECT at, data, json_extract(data,'$.kind') AS kind FROM events WHERE run_id=?1)";
+
 /// What the rows of `runs`, a statement of [`sample_sql`], add up to for
 /// one task.
 fn sample(
     runs: &mut Statement<'_>,
     segments: &mut Statement<'_>,
+    stages: &mut Statement<'_>,
     task_id: &str,
     since: i64,
     limit: usize,
@@ -219,10 +250,22 @@ fn sample(
         if !row.get::<_, bool>(2)? {
             history.occurrences += 1;
         }
-        if !row.get::<_, bool>(1)? {
-            continue;
+        let launched: bool = row.get(1)?;
+        history.launched += u32::from(launched);
+        let id = row.get_ref(0)?.as_str()?;
+        let (probe, passed, prepared, submitted) = stages.query_row([id], |r| {
+            Ok((
+                r.get::<_, bool>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+            ))
+        })?;
+        let startup = &mut history.startup;
+        if let Some(micros) = passed {
+            startup.probes += 1;
+            startup.probing += TimeDelta::microseconds(micros.max(0));
         }
-        history.launched += 1;
         let (Some(started), Some(finished)) =
             (row.get::<_, Option<i64>>(3)?, row.get::<_, Option<i64>>(4)?)
         else {
@@ -231,7 +274,31 @@ fn sample(
         if finished < started {
             continue;
         }
-        let last: i64 = finished - started;
+        let last = finished - started;
+        let first = row
+            .get::<_, Option<i64>>(8)?
+            .unwrap_or(started)
+            .min(started);
+        let end = if launched {
+            submitted.unwrap_or(first)
+        } else {
+            finished
+        };
+        let end = end.clamp(first, finished);
+        if let Some(at) = prepared {
+            startup.worktree += TimeDelta::microseconds(end - at.clamp(first, end));
+        }
+        if !launched {
+            if probe && passed.is_none() {
+                startup.probes += 1;
+                startup.probing += TimeDelta::microseconds(last);
+            } else {
+                startup.stops += 1;
+                startup.stopped += TimeDelta::microseconds(last);
+            }
+            continue;
+        }
+        startup.before_prompt += TimeDelta::microseconds(end - first);
         // A run that ended with a result in its first segment held its slot
         // for all of it. Any other may have run in several segments, or
         // waited for a person inside one: its snapshots tell.
@@ -274,6 +341,36 @@ impl Store {
         Ok(TimeDelta::microseconds(elapsed))
     }
 
+    /// Passing a probe conditions both the queued continuation and its
+    /// resource reservation, until prompt submission makes the launch certain.
+    pub(crate) fn probe_progress(
+        &self,
+        tracked: &[RunRecord],
+    ) -> Result<HashMap<String, ProbeProgress>> {
+        let mut statement = self.conn.prepare_cached(
+            "SELECT json_extract(data,'$.kind') FROM events WHERE run_id=?1
+             AND json_extract(data,'$.kind') IN ('probe_started','probe_passed')
+             ORDER BY id DESC LIMIT 1",
+        )?;
+        let mut progress = HashMap::new();
+        for run in tracked.iter().filter(|run| {
+            run.segment == 0
+                && !run.prompt_submitted
+                && matches!(run.status, RunStatus::Starting | RunStatus::Queued)
+        }) {
+            let mut rows = statement.query([&run.id])?;
+            if let Some(row) = rows.next()? {
+                let stage = match row.get_ref(0)?.as_str()? {
+                    "probe_started" => ProbeProgress::Running,
+                    "probe_passed" => ProbeProgress::Passed,
+                    _ => continue,
+                };
+                progress.insert(run.id.clone(), stage);
+            }
+        }
+        Ok(progress)
+    }
+
     /// For each of `task_ids` with history, how its latest `limit` settled
     /// runs of `sampled` since `since` turned out. Manual runs say nothing
     /// about the schedule, and a missed record stands for an interval the
@@ -295,10 +392,11 @@ impl Store {
             .conn
             .prepare(SEGMENTS)
             .wrap_err("prepare run segments query")?;
+        let mut stages = self.conn.prepare(STAGES)?;
         let since = encode_time(since);
         let mut history = HashMap::new();
         for task_id in task_ids {
-            let entry = sample(&mut runs, &mut segments, task_id, since, limit)
+            let entry = sample(&mut runs, &mut segments, &mut stages, task_id, since, limit)
                 .wrap_err_with(|| format!("read launch history for {task_id}"))?;
             if entry != LaunchHistory::default() {
                 history.insert(task_id.to_owned(), entry);
@@ -462,7 +560,7 @@ mod tests {
     }
 
     #[test]
-    fn only_settled_scheduled_occurrences_count_and_only_started_ones_are_timed() {
+    fn settled_scheduled_occurrences_include_preflight_but_not_queue_waits_or_manual_runs() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = store(&dir);
         let ok = launched("ok", "job", minute(0), 600);
@@ -500,6 +598,11 @@ mod tests {
                 launched: 2,
                 timed: 1,
                 busy: TimeDelta::seconds(600),
+                startup: Startup {
+                    stops: 1,
+                    stopped: TimeDelta::seconds(5),
+                    ..Default::default()
+                },
             }
         );
         let all = store
@@ -540,8 +643,49 @@ mod tests {
                 launched: 1,
                 timed: 1,
                 busy: TimeDelta::seconds(300),
+                ..Default::default()
             }
         );
+    }
+
+    #[test]
+    fn setup_ends_at_submission_without_charging_the_resource_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let mut r = run("r", "job", minute(0), RunStatus::Queued);
+        store
+            .save_event(
+                &r,
+                "probe passed",
+                RunEvent::ProbePassed {
+                    probe_micros: 5_000_000,
+                },
+            )
+            .unwrap();
+        r.status = RunStatus::Starting;
+        r.started_at = Some(minute(10));
+        r.updated_at = minute(11);
+        store
+            .save_event(
+                &r,
+                "prepared",
+                RunEvent::WorktreePrepared { base_sha: "base" },
+            )
+            .unwrap();
+        r.updated_at = minute(12);
+        r.prompt_submitted = true;
+        store
+            .save_event(&r, "submit", RunEvent::PromptSubmissionIntent)
+            .unwrap();
+        r.status = RunStatus::Success;
+        r.finished_at = Some(minute(15));
+        r.updated_at = minute(15);
+        store.save(&r, "done").unwrap();
+        let sample = history(&store, "job", base(), 50);
+        assert_eq!(sample.busy, TimeDelta::minutes(5));
+        assert_eq!(sample.startup.probing, TimeDelta::seconds(5));
+        assert_eq!(sample.startup.before_prompt, TimeDelta::minutes(2));
+        assert_eq!(sample.startup.worktree, TimeDelta::minutes(1));
     }
 
     #[test]
@@ -582,6 +726,7 @@ mod tests {
                 launched: 2,
                 timed: 2,
                 busy: TimeDelta::seconds(300),
+                ..Default::default()
             }
         );
         assert_eq!(
@@ -599,6 +744,7 @@ mod tests {
                 launched: 1,
                 timed: 1,
                 busy: TimeDelta::seconds(3600),
+                ..Default::default()
             }
         );
     }
@@ -655,6 +801,7 @@ mod tests {
                 launched: 2,
                 timed: 2,
                 busy: TimeDelta::seconds(15 * 60 + 2 * 60),
+                ..Default::default()
             }
         );
     }
@@ -979,6 +1126,7 @@ mod tests {
                 launched: 2,
                 timed: 2,
                 busy: TimeDelta::seconds(240),
+                ..Default::default()
             }
         );
         // The window's first instant is inside it.

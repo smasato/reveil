@@ -4,6 +4,7 @@
 //! Unsupported schemas and corruption are errors, never empty history.
 
 mod budget;
+mod candidates;
 pub(crate) mod cleanup;
 pub(crate) mod compare;
 mod continuity;

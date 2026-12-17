@@ -11,7 +11,7 @@ use crate::config::Config;
 use crate::model::{Override, RunStatus, Task};
 use crate::paths::Paths;
 use crate::store::Store;
-use crate::store::timeline::{PendingCheck, Sampled};
+use crate::store::timeline::{PendingCheck, ProbeProgress, Sampled};
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeDelta, Utc};
 use eyre::Result;
 use serde_json::{Map, Value, json};
@@ -52,6 +52,7 @@ struct Load {
     known: usize,
     launches: f64,
     secs: f64,
+    preparation: f64,
 }
 
 impl Load {
@@ -61,6 +62,7 @@ impl Load {
             self.known += 1;
             self.launches += estimate.rate;
             self.secs += estimate.load_secs();
+            self.preparation += estimate.preparation_secs;
         }
     }
 
@@ -69,6 +71,7 @@ impl Load {
         self.known += other.known;
         self.launches += other.launches;
         self.secs += other.secs;
+        self.preparation += other.preparation;
         self
     }
 
@@ -161,24 +164,58 @@ impl<'a> Scenario<'a> {
         let (mut jobs, mut sources, mut holders) = (Vec::new(), Vec::new(), Vec::new());
         let (mut running, mut queued, mut locked) = (Vec::new(), Vec::new(), Vec::new());
         for (index, run) in estimates.tracked.iter().enumerate() {
-            let estimate = estimates.get(&run.task_id);
+            let progress = estimates.probes.get(&run.id);
+            let estimate = estimates.get(&run.task_id).map(|e| {
+                if progress == Some(&ProbeProgress::Passed) {
+                    e.after_probe()
+                } else {
+                    e
+                }
+            });
             if run.status.holds_slot() || run.awaiting_stop {
                 // A run is expected to last as long as its task's runs do
                 // on average. One that has outlasted them has no expected
                 // end.
-                let timed = estimate.filter(|estimate| estimate.launched > 0);
-                let remaining = timed
-                    .zip(run.started_at)
-                    .map(|(estimate, since)| estimate.run_secs - (now - since).as_seconds_f64())
-                    .filter(|remaining| *remaining > 0.0);
-                if let (Some(estimate), Some(remaining)) = (timed, remaining) {
-                    // Until its prompt is sent, preflight can still end it.
-                    let started = run.prompt_submitted || run.segment > 0;
-                    holders.push(Holder {
-                        task: place(&run.task_id),
-                        weight: if started { 1.0 } else { estimate.rate },
-                        until: now + TimeDelta::microseconds((remaining * 1e6) as i64),
-                    });
+                let mut remaining: Option<f64> = None;
+                if let Some((estimate, since)) = estimate.zip(run.started_at) {
+                    let task = place(&run.task_id);
+                    let elapsed = (now - since).as_seconds_f64();
+                    let mut reserve = |task, weight: f64, duration: f64| {
+                        let secs = duration - elapsed;
+                        if secs <= 0.0 || weight <= 0.0 {
+                            return None;
+                        }
+                        remaining = Some(remaining.unwrap_or_default().max(secs));
+                        let until = now + TimeDelta::microseconds((secs * 1e6) as i64);
+                        holders.push(Holder {
+                            task,
+                            weight,
+                            until,
+                        });
+                        Some(until)
+                    };
+                    if progress == Some(&ProbeProgress::Running) {
+                        if let Some(end) = reserve(None, 1.0, estimate.probe.secs)
+                            && let Some(task) = task
+                            && (estimate.rate > 0. || estimate.stopped.weight > 0.)
+                        {
+                            jobs.push(Job::new(
+                                end,
+                                task,
+                                false,
+                                Estimate {
+                                    probe: Default::default(),
+                                    ..estimate
+                                },
+                            ));
+                            sources.push(Source::Queued(index));
+                        }
+                    } else if run.prompt_submitted || run.segment > 0 {
+                        reserve(task, 1., estimate.run_secs);
+                    } else {
+                        reserve(task, estimate.rate, estimate.run_secs);
+                        reserve(task, estimate.stopped.weight, estimate.stopped.secs);
+                    }
                 }
                 running.push((index, remaining));
             } else if run.status == RunStatus::Queued && !run.released {
@@ -190,14 +227,8 @@ impl<'a> Scenario<'a> {
                 else {
                     continue;
                 };
-                if let Some(estimate) = estimate.filter(|estimate| estimate.rate > 0.0) {
-                    jobs.push(Job {
-                        due: run.scheduled_at.min(now),
-                        task,
-                        check: false,
-                        weight: estimate.rate,
-                        secs: estimate.run_secs,
-                    });
+                if let Some(estimate) = estimate.filter(|estimate| estimate.load_secs() > 0.0) {
+                    jobs.push(Job::new(run.scheduled_at.min(now), task, false, estimate));
                     sources.push(Source::Queued(index));
                 }
                 queued.push((index, estimate.is_some()));
@@ -206,16 +237,10 @@ impl<'a> Scenario<'a> {
             }
         }
         for (index, row) in upcoming.rows.iter().enumerate() {
-            if let Some(estimate) = row.estimate.filter(|estimate| estimate.rate > 0.0)
+            if let Some(estimate) = row.estimate.filter(|estimate| estimate.load_secs() > 0.0)
                 && let Some(task) = place(&row.task)
             {
-                jobs.push(Job {
-                    due: row.at,
-                    task,
-                    check: false,
-                    weight: estimate.rate,
-                    secs: estimate.run_secs,
-                });
+                jobs.push(Job::new(row.at, task, false, estimate));
                 sources.push(Source::Row(index));
             }
         }
@@ -256,16 +281,10 @@ impl<'a> Scenario<'a> {
             }
         }
         for (index, check) in checks.iter().enumerate() {
-            if let Some(estimate) = check.estimate.filter(|estimate| estimate.rate > 0.0)
+            if let Some(estimate) = check.estimate.filter(|estimate| estimate.load_secs() > 0.0)
                 && let Some(task) = place(&check.pending.check.task_id)
             {
-                jobs.push(Job {
-                    due: check.ready,
-                    task,
-                    check: true,
-                    weight: estimate.rate,
-                    secs: estimate.run_secs,
-                });
+                jobs.push(Job::new(check.ready, task, true, estimate));
                 sources.push(Source::Check(index));
             }
         }
@@ -361,6 +380,7 @@ impl<'a> Scenario<'a> {
             "unestimated": load.count - load.known,
             "expected_launches": load.known(load.launches),
             "expected_secs": load.known(load.secs),
+            "expected_preparation_secs": load.known(load.preparation),
             "pending": pending,
         })
     }
@@ -611,6 +631,7 @@ fn task_side(
         "follow_ups": loads[1].count,
         "expected_launches": all.known(all.launches),
         "expected_secs": all.known(all.secs),
+        "expected_preparation_secs": all.known(all.preparation),
         "expected_usd": usd,
     });
     if let Some(allowed) = allowance(task, now, until) {
@@ -645,6 +666,7 @@ fn summary(side: Side<'_>, prices: &BTreeMap<&str, [Price; 2]>) -> Value {
         "unestimated": all.count - all.known,
         "expected_launches": all.known(all.launches),
         "expected_secs": all.known(all.secs),
+        "expected_preparation_secs": all.known(all.preparation),
         "expected_usd": all.known(()).and(usd),
         "unpriced_launches": unpriced,
     });
@@ -654,11 +676,12 @@ fn summary(side: Side<'_>, prices: &BTreeMap<&str, [Price; 2]>) -> Value {
 }
 
 /// The numbers of a side that a comparison subtracts.
-const DELTAS: [(&str, &str); 10] = [
+const DELTAS: [(&str, &str); 11] = [
     ("occurrences", "/occurrences"),
     ("follow_ups", "/follow_ups"),
     ("expected_launches", "/expected_launches"),
     ("expected_secs", "/expected_secs"),
+    ("expected_preparation_secs", "/expected_preparation_secs"),
     ("expected_usd", "/expected_usd"),
     ("slot_busy_secs", "/forecast/slots/busy_secs"),
     ("slot_peak", "/forecast/slots/peak"),

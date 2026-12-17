@@ -46,6 +46,8 @@ fn event_reasons() -> impl Iterator<Item = (&'static str, &'static str)> {
         .filter(|&reason| reason != OutcomeReason::UnclassifiedNoChanges)
         .map(|reason| (reason.key(), reason_label(reason)))
         .chain([
+            ("probe_started", "Probe started"),
+            ("probe_passed", "Probe passed"),
             ("preflight_failed", "Preflight failed"),
             ("preflight_inconclusive", "Preflight inconclusive"),
             ("human_wait", "Waited for a reply"),

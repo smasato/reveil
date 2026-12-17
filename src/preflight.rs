@@ -1,5 +1,6 @@
 //! Task preflight: shell commands that must succeed before omp starts.
 //!
+//! `probe` checks run before acquiring named resources. Both `probe` and
 //! `preflight` checks run with the daemon's environment in the task
 //! repository, one after another, before any worktree exists. The daemon
 //! holds the repository guard (`worktree::repository_guard`) meanwhile, so a
@@ -43,6 +44,11 @@ pub const WORKTREE_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Environment variable naming the file a check may write its key to.
 pub const KEY_ENV: &str = "REVEIL_PREFLIGHT_KEY";
+
+pub(crate) mod candidates;
+
+/// Optional JSON array of independent `{key, fingerprint}` pairs, in priority order.
+pub const CANDIDATES_ENV: &str = "REVEIL_CANDIDATES";
 
 /// Environment variables naming the run a check decides for and its task.
 const RUN_ID_ENV: &str = "REVEIL_RUN_ID";
@@ -101,12 +107,17 @@ pub(crate) enum Seen {
         key: Option<String>,
         fingerprint: String,
     },
+    /// Only explicitly reviewed members of this list can be reused.
+    Candidates {
+        items: Vec<candidates::Candidate>,
+        fingerprint: String,
+    },
     /// Why omp must decide. No earlier decision applies to this run, and no
     /// later run may reuse one through it.
     Inconclusive(String),
 }
 
-/// One run's checks. Both stages share the key file, the environment that
+/// One run's checks. All stages share the key file, the environment that
 /// tells a check which run it decides for, and whatever keeps their verdict
 /// from being compared with an earlier run.
 pub(crate) struct Checks<'a> {
@@ -115,6 +126,8 @@ pub(crate) struct Checks<'a> {
     trigger: RunTrigger,
     follow_up: Option<&'a FollowUp>,
     key: PathBuf,
+    candidates: PathBuf,
+    pub(crate) pending: Option<PathBuf>,
     /// The task's memory as a private JSON file, when it has any.
     memory: Option<PathBuf>,
     /// A check exited with [`INCONCLUSIVE`].
@@ -137,7 +150,9 @@ impl<'a> Checks<'a> {
         dir: &Path,
         memory: Option<&TaskMemory>,
     ) -> Result<Self> {
-        let checked = !task.preflight.is_empty() || !task.worktree_preflight.is_empty();
+        let checked = !task.probe.is_empty()
+            || !task.preflight.is_empty()
+            || !task.worktree_preflight.is_empty();
         let memory = match memory {
             Some(memory) if checked => {
                 let path = dir.join("memory.json");
@@ -160,6 +175,8 @@ impl<'a> Checks<'a> {
             trigger,
             follow_up,
             key: dir.join("preflight.key"),
+            candidates: dir.join("candidates.json"),
+            pending: None,
             memory,
             inconclusive: false,
             before: None,
@@ -251,6 +268,7 @@ impl<'a> Checks<'a> {
             .arg(command)
             .current_dir(cwd)
             .env(KEY_ENV, &self.key)
+            .env(CANDIDATES_ENV, &self.candidates)
             .env(RUN_ID_ENV, self.run_id)
             .env(TASK_ID_ENV, &self.task.id)
             .env(TRIGGER_ENV, trigger_name(self.trigger));
@@ -289,9 +307,23 @@ impl<'a> Checks<'a> {
                 "a check exited with status {INCONCLUSIVE}"
             )));
         }
-        // A task without checks has nothing that writes a key, so a missing
-        // key is no doubt: its sources alone decide.
-        let key = if self.task.preflight.is_empty() && self.task.worktree_preflight.is_empty() {
+        // A whole-batch key cannot vouch for an unexamined item.
+        let checked = !self.task.probe.is_empty()
+            || !self.task.preflight.is_empty()
+            || !self.task.worktree_preflight.is_empty();
+        let candidates = if checked {
+            match candidates::read(&self.candidates) {
+                Ok(items) => items,
+                Err(error) => {
+                    return Ok(Seen::Inconclusive(format!(
+                        "invalid candidate list: {error}"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+        let key = if !checked || candidates.is_some() {
             None
         } else {
             match read_key(&self.key)? {
@@ -302,7 +334,7 @@ impl<'a> Checks<'a> {
                 }
             }
         };
-        if key.is_none() && !sources {
+        if key.is_none() && !sources && candidates.is_none() {
             return Ok(Seen::Nothing);
         }
         let fingerprint = match fingerprint(self.task) {
@@ -319,6 +351,9 @@ impl<'a> Checks<'a> {
             return Ok(Seen::Inconclusive(
                 "a task input changed while the checks ran".into(),
             ));
+        }
+        if let Some(items) = candidates {
+            return Ok(Seen::Candidates { items, fingerprint });
         }
         Ok(Seen::Inputs { key, fingerprint })
     }
@@ -540,6 +575,45 @@ mod tests {
             panic!("exit 10 means nothing to do");
         };
         assert!(silent.contains("`exit 10`"), "{silent}");
+    }
+
+    #[tokio::test]
+    async fn a_bad_candidate_list_never_suppresses_work_even_with_a_batch_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut task = task(dir.path());
+        task.probe = vec!["echo same > \"$REVEIL_PREFLIGHT_KEY\"".into()];
+        let mut checks = regular(&task, dir.path());
+        checks
+            .run(
+                &task.probe,
+                dir.path(),
+                &dir.path().join("probe.log"),
+                COMMAND_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        for bad in [
+            "[",
+            r#"[{"key":"x","fingerprint":""}]"#,
+            r#"[{"key":"x","fingerprint":"1"},{"key":"x","fingerprint":"2"}]"#,
+        ] {
+            std::fs::write(&checks.candidates, bad).unwrap();
+            assert!(matches!(checks.seen(false).unwrap(), Seen::Inconclusive(_)));
+        }
+        std::fs::write(&checks.candidates, "[]").unwrap();
+        assert!(
+            matches!(checks.seen(false).unwrap(), Seen::Candidates { items, .. } if items.is_empty())
+        );
+        checks
+            .run(
+                &["exit 11".into()],
+                dir.path(),
+                &dir.path().join("probe.log"),
+                COMMAND_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(checks.seen(false).unwrap(), Seen::Inconclusive(_)));
     }
 
     #[tokio::test]

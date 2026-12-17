@@ -920,6 +920,7 @@ fn settings(value: &Value) -> ui::Kv<()> {
         }
     }
     for (key, label) in [
+        ("probe", "Before resources"),
         ("preflight", "Preflight"),
         ("sources", "Sources"),
         ("inputs", "Inputs"),

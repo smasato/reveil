@@ -77,6 +77,9 @@ pub struct Task {
     pub advisor_model: Option<String>,
     pub rrule: String,
     pub dtstart: String,
+    /// Lightweight repository checks that need a slot but no named resources.
+    #[serde(default)]
+    pub probe: Vec<String>,
     /// Shell commands that must all succeed in `repo` before a run is
     /// prepared; otherwise the occurrence is skipped.
     #[serde(default)]

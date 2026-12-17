@@ -4,7 +4,7 @@ use crate::cli::tern::format_duration;
 use crate::model::RunRecord;
 use crate::paths::Paths;
 use crate::store::Store;
-use crate::store::timeline::{LaunchHistory, PendingCheck, Sampled};
+use crate::store::timeline::{LaunchHistory, PendingCheck, ProbeProgress, Sampled};
 use chrono::{DateTime, TimeDelta, Utc};
 use eyre::Result;
 use std::collections::{BTreeSet, HashMap};
@@ -16,7 +16,29 @@ pub(super) const WINDOW_DAYS: i64 = 30;
 /// History moves slowly next to the dashboard's refresh.
 const MAX_AGE: TimeDelta = TimeDelta::minutes(1);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Phase {
+    pub weight: f64,
+    pub secs: f64,
+}
+
+impl Phase {
+    fn measured(count: u32, total: TimeDelta, occurrences: u32) -> Self {
+        if count == 0 {
+            return Self::default();
+        }
+        Self {
+            weight: (f64::from(count) / f64::from(occurrences)).min(1.0),
+            secs: total.as_seconds_f64() / f64::from(count),
+        }
+    }
+
+    pub fn load(self) -> f64 {
+        self.weight * self.secs
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Estimate {
     /// Settled occurrences in the sample.
     pub occurrences: u32,
@@ -26,6 +48,10 @@ pub(super) struct Estimate {
     pub rate: f64,
     /// Mean seconds a started run kept its slot; 0 when none started.
     pub run_secs: f64,
+    pub probe: Phase,
+    pub stopped: Phase,
+    pub preparation_secs: f64,
+    pub worktree_secs: f64,
 }
 
 impl Estimate {
@@ -47,17 +73,50 @@ impl Estimate {
                 history.busy.as_seconds_f64() / f64::from(history.timed),
             )
         };
+        let startup = history.startup;
+        let probe = Phase::measured(startup.probes, startup.probing, history.occurrences);
+        let stopped = Phase::measured(startup.stops, startup.stopped, history.occurrences);
+        let before_prompt =
+            startup.before_prompt.as_seconds_f64() / f64::from(history.timed.max(1));
+        let preparation_secs = probe.load() + stopped.load() + rate * before_prompt;
+        let worktree_secs = startup.worktree.as_seconds_f64()
+            / f64::from(
+                history
+                    .occurrences
+                    .max(history.launched + startup.stops)
+                    .max(1),
+            );
         Some(Self {
             occurrences: history.occurrences,
             launched: history.launched,
             rate,
             run_secs,
+            probe,
+            stopped,
+            preparation_secs,
+            worktree_secs,
         })
     }
 
-    /// Expected seconds of omp time per occurrence.
+    /// Expected slot time. A launched run already includes its own setup.
     pub fn load_secs(&self) -> f64 {
-        self.rate * self.run_secs
+        self.probe.load() + self.stopped.load() + self.rate * self.run_secs
+    }
+
+    /// A queued continuation has already passed its probe. Condition the
+    /// remaining outcomes on reaching the resource reservation.
+    pub fn after_probe(mut self) -> Self {
+        self.probe = Phase::default();
+        let weight = self.rate + self.stopped.weight;
+        if weight > 0.0 {
+            self.rate /= weight;
+            self.stopped.weight /= weight;
+        }
+        self
+    }
+
+    pub fn duration(&self) -> f64 {
+        self.probe.secs + self.run_secs.max(self.stopped.secs)
     }
 }
 
@@ -107,6 +166,7 @@ pub(super) struct Estimates {
     /// Runs that hold a slot, wait for one or keep their task locked, in
     /// the order dispatch takes them.
     pub tracked: Vec<RunRecord>,
+    pub probes: HashMap<String, ProbeProgress>,
     read_at: Option<DateTime<Utc>>,
 }
 
@@ -166,6 +226,7 @@ impl Estimates {
         }
         self.pending = pending;
         self.tracked = store.tracked()?;
+        self.probes = store.probe_progress(&self.tracked)?;
         Ok(())
     }
 
@@ -209,11 +270,12 @@ mod tests {
             launched,
             timed,
             busy: TimeDelta::seconds(busy_secs),
+            ..Default::default()
         }
     }
 
     #[test]
-    fn a_task_that_never_starts_omp_costs_nothing_but_an_untimed_start_is_unknown() {
+    fn no_slot_use_costs_nothing_but_an_untimed_start_is_unknown() {
         let idle = Estimate::new(history(40, 0, 0, 0)).unwrap();
         assert_eq!((idle.rate, idle.load_secs()), (0.0, 0.0));
         // Started, still running or blocked: a zero cost would be a guess.

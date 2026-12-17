@@ -75,6 +75,7 @@ pub(super) struct Report {
     pub(super) memory: Option<Result<Memory, String>>,
     pub(super) follow_up: Option<Result<FollowUpRequest, String>>,
     pub(super) hold: Option<Result<HoldRequest, String>>,
+    pub(super) candidates: Option<Result<Vec<crate::preflight::candidates::Decision>, String>>,
 }
 
 /// An invalid optional field cannot discard the business result or another field.
@@ -97,6 +98,7 @@ pub(super) fn read_result(path: &Path) -> Result<Report> {
     let memory = fields.remove("memory");
     let follow_up = fields.remove("follow_up");
     let hold = fields.remove("hold");
+    let candidates = fields.remove("candidates");
 
     let result: RunResult = serde_json::from_value(value)?;
     if result.summary.trim().is_empty() {
@@ -122,6 +124,7 @@ pub(super) fn read_result(path: &Path) -> Result<Report> {
         memory: optional(memory).map(|field| field.and_then(validate_memory)),
         follow_up: optional(follow_up).map(|field| field.and_then(validate_follow_up)),
         hold: optional(hold).map(|field| field.and_then(validate_hold)),
+        candidates: optional(candidates),
     })
 }
 

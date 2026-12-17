@@ -172,7 +172,7 @@ impl Entry {
         match &self.source.kind {
             Kind::Plan {
                 estimate: Some(e), ..
-            } if e.launched > 0 => format!("Est. {}", span(e.run_secs)),
+            } if e.duration() > 0. => format!("Est. {}", span(e.duration())),
             Kind::Plan {
                 estimate: Some(_), ..
             } => "No launches".into(),
@@ -418,7 +418,7 @@ impl Calendar {
         estimate: Option<Estimate>,
     ) -> eyre::Result<()> {
         let duration = estimate.map_or(TimeDelta::zero(), |e| {
-            TimeDelta::microseconds((e.run_secs * 1_000_000.).round() as i64)
+            TimeDelta::microseconds((e.duration() * 1_000_000.).round() as i64)
         });
         // A long Sunday run may carry into Monday. scan_task excludes its
         // lower bound; a point exactly at Monday midnight belongs to this week.

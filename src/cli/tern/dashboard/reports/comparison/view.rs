@@ -86,7 +86,7 @@ struct Metric {
     basis: Basis,
 }
 
-const WORK: [Metric; 5] = [
+const WORK: [Metric; 6] = [
     Metric {
         label: "Scheduled occurrences",
         id: "occurrences",
@@ -109,9 +109,16 @@ const WORK: [Metric; 5] = [
         basis: Basis::Load,
     },
     Metric {
-        label: "Expected agent time",
+        label: "Expected slot time",
         id: "expected_secs",
         pointer: "/expected_secs",
+        unit: Unit::Duration,
+        basis: Basis::Load,
+    },
+    Metric {
+        label: "Of which preparation",
+        id: "expected_preparation_secs",
+        pointer: "/expected_preparation_secs",
         unit: Unit::Duration,
         basis: Basis::Load,
     },

@@ -68,6 +68,178 @@ async fn occurrence(engine: &mut Engine, task: &Task) -> (RunRecord, bool) {
 }
 
 #[tokio::test]
+async fn a_probe_releases_its_slot_until_the_resource_is_available_and_runs_once() {
+    let (_root, mut engine, task) = fixture();
+    limit_resources(&mut engine, 2, &[("device", 1)]);
+    let holder = holding(&mut engine, &task, "holder", &["device"]);
+    let held = active_run(&mut engine, &holder);
+    let task = configure(&mut engine, &task, |t| {
+        t.resources = vec!["device".into()];
+        t.probe = vec!["echo checked >> passes".into()];
+        t.preflight = vec!["echo acquired > acquired; exit 10".into()];
+    });
+    let (tx, mut rx) = mpsc::channel(8);
+    engine.worker_tx = tx;
+    let run = engine.enqueue(&task, Utc::now(), false).unwrap();
+    engine.dispatch().await.unwrap();
+    assert_eq!(engine.slots().unwrap(), 2);
+    assert!(!engine.claims_resources(&engine.record(&run.id).unwrap()));
+    engine.worker_event(rx.recv().await.unwrap()).await.unwrap();
+    engine.dispatch().await.unwrap();
+    assert_eq!(status(&engine, &run), RunStatus::Queued);
+    assert_eq!(engine.slots().unwrap(), 1);
+    assert!(!task.repo.join("acquired").exists());
+    assert!(engine.enqueue(&task, Utc::now(), false).is_err());
+    finish(&mut engine, &held, RunStatus::Success, "released");
+    engine.dispatch().await.unwrap();
+    assert!(engine.claims_resources(&engine.record(&run.id).unwrap()));
+    engine.worker_event(rx.recv().await.unwrap()).await.unwrap();
+    assert_eq!(status(&engine, &run), RunStatus::NoChanges);
+    assert_eq!(
+        std::fs::read_to_string(task.repo.join("passes")).unwrap(),
+        "checked\n"
+    );
+    assert!(task.repo.join("acquired").exists());
+    assert!(engine.workers.is_empty() && engine.probes.is_empty());
+}
+
+#[tokio::test]
+async fn probe_stops_without_a_resource_and_a_changed_task_cannot_resume() {
+    for (command, expected) in [
+        ("exit 10", RunStatus::NoChanges),
+        ("true", RunStatus::Cancelled),
+    ] {
+        let (_root, mut engine, task) = fixture();
+        limit_resources(&mut engine, 2, &[("device", 1)]);
+        let holder = holding(&mut engine, &task, "holder", &["device"]);
+        active_run(&mut engine, &holder);
+        let task = configure(&mut engine, &task, |t| {
+            t.resources = vec!["device".into()];
+            t.probe = vec![command.into()];
+        });
+        let (tx, mut rx) = mpsc::channel(8);
+        engine.worker_tx = tx;
+        let run = engine.enqueue(&task, Utc::now(), false).unwrap();
+        engine.dispatch().await.unwrap();
+        engine.worker_event(rx.recv().await.unwrap()).await.unwrap();
+        configure(&mut engine, &task, |t| t.prompt.push_str(" changed"));
+        engine.dispatch().await.unwrap();
+        assert_eq!(status(&engine, &run), expected);
+        assert!(engine.workers.is_empty() && engine.probes.is_empty());
+        assert_eq!(engine.slots().unwrap(), 1);
+    }
+}
+
+#[tokio::test]
+async fn only_reviewed_candidates_are_reused_across_restarts_and_batch_changes() {
+    let (_root, mut engine, task) = repository();
+    let task = configure(&mut engine, &task, |t| {
+        t.preflight = vec![
+            "cat batch > \"$REVEIL_CANDIDATES\"; echo same > \"$REVEIL_PREFLIGHT_KEY\"".into(),
+        ];
+    });
+    let batch = |items: &[(&str, &str)]| {
+        let list: Vec<_> = items
+            .iter()
+            .map(|(key, fingerprint)| json!({"key":key,"fingerprint":fingerprint}))
+            .collect();
+        std::fs::write(task.repo.join("batch"), json!(list).to_string()).unwrap();
+    };
+    batch(&[("one", "v1"), ("two", "v1")]);
+    let mut run = engine.enqueue(&task, Utc::now(), false).unwrap();
+    engine.reserve_slot(&mut run, &task, Utc::now()).unwrap();
+    // Stop at the worktree stand-in after selecting the real manifest.
+    let done = drive(&mut engine, &run, None).await;
+    assert_eq!(done.status, RunStatus::Failed);
+    let pending = |run: &RunRecord| -> Value {
+        serde_json::from_slice(
+            &std::fs::read(run.result_path.with_file_name("pending-candidates.json")).unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(pending(&run).as_array().unwrap().len(), 2);
+    let run = working_run(&mut engine, run);
+    let done = report(&mut engine, &run, r#"{"outcome":"no_changes","summary":"checked one","candidates":[{"key":"one","decision":"not applicable","recheck_after":"7d"}]}"#).await;
+    assert_eq!(done.status, RunStatus::NoChanges);
+    let tools = engine.tools.clone();
+    let mut engine = engine_for(engine.paths.clone(), (*engine.config).clone());
+    engine.tools = tools;
+    engine.recover().await.unwrap();
+    batch(&[("two", "v1"), ("one", "v1"), ("three", "v1")]);
+    let (next, started) = occurrence(&mut engine, &task).await;
+    assert!(started);
+    assert_eq!(
+        pending(&next),
+        json!([{"key":"two","fingerprint":"v1"},{"key":"three","fingerprint":"v1"}])
+    );
+    batch(&[("one", "v1")]);
+    assert!(!occurrence(&mut engine, &task).await.1);
+    batch(&[("one", "v2")]);
+    assert!(occurrence(&mut engine, &task).await.1);
+}
+
+#[tokio::test]
+async fn only_valid_successful_decisions_last_until_the_recheck_boundary() {
+    use crate::preflight::candidates::Candidate;
+    for (outcome, extra, reused) in [
+        ("success", "", true),
+        ("failed", "", false),
+        (
+            "no_changes",
+            r#",{"key":"other","decision":"x","recheck_after":"1d"}"#,
+            false,
+        ),
+        (
+            "no_changes",
+            r#",{"key":"first","decision":"x","recheck_after":"1d"}"#,
+            false,
+        ),
+        (
+            "success",
+            r#",{"key":"second","decision":"x","recheck_after":"31d"}"#,
+            false,
+        ),
+    ] {
+        let (_root, mut engine, task) = fixture();
+        let mut first = engine.enqueue(&task, Utc::now(), false).unwrap();
+        engine.reserve_slot(&mut first, &task, Utc::now()).unwrap();
+        let offer = || {
+            ["first", "second"]
+                .map(|key| Candidate {
+                    key: key.into(),
+                    fingerprint: "v1".into(),
+                })
+                .into()
+        };
+        let scope = task.execution_fingerprint();
+        engine
+            .store
+            .offer_candidates(&first, &scope, offer(), Utc::now())
+            .unwrap();
+        let first = working_run(&mut engine, first);
+        let body = format!(
+            r#"{{"outcome":"{outcome}","summary":"checked","candidates":[{{"key":"first","decision":"checked","recheck_after":"1h"}}{extra}]}}"#
+        );
+        let done = report(&mut engine, &first, &body).await;
+        assert_ne!(done.status, RunStatus::Unknown);
+        let expiry = done.finished_at.unwrap() + TimeDelta::hours(1);
+        let mut next = new_record(&task, &engine.paths, expiry, false);
+        engine.persist(&mut next, "next").unwrap();
+        let before = engine
+            .store
+            .offer_candidates(&next, &scope, offer(), expiry - TimeDelta::seconds(1))
+            .unwrap();
+        assert_eq!(before.iter().any(|item| item.key == "first"), !reused);
+        assert!(before.iter().any(|item| item.key == "second"));
+        let after = engine
+            .store
+            .offer_candidates(&next, &scope, offer(), expiry)
+            .unwrap();
+        assert_eq!(after.len(), 2);
+    }
+}
+
+#[tokio::test]
 async fn checkout_access_failures_are_scoped_at_the_failing_operation() {
     for (commands, expected) in [(vec!["true".into()], Scope::Task), (vec![], Scope::Repo)] {
         let (root, mut engine, task) = fixture();

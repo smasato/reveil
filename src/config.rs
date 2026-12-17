@@ -27,6 +27,7 @@
 //! # follow_up = true permits up to 3 extra checks per chain within 7 days
 //! # usage_defer = false keeps scheduled runs from waiting on [usage]
 //! # pull = false keeps [usage] from starting the task early
+//! # probe = ["check-for-work"] runs in repo before reserving named resources
 //! # resources = ["browser"] names the [settings.resource_limits] entries a
 //! # run holds while it runs; a full resource keeps the run queued (file-only)
 //! # auto_clear_merged_pr = true releases a run that waits for a human once
@@ -246,6 +247,7 @@ struct RawDefaults {
     model: Option<String>,
     thinking: Option<String>,
     advisor_model: Option<String>,
+    probe: Option<Vec<String>>,
     preflight: Option<Vec<String>>,
     worktree_preflight: Option<Vec<String>>,
     reschedule: Option<bool>,
@@ -290,6 +292,7 @@ struct RawTask {
     model: Option<String>,
     thinking: Option<String>,
     advisor_model: Option<String>,
+    probe: Option<Vec<String>>,
     preflight: Option<Vec<String>>,
     worktree_preflight: Option<Vec<String>>,
     reschedule: Option<bool>,
@@ -1130,6 +1133,7 @@ fn build_task(
         }
         Ok(commands.cloned().unwrap_or_default())
     };
+    let probe = checks("probe", pick!(probe))?;
     let preflight = checks("preflight", pick!(preflight))?;
     let worktree_preflight = checks("worktree_preflight", pick!(worktree_preflight))?;
     // Inherited lists were already checked with their `[defaults]`.
@@ -1203,6 +1207,7 @@ fn build_task(
         advisor_model,
         rrule,
         dtstart,
+        probe,
         preflight,
         worktree_preflight,
         reschedule,

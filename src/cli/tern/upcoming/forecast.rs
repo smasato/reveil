@@ -1,9 +1,9 @@
 //! The expected load held against what the daemon can run at once: the
 //! execution slots and the resources of `[settings.resource_limits]`.
 //!
-//! This is an expected value, not a dispatch plan. A run that starts omp
-//! with chance `p` counts as the share `p` of a run: it takes that much of a
-//! slot, and of each resource its task names, for its task's mean run time.
+//! This is an expected value, not a dispatch plan. Each outcome holds its
+//! observed share of a slot for its mean duration. A probe uses no named
+//! resources; its continuation competes for them only when the probe ends.
 //! Shares queue the way the daemon dispatches. The oldest goes first, one
 //! that waits for a resource lets those behind it pass, an extra check goes
 //! after the ordinary queue, and an occurrence that comes due while an
@@ -13,6 +13,7 @@
 //! understates the waiting: runs that only sometimes start collide more
 //! often than their shares do.
 
+use super::estimate::{Estimate, Phase};
 use chrono::{DateTime, Utc};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -57,6 +58,22 @@ pub(super) struct Job {
     pub weight: f64,
     /// Seconds a started run holds its slot.
     pub secs: f64,
+    probe: Phase,
+    stopped: Phase,
+}
+
+impl Job {
+    pub fn new(due: DateTime<Utc>, task: usize, check: bool, estimate: Estimate) -> Self {
+        Self {
+            due,
+            task,
+            check,
+            weight: estimate.rate,
+            secs: estimate.run_secs,
+            probe: estimate.probe,
+            stopped: estimate.stopped,
+        }
+    }
 }
 
 /// A run that holds its slot when the window starts.
@@ -130,6 +147,17 @@ pub(super) struct Projection {
 struct Waiting {
     job: usize,
     weight: f64,
+    secs: f64,
+    arrived: i64,
+    probing: bool,
+    delayed: bool,
+}
+
+struct Running {
+    weight: f64,
+    task: Option<usize>,
+    /// Only a slot-only probe can return to the queue.
+    continuation: Option<(usize, bool)>,
 }
 
 /// The queued shares of one task's ordinary runs, or of its checks.
@@ -157,7 +185,7 @@ struct Sim<'a> {
     /// Started shares by when they end, with their place in `shares`.
     running: BinaryHeap<Reverse<(i64, usize)>>,
     /// Each started share and the task whose resources it holds.
-    shares: Vec<(f64, Option<usize>)>,
+    shares: Vec<Running>,
     /// A line for the ordinary runs of each task, then one for the checks
     /// of each.
     lines: Vec<Line>,
@@ -185,10 +213,10 @@ impl Sim<'_> {
     }
 
     /// Start a share of a run of `task` that ends at `until`.
-    fn start(&mut self, task: Option<usize>, weight: f64, until: i64) {
-        self.hold(task, weight);
+    fn start(&mut self, run: Running, until: i64) {
+        self.hold(run.task, run.weight);
         self.running.push(Reverse((until, self.shares.len())));
-        self.shares.push((weight, task));
+        self.shares.push(run);
     }
 
     /// Give back what the shares that end by `at` held.
@@ -197,8 +225,21 @@ impl Sim<'_> {
             && until <= at
         {
             self.running.pop();
-            let (weight, task) = self.shares[share];
+            let Running {
+                weight,
+                task,
+                continuation,
+            } = self.shares[share];
             self.hold(task, -weight);
+            if let Some((job, delayed)) = continuation {
+                self.enqueue(
+                    job,
+                    at,
+                    weight / self.jobs[job].probe.weight,
+                    false,
+                    delayed,
+                );
+            }
         }
     }
 
@@ -241,24 +282,47 @@ impl Sim<'_> {
     /// Put job `index` in its task's line.
     fn arrive(&mut self, index: usize) {
         let job = &self.jobs[index];
-        let checks = if job.check {
-            self.capacity.tasks.len()
+        let queued = if job.check {
+            0.0
         } else {
-            0
+            self.lines[job.task].weight.min(1.0)
         };
-        let line = &mut self.lines[job.task + checks];
-        let mut weight = job.weight;
-        if !job.check {
-            // The daemon skips an occurrence at the task lock while an
-            // earlier run of its task is queued.
-            let queued = line.weight.min(1.0);
-            self.out.skipped += weight * queued;
-            weight -= weight * queued;
-        }
-        if weight > EPS {
-            line.entries.push_back(Waiting { job: index, weight });
-            line.weight += weight;
-            self.waiting += 1;
+        self.out.skipped += job.weight * queued;
+        self.enqueue(
+            index,
+            self.clock,
+            1.0 - queued,
+            job.probe.weight > EPS,
+            false,
+        );
+    }
+
+    fn enqueue(&mut self, index: usize, arrived: i64, scale: f64, probing: bool, delayed: bool) {
+        let job = &self.jobs[index];
+        let line = &mut self.lines[job.task + usize::from(job.check) * self.capacity.tasks.len()];
+        let mut push = |phase: Phase| {
+            let weight = phase.weight * scale;
+            if weight > EPS {
+                line.entries.push_back(Waiting {
+                    job: index,
+                    weight,
+                    secs: phase.secs,
+                    arrived,
+                    probing,
+                    delayed,
+                });
+                line.weight += weight;
+                self.waiting += 1;
+            }
+        };
+        if probing {
+            push(job.probe);
+        } else {
+            push(Phase {
+                weight: job.weight,
+                secs: job.secs,
+            });
+            push(job.stopped);
         }
     }
 
@@ -298,7 +362,12 @@ impl Sim<'_> {
             .collect();
         while let Some(Reverse((_, _, _, index))) = heads.pop() {
             let task = index % tasks;
-            let (room, pool) = self.room(task);
+            let probing = self.lines[index].entries[0].probing;
+            let (room, pool) = if probing {
+                (self.capacity.slots as f64 - self.held[0], 0)
+            } else {
+                self.room(task)
+            };
             let line = &mut self.lines[index];
             if room <= EPS {
                 line.kept_by = pool;
@@ -307,6 +376,8 @@ impl Sim<'_> {
             }
             let entry = line.entries.front_mut().expect("a listed line holds a run");
             let (job, share) = (entry.job, entry.weight.min(room));
+            let (secs, delayed) = (entry.secs, entry.delayed);
+            let waited = (at - entry.arrived) as f64 / 1e6;
             entry.weight -= share;
             let rest = entry.weight;
             line.weight -= share;
@@ -322,15 +393,24 @@ impl Sim<'_> {
                 // against.
                 None => line.weight = 0.0,
             }
-            let run = &jobs[job];
-            let waited = (at - run.due.timestamp_micros().max(self.edges[0])) as f64 / 1e6;
-            self.start(Some(task), share, at + (run.secs * 1e6).round() as i64);
+            self.start(
+                Running {
+                    weight: share,
+                    task: (!probing).then_some(task),
+                    continuation: probing.then_some((job, delayed || waited > 0.0)),
+                },
+                at + (secs * 1e6).round() as i64,
+            );
             let started = &mut self.started[job];
-            started.0 += share;
+            if probing || jobs[job].probe.weight <= EPS {
+                started.0 += share;
+            }
             if waited > 0.0 {
                 started.1 += share * waited;
                 started.2 = kept_by;
-                self.out.delayed += share;
+                if !delayed {
+                    self.out.delayed += share;
+                }
             }
         }
     }
@@ -342,7 +422,7 @@ impl Sim<'_> {
             .running
             .iter()
             .map(|&Reverse((until, share))| {
-                self.shares[share].0 * (until - end).max(0) as f64 / 1e6
+                self.shares[share].weight * (until - end).max(0) as f64 / 1e6
             })
             .sum();
         self.out.unstarted = self.lines.iter().map(|line| line.weight).sum();
@@ -364,8 +444,9 @@ impl Sim<'_> {
             .lines
             .iter()
             .filter_map(|line| {
-                let job = line.entries.front()?.job;
-                let arrived = self.jobs[job].due.timestamp_micros().max(self.edges[0]);
+                let entry = line.entries.front()?;
+                let job = entry.job;
+                let arrived = entry.arrived;
                 (arrived < end).then_some((arrived, job, line.kept_by))
             })
             .min()
@@ -423,7 +504,14 @@ pub(super) fn project(
     for holder in holders {
         let until = holder.until.timestamp_micros();
         if until > start && holder.weight > EPS {
-            sim.start(holder.task, holder.weight, until);
+            sim.start(
+                Running {
+                    task: holder.task,
+                    weight: holder.weight,
+                    continuation: None,
+                },
+                until,
+            );
         }
     }
     // Stable: runs due at the same instant keep the order they came in.
@@ -472,6 +560,8 @@ mod tests {
             check: false,
             weight,
             secs,
+            probe: Phase::default(),
+            stopped: Phase::default(),
         }
     }
 
@@ -588,6 +678,25 @@ mod tests {
         assert_eq!(projection.pools[0].busy, 3660.0);
         assert_eq!(projection.longest, [delay(1, 3000.0, 0)]);
         assert_eq!(projection.unstarted, 0.0);
+    }
+
+    #[test]
+    fn a_probe_can_finish_while_a_resource_is_full_and_only_its_continuation_waits() {
+        let cap = capacity(2, &[1], &[&[0], &[0]]);
+        let mut checked = job(1, 0, 0.25, 60.);
+        checked.probe = Phase {
+            weight: 1.,
+            secs: 10.,
+        };
+        checked.stopped = Phase {
+            weight: 0.75,
+            secs: 4.,
+        };
+        let out = project(&cap, &[], &[job(0, 0, 1., 30.), checked], &[at(0), at(120)]);
+        assert_eq!(out.pools[0].busy, 58.);
+        assert_eq!(out.pools[1].busy, 48.);
+        assert_eq!(out.pools[1].waiting, 20.);
+        assert_eq!(out.longest, [delay(1, 20., 1)]);
     }
 
     #[test]

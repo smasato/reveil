@@ -926,7 +926,8 @@ fn preview_details(preview: &Value) -> ui::Col<()> {
         .item(
             "Checks",
             format!(
-                "{} preflight · {} worktree",
+                "{} probe · {} preflight · {} worktree",
+                field(preview, "probe_checks"),
                 field(preview, "preflight_checks"),
                 field(preview, "worktree_preflight_checks")
             ),

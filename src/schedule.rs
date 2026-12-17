@@ -415,6 +415,7 @@ mod tests {
             rrule: rrule.into(),
             dtstart: dtstart.into(),
             preflight: Vec::new(),
+            probe: Vec::new(),
             worktree_preflight: Vec::new(),
             sources: Vec::new(),
             inputs: Vec::new(),

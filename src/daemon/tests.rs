@@ -57,6 +57,7 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         rrule: "FREQ=DAILY".into(),
         dtstart: "2026-10-01T08:00:04".into(),
         preflight: Vec::new(),
+        probe: Vec::new(),
         worktree_preflight: Vec::new(),
         sources: Vec::new(),
         inputs: Vec::new(),
@@ -110,6 +111,7 @@ fn engine_for(paths: Paths, config: Config) -> Engine {
         terns: HashMap::new(),
         notifications: JoinSet::new(),
         workers: HashMap::new(),
+        probes: HashMap::new(),
         worker_tx,
         observation_failed: false,
         queue_waiting: 0,
@@ -1000,6 +1002,7 @@ async fn a_key_cannot_reuse_legacy_or_different_task_inputs() {
         |t| t.model = Some("provider/model".into()),
         |t| t.thinking = Some("high".into()),
         |t| t.advisor_model = Some("provider/advisor".into()),
+        |t| t.probe.push("check".into()),
         |t| t.preflight.push("refresh".into()),
         |t| t.worktree_preflight.push("validate".into()),
         |t| t.timeout_secs += 60,
@@ -2476,7 +2479,9 @@ async fn an_early_run_cannot_move_the_regular_schedule_with_next_run() {
             reason: None,
         }))
     };
-    engine.apply_context(&early, request(), None, None).unwrap();
+    engine
+        .apply_context(&early, request(), None, None, None)
+        .unwrap();
     assert!(engine.overrides.is_empty());
     assert_eq!(
         engine.next_due[&task.id],
@@ -2500,7 +2505,7 @@ async fn an_early_run_cannot_move_the_regular_schedule_with_next_run() {
     scheduled.finished_at = Some(now);
     engine.persist(&mut scheduled, "test run finished").unwrap();
     engine
-        .apply_context(&scheduled, request(), None, None)
+        .apply_context(&scheduled, request(), None, None, None)
         .unwrap();
     assert_eq!(engine.overrides[&task.id].due_at, now + TimeDelta::hours(2));
 }

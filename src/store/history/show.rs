@@ -11,7 +11,7 @@ use crate::store::{Store, decode_json, events::KIND};
 
 /// Every field an event has at its top level: those all events share, those
 /// a kind adds, and the `data` of a note.
-const FIELDS: [&str; 18] = [
+const FIELDS: [&str; 19] = [
     "version",
     "kind",
     "at",
@@ -25,6 +25,7 @@ const FIELDS: [&str; 18] = [
     "guard",
     "settings",
     "last_due",
+    "probe_micros",
     "fingerprint",
     "due_at",
     "source_run",
@@ -675,6 +676,8 @@ mod tests {
             RunEvent::FollowUpQueued {
                 follow_up: &follow_up,
             },
+            RunEvent::ProbeStarted,
+            RunEvent::ProbePassed { probe_micros: 42 },
             RunEvent::Launch {
                 fingerprint: "fingerprint",
             },
