@@ -71,7 +71,7 @@ impl Default for Compare {
 }
 
 impl Compare {
-    pub(super) fn path_empty(&self) -> bool {
+    fn path_empty(&self) -> bool {
         self.path.text().is_empty()
     }
 
@@ -111,7 +111,7 @@ impl Compare {
         event: Option<&Event>,
     ) -> bool {
         let changed = match (input, event) {
-            (_, Some(event @ Event::Focus(_))) if event.id() == Some(PATH) => {
+            (_, Some(Event::Focus(focus))) if focus.id == PATH => {
                 self.focused = true;
                 return true;
             }
@@ -175,6 +175,7 @@ impl Compare {
 
     pub(super) fn view(&self, page: ui::Col<()>) -> ui::Col<()> {
         let busy = self.cache.loading();
+        let path_empty = self.path_empty();
         let compare = ui::button("Run comparison")
             .key("compare-submit")
             .icon(Icon::Diff)
@@ -182,7 +183,7 @@ impl Compare {
             .keys(["enter"])
             .busy(busy)
             .on_click(());
-        let compare = if self.path_empty() {
+        let compare = if path_empty {
             compare.disabled("Enter a candidate config path first.")
         } else {
             compare
@@ -192,6 +193,7 @@ impl Compare {
             .aria("Candidate config path")
             .icon(Icon::Gear)
             .placeholder("/path/to/config.toml")
+            .keys(["/"])
             .title("Absolute, ~/…, or relative to the working directory.")
             .text(self.path.text())
             .cursor(self.path.caret())
@@ -226,10 +228,13 @@ impl Compare {
                             .child(compare),
                     ),
             )
-            .child(muted(if self.focused {
-                "Read-only preview · Enter to compare · Esc to stop editing"
-            } else {
-                "Read-only preview · / to edit the candidate path · Enter to compare"
+            .child(muted(match (self.focused, path_empty) {
+                (true, true) => "Read-only preview · Esc to stop editing",
+                (true, false) => "Read-only preview · Enter to compare · Esc to stop editing",
+                (false, true) => "Read-only preview",
+                (false, false) => {
+                    "Read-only preview · / to edit the candidate path · Enter to compare"
+                }
             }));
         match &self.cache.ready {
             Some(Ok(snapshot)) => view::comparison(page, snapshot),
@@ -240,10 +245,10 @@ impl Compare {
             ))),
             None if busy => page.child(summary().child(loading("Comparing configurations…"))),
             None => {
-                let (title, hint) = if self.path_empty() {
+                let (title, hint) = if path_empty {
                     (
                         "No candidate selected",
-                        "Enter a TOML path: absolute, ~/…, or relative to the working directory.",
+                        "Press / or Enter to enter a TOML path (absolute, ~/..., or relative to the working directory).",
                     )
                 } else {
                     (
@@ -260,17 +265,63 @@ impl Compare {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::tern::{dashboard::reports::Work, timestamp};
+    use crate::cli::tern::{
+        dashboard::reports::{Pane, Reports, Work},
+        timestamp,
+    };
     use serde_json::json;
     use std::{sync::mpsc, time::Duration};
     use tern_sdk::{
-        View,
+        Key, View,
         reconcile::Doc,
-        wire::{Change, Edit},
+        wire::{Change, Edit, Focus},
     };
 
     fn paths(dir: &std::path::Path) -> Paths {
         Paths::new(Some(dir.join("config.toml")), Some(dir.into())).unwrap()
+    }
+
+    #[test]
+    fn compare_only_captures_report_shortcuts_when_editing_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let compare = Input::Key(Key::named("4"));
+        let analytics = Input::Key(Key {
+            text: Some("1".into()),
+            ..Key::named("1")
+        });
+        let escape = Input::Key(Key::named("escape"));
+        let focus_events = [
+            Input::Key(Key::named("/")),
+            Input::Key(Key::named("enter")),
+            Input::Event(Event::Focus(Focus {
+                id: PATH.into(),
+                ..Focus::default()
+            })),
+        ];
+
+        for focus in focus_events {
+            let mut reports = Reports::default();
+
+            assert!(reports.handle(&paths, &compare));
+            assert!(reports.pane == Pane::Compare);
+            assert_eq!(reports.focus(), None);
+            assert!(reports.handle(&paths, &analytics));
+            assert!(reports.analytics());
+            assert!(reports.compare.path_empty());
+
+            assert!(reports.handle(&paths, &compare));
+            assert!(reports.handle(&paths, &focus));
+            assert_eq!(reports.focus(), Some(PATH));
+            assert!(reports.handle(&paths, &analytics));
+            assert!(reports.pane == Pane::Compare);
+            assert_eq!(reports.compare.path.text(), "1");
+
+            assert!(reports.handle(&paths, &escape));
+            assert_eq!(reports.focus(), None);
+            assert!(reports.handle(&paths, &analytics));
+            assert!(reports.analytics());
+        }
     }
 
     fn config(enabled: bool) -> String {

@@ -130,17 +130,24 @@ impl Period {
         } else {
             &report["attention"]
         };
-        let needs_action = count(&current["needs_action"]);
+        let attention_runs = items(&current["runs"]);
+        let (needs_action, non_action) = attention_breakdown(current, attention_runs);
+        let tone = if needs_action > 0 {
+            Tone::Warning
+        } else {
+            Tone::Neutral
+        };
+        let action = StatItem::new("Needs action now", needs_action.to_string()).tone(tone);
+        let action = match &non_action {
+            Some(note) => action.sub(format!("+{note}")),
+            None => action,
+        };
         let partial = spend["partial"] == true;
         let mut summary = summary.child(ui::stats([
             StatItem::new(runs, count(&overall["runs"]).to_string()),
             StatItem::new("Agent starts", count(&overall["agent_started"]).to_string()),
             StatItem::new("Spend (USD)", cost(&spend["cost_usd"], partial)).sub(cost_basis),
-            StatItem::new("Needs action now", needs_action.to_string()).tone(if needs_action > 0 {
-                Tone::Warning
-            } else {
-                Tone::Neutral
-            }),
+            action,
             StatItem::new(
                 "Active or queued now",
                 count(&report["active"]["count"]).to_string(),
@@ -165,7 +172,11 @@ impl Period {
                 count(&spend["unpriced_requests"]),
             )));
         }
-        let page = page.child(summary).child(current_attention(current));
+        let page = page.child(summary).child(current_attention(
+            attention_runs,
+            needs_action,
+            non_action.as_deref(),
+        ));
         match self {
             Self::Daily => page
                 .child(result_rows(
@@ -228,12 +239,21 @@ fn rows(
     icon: Icon,
     title: &str,
     data: &[Value],
-    (empty, hint): (&str, &str),
+    empty: (&str, &str),
     row: impl FnMut(&Value) -> ui::Col<()>,
 ) -> ui::Card<()> {
     let card = layout::card(title, icon)
         .key(key)
         .meta(format!("{} listed", data.len()));
+    row_items(card, data, empty, row)
+}
+
+fn row_items(
+    card: ui::Card<()>,
+    data: &[Value],
+    (empty, hint): (&str, &str),
+    row: impl FnMut(&Value) -> ui::Col<()>,
+) -> ui::Card<()> {
     if data.is_empty() {
         card.child(layout::empty(empty, Icon::Info, hint))
     } else {
@@ -279,12 +299,55 @@ fn result_rows(
     })
 }
 
-fn current_attention(attention: &Value) -> ui::Card<()> {
-    rows(
-        "current-attention",
-        Icon::Bell,
-        "Current attention",
-        items(&attention["runs"]),
+fn attention_breakdown(attention: &Value, runs: &[Value]) -> (u64, Option<String>) {
+    let needs_action = attention["needs_action"].as_u64().unwrap_or_else(|| {
+        runs.iter()
+            .filter(|run| {
+                !matches!(
+                    run["category"].as_str(),
+                    Some("waiting_for_merge" | "released")
+                )
+            })
+            .count() as u64
+    });
+    let counts = &attention["counts"];
+    let category_count = |category: &str| {
+        if counts.is_object() {
+            count(&counts[category])
+        } else {
+            runs.iter()
+                .filter(|run| run["category"].as_str() == Some(category))
+                .count() as u64
+        }
+    };
+    let waiting_for_merge = category_count("waiting_for_merge");
+    let released = category_count("released");
+    let non_action = match (waiting_for_merge, released) {
+        (0, 0) => None,
+        (waiting, 0) => Some(format!("{waiting} waiting for merge")),
+        (0, released) => Some(format!("{released} released")),
+        (waiting, released) => Some(format!("{waiting} waiting for merge · {released} released")),
+    };
+    (needs_action, non_action)
+}
+
+fn current_attention(runs: &[Value], needs_action: u64, non_action: Option<&str>) -> ui::Card<()> {
+    let total = runs.len();
+    let verb = if needs_action == 1 { "needs" } else { "need" };
+    let meta = match non_action {
+        _ if total == 0 => "0 listed".into(),
+        Some(note) => format!("{total} listed ({needs_action} {verb} action · {note})"),
+        None if total as u64 != needs_action => {
+            format!("{total} listed ({needs_action} {verb} action)")
+        }
+        None => format!("{total} listed"),
+    };
+    let card = layout::card("Current attention", Icon::Bell)
+        .key("current-attention")
+        .meta(meta);
+    row_items(
+        card,
+        runs,
         (
             "No runs awaiting review or merge",
             "Open Runs to see active or queued work.",
@@ -678,13 +741,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn resumed_results_and_artifacts_are_visible_without_counting_another_first_result() {
-        let value = json!({
-            "overall": {"runs": 0},
-            "resumed": [{"run_id": "nightly-1", "task_id": "nightly", "status": "success", "previous_status": "attention"}],
-            "artifacts": [{"run_id": "nightly-1", "task_id": "nightly", "url": "https://example.test/pull/1", "resumed": true}],
-        });
+    fn report_text(period: Period, value: Value) -> String {
         let cache = Cache {
             ready: Some(Ok(Snapshot {
                 value,
@@ -692,9 +749,64 @@ mod tests {
             })),
             ..Cache::default()
         };
-        let text = View::new()
-            .main(Period::Daily.view(ui::col(), &cache, false))
-            .plain(200);
+        View::new()
+            .main(period.view(ui::col(), &cache, false))
+            .plain(200)
+    }
+
+    #[test]
+    fn periodic_reports_explain_why_waiting_to_merge_does_not_need_action() {
+        let attention = json!({
+            "needs_action": 2,
+            "counts": {"needs_reply": 1, "failed": 1, "waiting_for_merge": 1},
+            "runs": [
+                {"category": "needs_reply"},
+                {"category": "failed"},
+                {"category": "waiting_for_merge"},
+            ],
+        });
+        for (period, value) in [
+            (Period::Daily, json!({"attention": &attention})),
+            (Period::Weekly, json!({"attention": {"current": attention}})),
+        ] {
+            let text = report_text(period, value);
+            assert!(text.contains("Needs action now: 2 (+1 waiting for merge)"));
+            assert!(
+                text.contains("Current attention  3 listed (2 need action · 1 waiting for merge)")
+            );
+        }
+    }
+
+    #[test]
+    fn current_attention_can_explain_released_runs_without_summary_counts() {
+        let text = report_text(
+            Period::Daily,
+            json!({
+                "attention": {
+                    "runs": [
+                        {"category": "needs_reply"},
+                        {"category": "waiting_for_merge"},
+                        {"category": "released"},
+                    ],
+                },
+            }),
+        );
+        assert!(text.contains("Needs action now: 1 (+1 waiting for merge · 1 released)"));
+        assert!(text.contains(
+            "Current attention  3 listed (1 needs action · 1 waiting for merge · 1 released)"
+        ));
+    }
+
+    #[test]
+    fn resumed_results_and_artifacts_are_visible_without_counting_another_first_result() {
+        let text = report_text(
+            Period::Daily,
+            json!({
+                "overall": {"runs": 0},
+                "resumed": [{"run_id": "nightly-1", "task_id": "nightly", "status": "success", "previous_status": "attention"}],
+                "artifacts": [{"run_id": "nightly-1", "task_id": "nightly", "url": "https://example.test/pull/1", "resumed": true}],
+            }),
+        );
         assert!(text.contains("First results: 0"));
         assert!(text.contains("Previous result: Attention"));
         assert!(text.contains("https://example.test/pull/1"));

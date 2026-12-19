@@ -54,15 +54,18 @@ fn dense_markers_open_only_the_group_and_keep_day_pagination_separate() {
     }
     calendar.refilter(false);
     let day = calendar.day();
-    let compact = day.bands(calendar.scale(160), 3);
+    let groups = |day: &Day, scale| {
+        day.bands(scale, 3)
+            .into_iter()
+            .flat_map(|band| band.lanes.into_iter().flatten())
+            .map(|block| block.rows)
+            .collect::<Vec<_>>()
+    };
+    let mut compact = groups(day, calendar.scale(160));
+    compact.sort_unstable_by_key(|rows| rows.start);
     assert_eq!(compact.len(), 24);
-    assert_eq!(compact[0].lanes[0][0].rows, 0..15);
-    let rows = compact
-        .iter()
-        .flat_map(|band| &band.lanes)
-        .flatten()
-        .flat_map(|block| block.rows.clone());
-    assert!(rows.eq(0..360));
+    assert_eq!(compact[0], 0..15);
+    assert!(compact.iter().cloned().flatten().eq(0..360));
     assert!(
         day.matching()
             .all(|e| e.seconds() == 0. && e.duration() == "No estimate")
@@ -70,7 +73,7 @@ fn dense_markers_open_only_the_group_and_keep_day_pagination_separate() {
     let id = day.at(300).id.clone();
     calendar.filters.selected = day.at(301).id.clone();
     calendar.key(&Key::named("+"));
-    assert!(calendar.day().bands(calendar.scale(160), 3).len() > compact.len());
+    assert!(groups(calendar.day(), calendar.scale(160)).len() > compact.len());
     let more = Event::Action(tern_sdk::wire::Action {
         act: format!("calendar-more:10:{id}"),
         ..Default::default()

@@ -516,8 +516,12 @@ impl Dashboard {
     }
 
     async fn handle(&mut self, paths: &Paths, input: Input<()>) -> Result<bool> {
+        let modal_open = self.picker.is_some()
+            || self.dialog.is_some()
+            || self.pending.is_some()
+            || self.visible_conflict().is_some();
         if matches!(&input, Input::Key(k) if k.is("ctrl+c")
-            || (k.is("q") && self.picker.is_none() && self.focus().is_none()))
+            || (k.is("q") && !modal_open && self.focus().is_none()))
         {
             return Ok(false);
         }
@@ -1033,16 +1037,10 @@ pub(in crate::cli) async fn open(paths: &Paths, start: Start) -> Result<()> {
             "calendar",
             Some(include_str!("upcoming/calendar/calendar.css")),
         )?;
-        // Tern's invisible column measurement row can widen the enclosing scroll pane.
         session.stylesheet(
             surface,
             "layout",
-            Some(
-                ".sf-table { overflow-x: clip; }
-                 [data-role='dashboard-body'] { height: 0; min-height: 0; overflow-y: auto; }
-                 [data-role='summary-link'] { cursor: pointer; border-radius: 5px; }
-                 [data-role='summary-link']:hover { background: color-mix(in srgb, currentColor 8%, transparent); }",
-            ),
+            Some(include_str!("dashboard/dashboard.css")),
         )?;
     }
     let (tab, history_filter) = match start {
@@ -1255,7 +1253,7 @@ mod tests {
     #[test]
     fn dashboard_tab_icon_only_appears_beside_the_narrow_tab_picker() {
         let app = Dashboard::default();
-        for cols in [91, 92] {
+        for cols in [103, 104] {
             let doc = tern_sdk::reconcile::Doc::from_view(app.view(cols)).unwrap();
             let nav = doc.regions()[0]
                 .as_ref()
@@ -1265,7 +1263,7 @@ mod tests {
                 .find(|node| node.id() == "main.nav")
                 .unwrap();
             let controls = nav.children();
-            if cols < 92 {
+            if cols < 104 {
                 assert_eq!(controls[0].kind(), "icon");
                 assert_eq!(controls[1].id(), "main.nav.switch-tab");
             } else {
@@ -1347,14 +1345,7 @@ mod tests {
         );
         app.pending =
             Action::from_event("Enable", Some(&json!({"id":"build"})), None, false, false);
-        check(
-            &app,
-            &[
-                ("ctrl+enter", "Enable"),
-                ("esc", "Keep disabled"),
-                ("q", "Quit"),
-            ],
-        );
+        check(&app, &[("ctrl+enter", "Enable"), ("esc", "Keep disabled")]);
     }
 
     #[tokio::test]
@@ -2677,7 +2668,7 @@ rrule = "FREQ=DAILY"
             ..Default::default()
         };
         reload(&mut app, &paths).await;
-        app.prepare_inspector(&paths, 120);
+        app.prepare_inspector(&paths, 132);
         let (id, at) = app
             .upcoming
             .visible(app.filter())
@@ -2694,10 +2685,10 @@ rrule = "FREQ=DAILY"
         app.handle(&paths, select("main.browser.list.upcoming"))
             .await
             .unwrap();
-        app.prepare_inspector(&paths, 120);
+        app.prepare_inspector(&paths, 132);
         assert!(app.browsing());
         assert_eq!(app.selected(), id);
-        assert!(app.view(120).plain(120).contains("Selected occurrence"));
+        assert!(app.view(132).plain(132).contains("Selected occurrence"));
         app.handle(&paths, Input::Key(Key::named("enter")))
             .await
             .unwrap();
@@ -2734,7 +2725,7 @@ rrule = "FREQ=DAILY"
         app.handle(&paths, Input::Key(Key::named("escape")))
             .await
             .unwrap();
-        app.prepare_inspector(&paths, 119);
+        app.prepare_inspector(&paths, 131);
         app.handle(&paths, select("main.body.upcoming"))
             .await
             .unwrap();

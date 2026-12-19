@@ -403,10 +403,10 @@ impl Tasks {
             rescheduled += usize::from(row.rescheduled);
             constrained += usize::from(self.constraints.contains_key(&row.id));
         }
-        let stat = |label, count: usize, tone, key: &'static str| {
+        let stat = |label, title, count: usize, tone, key: &'static str| {
             (
                 StatItem::new(label, count.to_string())
-                    .title("All configured tasks")
+                    .title(title)
                     .tone(tone),
                 if count > 0 { key } else { "" },
             )
@@ -422,19 +422,28 @@ impl Tasks {
             [
                 stat(
                     "All configured tasks",
+                    "All configured tasks",
                     self.rows.len(),
                     Tone::Neutral,
                     "summary-tasks-all",
                 ),
-                stat("Enabled", enabled, Tone::Success, "summary-tasks-enabled"),
+                stat(
+                    "Enabled",
+                    "Enabled tasks",
+                    enabled,
+                    Tone::Success,
+                    "summary-tasks-enabled",
+                ),
                 stat(
                     "Disabled",
+                    "Disabled tasks",
                     self.rows.len() - enabled,
                     Tone::Neutral,
                     "summary-tasks-disabled",
                 ),
                 stat(
                     "Rescheduled",
+                    "Tasks with a rescheduled next run",
                     rescheduled,
                     warning(rescheduled),
                     "summary-tasks-rescheduled",
@@ -444,6 +453,7 @@ impl Tasks {
             .chain(self.live_status.then(|| {
                 stat(
                     "Constrained",
+                    "Tasks with a live constraint",
                     constrained,
                     warning(constrained),
                     "summary-tasks-constrained",

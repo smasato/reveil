@@ -5,7 +5,7 @@ use super::Day;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
-const LABEL_PX: u32 = 19;
+pub(super) const LABEL_PX: u32 = 24;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -271,13 +271,13 @@ mod tests {
 
     #[test]
     fn custom_window_groups_end_at_wall_clock_boundaries() {
-        let (start, end) = (467, 517);
+        let (start, end) = (461, 517);
         let fraction = |minute| f64::from(minute) / 1440.;
         let position =
             |minute| (fraction(minute) - fraction(start)) / (fraction(end) - fraction(start));
         let day = markers((start..510).map(position));
-        let bands = day.bands(Zoom::Pct100.scale(start, end, 0), 1);
-        assert_eq!(rows(&bands), [0..13, 13..28, 28..43]);
+        let bands = day.bands(Zoom::Pct200.scale(start, end, 0), 1);
+        assert_eq!(rows(&bands), [0..9, 9..19, 19..29, 29..39, 39..49]);
     }
 
     #[test]
@@ -293,7 +293,10 @@ mod tests {
                     .eq((0..120).step_by(group_rows).map(|i| i..i + group_rows))
             );
             for block in bands.iter().flat_map(|band| band.lanes.iter().flatten()) {
-                assert!((block.bottom - block.top) * f64::from(scale.height) >= 19. - 1e-12);
+                assert!(
+                    (block.bottom - block.top) * f64::from(scale.height)
+                        >= f64::from(LABEL_PX) - 1e-12
+                );
                 assert!(block.top >= 0. && block.bottom <= 1.);
             }
         }
@@ -307,11 +310,9 @@ mod tests {
         assert!(bands.iter().all(|band| band.lanes.len() == 1));
         assert!(bands.windows(2).all(|pair| pair[0].bottom <= pair[1].top));
         assert!(rows(&bands).into_iter().flatten().eq(0..60));
-        assert!(
-            bands
-                .iter()
-                .all(|band| (band.bottom - band.top) * f64::from(scale.height) < 20.)
-        );
+        assert!(bands.iter().all(|band| {
+            (band.bottom - band.top) * f64::from(scale.height) <= f64::from(LABEL_PX) + 1e-12
+        }));
     }
 
     #[test]
@@ -322,7 +323,20 @@ mod tests {
         let block = &bands[0].lanes[0][0];
         assert_eq!(block.bottom, 1.);
         assert!(block.top < position);
-        assert!(((block.bottom - block.top) * f64::from(scale.height) - 19.).abs() < 1e-12);
+        assert!(((block.bottom - block.top) * f64::from(scale.height) - 24.).abs() < 1e-12);
+    }
+
+    #[test]
+    fn overlapping_marker_targets_use_separate_lanes() {
+        let scale = Zoom::Pct100.scale(0, 60, 0);
+        let bands = markers([0., 0.25]).bands(scale, 2);
+        let [band] = bands.as_slice() else {
+            panic!("targets less than 24 pixels apart must share a band");
+        };
+        let [left, right] = band.lanes.as_slice() else {
+            panic!("overlapping targets must occupy separate lanes");
+        };
+        assert_eq!((left[0].rows.clone(), right[0].rows.clone()), (0..1, 1..2));
     }
 
     #[test]

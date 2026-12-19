@@ -22,14 +22,14 @@
 .cal-dates { border-bottom: 1px solid var(--l2); margin-top: 4px; }
 .cal-local { align-self: center; color: var(--t3); font-size: 11px; text-align: center; }
 .cal-date { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 3px 4px; border-left: 1px solid var(--l2); border-bottom: 2px solid transparent; }
-.cal-date-pick, .cal-count { border: 0; border-radius: 4px; min-width: 0; max-width: 100%; cursor: pointer; }
-.cal-date-pick { display: flex; justify-content: space-between; gap: 3px; padding: 2px 3px; height: auto; text-align: left; color: var(--t1); background-color: transparent; }
+.cal-date-pick, .cal-count { border: 0; border-radius: 4px; min-width: 0; max-width: 100%; min-height: 24px; align-items: center; cursor: pointer; }
+.cal-date-pick { display: flex; justify-content: space-between; gap: 3px; padding: 3px 4px; height: auto; text-align: left; color: var(--t1); background-color: transparent; }
 .cal-date-pick:hover, .cal-count:hover { background-color: var(--l2); }
 .cal-date-pick > *, .cal-count > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cal-date-pick strong { flex-shrink: 0; font-size: 13px; }
 .cal-date-actual { color: var(--t2); font-size: 11px; }
 .cal-counts { display: flex; flex-wrap: wrap; gap: 2px; min-width: 0; }
-.cal-count { height: auto; padding: 2px 4px; background-color: var(--l1); color: var(--t2); font-size: 11px; line-height: 14px; font-variant-numeric: tabular-nums; }
+.cal-count { display: inline-flex; justify-content: center; min-width: 24px; height: auto; padding: 2px 6px; background-color: var(--l1); color: var(--t2); font-size: 11px; line-height: 14px; font-variant-numeric: tabular-nums; }
 .cal-count.cal-failed { color: light-dark(var(--bad-fill), var(--bad)); background-color: color-mix(in srgb, var(--bad) 10%, transparent); }
 .cal-count.cal-failed:hover { background-color: color-mix(in srgb, var(--bad) 18%, transparent); }
 .cal-count.cal-success { color: light-dark(#26653c, var(--ok)); }

@@ -14,6 +14,8 @@ use tern_sdk::{
     ui::{self, Crumb, Icon, Tone},
 };
 
+const TAB_BAR_COLS: u32 = 104;
+
 impl Tab {
     fn icon(self) -> Icon {
         match self {
@@ -192,7 +194,7 @@ impl Dashboard {
             if !self.links.is_empty() || self.loaded_filter.is_some() {
                 nav = nav.child(button("Back", "back").icon(Icon::Back).keys(["esc"]));
             }
-            if cols < 92 {
+            if cols < TAB_BAR_COLS {
                 nav = nav.child(ui::icon(self.tab.icon()).aria(label)).child(
                     ui::select()
                         .key("switch-tab")
@@ -307,27 +309,23 @@ impl Dashboard {
         };
         if !full && let Some(dialog) = &self.dialog {
             return match dialog {
-                Dialog::Help => row
-                    .child(hint("esc", "Close shortcuts"))
-                    .child(hint("q", "Quit")),
+                Dialog::Help => row.child(hint("esc", "Close shortcuts")),
                 Dialog::Views(form) if form.deleting.is_some() => row
                     .child(hint("ctrl+enter", "Delete view"))
-                    .child(hint("esc", "Keep view"))
-                    .child(hint("q", "Quit")),
+                    .child(hint("esc", "Keep view")),
                 Dialog::Views(_) => row
                     .child(hint("enter", "Save or update view"))
                     .child(hint("esc", "Close")),
                 Dialog::Display(_) => row
                     .child(hint("ctrl+enter", "Apply"))
-                    .child(hint("esc", "Discard changes"))
-                    .child(hint("q", "Quit")),
+                    .child(hint("esc", "Discard changes")),
             };
         }
         if let Some(conflict) = self.visible_conflict() {
             if conflict.latest.is_some() {
                 row = row.child(hint("enter", "Review latest"));
             }
-            return row.child(hint("esc", "Close")).child(hint("q", "Quit"));
+            return row.child(hint("esc", "Close"));
         }
         if let Some(action) = &self.pending {
             if self.reads.checking() {
@@ -354,11 +352,7 @@ impl Dashboard {
             if action.manual_preview().is_some() {
                 row = row.child(hint("m", "Change for this run"));
             }
-            return if action.accepts_reason() {
-                row
-            } else {
-                row.child(hint("q", "Quit"))
-            };
+            return row;
         }
         if self.picker.is_some() {
             return row

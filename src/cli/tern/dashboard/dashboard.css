@@ -1,0 +1,40 @@
+/* Tern's invisible column measurement row can widen the enclosing pane. */
+.sf-table { overflow-x: clip; }
+[data-role='dashboard-body'] { height: 0; min-height: 0; overflow-y: auto; }
+
+/* Each summary tile is a separate stats group, so it needs no gutter bleed. */
+[data-role='summary-strip'] > .sf-stats { margin-left: 0; clip-path: none; }
+[data-role='summary-strip'] > .sf-stats > .sf-stat { padding: 4px 14px 4px 12px; box-shadow: none; }
+[data-role='summary-strip'] > .sf-stats:not(:first-child) > .sf-stat { box-shadow: inset 1px 0 0 var(--l2); }
+[data-role='summary-link'] { cursor: pointer; border-radius: 5px; }
+[data-role='summary-link']:hover { background: color-mix(in srgb, currentColor 8%, transparent); }
+
+.sf-badge[data-tone='success'] { color: light-dark(#246438, var(--ok)); }
+.sf-badge[data-tone='warning'] { color: light-dark(#7a4f00, var(--warn)); }
+.sf-badge[data-tone='error'] { color: light-dark(#9e262b, var(--bad)); }
+.sf-badge[data-tone='info'],
+.sf-badge[data-tone='pending'] { color: light-dark(#15588a, var(--tc)); }
+.sf-input .sf-ed-ph { color: light-dark(#595959, var(--t4)); }
+
+/* Don't change the fixed row stride used by table virtualization or .sf-tbl's -7px gutter math. */
+.sf-table.selectable .sf-tbl-row > :nth-child(1 of :not(.off)) {
+  padding-left: 13px;
+}
+.sf-table.selectable .sf-tbl-body > .sf-tbl-row.sel,
+.sf-table.selectable .sf-tbl-body > .sf-tbl-row.sel:hover {
+  background-color: color-mix(in srgb, var(--accent) 16%, transparent);
+  box-shadow: inset 10px 0 0 var(--accent);
+}
+
+.sf-input > button.sf-in-x.sf-in-act {
+  width: 24px;
+  height: 24px;
+  padding: 4px;
+  box-sizing: border-box;
+  background-clip: content-box;
+  flex-shrink: 0;
+}
+.sf-button.sm,
+.sf-button[data-size='sm'] { min-height: 24px; height: 24px; }
+.sf-button.sm.only-ic,
+.sf-button[data-size='sm'].only-ic { min-width: 24px; width: 24px; }

@@ -116,15 +116,22 @@ pub(super) fn chip(key: &str, label: &str) -> ui::Button<()> {
 pub(super) fn summary(
     items: impl IntoIterator<Item = (ui::StatItem, &'static str)>,
 ) -> ui::Row<()> {
-    let mut row = toolbar().key("summary").align("start");
+    let mut row = toolbar()
+        .key("summary")
+        .role("summary-strip")
+        .align("start");
     for (item, key) in items {
-        let tile = ui::stats([item]);
         row = row.child(if key.is_empty() {
-            tile
+            ui::stats([item])
         } else {
-            tile.key(key)
+            let label = item.label.plain();
+            let value = item.value.plain();
+            let name = format!("Show {label} ({value})");
+            ui::stats([item])
+                .key(key)
                 .role("summary-link")
-                .title("Show the items behind this count")
+                .aria(&name)
+                .title(name)
                 .on_click(())
         });
     }
@@ -146,5 +153,44 @@ pub(super) fn results(
         page.child(no_matches(no_match).frame(true))
     } else {
         page.child(empty(empty_title, icon, "").frame(true))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tern_sdk::reconcile::Doc;
+
+    #[test]
+    fn summary_links_name_their_metric_and_count() {
+        let row = summary([
+            (ui::StatItem::new("Enabled", "4"), "enabled"),
+            (
+                ui::StatItem::new("Rescheduled", ui::Text::Spans(vec![ui::Span::new("2")])),
+                "rescheduled",
+            ),
+        ]);
+        let doc = Doc::from_view(ui::View::new().main(row)).unwrap();
+        let tiles = doc.regions()[0].as_ref().unwrap().children();
+        assert_eq!(tiles.len(), 2);
+        for (tile, name) in tiles
+            .iter()
+            .zip(["Show Enabled (4)", "Show Rescheduled (2)"])
+        {
+            let props = tile.props();
+            assert_eq!(props["aria"], name);
+            assert_eq!(props["title"], name);
+            assert_eq!(props["role"], "summary-link");
+            assert_eq!(props["actions"]["click"], "click");
+        }
+    }
+
+    #[test]
+    fn summary_tiles_without_a_key_are_not_links() {
+        let row = summary([(ui::StatItem::new("Disabled", "0"), "")]);
+        let doc = Doc::from_view(ui::View::new().main(row)).unwrap();
+        let props = doc.regions()[0].as_ref().unwrap().children()[0].props();
+        assert!(!props.contains_key("role"));
+        assert!(!props.contains_key("actions"));
     }
 }

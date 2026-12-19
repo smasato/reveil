@@ -183,8 +183,7 @@ impl Reports {
         }
         self.pane = pane;
         self.markdown = false;
-        self.compare
-            .focus_path(pane == Pane::Compare && self.compare.path_empty());
+        self.compare.focus_path(false);
         match pane {
             Pane::Daily if self.daily.ready.is_none() => self.daily.request(paths, Period::Daily),
             Pane::Weekly if self.weekly.ready.is_none() => {
@@ -383,42 +382,10 @@ fn labeled_ids(label: &str, ids: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tern_sdk::{Key, wire::Select};
 
     #[test]
     fn report_run_links_do_not_use_the_start_action_icon() {
         let button: tern_sdk::Node<()> = run_button("build-1").into();
         assert_eq!(button.props()["icon"], "activity");
-    }
-
-    #[test]
-    fn a_report_shortcut_does_not_interrupt_candidate_path_editing() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::new(
-            Some(dir.path().join("config.toml")),
-            Some(dir.path().into()),
-        )
-        .unwrap();
-        let mut reports = Reports::default();
-        let compare = Input::Event(Event::Select(Select {
-            id: "main.views.report-views".into(),
-            item: "compare".into(),
-            ..Select::default()
-        }));
-        let analytics = || {
-            Input::Key(Key {
-                text: Some("1".into()),
-                ..Key::named("1")
-            })
-        };
-
-        assert!(reports.handle(&paths, &compare));
-        assert!(reports.handle(&paths, &analytics()));
-        assert!(reports.focus().is_some());
-        assert!(!reports.analytics());
-
-        assert!(reports.handle(&paths, &Input::Key(Key::named("escape"))));
-        assert!(reports.handle(&paths, &analytics()));
-        assert!(reports.analytics());
     }
 }

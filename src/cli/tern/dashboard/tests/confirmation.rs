@@ -27,6 +27,75 @@ fn effort(level: &str) -> Input<()> {
 }
 
 #[tokio::test]
+async fn q_only_quits_after_leaving_modal_layers() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = dashboard_paths(&dir);
+    std::fs::write(
+        &paths.config,
+        r#"
+[tasks.daily]
+repo = "/tmp"
+base_branch = "main"
+enabled = false
+prompt = "Check"
+dtstart = "2026-01-01T09:00:00"
+rrule = "FREQ=DAILY"
+"#,
+    )
+    .unwrap();
+    let mut app = Dashboard {
+        tab: Tab::Tasks,
+        ..Default::default()
+    };
+    let key = |name| Input::Key(Key::named(name));
+
+    app.handle(&paths, click_control("display")).await.unwrap();
+    assert!(app.handle(&paths, key("q")).await.unwrap());
+    assert!(matches!(app.dialog, Some(Dialog::Display(_))));
+    app.handle(&paths, key("escape")).await.unwrap();
+    assert!(!app.handle(&paths, key("q")).await.unwrap());
+
+    app.show_task(&paths, "daily", None);
+    app.finish_read(&paths).await;
+    app.handle(&paths, key("m")).await.unwrap();
+    app.finish_read(&paths).await;
+    app.handle(
+        &paths,
+        Input::Key(Key {
+            ctrl: true,
+            ..Key::named("p")
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(app.focus(), None);
+    assert!(app.handle(&paths, key("q")).await.unwrap());
+    assert!(app.pending.as_ref().unwrap().model_subview());
+    assert!(
+        !app.handle(
+            &paths,
+            Input::Key(Key {
+                ctrl: true,
+                ..Key::named("c")
+            }),
+        )
+        .await
+        .unwrap()
+    );
+    app.handle(&paths, key("escape")).await.unwrap();
+    assert_eq!(app.focus(), Some(actions::MODEL_INPUT));
+    app.handle(&paths, key("escape")).await.unwrap();
+    assert!(app.pending.is_none());
+
+    app.handle(&paths, key("e")).await.unwrap();
+    assert_eq!(app.focus(), None);
+    assert!(app.handle(&paths, key("q")).await.unwrap());
+    assert_eq!(app.pending.as_ref().unwrap().label(), "Enable");
+    app.handle(&paths, key("escape")).await.unwrap();
+    assert!(!app.handle(&paths, key("q")).await.unwrap());
+}
+
+#[tokio::test]
 async fn offline_task_edits_reconfirm_conflicts_and_can_restore_inheritance() {
     let dir = tempfile::tempdir().unwrap();
     let paths = dashboard_paths(&dir);
@@ -390,6 +459,12 @@ async fn queue_cancellation_never_becomes_an_interrupt_and_escape_keeps_the_page
                 && layer.contains("working")
                 && !layer.contains("Review latest")
         );
+        assert!(
+            app.handle(&paths, Input::Key(Key::named("q")))
+                .await
+                .unwrap()
+        );
+        assert!(app.visible_conflict().is_some());
         app.handle(&paths, Input::Key(Key::named("enter")))
             .await
             .unwrap();
@@ -401,6 +476,15 @@ async fn queue_cancellation_never_becomes_an_interrupt_and_escape_keeps_the_page
         );
         assert!(app.run.is_some() && app.conflict.is_none());
         app.handle(&paths, Input::Key(Key::named("?")))
+            .await
+            .unwrap();
+        assert!(
+            app.handle(&paths, Input::Key(Key::named("q")))
+                .await
+                .unwrap()
+        );
+        assert!(matches!(app.dialog, Some(Dialog::Help)));
+        app.handle(&paths, Input::Key(Key::named("escape")))
             .await
             .unwrap();
         assert!(

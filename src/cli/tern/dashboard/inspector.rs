@@ -11,6 +11,8 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use tern_sdk::ui::{self, Icon, Tone};
 
+const SPLIT_COLS: u32 = 132;
+
 #[derive(Default)]
 pub(super) struct Inspector {
     pub(super) cols: u32,
@@ -45,7 +47,7 @@ impl Inspector {
 
 impl Dashboard {
     pub(super) fn split(&self, cols: u32) -> bool {
-        cols >= 120
+        cols >= SPLIT_COLS
             && self.browsing()
             && match self.tab {
                 Tab::Overview | Tab::Tasks | Tab::History => true,

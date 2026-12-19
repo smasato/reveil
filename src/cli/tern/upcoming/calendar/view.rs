@@ -1,7 +1,7 @@
 use super::{
     Agenda, Calendar, Day, Entry, FIRST_DATE, Kind, LAST_DATE, Origin, PAGE, Period, RunStatus,
     Subset, WEEK_COLS, Zoom,
-    layout::{Block, Scale},
+    layout::{Block, LABEL_PX, Scale},
     span,
 };
 use crate::cli::tern::{facets::Repositories, layout, local_time_tz, status_tone};
@@ -661,7 +661,7 @@ impl Calendar {
             .title(entry.title(&summary))
             .aria(summary);
         let colour = self.colour(entry);
-        if pixels < 19. {
+        if pixels < f64::from(LABEL_PX) {
             // The label can extend beyond the interval. Keep the painted
             // part at its true position, including a marker just before 24:00.
             let height = block.bottom - block.top;
