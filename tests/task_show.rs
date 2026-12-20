@@ -342,7 +342,7 @@ fn explain_resolves_overrides_and_reports_the_winning_scope_for_a_dotted_id() {
         fields["timezone"],
         json!({"value": "Asia/Tokyo", "source": {"scope": "built_in"}})
     );
-    for field in ["model", "thinking", "advisor_model"] {
+    for field in ["model", "thinking", "advisor_model", "fallback_chains"] {
         assert_eq!(
             fields[field],
             json!({"value": null, "source": {"scope": "omp"}})

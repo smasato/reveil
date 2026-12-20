@@ -22,6 +22,7 @@
 //! # model / "thinking" optional; omission means omp native inheritance
 //! # advisor_model = "anthropic/claude-opus-5-5:high" sets omp's advisor role
 //! # for the run (file-only, like preflight)
+//! # fallback_chains = { "openai-codex/*" = ["anthropic/claude-opus-5-5:high"] }
 //! # reschedule = true lets the agent choose the next run, within
 //! # reschedule_min (default 15m) and reschedule_max (default 7d)
 //! # follow_up = true permits up to 3 extra checks per chain within 7 days
@@ -247,6 +248,7 @@ struct RawDefaults {
     model: Option<String>,
     thinking: Option<String>,
     advisor_model: Option<String>,
+    fallback_chains: Option<BTreeMap<String, Vec<String>>>,
     probe: Option<Vec<String>>,
     preflight: Option<Vec<String>>,
     worktree_preflight: Option<Vec<String>>,
@@ -292,6 +294,7 @@ struct RawTask {
     model: Option<String>,
     thinking: Option<String>,
     advisor_model: Option<String>,
+    fallback_chains: Option<BTreeMap<String, Vec<String>>>,
     probe: Option<Vec<String>>,
     preflight: Option<Vec<String>>,
     worktree_preflight: Option<Vec<String>>,
@@ -680,6 +683,9 @@ fn check_defaults(defaults: &RawDefaults, limits: &BTreeMap<String, usize>) -> R
         if let Some(value) = value {
             duration_secs(field, value)?;
         }
+    }
+    if let Some(chains) = &defaults.fallback_chains {
+        check_fallback_chains(chains).wrap_err("defaults")?;
     }
     if let Some(resources) = &defaults.resources {
         check_resources(resources, limits).map_err(|e| eyre!("defaults: {e}"))?;
@@ -1124,9 +1130,13 @@ fn build_task(
         .transpose()
         .map_err(|e| fail(&e.to_string()))?;
     let advisor_model = pick!(advisor_model, Omp)
-        .map(|s| check_model_ref(s))
+        .map(|s| check_model_ref("advisor_model", s).map(|()| s.clone()))
         .transpose()
         .map_err(|e| fail(&e.to_string()))?;
+    if let Some(chains) = &raw.fallback_chains {
+        check_fallback_chains(chains).map_err(|e| fail(&e.to_string()))?;
+    }
+    let fallback_chains = pick!(fallback_chains, Omp).cloned();
     let checks = |field: &str, commands: Option<&Vec<String>>| {
         if commands.is_some_and(|commands| commands.iter().any(|c| c.trim().is_empty())) {
             return Err(fail(&format!("{field} commands must not be empty")));
@@ -1205,6 +1215,7 @@ fn build_task(
         model,
         thinking,
         advisor_model,
+        fallback_chains,
         rrule,
         dtstart,
         probe,
@@ -1286,17 +1297,25 @@ fn check_thinking(value: &str) -> Result<String> {
     }
 }
 
-/// `advisor_model` is written into the run's omp overlay, so it must be one
-/// non-empty token without whitespace or control characters, like an omp
-/// model reference (`provider/model[:thinking]`).
-fn check_model_ref(value: &str) -> Result<String> {
+fn check_fallback_chains(chains: &BTreeMap<String, Vec<String>>) -> Result<()> {
+    for (key, models) in chains {
+        check_model_ref("fallback_chains key", key)?;
+        for model in models {
+            check_model_ref("fallback_chains entry", model)?;
+        }
+    }
+    Ok(())
+}
+
+// omp resolves roles, provider wildcards and model selectors against its own registry.
+fn check_model_ref(field: &str, value: &str) -> Result<()> {
     if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
         Err(eyre!(
-            "advisor_model '{value}' must be a model reference such as \
+            "{field} '{value}' must be a model reference such as \
              'anthropic/claude-opus-5-5:high' (no spaces)"
         ))
     } else {
-        Ok(value.to_string())
+        Ok(())
     }
 }
 
@@ -2294,6 +2313,14 @@ dtstart = "2025-01-01T08:00:04"
             ),
             ("unknown settings", "[settings]\nfoo=1\n"),
             (
+                "blank chain key",
+                "[defaults]\nfallback_chains = { '' = ['p/m'] }",
+            ),
+            (
+                "bad fallback",
+                "[defaults]\nfallback_chains = { default = ['a b'] }",
+            ),
+            (
                 "relative repo",
                 "[tasks.a]\nprompt='p'\nrrule='FREQ=DAILY'\ndtstart='2025-01-01T00:00:00'\nrepo='rel/dir'\n[defaults]\nbase_branch='m'\n",
             ),
@@ -3054,6 +3081,7 @@ timeout = "3h"
 base_branch = "staging"
 preflight = ["pnpm exec portless doctor"]
 advisor_model = "anthropic/claude-opus-5-5:high"
+fallback_chains = { default = ["p/first:high", "p/second"] }
 
 [prompt]
 header = """
@@ -3073,6 +3101,7 @@ prompt = "Update c."
 timeout = "10m"
 preflight = []
 advisor_model = "openai-codex/gpt-6.2-astra"
+fallback_chains = { advisor = [] }
 rrule = "FREQ=DAILY"
 dtstart = "2025-01-01T09:00:00"
 "#,
@@ -3114,6 +3143,15 @@ dtstart = "2025-01-01T09:00:00"
             "a task overrides the inherited advisor model"
         );
         assert_eq!(config.tasks["a"].advisor_model, None);
+        assert_eq!(config.tasks["a"].fallback_chains, None);
+        assert_eq!(
+            b.fallback_chains.as_ref().unwrap()["default"],
+            ["p/first:high", "p/second"]
+        );
+        assert_eq!(
+            config.tasks["c"].fallback_chains,
+            Some(BTreeMap::from([("advisor".into(), vec![])]))
+        );
         assert_eq!(config.sources["a"], path);
         assert_eq!(config.sources["b"], deps);
     }

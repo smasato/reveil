@@ -75,6 +75,9 @@ pub struct Task {
     /// user's omp settings.
     #[serde(default)]
     pub advisor_model: Option<String>,
+    /// Ordered omp retry selectors by role or model. Omission keeps omp's chains.
+    #[serde(default)]
+    pub fallback_chains: Option<BTreeMap<String, Vec<String>>>,
     pub rrule: String,
     pub dtstart: String,
     /// Lightweight repository checks that need a slot but no named resources.

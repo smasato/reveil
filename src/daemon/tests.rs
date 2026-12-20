@@ -54,6 +54,7 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         model: None,
         thinking: None,
         advisor_model: None,
+        fallback_chains: None,
         rrule: "FREQ=DAILY".into(),
         dtstart: "2026-10-01T08:00:04".into(),
         preflight: Vec::new(),
@@ -1002,6 +1003,7 @@ async fn a_key_cannot_reuse_legacy_or_different_task_inputs() {
         |t| t.model = Some("provider/model".into()),
         |t| t.thinking = Some("high".into()),
         |t| t.advisor_model = Some("provider/advisor".into()),
+        |t| t.fallback_chains = Some(BTreeMap::from([("default".into(), vec!["p/m".into()])])),
         |t| t.probe.push("check".into()),
         |t| t.preflight.push("refresh".into()),
         |t| t.worktree_preflight.push("validate".into()),
@@ -2071,14 +2073,27 @@ fn an_override_is_not_used_up_without_the_run_it_starts() {
 }
 
 #[test]
-fn overlay_sets_the_advisor_model_only_when_the_task_has_one() {
+fn overlay_auto_switches_at_reserve_and_only_overrides_configured_chains() {
+    let (_root, _engine, mut task) = fixture();
     let extension = Path::new("/state/runs/r 1/reveil-launch.ts");
-    let base = "autoResume: false\nask:\n  timeout: 0\ntier:\n  advisor: none\n";
+    let base = "autoResume: false\nask:\n  timeout: 0\ntier:\n  advisor: none\nretry:\n  usageReservePolicy: auto\n";
     let extensions = "extensions:\n  - \"/state/runs/r 1/reveil-launch.ts\"\n";
-    assert_eq!(overlay_text(None, extension), format!("{base}{extensions}"));
+    for source in [None, Some(&task)] {
+        assert_eq!(
+            overlay_text(source, extension),
+            format!("{base}{extensions}")
+        );
+    }
+    task.advisor_model = Some("anthropic/claude-opus-5-5:high".into());
+    task.fallback_chains = Some(BTreeMap::from([(
+        "provider/*".into(),
+        vec!["other/first:high".into(), "other/second".into()],
+    )]));
     assert_eq!(
-        overlay_text(Some("anthropic/claude-opus-5-5:high"), extension),
-        format!("{base}modelRoles:\n  advisor: \"anthropic/claude-opus-5-5:high\"\n{extensions}")
+        overlay_text(Some(&task), extension),
+        format!(
+            "{base}  fallbackChains: {{\"provider/*\":[\"other/first:high\",\"other/second\"]}}\nmodelRoles:\n  advisor: \"anthropic/claude-opus-5-5:high\"\n{extensions}"
+        )
     );
 }
 

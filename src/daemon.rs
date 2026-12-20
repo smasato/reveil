@@ -1842,7 +1842,7 @@ impl Engine {
         Ok(Admission::Start(task))
     }
 
-    fn prepare_files(&self, run: &RunRecord, advisor_model: Option<&str>) -> Result<PathBuf> {
+    fn prepare_files(&self, run: &RunRecord, task: Option<&Task>) -> Result<PathBuf> {
         let directory = self.paths.run_dir(&run.id);
         private_dir(&directory)?;
         if let Some(parent) = run.result_path.parent() {
@@ -1856,7 +1856,7 @@ impl Engine {
             .mode(0o600)
             .open(&overlay)?;
         let extension = crate::launch::write_extension(&directory)?;
-        let text = overlay_text(advisor_model, &extension);
+        let text = overlay_text(task, &extension);
         std::io::Write::write_all(&mut file, text.as_bytes())?;
         file.sync_all()?;
         Ok(overlay)
@@ -1878,7 +1878,7 @@ impl Engine {
         } else {
             None
         };
-        let overlay = self.prepare_files(&run, task.advisor_model.as_deref())?;
+        let overlay = self.prepare_files(&run, Some(task))?;
         let directory = self.paths.run_dir(&run.id);
         let tern = self.tern()?;
         let tools = self.tools.clone();
@@ -2164,12 +2164,7 @@ impl Engine {
         run.saw_activity = false;
         begin_segment(&mut run, Utc::now())?;
         self.persist(&mut run, "manual resume reserves a new execution budget")?;
-        let advisor_model = self
-            .config
-            .tasks
-            .get(&run.task_id)
-            .and_then(|task| task.advisor_model.clone());
-        let overlay = self.prepare_files(&run, advisor_model.as_deref())?;
+        let overlay = self.prepare_files(&run, self.config.tasks.get(&run.task_id))?;
         let instructions = self.paths.run_dir(&run.id).join("initial-prompt.txt");
         let sender = self.worker_tx.clone();
         let worker_run = run.clone();
@@ -3695,9 +3690,16 @@ fn file_stamp(path: &Path) -> Result<Option<String>> {
 /// advisor role's model, and the extension that reports the conversation to
 /// reveil. Strings are written as JSON strings, which YAML reads as the same
 /// scalars.
-fn overlay_text(advisor_model: Option<&str>, extension: &Path) -> String {
+fn overlay_text(task: Option<&Task>, extension: &Path) -> String {
     let mut text = String::from("autoResume: false\nask:\n  timeout: 0\ntier:\n  advisor: none\n");
-    if let Some(model) = advisor_model {
+    // An unattended Tern tab cannot answer omp's reserve confirmation.
+    text.push_str("retry:\n  usageReservePolicy: auto\n");
+    if let Some(chains) = task.and_then(|task| task.fallback_chains.as_ref()) {
+        text.push_str("  fallbackChains: ");
+        text.push_str(&serde_json::to_string(chains).expect("string lists serialize to JSON"));
+        text.push('\n');
+    }
+    if let Some(model) = task.and_then(|task| task.advisor_model.as_deref()) {
         text.push_str("modelRoles:\n  advisor: ");
         text.push_str(&serde_json::Value::from(model).to_string());
         text.push('\n');

@@ -68,6 +68,10 @@ impl Task {
             ),
             if self.follow_up { b"follow_up" } else { b"" },
         );
+        let existing = match &self.fallback_chains {
+            Some(chains) => digest(&("fallback_chains", existing, chains), &[]),
+            None => existing,
+        };
         if self.probe.is_empty() {
             existing
         } else {
@@ -92,6 +96,7 @@ impl Task {
         field!("model", &self.model);
         field!("thinking", &self.thinking);
         field!("advisor_model", &self.advisor_model);
+        field!("fallback_chains", &self.fallback_chains);
         field!("probe", &self.probe);
         field!("preflight", &self.preflight);
         field!("worktree_preflight", &self.worktree_preflight);

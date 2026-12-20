@@ -212,6 +212,7 @@ fn task() -> Task {
         model: Some("provider/model:high".into()),
         thinking: Some("medium".into()),
         advisor_model: None,
+        fallback_chains: None,
         rrule: "FREQ=DAILY".into(),
         dtstart: "2026-01-01T00:00:00".into(),
         preflight: Vec::new(),

@@ -412,6 +412,7 @@ mod tests {
             model: None,
             thinking: None,
             advisor_model: None,
+            fallback_chains: None,
             rrule: rrule.into(),
             dtstart: dtstart.into(),
             preflight: Vec::new(),

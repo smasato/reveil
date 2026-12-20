@@ -64,6 +64,7 @@ impl Engine {
             "enabled": task.enabled, "repo": task.repo, "base_branch": task.base_branch,
             "base_remote": task.base_remote, "tern_session": config.settings.tern_session,
             "model": task.model, "thinking": task.thinking, "advisor_model": task.advisor_model,
+            "fallback_chains": task.fallback_chains,
             "timeout_secs": task.timeout_secs,
             "probe_checks": task.probe.len(),
             "preflight_checks": task.preflight.len(),
