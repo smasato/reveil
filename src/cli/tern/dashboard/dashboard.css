@@ -7,7 +7,7 @@
 [data-role='summary-strip'] > .sf-stats > .sf-stat { padding: 4px 14px 4px 12px; box-shadow: none; }
 [data-role='summary-strip'] > .sf-stats:not(:first-child) > .sf-stat { box-shadow: inset 1px 0 0 var(--l2); }
 [data-role='summary-link'] { cursor: pointer; border-radius: 5px; }
-[data-role='summary-link']:hover { background: color-mix(in srgb, currentColor 8%, transparent); }
+[data-role='summary-link']:hover { background-color: var(--fill-2); }
 
 .sf-badge[data-tone='success'] { color: light-dark(#246438, var(--ok)); }
 .sf-badge[data-tone='warning'] { color: light-dark(#7a4f00, var(--warn)); }
