@@ -295,7 +295,15 @@ mod tests {
     async fn refused_socket_means_daemon_absent() {
         // A bound-then-dropped listener leaves a socket file nobody serves.
         let dir = tempfile::tempdir().unwrap();
-        drop(UnixListener::bind(dir.path().join("daemon.sock")).unwrap());
+        let socket = dir.path().join("daemon.sock");
+        drop(UnixListener::bind(&socket).unwrap());
+        // A process another test is spawning may hold a copy of the listener
+        // until it calls exec. Once refused, connections stay refused.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+            assert!(std::time::Instant::now() < deadline, "still listening");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         assert_eq!(
             call_opt(&paths(dir.path()), Command::Status).await.unwrap(),
             None

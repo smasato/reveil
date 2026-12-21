@@ -1391,7 +1391,15 @@ esac
                 .contains("previous cleanup may still be running")
         );
         drop(wt_stdin);
-        let _next = CleanupLease::acquire(dir.path()).unwrap();
+
+        // Handing the lease off leaves it locked until every descriptor is
+        // closed. A process another test is spawning may hold a copy until it
+        // calls exec, so wait for that instead of expecting it at once.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while let Err(error) = CleanupLease::acquire(dir.path()) {
+            assert!(std::time::Instant::now() < deadline, "{error:#}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[tokio::test]

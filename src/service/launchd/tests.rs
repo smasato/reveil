@@ -757,8 +757,8 @@ async fn restart_reports_the_probe_error_when_the_old_daemon_never_answers_again
     let fixture = Fixture::new();
     let host = FakeHost::new(fixture.uid);
     let mut service = fixture.service(&host);
-    service.readiness_timeout = Duration::from_millis(250);
     service.perform(Operation::Install).await.unwrap();
+    service.readiness_timeout = Duration::from_millis(250);
     host.0.borrow_mut().ipc_failures_after_bootout = u32::MAX;
     let error = service.perform(Operation::Restart).await.unwrap_err();
     let message = format!("{error:#}");

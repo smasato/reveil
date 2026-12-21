@@ -196,7 +196,8 @@ async fn a_queued_selection_reaches_tern_after_reopening_the_store_without_leaki
         engine.worker_tx = tx;
         engine.dispatch().await.unwrap();
         assert_eq!(engine.workers.len(), 1);
-        tokio::time::timeout(Duration::from_secs(5), async {
+        // The worker runs several Git processes, which a busy machine delays.
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !engine.workers.is_empty() {
                 engine.worker_event(rx.recv().await.unwrap()).await.unwrap();
             }

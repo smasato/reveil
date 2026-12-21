@@ -163,6 +163,16 @@ mod launchd {
         readiness_timeout: Duration,
     }
 
+    /// Unlocks explicitly: a concurrent fork may briefly hold a copy of the
+    /// descriptor, and closing only this one would leave the lock taken.
+    struct MutationLock(File);
+
+    impl Drop for MutationLock {
+        fn drop(&mut self) {
+            let _ = self.0.unlock();
+        }
+    }
+
     struct Registration {
         value: Value,
         stamp: Metadata,
@@ -543,10 +553,14 @@ mod launchd {
             let before = self.inspect().await?;
             match operation {
                 Operation::Install | Operation::Restart => {
-                    self.start(&before, matches!(operation, Operation::Restart), &mut lock)
-                        .await
+                    self.start(
+                        &before,
+                        matches!(operation, Operation::Restart),
+                        &mut lock.0,
+                    )
+                    .await
                 }
-                Operation::Uninstall => self.remove(&before, &mut lock).await,
+                Operation::Uninstall => self.remove(&before, &mut lock.0).await,
                 Operation::Status => unreachable!(),
             }
         }
@@ -605,6 +619,7 @@ mod launchd {
                         let file = OpenOptions::new().read(true).write(true).open(&path)?;
                         same_file(&stamp, &file.metadata()?, &path)?;
                         file.try_lock_exclusive().wrap_err_with(|| format!("another scheduler holds {}; stop its foreground daemon before starting this service", path.display()))?;
+                        file.unlock()?;
                     }
                 }
             }
@@ -649,7 +664,7 @@ mod launchd {
             Ok((value, xml))
         }
 
-        fn mutation_lock(&self) -> Result<File> {
+        fn mutation_lock(&self) -> Result<MutationLock> {
             self.validate_paths()?;
             let directory = self.home.join("Library/LaunchAgents");
             std::fs::DirBuilder::new()
@@ -682,7 +697,7 @@ mod launchd {
                 "another reveil service command is in progress; retry after it completes",
             )?;
             // Never unlink this sidecar: all mutations must lock the same inode.
-            Ok(file)
+            Ok(MutationLock(file))
         }
 
         fn provision_log(&self) -> Result<()> {
