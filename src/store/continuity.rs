@@ -521,19 +521,27 @@ impl Store {
             }
         }
         // Memory is a lead to re-check and a hold points at open work. Neither
-        // depends on one definition; both end with the task.
-        let kept = tx
-            .prepare("SELECT task_id FROM task_memory UNION SELECT task_id FROM task_holds")?
+        // depends on one definition; both end with the task. Both belong to a
+        // run, so tasks without one have nothing to end.
+        let known = tx
+            .prepare("SELECT DISTINCT task_id FROM runs")?
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for id in kept
+        for id in known
             .iter()
             .filter(|id| !tasks.contains_key(*id) && !invalid.contains_key(*id))
         {
-            if tx.execute("DELETE FROM task_memory WHERE task_id=?1", [id])? != 0 {
-                record_memory_discard(&tx, id, None)?;
-            }
+            tx.execute("DELETE FROM task_memory WHERE task_id=?1", [id])?;
             tx.execute("DELETE FROM task_holds WHERE task_id=?1", [id])?;
+            // Even if nothing was saved yet, a run of the removed task may
+            // still report after another task takes its ID.
+            tx.execute(
+                "INSERT INTO task_memory_fences(task_id, recorded_event, source_run) \
+                 VALUES (?1, (SELECT coalesce(max(id), 0) FROM events), NULL) \
+                 ON CONFLICT(task_id) DO UPDATE SET \
+                 recorded_event=excluded.recorded_event, source_run=NULL",
+                [id],
+            )?;
         }
         tx.commit().wrap_err("reconcile task state")
     }

@@ -430,6 +430,41 @@ async fn changing_inputs_cancels_plans_but_keeps_old_and_in_flight_memory() {
 }
 
 #[tokio::test]
+async fn a_run_of_a_removed_task_cannot_leave_memory_for_its_replacement() {
+    let (_root, mut engine, task) = fixture();
+    let old = active_run(&mut engine, &task);
+    for restored in [None, Some(task.clone())] {
+        let tasks = &mut Arc::make_mut(&mut engine.config).tasks;
+        match restored {
+            None => drop(tasks.remove(&task.id)),
+            Some(task) => drop(tasks.insert(task.id.clone(), task)),
+        }
+        engine
+            .store
+            .reconcile_context(&engine.config.tasks, &engine.task_config_errors)
+            .unwrap();
+    }
+
+    // Nothing had been saved when the task was removed.
+    let done = report(&mut engine, &old, &memory_report("Decide for the old task")).await;
+    assert_eq!(done.status, RunStatus::Success);
+    assert!(engine.store.task_memory(&task).unwrap().is_none());
+    assert_stale_memory(&engine, &old);
+
+    let fresh = active_run(&mut engine, &task);
+    report(
+        &mut engine,
+        &fresh,
+        &memory_report("Decide for the new task"),
+    )
+    .await;
+    assert_eq!(
+        engine.store.task_memory(&task).unwrap().unwrap().source_run,
+        fresh.id
+    );
+}
+
+#[tokio::test]
 async fn resuming_keeps_context_until_a_new_outcome_withdraws_it() {
     let (_root, mut engine, task) = fixture();
     let task = enable(&mut engine, &task);
