@@ -629,7 +629,9 @@ mod tests {
 
         let usage = br#"{"error":{"code":"invalid_arguments","message":"unexpected --worker","retryable":false}}"#;
         let failed = br#"{"error":{"code":"command_failed","message":"worker_status_unavailable","retryable":false}}"#;
-        let cases: &[(Option<i32>, &[u8], &[u8], &str)] = &[
+        /// Exit code, stdout, stderr and the label they map to.
+        type Case<'a> = (Option<i32>, &'a [u8], &'a [u8], &'a str);
+        let cases: &[Case] = &[
             (
                 Some(255),
                 b"",
