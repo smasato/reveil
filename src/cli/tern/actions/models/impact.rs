@@ -10,14 +10,9 @@ use tern_sdk::ui::{self, Tone};
 
 #[derive(Default)]
 pub(super) struct Impact {
-    continuity: Option<Continuity>,
+    /// Keys of the pending follow-ups, or `None` if they could not be read.
+    follow_up_keys: Option<String>,
     queue: Option<Queue>,
-}
-
-#[derive(Default)]
-struct Continuity {
-    memory: Option<String>,
-    follow_up_keys: String,
 }
 
 #[derive(Default)]
@@ -34,7 +29,7 @@ impl Impact {
             Ok(Some(store)) => store,
             Ok(None) => {
                 return Self {
-                    continuity: Some(Continuity::default()),
+                    follow_up_keys: Some(String::new()),
                     queue: Some(Queue::default()),
                 };
             }
@@ -51,7 +46,10 @@ impl Impact {
             return Self::default();
         }
         Self {
-            continuity: Continuity::load(&store, &task, now).ok(),
+            follow_up_keys: store
+                .execution_change_loss(&task, now)
+                .ok()
+                .map(|loss| loss.follow_up_keys.join(", ")),
             queue: Queue::load(&store, task, config.settings).ok(),
         }
     }
@@ -65,17 +63,13 @@ impl Impact {
     pub(super) fn controls(&self, sheet: ui::Overlay<()>) -> ui::Overlay<()> {
         let mut info = ui::kv().key("model-impact");
         let mut any = false;
-        if let Some(continuity) = &self.continuity {
-            if let Some(memory) = &continuity.memory {
-                info = info.item("Task memory cleared", memory);
-                any = true;
-            }
-            if !continuity.follow_up_keys.is_empty() {
-                info = info.item("Follow-ups cancelled", &continuity.follow_up_keys);
+        if let Some(keys) = &self.follow_up_keys {
+            if !keys.is_empty() {
+                info = info.item("Follow-ups cancelled", keys);
                 any = true;
             }
         } else {
-            info = info.item("Saved context impact", "Unknown");
+            info = info.item("Follow-up impact", "Unknown");
             any = true;
         }
         if let Some(queue) = &self.queue {
@@ -96,24 +90,8 @@ impl Impact {
                 .child(ui::text("Impact on reload").tone(Tone::Warning))
                 .child(info)
         } else {
-            sheet.child(
-                ui::text("No saved context or queued manual runs affected.").tone(Tone::Muted),
-            )
+            sheet.child(ui::text("No follow-ups or queued manual runs affected.").tone(Tone::Muted))
         }
-    }
-}
-
-impl Continuity {
-    fn load(store: &Store, task: &Task, now: DateTime<Utc>) -> Result<Self> {
-        let loss = store.execution_change_loss(task, now)?;
-        let memory = loss.memory.map(|saved| match saved.revision {
-            Some(revision) => format!("Revision {revision} from run {}", saved.source_run),
-            None => format!("From run {}", saved.source_run),
-        });
-        Ok(Self {
-            memory,
-            follow_up_keys: loss.follow_up_keys.join(", "),
-        })
     }
 }
 
@@ -220,6 +198,7 @@ follow_up = true
                 &TaskMemory {
                     source_run: run.id.clone(),
                     updated_at: now,
+                    task_changed: false,
                     memory: Memory {
                         decision: "Decision text is not exposed".into(),
                         ..Memory::default()
@@ -306,8 +285,6 @@ follow_up = true
             .layer([impact.controls(ui::overlay())])
             .plain(180);
         for expected in [
-            "Revision",
-            "source-run",
             "pending-check",
             "stale-guard",
             "missing-guard",
@@ -321,6 +298,7 @@ follow_up = true
             "expired-check",
             "scheduled-run",
             "held-pr",
+            "source-run",
             "Decision text",
         ] {
             assert!(!text.contains(excluded), "unexpected {excluded} in {text}");

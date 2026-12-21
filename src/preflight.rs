@@ -153,8 +153,11 @@ impl<'a> Checks<'a> {
         let checked = !task.probe.is_empty()
             || !task.preflight.is_empty()
             || !task.worktree_preflight.is_empty();
+        // Checks take the memory as proof of what was already examined and may
+        // skip omp for it. One written under other instructions proves nothing
+        // about the current ones; omp still gets it, marked, in its prompt.
         let memory = match memory {
-            Some(memory) if checked => {
+            Some(memory) if checked && !memory.task_changed => {
                 let path = dir.join("memory.json");
                 let json = serde_json::to_vec(memory).wrap_err("encode task memory")?;
                 OpenOptions::new()
@@ -788,6 +791,7 @@ mod tests {
             },
             source_run: "source".into(),
             updated_at: at,
+            task_changed: false,
         };
         let mut checks = Checks::prepare(
             &task,

@@ -164,6 +164,10 @@ pub struct TaskMemory {
     pub memory: Memory,
     pub source_run: String,
     pub updated_at: DateTime<Utc>,
+    /// Whether the task's execution inputs differ from those `source_run`
+    /// worked with. Derived when read; ignored when saved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub task_changed: bool,
 }
 
 /// A later report from the same conversation is a new revision even if the

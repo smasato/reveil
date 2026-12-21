@@ -673,7 +673,7 @@ model = "provider/base"
         assert_eq!(once.thinking.as_deref(), Some("high"));
         let online = text(&edit, true);
         assert!(online.contains("Use for one run"));
-        assert!(online.contains("Saved context impact") && online.contains("Unknown"));
+        assert!(online.contains("Follow-up impact") && online.contains("Unknown"));
         assert!(online.contains("Queued manual run impact"));
         assert!(!text(&edit, false).contains("Use for one run"));
     }

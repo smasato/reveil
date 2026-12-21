@@ -216,7 +216,7 @@ Tern では `task list`、`task show`、`status`、`history`、`show` を表や�
 | `reveil --json config show` | `settings`、タスクキーを添字にした `tasks`。各タスクの `source` は定義元 |
 | `reveil --json task list` | タスクキーごとの設定。次回を変更したタスクには `next_run_override` が付く |
 | `reveil --json task show TASK` | `task.prompt`、`next_run.at`、`next_run.override`、[`freshness`](#タスクの最終確認)、`memory`、`hold`、`follow_ups`、`history`。履歴の取得失敗時は `history_error` |
-| `reveil --json task memory show TASK` | 引き継ぎの内容と `source_run`、`revision`、`updated_at`。未保存なら `null` |
+| `reveil --json task memory show TASK` | 引き継ぎの内容と `source_run`、`revision`、`updated_at`。[実行内容の変更前](#次の実行に判断を残す)に書かれた場合は `task_changed: true` が付く。未保存なら `null` |
 | `reveil --json task follow-up list TASK` | `key`、予約 ID の `reservation`、`due_at`、`expires_at`、`attempt`、`reason`、`ref`、`source_run` などを含む配列。予約がなければ `[]` |
 | `reveil --json task show TASK --explain` | `task` はタスクキー。`fields.<設定名>.value` と `source`、順序付きの `prompt_parts`。時間の値は秒単位 |
 | `reveil --json doctor` | `checks` の各項目に `name`、`status`、`message`。必要に応じて `path`、`hint` |
@@ -693,7 +693,7 @@ reveil --json config affected --snippet read-only
 {"lost_context": [{"task": "docs-review", "memory": false, "follow_up_keys": ["pr-123-ci"], "held_pr": null}]}
 ```
 
-`memory` は引き継ぎを破棄するかどうかを示し、本文は表示しません。`held_pr` はタスクの削除で記録を失う PR の URL です。PR 自体は閉じません。JSON の `lost_context` は破棄対象がなければ `[]`、保存状態を読み取れなければ `null` です。通常の出力では読み取り失敗を `unavailable` と表示します。
+`memory` はタスクの削除で引き継ぎを破棄するかどうかを示し、本文は表示しません。`held_pr` はタスクの削除で記録を失う PR の URL です。PR 自体は閉じません。JSON の `lost_context` は破棄対象がなければ `[]`、保存状態を読み取れなければ `null` です。通常の出力では読み取り失敗を `unavailable` と表示します。
 
 `config affected` には拡張子を除いたスニペット名を指定します。無効なタスクも含め、参照しているタスクの定義元 `source` と、取り込み箇所 `parts`（`header`、`body`、`footer`）を確認できます。
 
@@ -848,6 +848,8 @@ omp は `success` / `no_changes` の[レポート](#レポートと片付け)に
 
 タスクごとに 1 件を保存します。`memory` を省略すれば前の内容が残ります。新規実行では omp に参考情報として渡し、現在の状態を確認するよう指示します。指示や承認としては扱いません。`resume` は元の会話を使います。
 
+プロンプトやモデルなどの[実行内容](#前回と同じ状態なら-omp-を起動しない)を変更しても、引き継ぎは残ります。引き継ぎを書いた実行の開始時と現在の実行内容が違えば、`task_changed: true` を付けて omp に渡し、現在の指示を優先するよう伝えます。変更前の判断を根拠に omp の起動を省かないよう、起動前チェックには渡しません。タスクの目的やリポジトリを変えて前の判断が不要になった場合は、`reveil task memory clear TASK` で削除してください。タスクを削除すると引き継ぎも消え、同じ ID で作り直しても戻りません。
+
 引き継ぎを更新できるのは、現在の内容を残した実行と、その保存後に新しく開始した実行です。たとえば、実行 B が引き継ぎを保存した後で、それより古い実行 A を再開しても、A の `memory` は B の内容を上書きしません。`reveil task memory clear TASK` で削除すると、削除前からある会話は元の書き手も含めて引き継ぎを復活させられません。
 
 この場合も実行結果は保存し、`follow_up` や `hold` はそれぞれの条件で判断します。`reveil ui` の実行詳細では **Events** に **Task memory protected** と表示します。`reveil --json show RUN_ID` では該当イベントの `data.memory_ignored` が `stale` になります。
@@ -924,11 +926,11 @@ reveil task follow-up cancel TASK KEY --if-reservation ID
 
 **Human wait** には通常のマージ待ちを含めません。[PR の監視](#マージ後の自動解除)で確認不能や要手動確認になった場合は、異常を検知してから正常なマージ待ちに戻るか、人の対応待ちが終わるまでを計上します。
 
-タスクを無効にすると未開始の予約を取り消します。タスクを削除したり、プロンプトや `follow_up` などの[実行内容](#前回と同じ状態なら-omp-を起動しない)を変更したりすると、予約と引き継ぎの両方を破棄します。
+タスクを無効にしたり、プロンプトや `follow_up` などの[実行内容](#前回と同じ状態なら-omp-を起動しない)を変更したりすると、未開始の予約を取り消します。引き継ぎは残ります。タスクを削除すると、予約と引き継ぎの両方を破棄します。
 
 失効や取り消しの理由は **Timeline** と予約元の `show RUN_ID` に残ります。イベントの `data.follow_up_end` で、期限切れ（`expired`）、手動取消（`manual_cancel`）、タスクの変更・無効化・削除（`task_changed`、`task_disabled`、`task_removed`）、追加確認の無効化（`follow_ups_disabled`）、予約元の結果の撤回（`source_withdrawn`）を区別できます。
 
-実行開始時とレポートを読む時点でタスクの実行内容が違う場合、古い実行の `next_run`、`memory`、`follow_up` は反映しません。実行結果は保存し、採用しなかった理由を `reveil show RUN_ID` のイベントに残します。
+実行開始時とレポートを読む時点でタスクの実行内容が違う場合、古い実行の `next_run`、`follow_up`、`candidates` は反映しません。`memory` は[実行内容の変更前](#次の実行に判断を残す)に書かれたものとして保存します。実行結果は保存し、採用しなかった理由を `reveil show RUN_ID` のイベントに残します。
 
 ## 同時実行とロック
 
@@ -1009,7 +1011,7 @@ preflight = ["$HOME/.config/reveil/bin/check-browser"]
 | `REVEIL_RUN_ID` / `REVEIL_TASK_ID` | 今回の実行 ID とタスクキー |
 | `REVEIL_TRIGGER` | `regular`、`manual`、`rescheduled`、`pulled_forward`、`follow_up` のいずれか |
 | `REVEIL_FOLLOW_UP_KEY` / `REVEIL_FOLLOW_UP_REF` | 追加確認のキーと、指定があれば参照先 |
-| `REVEIL_MEMORY_PATH` | 引き継ぎがある場合に、起動時点の `task memory show` の内容を JSON で保存したファイル |
+| `REVEIL_MEMORY_PATH` | 引き継ぎがある場合に、起動時点の `task memory show` の内容を JSON で保存したファイル。[実行内容の変更前](#次の実行に判断を残す)に書かれた引き継ぎは渡さない |
 | `REVEIL_PREFLIGHT_KEY` | チェックが比較用のキーを書き込むファイルのパス |
 | `REVEIL_CANDIDATES` | チェックが個別に調べる候補の JSON 配列を書き込むファイルのパス |
 
@@ -1352,7 +1354,7 @@ reveil doctor --test-notification
 | `daemon.sock` | CLI とデーモン間の Unix ソケット |
 | `daemon.log` | LaunchAgent の標準出力と標準エラー |
 | `runs/RUN_ID/initial-prompt.txt` | 作業場所や報告方法を含む初回の指示全文 |
-| `runs/RUN_ID/memory.json` | 起動前チェックに渡す引き継ぎの写し。引き継ぎとチェックがある場合のみ作成 |
+| `runs/RUN_ID/memory.json` | 起動前チェックに渡す引き継ぎの写し。現在の実行内容で書かれた引き継ぎと、チェックがある場合のみ作成 |
 | `runs/RUN_ID/candidates.json` | 起動前チェックが書いた候補一覧 |
 | `runs/RUN_ID/pending-candidates.json` | 調査済みの候補を除いて omp に渡した一覧 |
 | `runs/RUN_ID/*.log` | `probe.log`、`preflight.log`、`setup.log`、`worktree-preflight.log`、`cleanup.log` |

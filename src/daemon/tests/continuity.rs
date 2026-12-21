@@ -71,7 +71,15 @@ async fn memory_survives_restart_and_ignores_bad_reports_but_not_a_clear() {
     assert_eq!(memory.memory.decision, "Keep v2");
     let mut edited = task.clone();
     edited.repo.push("other");
-    assert!(engine.store.task_memory(&edited).unwrap().is_none());
+    assert!(!memory.task_changed);
+    assert!(
+        engine
+            .store
+            .task_memory(&edited)
+            .unwrap()
+            .unwrap()
+            .task_changed
+    );
 
     for (outcome, memory) in [
         ("no_changes", json!({"watch":["local/path"]})),
@@ -315,7 +323,7 @@ async fn legacy_v8_memory_keeps_its_event_order_after_upgrade() {
 }
 
 #[tokio::test]
-async fn changing_inputs_invalidates_old_and_in_flight_handoffs() {
+async fn changing_inputs_cancels_plans_but_keeps_old_and_in_flight_memory() {
     let (_root, mut engine, task) = fixture();
     opt_in(&mut engine, &task);
     let task = enable(&mut engine, &task);
@@ -323,15 +331,21 @@ async fn changing_inputs_invalidates_old_and_in_flight_handoffs() {
     report(&mut engine, &first, HANDOFF).await;
     assert_eq!(pending(&engine, &task).source_run, first.id);
     let next = active_run(&mut engine, &task);
-    Arc::make_mut(&mut engine.config)
-        .tasks
-        .get_mut(&task.id)
-        .unwrap()
-        .prompt = "Different work".into();
+    let edited = {
+        let task = Arc::make_mut(&mut engine.config)
+            .tasks
+            .get_mut(&task.id)
+            .unwrap();
+        task.prompt = "Different work".into();
+        task.clone()
+    };
     engine
         .store
         .reconcile_context(&engine.config.tasks, &engine.task_config_errors)
         .unwrap();
+    let kept = engine.store.task_memory(&edited).unwrap().unwrap();
+    assert_eq!(kept.source_run, first.id);
+    assert!(kept.task_changed);
     let mut body: Value = serde_json::from_str(HANDOFF).unwrap();
     body["next_run"] = json!({"after":"2h"});
     let done = report(&mut engine, &next, &body.to_string()).await;
@@ -342,24 +356,19 @@ async fn changing_inputs_invalidates_old_and_in_flight_handoffs() {
             .iter()
             .any(|reason| reason.starts_with("next_run ignored: task definition changed"))
     );
-    let edited = &engine.config.tasks[&task.id];
-    for definition in [&task, edited] {
-        assert!(engine.store.task_memory(definition).unwrap().is_none());
-        assert!(engine.store.follow_ups(definition).unwrap().is_empty());
-    }
     assert!(
         event_reasons(&engine, &next)
             .iter()
-            .any(|reason| reason.contains("task definition changed"))
+            .any(|reason| reason.starts_with("follow_up ignored: task definition changed"))
     );
+    // The run worked with the instructions it launched with, not the edited ones.
+    for (definition, changed) in [(&task, false), (&edited, true)] {
+        let memory = engine.store.task_memory(definition).unwrap().unwrap();
+        assert_eq!(memory.source_run, next.id);
+        assert_eq!(memory.task_changed, changed);
+        assert!(engine.store.follow_ups(definition).unwrap().is_empty());
+    }
 
-    Arc::make_mut(&mut engine.config)
-        .tasks
-        .insert(task.id.clone(), task.clone());
-    engine
-        .store
-        .reconcile_context(&engine.config.tasks, &engine.task_config_errors)
-        .unwrap();
     engine
         .apply_observation(&first.id, native("working"))
         .await
@@ -367,24 +376,57 @@ async fn changing_inputs_invalidates_old_and_in_flight_handoffs() {
     let done = report(
         &mut engine,
         &first,
-        &memory_report("Restore a discarded decision"),
+        &memory_report("Restore an older decision"),
     )
     .await;
     assert_eq!(done.status, RunStatus::Success);
-    assert!(engine.store.task_memory(&task).unwrap().is_none());
+    assert_eq!(
+        engine
+            .store
+            .task_memory(&edited)
+            .unwrap()
+            .unwrap()
+            .source_run,
+        next.id
+    );
     assert_stale_memory(&engine, &first);
 
-    let fresh = active_run(&mut engine, &task);
+    let fresh = active_run(&mut engine, &edited);
     report(
         &mut engine,
         &fresh,
-        &memory_report("Use the restored configuration"),
+        &memory_report("Use the edited configuration"),
     )
     .await;
-    assert_eq!(
-        engine.store.task_memory(&task).unwrap().unwrap().source_run,
-        fresh.id
-    );
+    let memory = engine.store.task_memory(&edited).unwrap().unwrap();
+    assert_eq!(memory.source_run, fresh.id);
+    assert!(!memory.task_changed);
+
+    // A task added again under the same ID starts without the old memory.
+    for restored in [None, Some(edited.clone())] {
+        let tasks = &mut Arc::make_mut(&mut engine.config).tasks;
+        match restored {
+            None => drop(tasks.remove(&edited.id)),
+            Some(task) => drop(tasks.insert(task.id.clone(), task)),
+        }
+        engine
+            .store
+            .reconcile_context(&engine.config.tasks, &engine.task_config_errors)
+            .unwrap();
+        assert!(engine.store.task_memory(&edited).unwrap().is_none());
+    }
+    engine
+        .apply_observation(&fresh.id, native("working"))
+        .await
+        .unwrap();
+    report(
+        &mut engine,
+        &fresh,
+        &memory_report("Restore the removed task's decision"),
+    )
+    .await;
+    assert!(engine.store.task_memory(&edited).unwrap().is_none());
+    assert_stale_memory(&engine, &fresh);
 }
 
 #[tokio::test]
@@ -1397,7 +1439,7 @@ async fn a_hold_outlives_restarts_and_prompt_edits_until_a_run_reports_it_resolv
     let mut engine = engine_for(engine.paths.clone(), (*engine.config).clone());
     engine.recover().await.unwrap();
     assert_eq!(engine.store.task_hold(&task).unwrap(), saved);
-    // An edited prompt forgets its decisions, not the pull request left open.
+    // An edited prompt ends neither the hold nor the memory.
     let task = {
         let task = Arc::make_mut(&mut engine.config)
             .tasks
@@ -1410,7 +1452,14 @@ async fn a_hold_outlives_restarts_and_prompt_edits_until_a_run_reports_it_resolv
         .store
         .reconcile_context(&engine.config.tasks, &engine.task_config_errors)
         .unwrap();
-    assert!(engine.store.task_memory(&task).unwrap().is_none());
+    assert!(
+        engine
+            .store
+            .task_memory(&task)
+            .unwrap()
+            .unwrap()
+            .task_changed
+    );
 
     // Neither silence, another pull request's name nor a bad field ends it.
     for (hold, why) in [

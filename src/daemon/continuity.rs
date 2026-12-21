@@ -29,8 +29,9 @@ impl Engine {
         if next_run.is_none() && memory.is_none() && request.is_none() && candidates.is_none() {
             return Ok(());
         }
-        // All these fields affect future runs. Only the definition that
-        // actually launched this run may receive those effects.
+        // Except for memory, which is only a lead, these fields decide what
+        // later runs do. Only the definition that actually launched this run
+        // may receive those effects.
         let config = Arc::clone(&self.config);
         let task = match config.tasks.get(&run.task_id) {
             _ if !run.status.is_success() => {
@@ -76,10 +77,14 @@ impl Engine {
             self.apply_next_run(run, scheduled_task, next)?;
         }
         if let Some(memory) = memory {
-            match task
-                .map_err(str::to_owned)
-                .and_then(|task| memory.map(|memory| (task, memory)))
-            {
+            let configured = match config.tasks.get(&run.task_id) {
+                _ if !run.status.is_success() => {
+                    Err("only success and no_changes may update task state".to_owned())
+                }
+                Some(task) => Ok(task),
+                None => Err("task is no longer configured".to_owned()),
+            };
+            match configured.and_then(|task| memory.map(|memory| (task, memory))) {
                 Ok((task, memory)) => {
                     if !self.store.put_memory(
                         task,
@@ -87,6 +92,7 @@ impl Engine {
                             memory,
                             source_run: run.id.clone(),
                             updated_at: at,
+                            task_changed: false,
                         },
                     )? {
                         self.store.note(

@@ -1642,6 +1642,9 @@ fn print_task_memory(memory: &Value) {
     if let Some(revision) = memory["revision"].as_i64() {
         outln!("  Revision: {revision}");
     }
+    if memory["task_changed"] == true {
+        outln!("  Task: changed since this memory's run started");
+    }
     outln!("  Updated: {}", local_time(&field(memory, "updated_at")));
 }
 
@@ -2593,6 +2596,7 @@ dtstart = "2026-01-01T00:00:00"
                             },
                             source_run: run_id.clone(),
                             updated_at: at,
+                            task_changed: false,
                         },
                     )
                     .unwrap();
@@ -2697,10 +2701,12 @@ dtstart = "2026-01-01T00:00:00"
         assert_eq!(complete("ci-"), "ci-report\tChecks still running\n");
         assert_eq!(complete("ci-o"), "");
 
-        // Editing execution inputs hides stale context even before a daemon reload.
+        // Editing execution inputs hides stale checks and marks the memory
+        // even before a daemon reload.
         config::set_value(&paths.config, "task", Some("report"), "prompt", "New task").unwrap();
         let changed = tern::detail::load(&paths, "report").await.unwrap();
-        assert!(changed["memory"].is_null());
+        assert_eq!(changed["memory"]["decision"], "Wait for CI");
+        assert_eq!(changed["memory"]["task_changed"], true);
         assert_eq!(changed["follow_ups"], json!([]));
         assert_eq!(complete("ci-"), "");
     }

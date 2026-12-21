@@ -684,6 +684,9 @@ fn memory_card(value: &Value, online: Option<bool>) -> ui::Card<()> {
         if let Some(revision) = memory["revision"].as_i64() {
             info = info.item("Revision", revision.to_string());
         }
+        if memory["task_changed"] == true {
+            info = info.item("Task", "Changed since this memory's run started");
+        }
         card.child(
             info.item("Source run", field(memory, "source_run"))
                 .item("Updated", super::run_field(memory, "updated_at")),

@@ -176,6 +176,27 @@ async fn only_reviewed_candidates_are_reused_across_restarts_and_batch_changes()
     assert!(!occurrence(&mut engine, &task).await.1);
     batch(&[("one", "v2")]);
     assert!(occurrence(&mut engine, &task).await.1);
+
+    // Reused decisions hide candidates from omp, so unlike the memory of the
+    // same report they do not outlive the instructions they were made with.
+    let mut run = engine.enqueue(&task, Utc::now(), false).unwrap();
+    engine.reserve_slot(&mut run, &task, Utc::now()).unwrap();
+    drive(&mut engine, &run, None).await;
+    engine.store.startup_succeeded(&run).unwrap();
+    let run = working_run(&mut engine, run);
+    report(&mut engine, &run, r#"{"outcome":"no_changes","summary":"checked one","memory":{"decision":"Keep v2"},"candidates":[{"key":"one","decision":"not applicable","recheck_after":"7d"}]}"#).await;
+    assert!(!occurrence(&mut engine, &task).await.1);
+    let edited = configure(&mut engine, &task, |t| t.prompt = "Check more".into());
+    engine
+        .store
+        .reconcile_context(&engine.config.tasks, &engine.task_config_errors)
+        .unwrap();
+    let (next, started) = occurrence(&mut engine, &edited).await;
+    assert!(started);
+    assert_eq!(pending(&next), json!([{"key":"one","fingerprint":"v2"}]));
+    let memory = engine.store.task_memory(&edited).unwrap().unwrap();
+    assert_eq!(memory.source_run, run.id);
+    assert!(memory.task_changed);
 }
 
 #[tokio::test]
@@ -372,6 +393,7 @@ async fn an_edited_input_ends_the_reuse_of_a_decision_but_keeps_the_task_memory(
                 },
                 source_run: first.id.clone(),
                 updated_at: fixed_time(),
+                task_changed: false,
             },
         )
         .unwrap();
@@ -436,6 +458,7 @@ async fn a_launch_tells_its_checks_the_run_the_trigger_and_the_task_memory() {
                 },
                 source_run: manual.id.clone(),
                 updated_at: fixed_time(),
+                task_changed: false,
             },
         )
         .unwrap();
@@ -454,8 +477,8 @@ async fn a_launch_tells_its_checks_the_run_the_trigger_and_the_task_memory() {
         drive(&mut engine, &extra, Some(check)).await.status,
         RunStatus::NoChanges
     );
-    let told = std::fs::read_to_string(&told).unwrap();
-    let (line, memory) = told.split_once('\n').unwrap();
+    let output = std::fs::read_to_string(&told).unwrap();
+    let (line, memory) = output.split_once('\n').unwrap();
     assert_eq!(
         line,
         format!(
@@ -466,4 +489,17 @@ async fn a_launch_tells_its_checks_the_run_the_trigger_and_the_task_memory() {
     let memory: Value = serde_json::from_str(memory).unwrap();
     assert_eq!(memory["decision"], "Keep v2");
     assert_eq!(memory["source_run"], manual.id.as_str());
+
+    // A check may skip omp for what the memory calls done, so it must not see
+    // one from before an edit. The memory itself stays for omp's prompt.
+    let edited = configure(&mut engine, &task, |task| task.prompt = "New work".into());
+    let regular = scheduled_start(&mut engine, &edited);
+    drive(&mut engine, &regular, None).await;
+    assert_eq!(
+        std::fs::read_to_string(&told).unwrap(),
+        format!("{} review regular none none\n", regular.id)
+    );
+    let memory = engine.store.task_memory(&edited).unwrap().unwrap();
+    assert!(memory.task_changed);
+    assert_eq!(memory.memory.decision, "Keep v2");
 }

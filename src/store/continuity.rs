@@ -189,21 +189,15 @@ pub(super) fn withdraw(
 /// What a configuration change would discard of a task's saved state.
 #[derive(Debug, Default)]
 pub(crate) struct ContextLoss {
-    pub memory: Option<LostMemory>,
+    pub memory: bool,
     pub follow_up_keys: Vec<String>,
     /// URL of the pull request the task would stop holding.
     pub held_pr: Option<String>,
 }
 
-#[derive(Debug)]
-pub(crate) struct LostMemory {
-    pub source_run: String,
-    pub revision: Option<i64>,
-}
-
 impl ContextLoss {
     pub(crate) fn is_empty(&self) -> bool {
-        self.memory.is_none() && self.follow_up_keys.is_empty() && self.held_pr.is_none()
+        !self.memory && self.follow_up_keys.is_empty() && self.held_pr.is_none()
     }
 }
 
@@ -230,6 +224,8 @@ impl Store {
         Ok(self.memory_snapshot(task)?.map(|saved| saved.value))
     }
 
+    /// The saved memory outlives edits of its task: it is a lead to re-check,
+    /// so it is only marked when the task's inputs have changed since.
     pub(crate) fn memory_snapshot(&self, task: &Task) -> Result<Option<SavedMemory>> {
         if !self.has_continuity {
             return Ok(None);
@@ -248,21 +244,20 @@ impl Store {
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
-        if row.get_ref(0)?.as_str()? != task.execution_fingerprint() {
-            return Ok(None);
-        }
         Ok(Some(SavedMemory {
             value: TaskMemory {
                 memory: decode_json(row.get_ref(3)?.as_str()?, "task memory")?,
                 source_run: row.get(1)?,
                 updated_at: decode_time(row.get(2)?)?,
+                task_changed: row.get_ref(0)?.as_str()? != task.execution_fingerprint(),
             },
             revision: row.get(4)?,
         }))
     }
 
     /// Write only if this conversation knows the current memory decision.
-    /// A resume does not see the context of a new launch.
+    /// A resume does not see the context of a new launch. The memory keeps the
+    /// inputs its run launched with, which may no longer be the task's.
     pub(crate) fn put_memory(&mut self, task: &Task, value: &TaskMemory) -> Result<bool> {
         let tx = self.conn.savepoint()?;
         let recorded = tx
@@ -280,7 +275,10 @@ impl Store {
         if recorded {
             tx.execute(
                 "INSERT INTO task_memory(task_id, fingerprint, source_run, updated_at, memory) \
-                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(task_id) DO UPDATE SET \
+                 VALUES (?1, coalesce((SELECT json_extract(data, '$.fingerprint') FROM events \
+                    WHERE run_id=?3 AND json_extract(data, '$.kind')='launch' \
+                    ORDER BY json_extract(data, '$.fingerprint')=?2 DESC, id DESC LIMIT 1), ?2), \
+                    ?3, ?4, ?5) ON CONFLICT(task_id) DO UPDATE SET \
                  fingerprint=excluded.fingerprint, source_run=excluded.source_run, \
                  updated_at=excluded.updated_at, memory=excluded.memory",
                 params![
@@ -413,16 +411,18 @@ impl Store {
     }
 
     /// Only context usable with `before` and newly discarded by `after`.
-    /// Read the memory's identity and pending keys in one snapshot, never
-    /// their contents. Started checks live with their runs, not in this table.
-    /// A hold outlives edits of its task and ends only with the task itself.
+    /// Read whether there is a memory and the pending keys in one snapshot,
+    /// never their contents. Started checks live with their runs, not in this
+    /// table. Memory and a hold outlive edits of their task and end only with
+    /// the task itself.
     pub(crate) fn context_loss(
         &self,
         before: &Task,
         after: Option<&Task>,
         now: DateTime<Utc>,
     ) -> Result<ContextLoss> {
-        let mut loss = self.lost_inputs(before, after, now)?;
+        let follow_ups = discards_follow_ups(after, &before.execution_fingerprint());
+        let mut loss = self.lost_inputs(before, after.is_none(), follow_ups, now)?;
         if after.is_none() && self.has_continuity && has_table(&self.conn, "task_holds")? {
             loss.held_pr = self
                 .conn
@@ -434,47 +434,40 @@ impl Store {
     }
 
     /// All effective model/effort changes invalidate the same execution
-    /// inputs. The task still exists, so its PR hold survives.
+    /// inputs. The task still exists, so its memory and PR hold survive.
     pub(crate) fn execution_change_loss(
         &self,
         before: &Task,
         now: DateTime<Utc>,
     ) -> Result<ContextLoss> {
-        self.lost_inputs(before, None, now)
+        self.lost_inputs(before, false, true, now)
     }
 
     fn lost_inputs(
         &self,
         before: &Task,
-        replacement: Option<&Task>,
+        memory: bool,
+        follow_ups: bool,
         now: DateTime<Utc>,
     ) -> Result<ContextLoss> {
         let mut loss = ContextLoss::default();
         if !self.has_continuity {
             return Ok(loss);
         }
-        let saved = before.execution_fingerprint();
-        let (memory, follow_ups) = context_discard(replacement, &saved);
         let follow_ups = follow_ups && before.enabled && before.follow_up;
         if !memory && !follow_ups {
             return Ok(loss);
         }
-        let revision = if memory && has_table(&self.conn, "task_memory_fences")? {
-            "(SELECT recorded_event FROM task_memory_fences WHERE task_id=m.task_id AND source_run=m.source_run)"
-        } else {
-            "NULL"
-        };
-        let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT NULL AS key, m.source_run, {revision} FROM task_memory m
-             WHERE ?3 AND task_id=?1 AND fingerprint=?2
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT NULL AS key FROM task_memory WHERE ?3 AND task_id=?1
              UNION ALL
-             SELECT key, NULL, NULL FROM follow_ups
+             SELECT key FROM follow_ups
              WHERE ?4 AND task_id=?1 AND fingerprint=?2 AND expires_at>?5
              ORDER BY key",
-        ))?;
+        )?;
         let mut rows = stmt.query(params![
             before.id,
-            saved,
+            before.execution_fingerprint(),
             memory,
             follow_ups,
             encode_time(now)
@@ -482,19 +475,15 @@ impl Store {
         while let Some(row) = rows.next()? {
             match row.get::<_, Option<String>>(0)? {
                 Some(key) => loss.follow_up_keys.push(key),
-                None => {
-                    loss.memory = Some(LostMemory {
-                        source_run: row.get(1)?,
-                        revision: row.get(2)?,
-                    })
-                }
+                None => loss.memory = true,
             }
         }
         Ok(loss)
     }
 
     /// Invalidate on reload, not just at read time: restoring an old prompt
-    /// later must not bring back a cancelled timer or forgotten decision.
+    /// later must not bring back a cancelled timer or a candidate decision,
+    /// nor a task added again under the same ID the memory of the removed one.
     pub(crate) fn reconcile_context(
         &mut self,
         tasks: &BTreeMap<String, Task>,
@@ -502,8 +491,7 @@ impl Store {
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
         let states = tx.prepare(
-            "SELECT task_id, fingerprint FROM task_memory
-             UNION SELECT task_id, definition FROM candidate_memory
+            "SELECT task_id, definition FROM candidate_memory
              UNION SELECT task_id, fingerprint FROM follow_ups
              UNION SELECT json_extract(notice, '$.task_id'), json_extract(notice, '$.fingerprint')
              FROM notification_outbox WHERE notice IS NOT NULL AND
@@ -516,22 +504,13 @@ impl Store {
                 continue;
             }
             let task = tasks.get(&id);
-            let (memory, follow_ups) = context_discard(task, &saved);
-            if memory {
+            if !task.is_some_and(|task| task.execution_fingerprint() == saved) {
                 tx.execute(
                     "DELETE FROM candidate_memory WHERE task_id=?1 AND definition=?2",
                     params![id, saved],
                 )?;
             }
-            if memory
-                && tx.execute(
-                    "DELETE FROM task_memory WHERE task_id=?1 AND fingerprint=?2",
-                    params![id, saved],
-                )? != 0
-            {
-                record_memory_discard(&tx, &id, None)?;
-            }
-            if follow_ups {
+            if discards_follow_ups(task, &saved) {
                 let end = match task {
                     None => CheckEnd::TaskRemoved,
                     Some(task) if !task.enabled => CheckEnd::TaskDisabled,
@@ -541,15 +520,19 @@ impl Store {
                 checks::discard_definition(&tx, &id, &saved, now, end)?;
             }
         }
-        // A hold points at open work, not at a decision of one definition.
-        let held = tx
-            .prepare("SELECT task_id FROM task_holds")?
+        // Memory is a lead to re-check and a hold points at open work. Neither
+        // depends on one definition; both end with the task.
+        let kept = tx
+            .prepare("SELECT task_id FROM task_memory UNION SELECT task_id FROM task_holds")?
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for id in held
+        for id in kept
             .iter()
             .filter(|id| !tasks.contains_key(*id) && !invalid.contains_key(*id))
         {
+            if tx.execute("DELETE FROM task_memory WHERE task_id=?1", [id])? != 0 {
+                record_memory_discard(&tx, id, None)?;
+            }
             tx.execute("DELETE FROM task_holds WHERE task_id=?1", [id])?;
         }
         tx.commit().wrap_err("reconcile task state")
@@ -572,11 +555,9 @@ impl Store {
     }
 }
 
-/// Whether to discard memory and follow-ups saved for this definition.
-fn context_discard(task: Option<&Task>, saved: &str) -> (bool, bool) {
-    let task = task.filter(|task| task.execution_fingerprint() == saved);
-    (
-        task.is_none(),
-        task.is_none_or(|task| !task.enabled || !task.follow_up),
-    )
+/// Whether to discard the follow-ups saved for this definition.
+fn discards_follow_ups(task: Option<&Task>, saved: &str) -> bool {
+    task.is_none_or(|task| {
+        !task.enabled || !task.follow_up || task.execution_fingerprint() != saved
+    })
 }

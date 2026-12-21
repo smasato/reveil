@@ -175,7 +175,7 @@ fn compare(paths: &Paths, before: &Config, after: &Config, mut report: Value) ->
             match loss {
                 Some(loss) if !loss.is_empty() => losses.push(json!({
                     "task": id,
-                    "memory": loss.memory.is_some(),
+                    "memory": loss.memory,
                     "follow_up_keys": loss.follow_up_keys,
                     "held_pr": loss.held_pr,
                 })),
@@ -453,6 +453,7 @@ mod tests {
                         },
                         source_run: run.id.clone(),
                         updated_at: now,
+                        task_changed: false,
                     },
                 )
                 .unwrap();
@@ -528,7 +529,8 @@ mod tests {
             json!([{"field": "max_start_delay_secs", "before": null, "after": 1800}])
         );
 
-        // An edited prompt forgets its decisions but not the pull request it left open.
+        // An edited prompt cancels its checks but keeps its memory and the
+        // pull request it left open.
         let preview = diff(&paths, &candidate.config).unwrap();
         let kept = preview["tasks"]
             .as_array()
@@ -550,7 +552,7 @@ mod tests {
                     "task": "disabled", "memory": false, "follow_up_keys": ["after-ci", "ci"],
                     "held_pr": null,
                 },
-                {"task": "edited", "memory": true, "follow_up_keys": ["ci"], "held_pr": null},
+                {"task": "edited", "memory": false, "follow_up_keys": ["ci"], "held_pr": null},
                 {
                     "task": "removed", "memory": true, "follow_up_keys": ["ci"],
                     "held_pr": "https://example.test/removed/pull/1",
@@ -570,7 +572,7 @@ mod tests {
         for (id, task) in &current.tasks {
             assert_eq!(
                 store.task_memory(task).unwrap().is_some(),
-                matches!(id.as_str(), "disabled" | "kept"),
+                id != "removed",
                 "{id}"
             );
             assert_eq!(

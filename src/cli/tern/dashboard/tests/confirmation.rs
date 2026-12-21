@@ -138,7 +138,7 @@ rrule = "FREQ=DAILY"
     assert!(
         text.contains("provider/chosen")
             && text.contains("config.toml")
-            && text.contains("No saved context or queued manual runs affected."),
+            && text.contains("No follow-ups or queued manual runs affected."),
         "{text}"
     );
     crate::config::set_value(&paths.config, "task", Some("qa.bot"), "thinking", "max").unwrap();

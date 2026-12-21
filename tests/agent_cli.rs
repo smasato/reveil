@@ -725,6 +725,11 @@ fn config_previews_distinguish_unreadable_context_from_empty_v8_state() {
         .unwrap();
     assert_eq!(fixture.json(&set, 0)["lost_context"], json!([]));
 
+    // An edit can only lose follow-ups, so only a task that may have some
+    // depends on reading them.
+    for (field, value) in [("follow_up", "true"), ("enabled", "true")] {
+        fixture.json(&["task", "set", "review", field, value], 0);
+    }
     conn.execute_batch(
         "CREATE TABLE task_memory(task_id TEXT PRIMARY KEY);
          CREATE TABLE follow_ups(task_id TEXT NOT NULL);",
