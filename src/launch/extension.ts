@@ -13,7 +13,7 @@
 //
 // `src/launch.rs` reads the file; the field names are shared with its `State`.
 import { randomUUID } from "node:crypto";
-import { type FSWatcher, readFileSync, renameSync, unlinkSync, watch, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolApprovalRequestedEvent } from "@oh-my-pi/pi-coding-agent";
 
@@ -191,20 +191,25 @@ export default function reveilLaunch(pi: ExtensionAPI) {
 	// reveil's prompts arrive here, not through the editor: the composer drops
 	// input that arrives before it can send, and Esc can return an aborted
 	// prompt to it, even across --resume. Each prompt is a new user message,
-	// never an edit to that draft. Watch only
+	// never an edit to that draft. Look only
 	// for this instance's one-use file, never replay an earlier request.
-	let inbox: FSWatcher | undefined;
+	// Poll instead of watching the directory: on macOS a watcher sometimes
+	// starts without ever reporting a change, and the prompt would be lost.
+	let inbox: NodeJS.Timeout | undefined;
+	let inboxWarned = false;
 	pi.on("session_start", (_event, ctx) => {
 		if (!reports(ctx)) return;
 		if (ctx.hasUI) {
-			inbox = watch(dir, { persistent: false }, (_event, name) => {
-				if (!state.resume_key || !name) return;
+			clearInterval(inbox);
+			inbox = setInterval(() => {
+				if (!state.resume_key) return;
 				const prefix = `resume-${state.resume_key}-`;
-				if (!name.startsWith(prefix)) return;
-				const expires = Number(name.slice(prefix.length));
-				if (!Number.isSafeInteger(expires)) return;
-				const path = join(dir, name);
 				try {
+					const name = readdirSync(dir).find((name) => name.startsWith(prefix));
+					if (!name) return;
+					const expires = Number(name.slice(prefix.length));
+					if (!Number.isSafeInteger(expires)) return;
+					const path = join(dir, name);
 					const prompt = readFileSync(path, "utf8");
 					// The daemon withdraws an unclaimed file on cancellation.
 					// Check the deadline here too, in case the daemon crashed.
@@ -217,9 +222,13 @@ export default function reveilLaunch(pi: ExtensionAPI) {
 					});
 				} catch (error) {
 					if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
+					// Say it once, but keep looking: the failure may pass.
+					if (inboxWarned) return;
+					inboxWarned = true;
 					ctx.ui.notify(`reveil: cannot take the prompt request: ${error}`, "error");
 				}
-			});
+			}, 200);
+			inbox.unref();
 			state.resume_key = randomUUID();
 		}
 		publish("session_start", ctx);
@@ -264,7 +273,7 @@ export default function reveilLaunch(pi: ExtensionAPI) {
 		}),
 	);
 	pi.on("session_shutdown", (_event, ctx) => {
-		inbox?.close();
+		clearInterval(inbox);
 		report("session_shutdown", ctx, () => {
 			state.resume_key = null;
 			approvals.clear();

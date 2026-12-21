@@ -63,8 +63,7 @@ for (const step of JSON.parse(script)) {
 		const partial = join(dir, `.resume-${resume_key}.tmp`);
 		writeFileSync(partial, step.text);
 		renameSync(partial, request);
-		// An expired request is unlinked without sending a message. Observe
-		// the file itself; a second watcher can miss a coalesced removal.
+		// An expired request is unlinked without sending a message.
 		if (step.expired) {
 			const deadline = Date.now() + 2000;
 			while (existsSync(request)) {
