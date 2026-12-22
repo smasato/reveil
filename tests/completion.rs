@@ -313,6 +313,13 @@ fn task_choices_follow_the_action_without_excluding_disabled_manual_runs() {
             &["bare", "deps-update", "nightly"],
         );
     }
+    assert_choices(
+        path,
+        "reveil run nightly --thinking m",
+        &["max", "medium", "minimal"],
+    );
+    assert_choices(path, "reveil run --thinking high ni", &["nightly"]);
+    assert_choices(path, "reveil run nightly --model ", &[]);
     assert_choices(path, "reveil task enable ", &["deps-update"]);
     assert_choices(path, "reveil task enable ni", &[]);
     assert_choices(path, "reveil task disable ", &["bare", "nightly"]);

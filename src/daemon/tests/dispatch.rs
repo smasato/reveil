@@ -349,6 +349,57 @@ printf '{"path":"%s"}\n' "$dir"
                     && event["settings"] == json!({"model": null, "thinking": null})
             })
     );
+    finish(
+        &mut engine,
+        &scheduled,
+        RunStatus::Failed,
+        "stand-in launcher exited",
+    );
+
+    // Three stand-in launches failed in a row, which suspends dispatch.
+    engine.command(Command::ResumeDispatch).await.unwrap();
+    // A check requested by a one-off run uses the task's settings again.
+    std::fs::write(
+        &engine.paths.config,
+        text.replace("enabled = false", "enabled = true\nfollow_up = true"),
+    )
+    .unwrap();
+    let request = run_once(
+        &engine,
+        &task,
+        ModelSettings {
+            model: Some("provider/once".into()),
+            thinking: None,
+        },
+    );
+    let response = engine.command(request).await.unwrap();
+    let mut once = engine.record(response["id"].as_str().unwrap()).unwrap();
+    let task = engine.config.tasks[&task.id].clone();
+    engine.reserve_slot(&mut once, &task, Utc::now()).unwrap();
+    let once = working_run(&mut engine, once);
+    report(
+        &mut engine,
+        &once,
+        r#"{"outcome":"success","summary":"done",
+            "follow_up":{"key":"ci","after":"2h","reason":"Recheck CI"}}"#,
+    )
+    .await;
+    let mut check = engine.store.follow_ups(&task).unwrap().pop().unwrap();
+    assert_eq!(check.source_run, once.id);
+    engine.store.delete_follow_up(&task.id, &check.key).unwrap();
+    check.due_at = Utc::now();
+    engine
+        .store
+        .put_follow_up(&task, &check, check.due_at)
+        .unwrap();
+    dispatch_one(&mut engine).await;
+    let arguments = omp_arguments("104");
+    assert!(
+        arguments
+            .trim_end()
+            .ends_with(" --model provider/saved --thinking medium"),
+        "{arguments}"
+    );
 }
 
 #[tokio::test]

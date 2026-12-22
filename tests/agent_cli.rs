@@ -357,6 +357,129 @@ async fn guarded_manual_runs_reject_changed_work_and_allow_a_fresh_review() {
     assert_eq!(queued["manual"], true);
 }
 
+#[tokio::test]
+async fn one_off_model_flags_keep_the_omitted_value_and_never_change_the_task() {
+    let fixture = Fixture::new();
+    let config = std::fs::read_to_string(&fixture.paths.config)
+        .unwrap()
+        .replace(
+            "enabled = false",
+            "enabled = false\nmodel = 'provider/saved'\nthinking = 'medium'",
+        );
+    std::fs::write(&fixture.paths.config, &config).unwrap();
+    let unreachable = fixture.json(&["run", "review", "--model", "provider/once"], 1);
+    assert_eq!(unreachable["error"]["code"], "daemon_unavailable");
+    let _daemon = fixture.start().await;
+
+    let cases = [
+        (
+            &["--model", "provider/once"][..],
+            json!({"model": "provider/once", "thinking": "medium"}),
+        ),
+        (
+            &["--thinking", "max"],
+            json!({"model": "provider/saved", "thinking": "max"}),
+        ),
+        (
+            &["--model", "provider/once", "--thinking", "low"],
+            json!({"model": "provider/once", "thinking": "low"}),
+        ),
+        (
+            &["--thinking", ""],
+            json!({"model": "provider/saved", "thinking": null}),
+        ),
+        (&["--model="], json!({"model": null, "thinking": "medium"})),
+        // The task's own values make an ordinary manual run.
+        (
+            &["--model", "provider/saved", "--thinking", "medium"],
+            Value::Null,
+        ),
+    ];
+    let plain = fixture.json(&["run", "review", "--dry-run"], 0);
+    for (flags, model, thinking) in [
+        (&[][..], "provider/saved", "medium"),
+        (&["--thinking", ""], "provider/saved", "omp default"),
+        (&["--model", "", "--thinking", "max"], "omp default", "max"),
+    ] {
+        let args = [&["run", "review", "--dry-run"], flags].concat();
+        let output = fixture.cli().args(&args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        for (field, value) in [("model", model), ("thinking", thinking)] {
+            let shown: Vec<_> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix(field)?.strip_prefix(": "))
+                .collect();
+            assert_eq!(shown, [value], "{args:?}: {text}");
+        }
+    }
+    for (index, (flags, settings)) in cases.iter().enumerate() {
+        let run = |extra: &[&str], exit| {
+            fixture.json(&[&["run", "review"], *flags, extra].concat(), exit)
+        };
+        let preview = run(&["--dry-run"], 0);
+        for field in ["model", "thinking"] {
+            let expected = if settings.is_null() {
+                &plain[field]
+            } else {
+                &settings[field]
+            };
+            assert_eq!(&preview[field], expected, "{flags:?}");
+        }
+        assert_eq!(preview["guard"], plain["guard"], "{flags:?}");
+        let listed = fixture.json(&["history", "--all"], 0);
+        assert_eq!(listed.as_array().unwrap().len(), index, "{flags:?}");
+
+        let queued = run(&["--if-guard", &preview["guard"].to_string()], 0);
+        assert_eq!(queued["manual"], true);
+        let id = queued["id"].as_str().unwrap();
+        let events = fixture.json(&["show", id, "--events-only"], 0);
+        assert_eq!(events[0]["kind"], "manual_queued");
+        assert_eq!(&events[0]["settings"], settings, "{flags:?}");
+        let locked = run(&[], 1);
+        assert_eq!(locked["error"]["code"], "task_locked");
+        assert_eq!(locked["error"]["blocking_run_id"], id);
+        fixture.json(&["interrupt", id], 0);
+    }
+
+    let count = || {
+        fixture
+            .json(&["history", "--all"], 0)
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let before = count();
+    for flags in [["--thinking", "higher"], ["--model", "two words"]] {
+        for extra in [&[][..], &["--dry-run"]] {
+            let error = fixture.json(&[&["run", "review"], &flags[..], extra].concat(), 1);
+            assert_eq!(error["error"]["code"], "invalid_arguments", "{flags:?}");
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.config).unwrap(),
+        config
+    );
+    std::fs::write(
+        &fixture.paths.config,
+        config.replace("provider/saved", "provider/new"),
+    )
+    .unwrap();
+    let guard = plain["guard"].to_string();
+    let stale = fixture.json(
+        &["run", "review", "--thinking", "max", "--if-guard", &guard],
+        1,
+    );
+    assert_eq!(stale["error"]["code"], "state_changed");
+    assert!(
+        stale["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("model")
+    );
+    assert_eq!(count(), before);
+}
+
 #[test]
 fn partial_review_guards_are_never_treated_as_unconditional_requests() {
     let fixture = Fixture::new();

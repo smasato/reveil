@@ -396,16 +396,20 @@ pub(super) fn fields<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
         .collect()
 }
 
-pub(super) fn values<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
+pub(super) fn thinking<P>(_: &P, _: &CompleteCtx<'_>) -> Candidates {
+    config::THINKING_VALUES
+        .iter()
+        .map(|&v| Candidate::described(v, "omp thinking level"))
+        .collect()
+}
+
+pub(super) fn values<P>(partial: &P, ctx: &CompleteCtx<'_>) -> Candidates {
     let input = Input::at(ctx);
     if !input.fields().contains(&input.field) {
         return Vec::new();
     }
     match input.field {
-        "thinking" => config::THINKING_VALUES
-            .iter()
-            .map(|&v| Candidate::described(v, "omp thinking level"))
-            .collect(),
+        "thinking" => thinking(partial, ctx),
         "enabled" | "reschedule" | "follow_up" => vec![
             Candidate::described("true", "Enable"),
             Candidate::described("false", "Disable"),

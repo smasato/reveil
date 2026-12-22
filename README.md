@@ -150,6 +150,7 @@ reveil task list
 | `reveil task show TASK` | 設定、展開後のプロンプト、次回の予定、[最後に確認できた時刻](#タスクの最終確認)、直近 10 件の履歴を見る |
 | `reveil run TASK --dry-run` | 起動せずにキューに追加できるか調べ、[確認した設定で実行する](#実行前の確認と条件付き操作)ための情報を得る |
 | `reveil run TASK` | 定期実行の有効・無効を問わず 1 回実行する |
+| `reveil run TASK --model MODEL --thinking LEVEL` | [モデルと推論レベルをその実行だけ変える](#モデルと推論レベルを一時的に変える)。片方だけでもよい |
 | `reveil status` | 実行枠、キュー、追跡中の実行、設定エラーを調べる |
 | `reveil attention` | 人の対応が必要な実行と、可能な操作を見る |
 | `reveil history [TASK] [--limit N]` | 新しい順に履歴を見る。既定は 20 件 |
@@ -382,6 +383,27 @@ reveil --json clear RUN_ID --if-status failed --if-segment 1
 
 条件を省略しても、現在の状態で許されない操作はできません。たとえば、取り消した実行にもう一度 `interrupt` を指定しても、履歴は `cancelled` のままです。
 
+### モデルと推論レベルを一時的に変える
+
+`run` に `--model` と `--thinking` を付けると、その実行だけに使います。設定ファイルは変わらず、次の定期実行や追加確認はタスクの設定で動きます。
+
+```sh
+reveil run readme-check --thinking high --dry-run
+reveil run readme-check --thinking high
+```
+
+- 省いた項目にはタスクの実効値を使います。`""` を渡した項目は指定を外し、omp の設定に任せます。
+- `--dry-run` の `model` と `thinking` は一時指定を反映した値です。omp の設定に任せる項目は `omp default` と表示します。`--json` では `null` です。`guard` はタスクの設定だけを照合します。`--if-guard` で実行するときも、同じ `--model` と `--thinking` を付けてください。
+- 結果は通常の手動実行と同じく、引き継ぎ、次回の予定、追加確認に反映されます。ただし `candidates` の判断は保存しません。
+- タスクの `fallback_chains` は一時指定したモデルにも適用されます。omp が別のモデルに切り替える場合があります。
+- `resume` は保存済みの会話を再開し、`--model` と `--thinking` を omp に渡し直しません。
+
+`--model` の末尾に `:high` などを付けても、タスクに `thinking` があればその値も omp に渡します。推論レベルは `--thinking` で指定してください。
+
+使った指定は `reveil --json show RUN_ID --events-only` の最初のイベントの `settings` で確認できます。タスクの設定と同じ値を指定した場合は、通常の手動実行として扱うため `settings` は付きません。
+
+### 実行の終了を待つ
+
 `wait` は停止処理が終わるまで待ち、実行レコードを返します。終了コードは `success` / `no_changes` なら 0、`attention` なら 4、その他の結果は 1 です。制限時間（既定 30 分）を超えると `wait_timeout` で 124 を返します。待つのをやめるだけで、実行は中断しません。
 
 ### JSON のエラーと保存結果
@@ -421,7 +443,7 @@ compinit
 - `task reschedule --clear` の後では、現在も有効な変更があるタスクだけを候補にします。
 - `task follow-up cancel TASK` の後では予約中のキーを、`TASK KEY --if-reservation` の後ではその予約 ID を補完します。
 - `resume`、`interrupt`、`clear` は操作に応じて実行 ID を絞ります。`lock release NAME --run` ではそのロックの保持者を補完します。
-- `config set` / `task set` は編集できるキーと、真偽値や `thinking` の候補を表示します。`task add --file` は既存のタスクファイル名を補完します。`repo` に相対パスを入力して補完すると、設定に保存できる絶対パスを提示します。
+- `config set` / `task set` は編集できるキーと、真偽値や `thinking` の候補を表示します。`run --thinking` も推論レベルを補完します。`task add --file` は既存のタスクファイル名を補完します。`repo` に相対パスを入力して補完すると、設定に保存できる絶対パスを提示します。
 
 ## Tern のダッシュボード
 

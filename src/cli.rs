@@ -16,7 +16,8 @@ mod reports;
 mod tern;
 
 use crate::model::{
-    Command as Rpc, CommandError, ErrorCode, MemoryGuard, RunGuard, RunStatus, Task,
+    Command as Rpc, CommandError, ErrorCode, ManualGuard, MemoryGuard, ModelSettings, RunGuard,
+    RunStatus, Task,
 };
 use crate::paths::Paths;
 use crate::{config, daemon, ipc, schedule, service, store::Store};
@@ -116,6 +117,10 @@ enum Commands {
     ///
     /// The run goes through the daemon and counts against its concurrency
     /// limit; it does not change the task's schedule.
+    ///
+    /// --model and --thinking apply to this run only; later runs use the
+    /// task's settings. The run's result can still update task memory, the
+    /// next run and follow-ups.
     Run(RunCmd),
     /// Wait for a result. Exit 0 for success/no_changes, 4 for attention,
     /// 1 for other outcomes or errors, and 124 if the wait expires.
@@ -486,6 +491,13 @@ struct RunCmd {
     /// Task key to run.
     #[usage(value_name = "TASK", complete = completion::tasks)]
     task: String,
+    /// omp model for this run only; "" uses omp's own setting. Omit to keep the task's model.
+    #[usage(long)]
+    model: Option<String>,
+    /// omp thinking level for this run only: off, minimal, low, medium, high, xhigh, max, auto;
+    /// "" uses omp's own setting. Omit to keep the task's level.
+    #[usage(long, complete = completion::thinking)]
+    thinking: Option<String>,
     /// Ask the daemon if the task can be queued, without running any checks or work.
     #[usage(long)]
     dry_run: bool,
@@ -929,30 +941,7 @@ async fn execute(cli: Cli) -> Result<()> {
         }
         Some(Commands::Config(command)) => config_command(command, &paths, json).await,
         Some(Commands::Task(command)) => task_command(command, &paths, json).await,
-        Some(Commands::Run(command)) => {
-            let task_id = command.task;
-            let request = match (command.dry_run, command.if_guard) {
-                (true, None) => Rpc::RunPreview { task_id },
-                (false, None) => Rpc::Run { task_id },
-                (false, Some(raw)) => Rpc::RunIfCurrent {
-                    task_id,
-                    guard: serde_json::from_str(&raw).map_err(|error| {
-                        CommandError::new(
-                            ErrorCode::InvalidArguments,
-                            format!("--if-guard: {error}"),
-                        )
-                    })?,
-                },
-                (true, Some(_)) => {
-                    return Err(CommandError::new(
-                        ErrorCode::InvalidArguments,
-                        "--dry-run and --if-guard cannot be combined",
-                    )
-                    .into());
-                }
-            };
-            dispatch(&paths, request, json).await
-        }
+        Some(Commands::Run(command)) => run_command(command, &paths, json).await,
         Some(Commands::Resume(command)) => {
             let (run_id, expected) = command.target()?;
             dispatch(&paths, Rpc::Resume { run_id, expected }, json).await
@@ -1199,6 +1188,80 @@ async fn lock_command(command: LockCmd, paths: &Paths, json: bool) -> Result<()>
             })
         }
     }
+}
+
+async fn run_command(command: RunCmd, paths: &Paths, json: bool) -> Result<()> {
+    let RunCmd {
+        task: task_id,
+        model,
+        thinking,
+        dry_run,
+        if_guard,
+    } = command;
+    if dry_run && if_guard.is_some() {
+        return Err(CommandError::new(
+            ErrorCode::InvalidArguments,
+            "--dry-run and --if-guard cannot be combined",
+        )
+        .into());
+    }
+    let expected = if_guard
+        .map(|raw| {
+            serde_json::from_str::<ManualGuard>(&raw).map_err(|error| {
+                CommandError::new(ErrorCode::InvalidArguments, format!("--if-guard: {error}"))
+            })
+        })
+        .transpose()?;
+    if !dry_run && model.is_none() && thinking.is_none() {
+        let request = match expected {
+            Some(guard) => Rpc::RunIfCurrent { task_id, guard },
+            None => Rpc::Run { task_id },
+        };
+        return dispatch(paths, request, json).await;
+    }
+
+    // One-off settings replace both task values, so an omitted flag needs the
+    // task's current one. The guard refuses the run if that changes meanwhile.
+    let request = Rpc::RunPreview {
+        task_id: task_id.clone(),
+    };
+    let mut preview = ipc::call(paths, request).await?;
+    let saved = ModelSettings {
+        model: preview["model"].as_str().map(str::to_owned),
+        thinking: preview["thinking"].as_str().map(str::to_owned),
+    };
+    let settings = saved.for_one_run(model, thinking);
+    settings.validate(saved.model.as_deref())?;
+    if dry_run {
+        preview["model"] = json!(settings.model);
+        preview["thinking"] = json!(settings.thinking);
+        return emit(json, &preview, || {
+            print_value(&preview);
+            // Generic output drops nulls, which here mean omp decides.
+            for field in ["model", "thinking"] {
+                if preview[field].is_null() {
+                    outln!("{field}: omp default");
+                }
+            }
+        });
+    }
+    let guard: ManualGuard = serde_json::from_value(preview["guard"].take())
+        .wrap_err("the daemon did not return a run guard")?;
+    if let Some(expected) = expected {
+        expected.check(&guard)?;
+    }
+    // Results of a one-off run are kept out of later comparisons; asking for
+    // the task's own values is an ordinary manual run.
+    let request = if settings == saved {
+        Rpc::RunIfCurrent { task_id, guard }
+    } else {
+        Rpc::RunWithSettings {
+            task_id,
+            guard,
+            settings,
+        }
+    };
+    dispatch(paths, request, json).await
 }
 
 /// Send one daemon command and print its result; never starts the daemon.

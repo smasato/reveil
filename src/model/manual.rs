@@ -12,6 +12,19 @@ pub struct ModelSettings {
 }
 
 impl ModelSettings {
+    /// Both values for a one-off run of a task that has these. An omitted
+    /// choice keeps the task's value; an empty one leaves it to omp.
+    pub(crate) fn for_one_run(&self, model: Option<String>, thinking: Option<String>) -> Self {
+        let pick = |choice: Option<String>, saved: &Option<String>| match choice {
+            Some(value) => (!value.is_empty()).then_some(value),
+            None => saved.clone(),
+        };
+        Self {
+            model: pick(model, &self.model),
+            thinking: pick(thinking, &self.thinking),
+        }
+    }
+
     pub(crate) fn model_error(model: &str) -> Option<&'static str> {
         (model.is_empty()
             || model.starts_with('-')
