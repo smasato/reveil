@@ -341,7 +341,36 @@ fn capacity(status: &Value, resources: &[Value], runs: &[Value], queue: &[&Value
                 .map(run_ref),
         ),
     );
+    let preflight = status["max_preflight_concurrent"]
+        .as_u64()
+        .filter(|&limit| limit > 0)
+        .map(|limit| {
+            capacity_row(
+                "__preflight__",
+                "Preflight slots",
+                status["occupied_preflight_slots"].as_u64().unwrap_or(0),
+                limit,
+                tasks_cell(
+                    runs.iter()
+                        .filter(|run| run["preflight"] == "running")
+                        .map(run_ref),
+                ),
+                tasks_cell(
+                    queue
+                        .iter()
+                        .copied()
+                        .filter(|run| {
+                            run["preflight"] != "running"
+                                && items(&run["waiting"])
+                                    .iter()
+                                    .any(|wait| wait["kind"] == "preflight")
+                        })
+                        .map(run_ref),
+                ),
+            )
+        });
     let rows = std::iter::once(slots)
+        .chain(preflight)
         .chain(resources.iter().map(|resource| {
             let name = text(resource, "name");
             capacity_row(
@@ -421,6 +450,7 @@ fn wait_label(wait: &Value) -> (String, Tone) {
         "config" => ("Config error", Tone::Error),
         "paused" => ("Dispatch paused", Tone::Warning),
         "tern" => ("Tern unreachable", Tone::Warning),
+        "preflight" => ("Preflight", Tone::Pending),
         "global" => ("Execution slot", Tone::Pending),
         "resource" => {
             return (
@@ -907,7 +937,9 @@ pub(super) fn panel(page: ui::Col<()>, status: &Value, now: DateTime<Utc>) -> ui
         .filter(|run| run["waiting"].is_array())
         .collect();
     let mut page = page;
-    if let Some(resources) = status["resources"].as_array().filter(|r| !r.is_empty()) {
+    let resources = items(&status["resources"]);
+    let show_preflight = status["occupied_preflight_slots"].as_u64().unwrap_or(0) > 0;
+    if !resources.is_empty() || show_preflight {
         page = page.child(capacity(status, resources, runs, &queued));
     }
     if !queued.is_empty() {

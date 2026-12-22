@@ -73,6 +73,7 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
     let config = Config {
         settings: Settings {
             max_concurrent: 2,
+            max_preflight_concurrent: 2,
             tern_session: "reveil".into(),
             worker_id: None,
             worker_name: None,
@@ -112,7 +113,9 @@ fn engine_for(paths: Paths, config: Config) -> Engine {
         terns: HashMap::new(),
         notifications: JoinSet::new(),
         workers: HashMap::new(),
-        probes: HashMap::new(),
+        screen_workers: HashMap::new(),
+        screenings: HashMap::new(),
+        screened_revision_freshness: SCREENED_REVISION_FRESHNESS,
         worker_tx,
         observation_failed: false,
         queue_waiting: 0,
@@ -183,7 +186,9 @@ fn stand_in_tern(engine: &mut Engine, root: &Path, state: &Path) {
 
 fn active_run(engine: &mut Engine, task: &Task) -> RunRecord {
     let mut run = engine.enqueue(task, fixed_time(), true).unwrap();
-    engine.reserve_slot(&mut run, task, Utc::now()).unwrap();
+    engine
+        .reserve_slot(&mut run, task, None, Utc::now())
+        .unwrap();
     working_run(engine, run)
 }
 
@@ -1086,7 +1091,7 @@ async fn unchanged_sources_stop_before_a_worktree_but_an_edited_snippet_requires
     let (tx, mut rx) = mpsc::channel(8);
     engine.worker_tx = tx;
     engine
-        .launch(next.clone(), engine.config.clone(), None)
+        .launch(next.clone(), engine.config.clone(), None, None)
         .await
         .unwrap();
     // Reload between dispatch and the comparison. The in-flight run still
@@ -2482,7 +2487,7 @@ async fn an_early_run_cannot_move_the_regular_schedule_with_next_run() {
     engine.next_due.insert(task.id.clone(), Some(regular));
     engine.pull_forward(now).unwrap();
     let mut early = queued(&engine).remove(0);
-    engine.reserve_slot(&mut early, &task, now).unwrap();
+    engine.reserve_slot(&mut early, &task, None, now).unwrap();
     early.status = RunStatus::NoChanges;
     early.released = true;
     early.finished_at = Some(now);
@@ -2514,7 +2519,9 @@ async fn an_early_run_cannot_move_the_regular_schedule_with_next_run() {
 
     // A regular run's request still moves the schedule.
     let mut scheduled = engine.enqueue(&task, now, false).unwrap();
-    engine.reserve_slot(&mut scheduled, &task, now).unwrap();
+    engine
+        .reserve_slot(&mut scheduled, &task, None, now)
+        .unwrap();
     scheduled.status = RunStatus::NoChanges;
     scheduled.released = true;
     scheduled.finished_at = Some(now);

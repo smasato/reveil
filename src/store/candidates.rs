@@ -17,6 +17,35 @@ impl Store {
         Ok(())
     }
 
+    /// Read-only check for whether at least one candidate still needs review,
+    /// without modifying `candidate_memory` or appending an audit note.
+    pub(crate) fn has_pending_candidates(
+        &self,
+        run: &RunRecord,
+        scope: &str,
+        items: &[Candidate],
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        if run.manual || run.rescheduled {
+            return Ok(!items.is_empty());
+        }
+        let mut known = self.conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM candidate_memory \
+             WHERE task_id=?1 AND key=?2 AND scope=?3 AND fingerprint=?4 AND expires_at>?5)",
+        )?;
+        let now = encode_time(now);
+        for item in items {
+            let reused = known.query_row(
+                params![run.task_id, item.key, scope, item.fingerprint, now],
+                |r| r.get::<_, bool>(0),
+            )?;
+            if !reused {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn offer_candidates(
         &mut self,
         run: &RunRecord,

@@ -234,15 +234,9 @@ impl Engine {
         })
     }
 
-    /// Bind the origin and remove the timer together with the slot reservation.
-    /// Recovery sees either a pending timer or a normal tracked run, never both.
-    /// In particular no timer survives the later PromptSubmissionIntent fence.
-    pub(super) fn start_check(
-        &mut self,
-        task: &Task,
-        check: &FollowUp,
-        now: DateTime<Utc>,
-    ) -> Result<RunRecord> {
+    /// Bind the origin and remove the timer atomically, leaving the run queued
+    /// for preflight screening before any execution slot is reserved.
+    pub(super) fn queue_check(&mut self, task: &Task, check: &FollowUp) -> Result<RunRecord> {
         self.atomically(|engine| {
             if !engine.store.delete_follow_up(&task.id, &check.key)? {
                 bail!("follow-up {} is no longer pending", check.key);
@@ -257,7 +251,22 @@ impl Engine {
                 &reason,
                 RunEvent::FollowUpQueued { follow_up: check },
             )?;
-            engine.reserve_slot(&mut run, task, now)?;
+            Ok(run)
+        })
+    }
+
+    /// Bind the origin and remove the timer together with the slot reservation.
+    /// Recovery sees either a pending timer or a normal tracked run, never both.
+    /// In particular no timer survives the later PromptSubmissionIntent fence.
+    pub(super) fn start_check(
+        &mut self,
+        task: &Task,
+        check: &FollowUp,
+        now: DateTime<Utc>,
+    ) -> Result<RunRecord> {
+        self.atomically(|engine| {
+            let mut run = engine.queue_check(task, check)?;
+            engine.reserve_slot(&mut run, task, None, now)?;
             Ok(run)
         })
     }

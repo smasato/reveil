@@ -767,6 +767,7 @@ impl Upcoming {
             "sample_limit": SAMPLE,
             "history_days": WINDOW_DAYS,
             "max_concurrent": self.slots,
+            "max_preflight_concurrent": config.settings.max_preflight_concurrent,
         });
         let unreadable = history.is_err();
         if let Err(error) = history {
@@ -2711,8 +2712,14 @@ rrule = "FREQ=HOURLY"
         assert_eq!(value["total"]["expected_launches"], 0.);
         assert_eq!(value["total"]["expected_secs"], 12.);
         assert_eq!(value["load"]["tasks"]["scan"]["expected_probe_secs"], 12.);
-        assert_eq!(value["forecast"]["slots"]["busy_secs"], 12.);
+        assert_eq!(value["forecast"]["slots"]["busy_secs"], 0.);
+        assert_eq!(value["forecast"]["preflight"]["busy_secs"], 12.);
         assert_eq!(value["forecast"]["resources"]["device"]["busy_secs"], 0.);
+
+        config.settings.max_preflight_concurrent = 0;
+        let inline = day_ahead(&paths, &config, &BTreeMap::new(), now, None, true);
+        assert_eq!(inline["forecast"]["slots"]["busy_secs"], 12.);
+        assert!(inline["forecast"].get("preflight").is_none());
     }
 
     #[test]

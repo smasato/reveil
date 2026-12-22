@@ -193,8 +193,9 @@ enum ConfigSub {
     Affected(ConfigAffected),
     /// Set one field in the settings or defaults table.
     ///
-    /// FIELD is the TOML key: settings accepts max_concurrent, tern_session,
-    /// worker_id and worker_name; defaults accepts repo, base_remote, base_branch,
+    /// FIELD is the TOML key: settings accepts max_concurrent,
+    /// max_preflight_concurrent, tern_session, worker_id and worker_name;
+    /// defaults accepts repo, base_remote, base_branch,
     /// timezone, timeout, max_start_delay, max_unchecked, model, thinking,
     /// reschedule, reschedule_min, reschedule_max and follow_up.
     /// Durations take humantime ("2h") or seconds ("7200"); an empty VALUE

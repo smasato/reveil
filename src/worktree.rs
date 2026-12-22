@@ -63,17 +63,26 @@ impl Default for Tools {
 /// two concurrent fetches of the same remote-tracking ref fail with
 /// `cannot lock ref`, and preflight checks may fetch that ref themselves.
 /// Waiters are served in order; the guard ends when dropped.
-pub async fn repository_guard(repo: &Path) -> OwnedMutexGuard<()> {
+fn repository_gate(repo: &Path) -> Arc<tokio::sync::Mutex<()>> {
     static GATES: LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
         LazyLock::new(Mutex::default);
-    let gate = Arc::clone(
+    Arc::clone(
         GATES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .entry(repo.to_path_buf())
             .or_default(),
-    );
-    gate.lock_owned().await
+    )
+}
+
+pub async fn repository_guard(repo: &Path) -> OwnedMutexGuard<()> {
+    repository_gate(repo).lock_owned().await
+}
+
+/// Acquire the repository guard immediately, returning `None` when another
+/// fetch or check already holds it.
+pub fn try_repository_guard(repo: &Path) -> Option<OwnedMutexGuard<()>> {
+    repository_gate(repo).try_lock_owned().ok()
 }
 
 /// Branch-safe form of a task key. Distinct keys can share a slug (`a.b` and
@@ -126,11 +135,71 @@ pub struct Base<'a> {
 
 /// Fetch the base branch and return the exact commit to compare and check out.
 pub async fn fetch_revision(tools: &Tools, base: &Base<'_>, log: &Path) -> Result<String> {
+    fetch_revision_with_guard(tools, base, log, None).await
+}
+
+/// Deletes the per-fetch snapshot ref if `fetch_revision_with_guard` is
+/// cancelled or timed out before its normal async cleanup finishes.
+struct SnapshotGuard {
+    git: PathBuf,
+    repo: PathBuf,
+    snapshot: Option<String>,
+}
+
+impl SnapshotGuard {
+    fn new(git: &Path, repo: &Path, snapshot: String) -> Self {
+        Self {
+            git: git.to_path_buf(),
+            repo: repo.to_path_buf(),
+            snapshot: Some(snapshot),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.snapshot = None;
+    }
+}
+
+impl Drop for SnapshotGuard {
+    fn drop(&mut self) {
+        let Some(snapshot) = self.snapshot.take() else {
+            return;
+        };
+        let git = self.git.clone();
+        let repo = self.repo.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut command = Command::new(&git);
+                command
+                    .args(["update-ref", "-d", &snapshot])
+                    .current_dir(&repo)
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true);
+                if let Ok(mut child) = command.spawn() {
+                    let _ = tokio::time::timeout(CLEANUP_CHECK_TIMEOUT, child.wait()).await;
+                }
+            });
+        }
+    }
+}
+
+/// Like [`fetch_revision`], using an already-held repository guard for the
+/// initial fetch so callers holding the guard do not deadlock on re-entry.
+pub async fn fetch_revision_with_guard(
+    tools: &Tools,
+    base: &Base<'_>,
+    log: &Path,
+    guard: Option<OwnedMutexGuard<()>>,
+) -> Result<String> {
     // Fetch into both refs in one request. Other git processes can change
     // the tracking ref or FETCH_HEAD before we read it; this ref is ours.
     let snapshot = format!("refs/reveil/fetch/{}", ulid::Ulid::generate());
+    let mut cleanup = SnapshotGuard::new(&tools.git, base.repo, snapshot.clone());
     let revision = async {
-        let status = refresh_base(tools, base, log, Some(&snapshot)).await?;
+        let status = refresh_base_with_guard(tools, base, log, Some(&snapshot), guard).await?;
         if !status.success() {
             bail!(
                 "git fetch of {}/{} failed ({status}) after one retry; stale refs are never used. See {}",
@@ -167,6 +236,7 @@ pub async fn fetch_revision(tools: &Tools, base: &Base<'_>, log: &Path) -> Resul
         None,
     )
     .await;
+    cleanup.disarm();
     let revision = revision?;
     let status = removed?;
     if !status.success() {
@@ -361,6 +431,7 @@ async fn fetch_base(
     base: &Base<'_>,
     log: &Path,
     snapshot: Option<&str>,
+    guard: Option<OwnedMutexGuard<()>>,
 ) -> Result<ExitStatus> {
     for (field, value) in [("base_remote", base.remote), ("base_branch", base.branch)] {
         if value.starts_with('-') {
@@ -382,7 +453,10 @@ async fn fetch_base(
     } else {
         &args[..4]
     };
-    let _guard = repository_guard(base.repo).await;
+    let _guard = match guard {
+        Some(guard) => guard,
+        None => repository_guard(base.repo).await,
+    };
     run(&tools.git, args, base.repo, log, None).await
 }
 
@@ -398,7 +472,17 @@ async fn refresh_base(
     log: &Path,
     snapshot: Option<&str>,
 ) -> Result<ExitStatus> {
-    let status = fetch_base(tools, base, log, snapshot).await?;
+    refresh_base_with_guard(tools, base, log, snapshot, None).await
+}
+
+async fn refresh_base_with_guard(
+    tools: &Tools,
+    base: &Base<'_>,
+    log: &Path,
+    snapshot: Option<&str>,
+    guard: Option<OwnedMutexGuard<()>>,
+) -> Result<ExitStatus> {
+    let status = fetch_base(tools, base, log, snapshot, guard).await?;
     if status.success() {
         return Ok(status);
     }
@@ -408,7 +492,7 @@ async fn refresh_base(
         tools.fetch_retry_delay
     )?;
     tokio::time::sleep(tools.fetch_retry_delay).await;
-    fetch_base(tools, base, log, snapshot).await
+    fetch_base(tools, base, log, snapshot, None).await
 }
 
 /// The checkout and its Git pointer must still be the ones reveil created,
@@ -1515,5 +1599,73 @@ esac
             "{removed}"
         );
         assert!(!offline.path.exists());
+    }
+
+    #[tokio::test]
+    async fn cancelling_fetch_revision_after_fetch_removes_its_snapshot_ref() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let marker = root.path().join("in-rev-parse");
+        let wrapper = root.path().join("stall-rev-parse-git.sh");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"rev-parse\" ]; then\n  : > '{}'\n  exec sleep 30\nfi\nexec git \"$@\"\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = Tools {
+            git: wrapper,
+            ..Tools::default()
+        };
+        let log = root.path().join("fetch.log");
+        let repo_for_task = repo.clone();
+        let task = tokio::spawn(async move {
+            let base = Base {
+                repo: &repo_for_task,
+                remote: "origin",
+                branch: "main",
+            };
+            let guard = try_repository_guard(&repo_for_task);
+            fetch_revision_with_guard(&tools, &base, &log, guard).await
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !marker.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "git rev-parse was never reached"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let snapshot_refs = || {
+            let output = std::process::Command::new("git")
+                .args(["for-each-ref", "--format=%(refname)", "refs/reveil/fetch"])
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert!(
+            !snapshot_refs().trim().is_empty(),
+            "fetch should have created a temporary snapshot ref before rev-parse"
+        );
+
+        task.abort();
+        let _ = task.await;
+
+        let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !snapshot_refs().trim().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < cleanup_deadline,
+                "cancelling fetch_revision must delete its refs/reveil/fetch/* snapshot ref"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }

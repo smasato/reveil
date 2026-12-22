@@ -260,6 +260,17 @@ impl Store {
         fingerprint: &str,
         sources: bool,
     ) -> Result<Option<Baseline>> {
+        self.baseline_for(run, run.preflight_key.as_deref(), fingerprint, sources)
+    }
+
+    /// Read-only baseline lookup using an explicit `key` without mutating `run`.
+    pub(crate) fn baseline_for(
+        &self,
+        run: &RunRecord,
+        key: Option<&str>,
+        fingerprint: &str,
+        sources: bool,
+    ) -> Result<Option<Baseline>> {
         if run.manual || run.rescheduled {
             return Ok(None);
         }
@@ -280,7 +291,7 @@ impl Store {
                  AND json_extract(e.data, '$.kind') = 'inputs' \
                 AND json_extract(e.data, '$.fingerprint') = ?5 \
                 AND (json_extract(e.data, '$.base_sha') IS NOT NULL) = ?3",
-            params![run.task_id, run.id, sources, run.preflight_key, fingerprint],
+            params![run.task_id, run.id, sources, key, fingerprint],
             |row| Ok(Baseline {
                 id: row.get(0)?, base_sha: row.get(1)?, summary: row.get(2)?, reused: row.get(3)?,
             }),

@@ -222,7 +222,7 @@ Tern では `task list`、`task show`、`status`、`history`、`show` を表や�
 | `reveil --json task show TASK --explain` | `task` はタスクキー。`fields.<設定名>.value` と `source`、順序付きの `prompt_parts`。時間の値は秒単位 |
 | `reveil --json doctor` | `checks` の各項目に `name`、`status`、`message`。必要に応じて `path`、`hint` |
 | `reveil --json run TASK --dry-run` | `would_enqueue`、実行先やモデル、実行枠の使用状況、[設定を照合する `guard`](#実行前の確認と条件付き操作) |
-| `reveil --json status` | `worker_id`、`worker_name`、`runs`、`occupied_slots`、`max_concurrent`、`resources`、`overrides`、[`follow_ups`](#追加確認を予約する)、[`freshness`](#タスクの最終確認)、`usage`、`budgets`、[`outbox`](#通知)、`config_error`、`task_config_errors`、`dispatch_suspensions`、`dispatch_suspended`、`backend_uncertain`、`observing_since`、`last_observed_at` |
+| `reveil --json status` | `worker_id`、`worker_name`、`runs`、`occupied_slots`、`max_concurrent`、`occupied_preflight_slots`、`max_preflight_concurrent`、`resources`、`overrides`、[`follow_ups`](#追加確認を予約する)、[`freshness`](#タスクの最終確認)、`usage`、`budgets`、[`outbox`](#通知)、`config_error`、`task_config_errors`、`dispatch_suspensions`、`dispatch_suspended`、`backend_uncertain`、`observing_since`、`last_observed_at` |
 | `reveil --json status --worker` | [Worker](#tern-の-worker-と-fleet) の識別情報、実行枠、件数、異常の有無。`--watch` を付けると、初回と以後 5 秒ごとに JSON を 1 行ずつ出力 |
 | `reveil --json fleet status` | `summary` に応答した Worker の合計、`workers` に設定順の各端末の状態。取得できなかった端末は `online: false` と `problem` を返す |
 | `reveil --json fleet doctor` | 各 Worker の `checks` に診断項目 `name`、判定 `result`、詳細 `detail` |
@@ -315,11 +315,11 @@ reveil --json schedule --next 7d --group-by hour --estimate-load
 予定が集中する時間と、実際に枠が埋まりそうな時間は区別してください。
 
 - `expected_secs` は、その時間帯に予定した実行が枠を使う合計秒数です。`slot_use` は利用可能な枠に対する割合です。`unestimated` があれば推定できた分だけを集計し、全件が推定不能なら `null` です。
-- `expected_preparation_secs` は `expected_secs` のうち、omp の起動前に使う秒数です。チェックだけで終了する回も含みます。たとえば 10 回とも 6 秒のチェックで対象なしなら、起動予測は 0 回でも全体の枠は合計 60 秒使います。`probe` で終了するなら、その間は名前付きリソースを使いません。
+- `expected_preparation_secs` は `expected_secs` のうち、omp の起動前に使う秒数です。チェックだけで終了する回も含みます。`max_preflight_concurrent` が 1 以上のとき、先行チェックは実行枠ではなく専用の先行枠（`forecast.preflight`）を使い、実行枠と名前付きリソースは消費しません。`max_preflight_concurrent = 0` のときは実行枠に含めます。
 - `buckets[].forecast.slots.use` は、実行中の作業、キュー、追加確認、時間帯をまたぐ作業を反映した枠の使用率です。たとえば 9:50 開始で 30 分かかる実行は、9 時台に 10 分、10 時台に 20 分を計上します。10 時台に新しい予定がなくても枠を使います。
-- `forecast.resources` はリソース別の稼働秒数、最大同時使用数、満杯の時間などを示します。`forecast.waits.longest` には待ち時間が長い順に最大 5 件、`forecast.beyond` には期間内に終わらない作業を載せます。
+- `forecast.preflight` と `forecast.resources` は先行チェック枠およびリソース別の稼働秒数、最大同時使用数、満杯の時間などを示します。`forecast.waits.longest` には待ち時間が長い順に最大 5 件、`forecast.beyond` には期間内に終わらない作業を載せます。
 
-起動前の負荷があるタスクでは、`load.tasks` に `expected_probe_secs`（リソース確保前）、`expected_stopped_secs`（確保後に omp を起動せず終了した回）、`expected_worktree_secs`（worktree の準備段階）も表示します。これらは範囲が重なります。合計には `expected_secs` を使ってください。リソースを待つ時間は枠の使用時間に含めません。
+起動前の負荷があるタスクでは、`load.tasks` に `expected_probe_secs`（先行チェック段階）、`expected_stopped_secs`（実行枠確保後に omp を起動せず終了した回）、`expected_worktree_secs`（worktree の準備段階）も表示します。これらは範囲が重なります。合計には `expected_secs` を使ってください。実行枠やリソースを待つ時間は使用時間に含めません。
 
 起動率を使った予測であり、開始時刻の保証ではありません。推定から除いた件数は `forecast.unknown`、今後の使用量や人によるロック解除など予測に織り込めない条件は `forecast.not_projected` で確認します。
 
@@ -611,6 +611,7 @@ reveil fleet schedule --next 12h
 | `worker_id` | なし | [Worker](#tern-の-worker-と-fleet) の識別子。英小文字で始まり、英小文字・数字・`-` で 32 文字以内。`status` と `fleet` は予約済み |
 | `worker_name` | なし | Widget Bar の表示名。空白のみ・制御文字を除き 64 文字以内。省略時は `worker_id`、両方なければ `Reveil` |
 | `max_concurrent` | `2` | 全体の同時実行数。1 以上 |
+| `max_preflight_concurrent` | `2` | 実行枠とは別に先行して起動前チェックを走らせる同時実行数。0 以上（`0` で無効） |
 | `resource_limits` | `{}` | [リソースごとの同時実行数](#同時実行とロック)。各値は 1 以上 |
 
 次の項目は `[tasks.<キー>]` にだけ書きます。タスクキーは全ファイルで一意にし、ASCII 英数字と `.`、`_`、`-` を使います。ドットを含むキーは `[tasks."deps.api"]` のように引用してください。改名すると別タスクになります。`description` だけを変えても履歴は分かれません。
@@ -638,8 +639,8 @@ reveil fleet schedule --next 12h
 | `thinking` | omp の設定 | `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`auto` |
 | `advisor_model` | omp の設定 | advisor のモデル。`provider/model:high` のように推論レベルも指定可 |
 | `resources` | `[]` | 実行中に各 1 枠を使うリソース名の配列 |
-| `probe` | `[]` | `resources` の確保前の[起動前チェック](#起動前チェック) |
-| `preflight` | `[]` | `resources` の確保後、worktree 作成前の起動前チェック |
+| `probe` | `[]` | 実行枠と `resources` の確保前の[起動前チェック](#起動前チェック) |
+| `preflight` | `[]` | worktree 作成前の起動前チェック（`resources` なしのタスクは先行枠、`resources` ありのタスクは確保後に実行） |
 | `worktree_preflight` | `[]` | worktree 作成後の起動前チェック |
 | `sources` | `[]` | [変更を調べるファイル](#対象ファイルに変更があるときだけ実行する)の glob 配列。空なら判定しない |
 | `inputs` | `[]` | [再判定の対象にする外部ファイル](#外部ファイルの変更で再判定する)のパスの配列 |
@@ -973,7 +974,7 @@ measurement = 1
 
 テストだけなら `resources = ["tests"]`、計測も行うタスクなら `resources = ["tests", "measurement"]` を指定します。名前は ASCII 英数字と `._-` で付けます。未定義の名前や配列内の重複は設定エラーです。
 
-- 全体と必要なリソースの両方に空きがあるタスクから、予定時刻順に起動します。特定のリソースを待つ間も、ほかのタスクは先に進めます。[`probe`](#起動前チェック) だけは全体の枠が空けば実行できます。
+- 全体と必要なリソースの両方に空きがあるタスクから、予定時刻順に起動します。特定のリソースを待つ間も、ほかのタスクは先に進めます。`max_preflight_concurrent` が 1 以上のときは、[`probe` や `resources` なしの `preflight`、`sources` 比較](#起動前チェック)を全体の枠が埋まっている間も専用の先行枠で先に実行し、不要な実行をキューから消化します。
 - `run` は空きを待ちます。`resume` は空きがなければエラーになるため、後で再開してください。
 - 人の対応待ちは全体とリソースの枠を解放しますが、同じタスクのロックは保持します。人がタブで作業を続けると再び実行数に含め、上限に達している間は新しい自動実行を始めません。
 
@@ -997,9 +998,11 @@ omp に依頼する前に、実行できる状態か、作業対象があるか�
 
 | 設定 | 実行場所とタイミング | 1 コマンドの上限 | 実行ディレクトリ内のログ |
 | --- | --- | --- | --- |
-| `probe` | `repo`。全体の枠を使い、`resources` の確保前 | 60 秒 | `probe.log` |
-| `preflight` | `repo`。`resources` の確保後、fetch と worktree 作成の前 | 60 秒 | `preflight.log` |
+| `probe` | `repo`。実行枠と `resources` の確保前に先行枠で実行 | 60 秒 | `probe.log` |
+| `preflight` | `repo`。`resources` が空なら先行枠、`resources` ありなら確保後に実行 | 60 秒 | `preflight.log` |
 | `worktree_preflight` | 新しい worktree。`wt` のフック完了後、タブ作成前 | 5 分 | `worktree-preflight.log` |
+
+`settings.max_preflight_concurrent`（既定値 `2`）が 1 以上のとき、対象となるチェック（`probe`、`resources` を宣言していないタスクの `preflight`、および後続チェックがないタスクの `sources` 比較）は、実行枠（`max_concurrent`）が空いているかどうかにかかわらず専用の先行枠で先に実行されます。`max_preflight_concurrent = 0` にすると先行枠を使わず、実行枠と `resources` の確保後にまとめて実行します。
 
 たとえば、更新候補があるときだけ共有ブラウザを使う場合は、候補を探す処理とブラウザの確認を分けます。
 
@@ -1009,11 +1012,15 @@ probe = ["$HOME/.config/reveil/bin/find-updates"]
 preflight = ["$HOME/.config/reveil/bin/check-browser"]
 ```
 
-`find-updates` が `10` を返せばブラウザを確保せずに終了します。通過したら全体の枠をいったん返し、全体と `browser` の両方が空くのを待ちます。`probe` の結果は待つ間に古くなることがあります。共有リソースを使う操作や、作業直前に再確認したい条件は `preflight` に残してください。
+`find-updates` が `10` を返せば実行枠もブラウザも確保せずに終了します。通過した実行はキューに残って全体枠と `browser` の空きを待ち、本起動時に `check-browser` を実行します。
+
+- **待機中の鮮度**: 先行枠で実行した `probe` や `resources` なしの `preflight` は、通過後にキューで長く待った場合でも本起動時に再実行しません。そのため、チェック結果は待機中に古くなることがあります。共有リソースを使う操作や作業直前に再確認したい条件は、`resources` を宣言したタスクの `preflight` または `worktree_preflight` に置いてください。
+- **`sources` の先行比較と再取得**: `sources` を先行枠で比較して通過した場合、fetch した起点コミットは 60 秒以内であれば本起動に再利用し、それを超えた場合は本起動時に再 fetch します。いずれの場合も、実際に worktree を作成する起点コミットに対して候補選択と `sources` 判定を確定します。
+- **リポジトリ排他と時間切れ**: 同じリポジトリの `probe`、`preflight`、reveil の fetch は同時に実行しません。先行枠はリポジトリロックを非待機で取得し、ほかの実行がロック中のリポジトリは飛ばして空いているリポジトリを先に処理します。先行チェック全体が `timeout` や開始期限を超えた場合はタスクをロックせず `skipped` にします。
 
 `probe` と `preflight` は元のチェックアウトで動きます。最新のリモートの内容で判断するには、たとえば `worktree_preflight = ["test -f README.md || exit 10"]` とします。
 
-各コマンドはデーモンの環境で `/bin/sh -c` により順に実行します。同じリポジトリの `probe`、`preflight`、reveil の fetch は同時に実行しません。`worktree_preflight` にはこの排他がないため、その中で起点のブランチを fetch しないでください。
+各コマンドはデーモンの環境で `/bin/sh -c` により順に実行します。`worktree_preflight` にはリポジトリ排他がないため、その中で起点のブランチを fetch しないでください。
 
 | 終了コード | その回の扱い |
 | --- | --- |

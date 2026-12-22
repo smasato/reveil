@@ -6,6 +6,7 @@
 //! ```toml
 //! [settings]
 //! max_concurrent = 2
+//! max_preflight_concurrent = 2 # screening checks before execution slots (0 disables)
 //! tern_session = "reveil" # the Tern session whose tabs hold the runs
 //!
 //! [settings.resource_limits]  # optional; file-only
@@ -109,8 +110,13 @@ const SNIPPETS_DIR: &str = "snippets";
 const INCLUDE_MARK: &str = "{{include";
 
 /// Fields accepted in `[settings]`.
-pub(crate) const SETTINGS_FIELDS: &[&str] =
-    &["max_concurrent", "tern_session", "worker_id", "worker_name"];
+pub(crate) const SETTINGS_FIELDS: &[&str] = &[
+    "max_concurrent",
+    "max_preflight_concurrent",
+    "tern_session",
+    "worker_id",
+    "worker_name",
+];
 
 /// Fields accepted in `[defaults]` and also overridable per task.
 pub(crate) const COMMON_FIELDS: &[&str] = &[
@@ -220,6 +226,7 @@ struct RawPrompt {
 #[serde(deny_unknown_fields)]
 struct RawSettings {
     max_concurrent: Option<i64>,
+    max_preflight_concurrent: Option<i64>,
     tern_session: Option<String>,
     worker_id: Option<String>,
     worker_name: Option<String>,
@@ -828,6 +835,17 @@ fn build_settings(raw: &RawSettings, usage: Option<&RawUsage>) -> Result<Setting
         Some(v) if v >= 1 => usize::try_from(v).wrap_err("max_concurrent out of range")?,
         Some(v) => return Err(eyre!("settings.max_concurrent must be >= 1, got {v}")),
     };
+    let max_preflight_concurrent = match raw.max_preflight_concurrent {
+        None => 2,
+        Some(v) if v >= 0 => {
+            usize::try_from(v).wrap_err("max_preflight_concurrent out of range")?
+        }
+        Some(v) => {
+            return Err(eyre!(
+                "settings.max_preflight_concurrent must be >= 0, got {v}"
+            ));
+        }
+    };
     let mut resource_limits = BTreeMap::new();
     for (name, &limit) in &raw.resource_limits {
         check_resource_name(name)?;
@@ -866,6 +884,7 @@ fn build_settings(raw: &RawSettings, usage: Option<&RawUsage>) -> Result<Setting
         worker_id: raw.worker_id.clone(),
         worker_name: raw.worker_name.clone(),
         max_concurrent,
+        max_preflight_concurrent,
         tern_session: match &raw.tern_session {
             None => "reveil".to_string(),
             Some(s) => check_nonempty("settings.tern_session", s)?,
@@ -1425,6 +1444,7 @@ const INITIAL_CONFIG: &str = r#"# reveil configuration — user-wide; tasks are 
 
 [settings]
 max_concurrent = 2
+max_preflight_concurrent = 2
 tern_session = "reveil"
 
 # Shared task defaults. Only these fields may live here:
@@ -1631,6 +1651,17 @@ fn scalar_item(scope_label: &str, field: &str, value: &str) -> Result<Option<tom
             })?;
             if n < 1 {
                 return Err(eyre!("{scope_label}.max_concurrent must be >= 1, got {n}"));
+            }
+            Item::Value(Value::from(n))
+        }
+        "max_preflight_concurrent" => {
+            let n: i64 = value.trim().parse().map_err(|_| {
+                eyre!("{scope_label}.max_preflight_concurrent must be an integer, got '{value}'")
+            })?;
+            if n < 0 {
+                return Err(eyre!(
+                    "{scope_label}.max_preflight_concurrent must be >= 0, got {n}"
+                ));
             }
             Item::Value(Value::from(n))
         }
@@ -3660,5 +3691,28 @@ dtstart = "2025-01-01T08:00:00"
         assert_eq!(config.settings.max_concurrent, 4);
         assert_eq!(config.settings.resource_limits["db"], 2);
         assert_eq!(config.tasks["a"].resources, ["browser"]);
+    }
+
+    #[test]
+    fn max_preflight_concurrent_defaults_to_two_accepts_zero_and_rejects_negative() {
+        let dir = dir();
+        let path = dir.path().join("config.toml");
+        let text = format!("[settings]\nmax_concurrent = 2\n\n{TASK_DEFAULTS}");
+        std::fs::write(&path, &text).unwrap();
+        assert_eq!(load(&path).unwrap().settings.max_preflight_concurrent, 2);
+
+        set_value(&path, "settings", None, "max_preflight_concurrent", "0").unwrap();
+        assert_eq!(load(&path).unwrap().settings.max_preflight_concurrent, 0);
+
+        set_value(&path, "settings", None, "max_preflight_concurrent", "4").unwrap();
+        assert_eq!(load(&path).unwrap().settings.max_preflight_concurrent, 4);
+
+        assert!(set_value(&path, "settings", None, "max_preflight_concurrent", "-1").is_err());
+        assert!(
+            parse(&format!(
+                "[settings]\nmax_preflight_concurrent = -1\n\n{TASK_DEFAULTS}"
+            ))
+            .is_err()
+        );
     }
 }

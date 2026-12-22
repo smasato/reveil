@@ -27,7 +27,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
-    sync::{mpsc, oneshot},
+    sync::{OwnedMutexGuard, mpsc, oneshot},
     task::{JoinHandle, JoinSet},
 };
 
@@ -58,6 +58,9 @@ const NOTIFICATION_SUMMARY_CHARS: usize = 200;
 /// a row usually share a cause (Tern, omp, network) that later runs would
 /// hit too.
 const STARTUP_FAILURE_LIMIT: u32 = 3;
+/// Maximum age of a base revision fetched during preflight screening before
+/// launch re-fetches and re-evaluates candidates/sources against the fresh SHA.
+const SCREENED_REVISION_FRESHNESS: TimeDelta = TimeDelta::seconds(60);
 type Reply = oneshot::Sender<Result<Value, CommandError>>;
 
 fn stopping() -> CommandError {
@@ -69,16 +72,119 @@ struct Incoming {
     reply: Reply,
 }
 
-/// The worker keeps its check state across the wait, never the repository
-/// guard or a slot. A cancelled queue entry drops its continuation.
-enum Probe {
-    Running,
-    Passed {
-        guard: ManualGuard,
+/// Which pre-worktree checks run in the dedicated screening pool before an
+/// execution slot is reserved.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ScreenPlan {
+    probe: bool,
+    preflight: bool,
+    sources: bool,
+    /// True when no later check stage remains (`resources`-gated `preflight`
+    /// or `worktree_preflight`), so read-only comparison can settle empty or
+    /// unchanged runs during screening.
+    compare: bool,
+}
+
+impl ScreenPlan {
+    fn for_task(task: &Task, max_preflight_concurrent: usize) -> Self {
+        if max_preflight_concurrent == 0 {
+            return Self::default();
+        }
+        let probe = !task.probe.is_empty();
+        let preflight = task.resources.is_empty() && !task.preflight.is_empty();
+        let pending_preflight = !task.resources.is_empty() && !task.preflight.is_empty();
+        let sources =
+            !pending_preflight && task.worktree_preflight.is_empty() && !task.sources.is_empty();
+        let compare = !pending_preflight && task.worktree_preflight.is_empty();
+        Self {
+            probe,
+            preflight,
+            sources,
+            compare,
+        }
+    }
+
+    fn needed(self) -> bool {
+        self.probe || self.preflight || self.sources
+    }
+}
+
+/// Base revision fetched during screening, reused at launch while fresh.
+struct FetchedRevision {
+    sha: String,
+    at: DateTime<Utc>,
+}
+
+/// Lightweight continuation kept after a short-lived screening worker exits.
+struct Screened {
+    guard: ManualGuard,
+    check_expires: Option<DateTime<Utc>>,
+    elapsed: TimeDelta,
+    ran_probe: bool,
+    ran_preflight: bool,
+    checks: preflight::CheckState,
+    fetched: Option<FetchedRevision>,
+    follow_up: Option<FollowUp>,
+}
+
+/// Pre-launch screening runs outside execution slots while the run stays
+/// `Queued`. Workers exit as soon as screening completes; only the lightweight
+/// continuation state remains in memory until an execution slot is free.
+enum Screening {
+    Running {
+        started_at: DateTime<Utc>,
+        deadline: DateTime<Utc>,
         check_expires: Option<DateTime<Utc>>,
-        elapsed: TimeDelta,
-        resume: oneshot::Sender<RunRecord>,
     },
+    Passed(Box<Screened>),
+}
+
+impl Screening {
+    fn check_expires(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Running { check_expires, .. } => *check_expires,
+            Self::Passed(screened) => screened.check_expires,
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        matches!(self, Self::Running { .. })
+    }
+}
+
+enum ScreenLookup {
+    Baseline {
+        key: Option<String>,
+        fingerprint: String,
+        sources: bool,
+    },
+    Candidates {
+        scope: String,
+        items: Vec<preflight::candidates::Candidate>,
+    },
+}
+
+enum ScreenLookupResult {
+    Baseline(Option<Baseline>),
+    HasPendingCandidates(bool),
+}
+
+/// Audit data persisted only when screening settles a run as `no_changes`.
+enum ScreenStopAudit {
+    Inputs {
+        key: Option<String>,
+        fingerprint: String,
+        base_sha: Option<String>,
+    },
+    Candidates {
+        scope: String,
+        reused: usize,
+    },
+}
+
+enum ScreenOutcome {
+    Passed(Box<Screened>),
+    Stopped(preflight::Stop, Option<ScreenStopAudit>),
 }
 
 enum WorkerEvent {
@@ -88,11 +194,31 @@ enum WorkerEvent {
         items: Vec<preflight::candidates::Candidate>,
         ack: oneshot::Sender<Result<Vec<preflight::candidates::Candidate>, String>>,
     },
-    Probed {
+    ScreenPreview {
         run_id: String,
-        guard: ManualGuard,
-        check_expires: Option<DateTime<Utc>>,
-        resume: oneshot::Sender<RunRecord>,
+        lookup: ScreenLookup,
+        ack: oneshot::Sender<Result<ScreenLookupResult, String>>,
+    },
+    Screened {
+        run_id: String,
+        result: Box<Screened>,
+    },
+    ScreenStopped {
+        run_id: String,
+        stop: preflight::Stop,
+        started_at: DateTime<Utc>,
+        audit: Option<ScreenStopAudit>,
+    },
+    ScreenTimedOut {
+        run_id: String,
+        started_at: DateTime<Utc>,
+        summary: String,
+    },
+    ScreenFailed {
+        run_id: String,
+        started_at: DateTime<Utc>,
+        scope: Scope,
+        error: String,
     },
     Branch {
         run_id: String,
@@ -255,7 +381,9 @@ pub async fn run(paths: Paths) -> Result<()> {
         terns: HashMap::new(),
         notifications: JoinSet::new(),
         workers: HashMap::new(),
-        probes: HashMap::new(),
+        screen_workers: HashMap::new(),
+        screenings: HashMap::new(),
+        screened_revision_freshness: SCREENED_REVISION_FRESHNESS,
         worker_tx,
         observation_failed: false,
         queue_waiting: 0,
@@ -313,7 +441,21 @@ pub async fn run(paths: Paths) -> Result<()> {
                     let _ = incoming.reply.send(response);
                     if stop { break; }
                 }
-                Some(event) = worker_rx.recv() => engine.worker_event(event).await?,
+                Some(event) = worker_rx.recv() => {
+                    let wake = matches!(
+                        event,
+                        WorkerEvent::Screened { .. }
+                            | WorkerEvent::ScreenStopped { .. }
+                            | WorkerEvent::ScreenTimedOut { .. }
+                            | WorkerEvent::ScreenFailed { .. }
+                            | WorkerEvent::Preflight { .. }
+                            | WorkerEvent::Failed { .. }
+                    );
+                    engine.worker_event(event).await?;
+                    if wake {
+                        engine.dispatch().await?;
+                    }
+                }
                 _ = pr_interval.tick() => engine.check_pending_prs(&mut pr_checks)?,
                 Some(check) = pr_checks.join_next(), if !pr_checks.is_empty() => {
                     match check {
@@ -351,6 +493,9 @@ pub async fn run(paths: Paths) -> Result<()> {
         Ok::<(), eyre::Report>(())
     }.await;
     for worker in engine.workers.values() {
+        worker.abort();
+    }
+    for worker in engine.screen_workers.values() {
         worker.abort();
     }
     refuse_pending(&mut engine.query_rx).await;
@@ -488,7 +633,9 @@ struct Engine {
     terns: HashMap<String, Tern>,
     notifications: outbox::Deliveries,
     workers: HashMap<String, JoinHandle<()>>,
-    probes: HashMap<String, Probe>,
+    screen_workers: HashMap<String, JoinHandle<()>>,
+    screenings: HashMap<String, Screening>,
+    screened_revision_freshness: TimeDelta,
     worker_tx: mpsc::Sender<WorkerEvent>,
     /// A tracked session could not be observed, so even probing to start
     /// more work must wait for the next observation pass.
@@ -573,11 +720,11 @@ impl Engine {
         }
         run.updated_at = Utc::now();
         self.store.save_event(run, reason, event)?;
-        if !matches!(run.status, RunStatus::Queued | RunStatus::Starting)
-            && let Some(Probe::Passed { .. }) = self.probes.remove(&run.id)
-            && let Some(worker) = self.workers.remove(&run.id)
-        {
-            worker.abort();
+        if run.status != RunStatus::Queued {
+            self.screenings.remove(&run.id);
+            if let Some(worker) = self.screen_workers.remove(&run.id) {
+                worker.abort();
+            }
         }
         if !run.status.holds_slot() {
             if run.prompt_submitted || run.segment > 0 {
@@ -1443,8 +1590,10 @@ impl Engine {
             if available == 0 {
                 break;
             }
+            let screened_first =
+                ScreenPlan::for_task(task, config.settings.max_preflight_concurrent).needed();
             if self.store.blocking(&task.id, None)?.is_some()
-                || (task.probe.is_empty() && resources.full(task).is_some())
+                || (!screened_first && resources.full(task).is_some())
             {
                 continue;
             }
@@ -1462,7 +1611,7 @@ impl Engine {
             tracing::info!(task = %task.id, run = %record.id, %reason, "run pulled forward for usage");
             self.pulled.insert(mark);
             available -= 1;
-            if task.probe.is_empty() {
+            if !screened_first {
                 resources.hold(task);
             }
         }
@@ -1509,19 +1658,57 @@ impl Engine {
         Ok(())
     }
 
-    fn needs_probe(&self, run: &RunRecord, task: &Task) -> bool {
+    fn running_screenings(&self) -> usize {
+        self.screenings
+            .values()
+            .filter(|screening| screening.is_running())
+            .count()
+    }
+
+    fn is_screening_running(&self, run: &RunRecord) -> bool {
+        self.screenings
+            .get(&run.id)
+            .is_some_and(Screening::is_running)
+    }
+
+    fn is_queued_follow_up(&self, run: &RunRecord) -> bool {
+        self.screenings
+            .get(&run.id)
+            .and_then(Screening::check_expires)
+            .is_some()
+    }
+
+    fn screening_status(&self, run: &RunRecord) -> Option<&'static str> {
+        match self.screenings.get(&run.id)? {
+            Screening::Running { .. } => Some("running"),
+            Screening::Passed(_) => Some("passed"),
+        }
+    }
+
+    fn needs_screening(&self, run: &RunRecord, task: &Task) -> bool {
         run.status == RunStatus::Queued
-            && !task.probe.is_empty()
-            && !self.probes.contains_key(&run.id)
+            && ScreenPlan::for_task(task, self.config.settings.max_preflight_concurrent).needed()
+            && !self.screenings.contains_key(&run.id)
+    }
+
+    fn take_screened(&mut self, run_id: &str) -> Option<Box<Screened>> {
+        match self.screenings.remove(run_id) {
+            Some(Screening::Passed(screened)) => Some(screened),
+            Some(other) => {
+                self.screenings.insert(run_id.to_owned(), other);
+                None
+            }
+            None => None,
+        }
     }
 
     fn claims_resources(&self, run: &RunRecord) -> bool {
-        !matches!(self.probes.get(&run.id), Some(Probe::Running))
+        !self.is_screening_running(run)
             && !self
                 .config
                 .tasks
                 .get(&run.task_id)
-                .is_some_and(|task| self.needs_probe(run, task))
+                .is_some_and(|task| self.needs_screening(run, task))
     }
 
     fn resource_use<'a, 'r>(
@@ -1533,6 +1720,24 @@ impl Engine {
             config,
             holders.into_iter().filter(|run| self.claims_resources(run)),
         )
+    }
+
+    fn has_screening_work(&self, batch: &queue::Batch) -> bool {
+        let max_preflight = self.config.settings.max_preflight_concurrent;
+        if max_preflight == 0 || self.running_screenings() >= max_preflight {
+            return false;
+        }
+        batch.queue.iter().any(|run| {
+            self.config
+                .tasks
+                .get(&run.task_id)
+                .is_some_and(|task| self.needs_screening(run, task))
+        }) || batch.checks.iter().any(|check| {
+            self.config
+                .tasks
+                .get(&check.task_id)
+                .is_some_and(|task| ScreenPlan::for_task(task, max_preflight).needed())
+        })
     }
 
     async fn dispatch(&mut self) -> Result<()> {
@@ -1549,7 +1754,9 @@ impl Engine {
             self.announce_wait(batch.waiting())?;
             return Ok(());
         }
-        if batch.holders.len() >= self.config.settings.max_concurrent {
+        let has_exec_room = batch.holders.len() < self.config.settings.max_concurrent;
+        let has_preflight_work = self.has_screening_work(&batch);
+        if !has_exec_room && !has_preflight_work {
             return Ok(());
         }
         // Starting prepares a worktree first. Without the place to run in,
@@ -1584,11 +1791,28 @@ impl Engine {
             .settings
             .max_concurrent
             .saturating_sub(batch.holders.len());
+        let mut preflight_available = config
+            .settings
+            .max_preflight_concurrent
+            .saturating_sub(self.running_screenings());
         let mut resources = self.resource_use(&config, &batch.holders);
         for mut run in batch.queue {
             // A failure in this loop may suspend dispatch and cancel the queue.
-            if available == 0 || self.global_stop().is_some() {
+            if (available == 0 && preflight_available == 0) || self.global_stop().is_some() {
                 break;
+            }
+            if self.is_screening_running(&run) {
+                continue;
+            }
+            let wants_screening = config
+                .tasks
+                .get(&run.task_id)
+                .is_some_and(|task| self.needs_screening(&run, task));
+            // When execution slots are full, inspect only runs eligible to
+            // enter the screening pool so non-screening waiters keep their
+            // queue state untouched until an execution slot frees up.
+            if available == 0 && !wants_screening {
+                continue;
             }
             let now = Utc::now();
             let task = match self.admission(&run, &config, &resources, now)? {
@@ -1672,48 +1896,78 @@ impl Engine {
                     continue;
                 }
             };
+            if self.needs_screening(&run, task) {
+                if preflight_available == 0 {
+                    continue;
+                }
+                // Acquire the repository guard without waiting so a busy
+                // repository never blocks screening slots for other repos.
+                let Some(repo_guard) = worktree::try_repository_guard(&task.repo) else {
+                    continue;
+                };
+                run.repo = task.repo.clone();
+                run.timeout_secs = task.timeout_secs;
+                run.summary = None;
+                let plan = ScreenPlan::for_task(task, config.settings.max_preflight_concurrent);
+                self.start_screening(run, task, plan, repo_guard, None, now)?;
+                preflight_available -= 1;
+                continue;
+            }
+            if available == 0 {
+                continue;
+            }
             run.repo = task.repo.clone();
             run.timeout_secs = task.timeout_secs;
             run.summary = None;
-            if !self.needs_probe(&run, task) {
-                resources.hold(task);
-            }
-            self.reserve_slot(&mut run, task, now)?;
+            let screened = self.take_screened(&run.id);
+            resources.hold(task);
+            self.reserve_slot(&mut run, task, screened.as_deref(), now)?;
             available -= 1;
-            self.start_reserved(run, None).await?;
+            self.start_reserved(run, screened, None).await?;
         }
         // A follow-up uses spare capacity only after the ordinary queue.
         for check in batch.checks {
-            if available == 0 || self.global_stop().is_some() {
+            if (available == 0 && preflight_available == 0) || self.global_stop().is_some() {
                 break;
             }
             let task = &config.tasks[&check.task_id];
+            let plan = ScreenPlan::for_task(task, config.settings.max_preflight_concurrent);
             let now = Utc::now();
-            if !self.check_can_start(&check, task, &resources, now)? {
+            if plan.needed() {
+                if preflight_available == 0 || !self.check_can_screen(&check, now)? {
+                    continue;
+                }
+                let Some(repo_guard) = worktree::try_repository_guard(&task.repo) else {
+                    continue;
+                };
+                let mut run = self.queue_check(task, &check)?;
+                run.repo = task.repo.clone();
+                run.timeout_secs = task.timeout_secs;
+                self.start_screening(run, task, plan, repo_guard, Some(check), now)?;
+                preflight_available -= 1;
+                continue;
+            }
+            if available == 0 || !self.check_can_start(&check, task, &resources, now)? {
                 continue;
             }
             let run = self.start_check(task, &check, now)?;
             available -= 1;
-            if task.probe.is_empty() {
-                resources.hold(task);
-            }
-            self.start_reserved(run, Some(check)).await?;
+            resources.hold(task);
+            self.start_reserved(run, None, Some(check)).await?;
         }
         Ok(())
     }
 
-    fn reserve_slot(&mut self, run: &mut RunRecord, task: &Task, now: DateTime<Utc>) -> Result<()> {
-        let probe = self.needs_probe(run, task);
+    fn reserve_slot(
+        &mut self,
+        run: &mut RunRecord,
+        task: &Task,
+        screened: Option<&Screened>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
         begin_segment(run, now)?;
-        if probe {
-            return self.persist_event(
-                run,
-                "checking for work before named resources",
-                RunEvent::ProbeStarted,
-            );
-        }
-        if let Some(Probe::Passed { elapsed, .. }) = self.probes.get(&run.id) {
-            run.deadline = run.deadline.map(|at| at - *elapsed);
+        if let Some(screened) = screened {
+            run.deadline = run.deadline.map(|at| at - screened.elapsed);
         }
         self.persist_event(
             run,
@@ -1724,23 +1978,14 @@ impl Engine {
         )
     }
 
-    async fn start_reserved(&mut self, mut run: RunRecord, check: Option<FollowUp>) -> Result<()> {
-        if let Some(Probe::Passed { resume, .. }) = self.probes.remove(&run.id) {
-            if let Err(mut run) = resume.send(run) {
-                self.workers.remove(&run.id);
-                run.status = RunStatus::Failed;
-                run.released = true;
-                run.finished_at = Some(Utc::now());
-                run.deadline = None;
-                self.startup_failed(&mut run, Scope::Task, "probe worker disappeared")?;
-            }
-            return Ok(());
-        }
-        if !self.config.tasks[&run.task_id].probe.is_empty() {
-            self.probes.insert(run.id.clone(), Probe::Running);
-        }
+    async fn start_reserved(
+        &mut self,
+        mut run: RunRecord,
+        screened: Option<Box<Screened>>,
+        check: Option<FollowUp>,
+    ) -> Result<()> {
         if let Err(error) = self
-            .launch(run.clone(), Arc::clone(&self.config), check)
+            .launch(run.clone(), Arc::clone(&self.config), screened, check)
             .await
         {
             run.status = RunStatus::Failed;
@@ -1752,6 +1997,210 @@ impl Engine {
             self.startup_failed(&mut run, Scope::Global, "run preparation failed")?;
         }
         Ok(())
+    }
+
+    fn screening_deadline(
+        &self,
+        run: &RunRecord,
+        task: &Task,
+        check: Option<&FollowUp>,
+        now: DateTime<Utc>,
+    ) -> Result<DateTime<Utc>> {
+        let seconds =
+            i64::try_from(task.timeout_secs).wrap_err("timeout exceeds supported duration")?;
+        let duration = TimeDelta::try_seconds(seconds)
+            .ok_or_else(|| eyre!("timeout exceeds supported duration"))?;
+        let mut deadline = now
+            .checked_add_signed(duration)
+            .ok_or_else(|| eyre!("timeout deadline is outside supported dates"))?;
+        if let Some(start_dl) = self.start_deadline(run) {
+            deadline = deadline.min(start_dl);
+        }
+        if let Some(check) = check {
+            deadline = deadline.min(check.expires_at);
+        }
+        Ok(deadline)
+    }
+
+    fn start_screening(
+        &mut self,
+        mut run: RunRecord,
+        task: &Task,
+        plan: ScreenPlan,
+        repo_guard: OwnedMutexGuard<()>,
+        check: Option<FollowUp>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let deadline = self.screening_deadline(&run, task, check.as_ref(), now)?;
+        let directory = self.paths.run_dir(&run.id);
+        private_dir(&directory)?;
+        let memory = self.store.task_memory(task)?;
+        let pulled =
+            check.is_none() && !run.manual && !run.rescheduled && self.store.was_pulled(&run.id)?;
+        self.persist_event(
+            &mut run,
+            "running preflight screening before reserving an execution slot",
+            RunEvent::ProbeStarted,
+        )?;
+        let check_expires = check.as_ref().map(|check| check.expires_at);
+        let id = run.id.clone();
+        self.screenings.insert(
+            id.clone(),
+            Screening::Running {
+                started_at: now,
+                deadline,
+                check_expires,
+            },
+        );
+        let config = Arc::clone(&self.config);
+        let tools = self.tools.clone();
+        let sender = self.worker_tx.clone();
+        let timeout = (deadline - now).to_std().unwrap_or_default();
+        self.screen_workers.insert(
+            id.clone(),
+            tokio::spawn(async move {
+                let mut repo_guard = Some(repo_guard);
+                let timed = tokio::time::timeout(timeout, async {
+                    let task = &config.tasks[&run.task_id];
+                    let log = directory.join("setup.log");
+                    let mut checks = preflight::Checks::prepare(
+                        task,
+                        &id,
+                        RunTrigger::from_launch(&run, pulled, check.is_some()),
+                        check.as_ref(),
+                        &directory,
+                        memory.as_ref(),
+                    )?;
+                    if plan.probe
+                        && let Some(stop) = checks
+                            .run(
+                                &task.probe,
+                                &run.repo,
+                                &directory.join("probe.log"),
+                                preflight::COMMAND_TIMEOUT,
+                            )
+                            .await
+                            .wrap_err(Scope::Task)?
+                    {
+                        return Ok(ScreenOutcome::Stopped(stop, None));
+                    }
+                    if plan.preflight
+                        && let Some(stop) = checks
+                            .run(
+                                &task.preflight,
+                                &run.repo,
+                                &directory.join("preflight.log"),
+                                preflight::COMMAND_TIMEOUT,
+                            )
+                            .await
+                            .wrap_err("preflight could not run")
+                            .wrap_err(Scope::Task)?
+                    {
+                        return Ok(ScreenOutcome::Stopped(stop, None));
+                    }
+                    let fetched = if plan.sources {
+                        let base = worktree::Base {
+                            repo: &run.repo,
+                            remote: &task.base_remote,
+                            branch: &task.base_branch,
+                        };
+                        let sha = worktree::fetch_revision_with_guard(
+                            &tools,
+                            &base,
+                            &log,
+                            repo_guard.take(),
+                        )
+                        .await
+                        .wrap_err(Scope::Repo)?;
+                        Some(FetchedRevision {
+                            sha,
+                            at: Utc::now(),
+                        })
+                    } else {
+                        drop(repo_guard.take());
+                        None
+                    };
+                    if plan.compare
+                        && let Some((stop, audit)) = preview_compare(
+                            &sender,
+                            &id,
+                            task,
+                            &checks,
+                            fetched.as_ref().map(|f| f.sha.as_str()),
+                            &tools,
+                            &log,
+                        )
+                        .await?
+                    {
+                        return Ok(ScreenOutcome::Stopped(stop, audit));
+                    }
+                    let elapsed = (Utc::now() - now).max(TimeDelta::zero());
+                    Ok::<_, eyre::Report>(ScreenOutcome::Passed(Box::new(Screened {
+                        guard: task.manual_guard(&config.settings),
+                        check_expires,
+                        elapsed,
+                        ran_probe: plan.probe,
+                        ran_preflight: plan.preflight,
+                        checks: checks.into_state(),
+                        fetched,
+                        follow_up: check,
+                    })))
+                })
+                .await;
+                let event = match timed {
+                    Err(_) => WorkerEvent::ScreenTimedOut {
+                        run_id: id,
+                        started_at: now,
+                        summary: format!("preflight screening exceeded its deadline of {deadline}"),
+                    },
+                    Ok(Ok(ScreenOutcome::Passed(result))) => {
+                        WorkerEvent::Screened { run_id: id, result }
+                    }
+                    Ok(Ok(ScreenOutcome::Stopped(stop, audit))) => WorkerEvent::ScreenStopped {
+                        run_id: id,
+                        stop,
+                        started_at: now,
+                        audit,
+                    },
+                    Ok(Err(error)) => WorkerEvent::ScreenFailed {
+                        run_id: id,
+                        started_at: now,
+                        scope: error
+                            .downcast_ref::<Scope>()
+                            .copied()
+                            .unwrap_or(Scope::Global),
+                        error: format!("{error:#}"),
+                    },
+                };
+                let _ = sender.send(event).await;
+            }),
+        );
+        Ok(())
+    }
+
+    fn finish_screen_timeout(
+        &mut self,
+        mut run: RunRecord,
+        started_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+        summary: String,
+    ) -> Result<()> {
+        run.started_at = Some(started_at);
+        run.first_started_at.get_or_insert(started_at);
+        run.status = RunStatus::Skipped;
+        run.released = true;
+        run.awaiting_stop = false;
+        run.deadline = None;
+        run.finished_at = Some(now);
+        run.summary = Some(format!(
+            "{summary} (rerun with `reveil run {}` once fixed)",
+            run.task_id
+        ));
+        self.persist_alert(
+            &mut run,
+            "preflight screening timed out; occurrence skipped",
+            RunEvent::PreflightFailed,
+        )
     }
 
     /// What dispatch does with the queued `run` once an execution slot is
@@ -1791,24 +2240,22 @@ impl Engine {
         {
             return Ok(Admission::Budget(block));
         }
-        if let Some(Probe::Passed {
-            guard,
-            check_expires,
-            ..
-        }) = self.probes.get(&run.id)
-        {
-            if *guard != task.manual_guard(&config.settings) {
+        if let Some(Screening::Passed(screened)) = self.screenings.get(&run.id) {
+            if screened.guard != task.manual_guard(&config.settings) {
                 return Ok(Admission::Changed(
-                    "Task settings changed after probe; queued run cancelled".into(),
+                    "Task settings changed after preflight screening; queued run cancelled".into(),
                 ));
             }
-            if check_expires.is_some() && (!task.follow_up || self.manual_due(&task.id).is_some()) {
+            if screened.check_expires.is_some()
+                && (!task.follow_up || self.manual_due(&task.id).is_some())
+            {
                 return Ok(Admission::Suspended(
-                    "follow-up superseded after probe".into(),
+                    "follow-up superseded after preflight screening".into(),
                 ));
             }
         }
-        if !self.needs_probe(run, task)
+        if !self.needs_screening(run, task)
+            && !self.is_screening_running(run)
             && let Some((name, limit)) = resources.full(task)
         {
             return Ok(Admission::Full(name, limit));
@@ -1822,13 +2269,12 @@ impl Engine {
                 return Ok(Admission::Dropped(block));
             }
             if task.usage_defer {
-                if matches!(
-                    self.probes.get(&run.id),
-                    Some(Probe::Passed {
-                        check_expires: Some(_),
-                        ..
-                    })
-                ) {
+                if self
+                    .screenings
+                    .get(&run.id)
+                    .and_then(Screening::check_expires)
+                    .is_some()
+                {
                     return Ok(Admission::Dropped(block));
                 }
                 return Ok(Admission::Deferred(task, block));
@@ -1866,11 +2312,13 @@ impl Engine {
         &mut self,
         run: RunRecord,
         config: Arc<Config>,
+        screened: Option<Box<Screened>>,
         check: Option<FollowUp>,
     ) -> Result<()> {
         let task = &config.tasks[&run.task_id];
         let memory = self.store.task_memory(task)?;
         let hold = self.store.task_hold(task)?;
+        let check = check.or_else(|| screened.as_ref().and_then(|s| s.follow_up.clone()));
         let pulled =
             check.is_none() && !run.manual && !run.rescheduled && self.store.was_pulled(&run.id)?;
         let settings = if run.manual {
@@ -1883,6 +2331,7 @@ impl Engine {
         let tern = self.tern()?;
         let tools = self.tools.clone();
         let sender = self.worker_tx.clone();
+        let freshness = self.screened_revision_freshness;
         let id = run.id.clone();
         self.workers.insert(
             id.clone(),
@@ -1892,51 +2341,51 @@ impl Engine {
                     let task = &config.tasks[&run.task_id];
                     let log = directory.join("setup.log");
                     let wt_output = directory.join("wt-switch.json");
-                    let mut checks = preflight::Checks::prepare(
-                        task,
-                        &id,
-                        RunTrigger::from_launch(&run, pulled, check.is_some()),
-                        check.as_ref(),
-                        &directory,
-                        memory.as_ref(),
-                    )?;
-                    if !task.probe.is_empty() {
-                        {
-                            let _guard = worktree::repository_guard(&run.repo).await;
-                            if let Some(stop) = checks
-                                .run(
-                                    &task.probe,
-                                    &run.repo,
-                                    &directory.join("probe.log"),
-                                    preflight::COMMAND_TIMEOUT,
-                                )
-                                .await
-                                .wrap_err(Scope::Task)?
-                            {
-                                return Ok(Some(stop));
-                            }
-                        }
-                        if task.preflight.is_empty()
-                            && task.worktree_preflight.is_empty()
-                            && task.sources.is_empty()
-                            && let Some(stop) =
-                                compare_inputs(&sender, &id, task, &mut checks, None, &tools, &log)
-                                    .await?
+                    let trigger = RunTrigger::from_launch(&run, pulled, check.is_some());
+                    let (ran_probe, ran_preflight, mut checks, fetched) = match screened {
+                        Some(screened) => (
+                            screened.ran_probe,
+                            screened.ran_preflight,
+                            preflight::Checks::resume(
+                                task,
+                                &id,
+                                trigger,
+                                check.as_ref(),
+                                &directory,
+                                screened.checks,
+                            ),
+                            screened.fetched,
+                        ),
+                        None => (
+                            false,
+                            false,
+                            preflight::Checks::prepare(
+                                task,
+                                &id,
+                                trigger,
+                                check.as_ref(),
+                                &directory,
+                                memory.as_ref(),
+                            )?,
+                            None,
+                        ),
+                    };
+                    if !ran_probe && !task.probe.is_empty() {
+                        let _guard = worktree::repository_guard(&run.repo).await;
+                        if let Some(stop) = checks
+                            .run(
+                                &task.probe,
+                                &run.repo,
+                                &directory.join("probe.log"),
+                                preflight::COMMAND_TIMEOUT,
+                            )
+                            .await
+                            .wrap_err(Scope::Task)?
                         {
                             return Ok(Some(stop));
                         }
-                        let (resume, ready) = oneshot::channel();
-                        sender
-                            .send(WorkerEvent::Probed {
-                                run_id: id.clone(),
-                                guard: task.manual_guard(&config.settings),
-                                check_expires: check.as_ref().map(|check| check.expires_at),
-                                resume,
-                            })
-                            .await?;
-                        run = ready.await?;
                     }
-                    if !task.preflight.is_empty() {
+                    if !ran_preflight && !task.preflight.is_empty() {
                         // Checks may fetch the base themselves; keep them
                         // apart from every other fetch of this repository.
                         let _guard = worktree::repository_guard(&run.repo).await;
@@ -1955,10 +2404,12 @@ impl Engine {
                         }
                     }
                     // A worktree check can overwrite the key. Only compare
-                    // once every declared input is available.
+                    // once every declared input is available. For runs that
+                    // passed screening, this is where Inputs/Candidates are
+                    // committed durably.
                     if task.worktree_preflight.is_empty()
                         && task.sources.is_empty()
-                        && !task.preflight.is_empty()
+                        && (!task.probe.is_empty() || !task.preflight.is_empty())
                         && let Some(stop) =
                             compare_inputs(&sender, &id, task, &mut checks, None, &tools, &log)
                                 .await?
@@ -1970,10 +2421,15 @@ impl Engine {
                         remote: &task.base_remote,
                         branch: &task.base_branch,
                     };
-                    let revision = worktree::fetch_revision(&tools, &base, &log)
-                        .await
-                        .wrap_err(Scope::Repo)?;
+                    let revision = match fetched {
+                        Some(fetched) if Utc::now() - fetched.at <= freshness => fetched.sha,
+                        _ => worktree::fetch_revision(&tools, &base, &log)
+                            .await
+                            .wrap_err(Scope::Repo)?,
+                    };
                     let source_sha = (!task.sources.is_empty()).then_some(revision.as_str());
+                    // Always evaluate candidates and sources against the exact
+                    // revision that `worktree::prepare` will check out.
                     if source_sha.is_some()
                         && task.worktree_preflight.is_empty()
                         && let Some(stop) = compare_inputs(
@@ -2310,42 +2766,186 @@ impl Engine {
                 })();
                 let _ = ack.send(result.map_err(|error: eyre::Report| format!("{error:#}")));
             }
-            WorkerEvent::Probed {
+            WorkerEvent::ScreenPreview {
                 run_id,
-                guard,
-                check_expires,
-                resume,
+                lookup,
+                ack,
             } => {
+                let result = (|| {
+                    let run = self.record(&run_id)?;
+                    if run.status != RunStatus::Queued
+                        || run.released
+                        || !self.is_screening_running(&run)
+                    {
+                        bail!("run no longer permits screening");
+                    }
+                    Ok(match lookup {
+                        ScreenLookup::Baseline {
+                            key,
+                            fingerprint,
+                            sources,
+                        } => ScreenLookupResult::Baseline(self.store.baseline_for(
+                            &run,
+                            key.as_deref(),
+                            &fingerprint,
+                            sources,
+                        )?),
+                        ScreenLookup::Candidates { scope, items } => {
+                            ScreenLookupResult::HasPendingCandidates(
+                                self.store.has_pending_candidates(
+                                    &run,
+                                    &scope,
+                                    &items,
+                                    Utc::now(),
+                                )?,
+                            )
+                        }
+                    })
+                })();
+                let _ = ack.send(result.map_err(|error: eyre::Report| format!("{error:#}")));
+            }
+            WorkerEvent::Screened { run_id, result } => {
+                self.screen_workers.remove(&run_id);
+                let Some(Screening::Running {
+                    started_at,
+                    deadline,
+                    ..
+                }) = self.screenings.remove(&run_id)
+                else {
+                    return Ok(());
+                };
                 let mut run = self.record(&run_id)?;
-                if run.status != RunStatus::Starting {
+                if run.status != RunStatus::Queued || run.released {
                     return Ok(());
                 }
                 let now = Utc::now();
-                if run.deadline.is_some_and(|at| at <= now) {
-                    self.interrupt_run(run, true).await?;
+                if deadline <= now {
+                    self.finish_screen_timeout(
+                        run,
+                        started_at,
+                        now,
+                        format!("preflight screening exceeded its deadline of {deadline}"),
+                    )?;
                     return Ok(());
                 }
-                let elapsed = (now - run.started_at.take().expect("a probe has a start"))
-                    .max(TimeDelta::zero());
-                run.first_started_at = None;
-                run.deadline = None;
-                run.status = RunStatus::Queued;
                 self.persist_event(
                     &mut run,
-                    "probe passed; queued for execution",
+                    "preflight screening passed; queued for execution",
                     RunEvent::ProbePassed {
-                        probe_micros: elapsed.num_microseconds().unwrap_or(i64::MAX),
+                        probe_micros: result.elapsed.num_microseconds().unwrap_or(i64::MAX),
                     },
                 )?;
-                self.probes.insert(
-                    run_id,
-                    Probe::Passed {
-                        guard,
-                        check_expires,
-                        elapsed,
-                        resume,
-                    },
-                );
+                self.screenings.insert(run_id, Screening::Passed(result));
+            }
+            WorkerEvent::ScreenStopped {
+                run_id,
+                stop,
+                started_at,
+                audit,
+            } => {
+                self.screen_workers.remove(&run_id);
+                if !matches!(
+                    self.screenings.remove(&run_id),
+                    Some(Screening::Running { .. })
+                ) {
+                    return Ok(());
+                }
+                let mut run = self.record(&run_id)?;
+                if run.status != RunStatus::Queued || run.released {
+                    return Ok(());
+                }
+                let now = Utc::now();
+                self.atomically(|engine| {
+                    run.started_at = Some(started_at);
+                    run.first_started_at.get_or_insert(started_at);
+                    if let Some(audit) = audit {
+                        match audit {
+                            ScreenStopAudit::Inputs {
+                                key,
+                                fingerprint,
+                                base_sha,
+                            } => {
+                                run.preflight_key = key;
+                                engine.persist_event(
+                                    &mut run,
+                                    "task inputs recorded",
+                                    RunEvent::Inputs {
+                                        fingerprint: &fingerprint,
+                                        base_sha: base_sha.as_deref(),
+                                    },
+                                )?;
+                            }
+                            ScreenStopAudit::Candidates { scope, reused } => {
+                                run.preflight_key = Some(String::new());
+                                engine.persist(
+                                    &mut run,
+                                    "candidate list supersedes whole-run comparisons",
+                                )?;
+                                engine.store.note(
+                                    &run.id,
+                                    now,
+                                    "preflight candidates selected",
+                                    json!({
+                                        "candidate_scope": scope,
+                                        "pending_candidates": Vec::<preflight::candidates::Candidate>::new(),
+                                        "reused": reused,
+                                    }),
+                                )?;
+                            }
+                        }
+                    }
+                    engine.apply_preflight_stop(&mut run, stop, now)
+                })?;
+            }
+            WorkerEvent::ScreenTimedOut {
+                run_id,
+                started_at,
+                summary,
+            } => {
+                self.screen_workers.remove(&run_id);
+                if !matches!(
+                    self.screenings.remove(&run_id),
+                    Some(Screening::Running { .. })
+                ) {
+                    return Ok(());
+                }
+                let run = self.record(&run_id)?;
+                if run.status != RunStatus::Queued || run.released {
+                    return Ok(());
+                }
+                self.finish_screen_timeout(run, started_at, Utc::now(), summary)?;
+            }
+            WorkerEvent::ScreenFailed {
+                run_id,
+                started_at,
+                scope,
+                error,
+            } => {
+                self.screen_workers.remove(&run_id);
+                if !matches!(
+                    self.screenings.remove(&run_id),
+                    Some(Screening::Running { .. })
+                ) {
+                    return Ok(());
+                }
+                let mut run = self.record(&run_id)?;
+                if run.status != RunStatus::Queued || run.released {
+                    return Ok(());
+                }
+                run.started_at = Some(started_at);
+                run.first_started_at.get_or_insert(started_at);
+                run.status = RunStatus::Failed;
+                run.released = true;
+                run.deadline = None;
+                run.finished_at = Some(Utc::now());
+                run.summary = Some(format!(
+                    "startup/submission failed; no automatic retry: {error}"
+                ));
+                self.startup_failed(
+                    &mut run,
+                    scope,
+                    "preflight screening failed before any tab or worktree existed; task not locked",
+                )?;
             }
             WorkerEvent::Preflight { run_id, stop } => {
                 self.workers.remove(&run_id);
@@ -2353,51 +2953,7 @@ impl Engine {
                 if run.status != RunStatus::Starting {
                     return Ok(());
                 }
-                run.released = true;
-                run.awaiting_stop = false;
-                run.deadline = None;
-                run.finished_at = Some(Utc::now());
-                match stop {
-                    preflight::Stop::Failed(summary) => {
-                        run.status = RunStatus::Skipped;
-                        run.summary = Some(format!(
-                            "{summary} (rerun with `reveil run {}` once fixed)",
-                            run.task_id
-                        ));
-                        self.persist_alert(
-                            &mut run,
-                            "preflight failed; occurrence skipped",
-                            RunEvent::PreflightFailed,
-                        )?;
-                    }
-                    preflight::Stop::NothingToDo(summary) => {
-                        run.status = RunStatus::NoChanges;
-                        run.summary = Some(summary);
-                        self.persist_event(
-                            &mut run,
-                            "preflight reported nothing to do; omp not started",
-                            RunEvent::PreflightEmpty,
-                        )?;
-                    }
-                    preflight::Stop::Unchanged(summary) => {
-                        run.status = RunStatus::NoChanges;
-                        run.summary = Some(summary);
-                        self.persist_event(
-                             &mut run,
-                             "preflight key unchanged since the last no_changes run; omp not started",
-                             RunEvent::PreflightUnchanged,
-                         )?;
-                    }
-                    preflight::Stop::SourcesUnchanged(summary) => {
-                        run.status = RunStatus::NoChanges;
-                        run.summary = Some(summary);
-                        self.persist_event(
-                            &mut run,
-                            "task sources unchanged; omp not started",
-                            RunEvent::SourcesUnchanged,
-                        )?;
-                    }
-                }
+                self.apply_preflight_stop(&mut run, stop, Utc::now())?;
                 // A worktree preflight leaves a worktree nobody will use.
                 self.start_cleanup(&mut run)?;
             }
@@ -2634,7 +3190,87 @@ impl Engine {
                 self.interrupt_run(run, true).await?;
             }
         }
+        let expired_screens: Vec<(String, DateTime<Utc>, DateTime<Utc>)> = self
+            .screenings
+            .iter()
+            .filter_map(|(id, screening)| match *screening {
+                Screening::Running {
+                    started_at,
+                    deadline,
+                    ..
+                } if deadline <= now => Some((id.clone(), started_at, deadline)),
+                _ => None,
+            })
+            .collect();
+        for (id, started_at, deadline) in expired_screens {
+            let run = self.record(&id)?;
+            if run.status == RunStatus::Queued && !run.released {
+                if let Some(start_dl) = self.start_deadline(&run).filter(|at| *at <= now) {
+                    self.expire_run(run, start_dl, now)?;
+                } else {
+                    self.finish_screen_timeout(
+                        run,
+                        started_at,
+                        now,
+                        format!("preflight screening exceeded its deadline of {deadline}"),
+                    )?;
+                }
+            }
+        }
         Ok(())
+    }
+
+    fn apply_preflight_stop(
+        &mut self,
+        run: &mut RunRecord,
+        stop: preflight::Stop,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        run.released = true;
+        run.awaiting_stop = false;
+        run.deadline = None;
+        run.finished_at = Some(now);
+        match stop {
+            preflight::Stop::Failed(summary) => {
+                run.status = RunStatus::Skipped;
+                run.summary = Some(format!(
+                    "{summary} (rerun with `reveil run {}` once fixed)",
+                    run.task_id
+                ));
+                self.persist_alert(
+                    run,
+                    "preflight failed; occurrence skipped",
+                    RunEvent::PreflightFailed,
+                )
+            }
+            preflight::Stop::NothingToDo(summary) => {
+                run.status = RunStatus::NoChanges;
+                run.summary = Some(summary);
+                self.persist_event(
+                    run,
+                    "preflight reported nothing to do; omp not started",
+                    RunEvent::PreflightEmpty,
+                )
+            }
+            preflight::Stop::Unchanged(summary) => {
+                run.status = RunStatus::NoChanges;
+                run.summary = Some(summary);
+                self.persist_event(
+                    run,
+                    "preflight key unchanged since the last no_changes run; omp not started",
+                    RunEvent::PreflightUnchanged,
+                )
+            }
+            preflight::Stop::SourcesUnchanged(summary) => {
+                run.status = RunStatus::NoChanges;
+                run.summary = Some(summary);
+                self.persist_event(
+                    run,
+                    "task sources unchanged; omp not started",
+                    RunEvent::SourcesUnchanged,
+                )
+            }
+        }
     }
 
     fn human_wait(&mut self, run: &mut RunRecord, approval: Option<Approval>) -> Result<()> {
@@ -3529,6 +4165,111 @@ async fn persist_ready(
         })
         .await?;
     response.await?.map_err(|error| eyre!(error))
+}
+
+/// Read-only comparison during preflight screening. Writes nothing to the
+/// store on pass; returns stop + audit data only when the run can settle
+/// immediately as `no_changes`.
+async fn preview_compare(
+    sender: &mpsc::Sender<WorkerEvent>,
+    id: &str,
+    task: &Task,
+    checks: &preflight::Checks<'_>,
+    revision: Option<&str>,
+    tools: &Tools,
+    log: &Path,
+) -> Result<Option<(preflight::Stop, Option<ScreenStopAudit>)>> {
+    let (key, fingerprint) = match checks.seen(revision.is_some())? {
+        preflight::Seen::Nothing | preflight::Seen::Inconclusive(_) => return Ok(None),
+        preflight::Seen::Candidates { items, fingerprint } => {
+            let total = items.len();
+            let scope = match revision {
+                Some(sha) => format!("{fingerprint}:{sha}"),
+                None => fingerprint,
+            };
+            let (ack, response) = oneshot::channel();
+            sender
+                .send(WorkerEvent::ScreenPreview {
+                    run_id: id.into(),
+                    lookup: ScreenLookup::Candidates {
+                        scope: scope.clone(),
+                        items,
+                    },
+                    ack,
+                })
+                .await?;
+            let ScreenLookupResult::HasPendingCandidates(has_pending) =
+                response.await?.map_err(|error| eyre!(error))?
+            else {
+                bail!("unexpected preview response for candidates");
+            };
+            if !has_pending {
+                return Ok(Some((
+                    preflight::Stop::NothingToDo(format!(
+                        "No pending candidates ({total} already reviewed)"
+                    )),
+                    Some(ScreenStopAudit::Candidates {
+                        scope,
+                        reused: total,
+                    }),
+                )));
+            }
+            return Ok(None);
+        }
+        preflight::Seen::Inputs { key, fingerprint } => (key, fingerprint),
+    };
+    let (ack, response) = oneshot::channel();
+    sender
+        .send(WorkerEvent::ScreenPreview {
+            run_id: id.into(),
+            lookup: ScreenLookup::Baseline {
+                key: key.clone(),
+                fingerprint: fingerprint.clone(),
+                sources: revision.is_some(),
+            },
+            ack,
+        })
+        .await?;
+    let ScreenLookupResult::Baseline(previous) = response.await?.map_err(|error| eyre!(error))?
+    else {
+        bail!("unexpected preview response for baseline");
+    };
+    let Some(previous) = previous else {
+        return Ok(None);
+    };
+    let audit = Some(ScreenStopAudit::Inputs {
+        key,
+        fingerprint,
+        base_sha: revision.map(str::to_owned),
+    });
+    if let Some(revision) = revision {
+        let Some(base) = &previous.base_sha else {
+            return Ok(None);
+        };
+        if base != revision {
+            match worktree::sources_unchanged(tools, &task.repo, base, revision, &task.sources, log)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => return Ok(None),
+                Err(error) => {
+                    tracing::warn!(run = id, %error, "unable to compare sources; running task");
+                    return Ok(None);
+                }
+            }
+        }
+        return Ok(Some((
+            preflight::Stop::SourcesUnchanged(format!(
+                "sources unchanged since run {}",
+                previous.id
+            )),
+            audit,
+        )));
+    }
+    Ok(Some((
+        preflight::Stop::Unchanged(unchanged_summary(previous)),
+        audit,
+    )))
 }
 
 /// With both a key and sources, both must agree. A missing Git object

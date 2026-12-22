@@ -117,6 +117,15 @@ pub(crate) enum Seen {
     Inconclusive(String),
 }
 
+/// Lightweight check state carried across the pause between screening and
+/// execution launch.
+#[derive(Debug)]
+pub(crate) struct CheckState {
+    memory: Option<PathBuf>,
+    inconclusive: bool,
+    before: Option<Result<String, String>>,
+}
+
 /// One run's checks. All stages share the key file, the environment that
 /// tells a check which run it decides for, and whatever keeps their verdict
 /// from being compared with an earlier run.
@@ -139,6 +148,38 @@ pub(crate) struct Checks<'a> {
 }
 
 impl<'a> Checks<'a> {
+    /// Save the lightweight check state so a later launch worker can continue
+    /// from the same run directory without keeping the screening task alive.
+    pub(crate) fn into_state(self) -> CheckState {
+        CheckState {
+            memory: self.memory,
+            inconclusive: self.inconclusive,
+            before: self.before,
+        }
+    }
+
+    /// Reconstruct checks in `dir` from state captured at the end of screening.
+    pub(crate) fn resume(
+        task: &'a Task,
+        run_id: &'a str,
+        trigger: RunTrigger,
+        follow_up: Option<&'a FollowUp>,
+        dir: &Path,
+        state: CheckState,
+    ) -> Self {
+        Self {
+            task,
+            run_id,
+            trigger,
+            follow_up,
+            key: dir.join("preflight.key"),
+            candidates: dir.join("candidates.json"),
+            pending: None,
+            memory: state.memory,
+            inconclusive: state.inconclusive,
+            before: state.before,
+        }
+    }
     /// Set up the checks of run `run_id` in its private directory `dir`.
     /// `follow_up` is the check a follow-up run was started for, `memory`
     /// what the task remembers from earlier runs.

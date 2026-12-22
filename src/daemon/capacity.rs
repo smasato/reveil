@@ -70,6 +70,9 @@ struct StatusRun<'a> {
     #[serde(flatten)]
     run: Flagged<'a>,
     holds_slot: bool,
+    /// Pre-launch screening progress for a queued run (`running` or `passed`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preflight: Option<&'static str>,
     /// Present for a queued run; empty when the next dispatch starts it.
     #[serde(skip_serializing_if = "Option::is_none")]
     waiting: Option<Vec<Wait<'a>>>,
@@ -133,9 +136,14 @@ impl Engine {
     /// that would start takes its slot and resources from the runs behind
     /// it, also while a gate holds the whole queue.
     pub(super) fn status(&self) -> Result<Value> {
-        let tracked = self.store.tracked()?;
+        let mut tracked = self.store.tracked()?;
+        // Match dispatch_batch: screened follow-ups stay behind ordinary runs.
+        tracked.sort_by_key(|run| {
+            run.status == RunStatus::Queued && !run.released && self.is_queued_follow_up(run)
+        });
         let config = &*self.config;
         let max = config.settings.max_concurrent;
+        let max_preflight = config.settings.max_preflight_concurrent;
         let now = Utc::now();
         let mut pools: BTreeMap<&str, Pool> = config
             .settings
@@ -151,8 +159,8 @@ impl Engine {
                 (name.as_str(), pool)
             })
             .collect();
-        // The runs that hold a slot, then the queued runs that take the
-        // free ones.
+        // The runs that hold an execution slot, then the queued runs that take
+        // the free ones. Screening slots are tracked separately.
         let mut slots = Vec::new();
         for run in tracked.iter().filter(|run| occupies_slot(run)) {
             slots.push(run.id.as_str());
@@ -169,6 +177,12 @@ impl Engine {
             }
         }
         let occupied = slots.len();
+        let mut preflight_slots: Vec<&str> = tracked
+            .iter()
+            .filter(|run| self.is_screening_running(run))
+            .map(|run| run.id.as_str())
+            .collect();
+        let occupied_preflight = preflight_slots.len();
         let mut resources =
             self.resource_use(config, tracked.iter().filter(|run| occupies_slot(run)));
         let gates = self.gates();
@@ -177,115 +191,149 @@ impl Engine {
             let queued = run.status == RunStatus::Queued && !run.released;
             let waiting = if queued {
                 let mut waits = gates.clone();
-                // Dispatch looks at no run once the slots are gone.
-                let room = slots.len() < max;
-                if !room {
-                    let reason = if occupied >= max {
-                        format!("all {max} execution slots are in use")
+                if self.is_screening_running(run) {
+                    waits.push(Wait::new(
+                        "preflight",
+                        "running preflight screening checks".into(),
+                    ));
+                } else {
+                    let screening = config
+                        .tasks
+                        .get(&run.task_id)
+                        .is_some_and(|task| self.needs_screening(run, task));
+                    let room = if screening {
+                        preflight_slots.len() < max_preflight
                     } else {
-                        format!(
-                            "runs ahead in the queue take the free execution slots (limit {max})"
-                        )
+                        slots.len() < max
                     };
-                    waits.push(Wait {
-                        blockers: slots.clone(),
-                        ..Wait::new("global", reason)
-                    });
-                }
-                match self.admission(run, config, &resources, now)? {
-                    Admission::Start(task) => {
-                        if room {
-                            slots.push(run.id.as_str());
+                    if !room {
+                        if screening {
+                            let reason = if occupied_preflight >= max_preflight {
+                                format!("all {max_preflight} preflight slots are in use")
+                            } else {
+                                format!(
+                                    "runs ahead in the queue take the free preflight slots (limit {max_preflight})"
+                                )
+                            };
+                            waits.push(Wait {
+                                blockers: preflight_slots.clone(),
+                                ..Wait::new("preflight", reason)
+                            });
+                        } else {
+                            let reason = if occupied >= max {
+                                format!("all {max} execution slots are in use")
+                            } else {
+                                format!(
+                                    "runs ahead in the queue take the free execution slots (limit {max})"
+                                )
+                            };
+                            waits.push(Wait {
+                                blockers: slots.clone(),
+                                ..Wait::new("global", reason)
+                            });
                         }
-                        if room && !self.needs_probe(run, task) {
-                            resources.hold(task);
-                            for name in &task.resources {
-                                if let Some(pool) = pools.get_mut(name.as_str()) {
-                                    pool.ahead.push(&run.id);
+                    }
+                    match self.admission(run, config, &resources, now)? {
+                        Admission::Start(task) => {
+                            if screening {
+                                if room {
+                                    preflight_slots.push(run.id.as_str());
+                                }
+                            } else if room {
+                                slots.push(run.id.as_str());
+                                resources.hold(task);
+                                for name in &task.resources {
+                                    if let Some(pool) = pools.get_mut(name.as_str()) {
+                                        pool.ahead.push(&run.id);
+                                    }
                                 }
                             }
                         }
-                    }
-                    Admission::Expired(deadline) => waits.push(Wait::new(
-                        "start_deadline_exceeded",
-                        queue::expired_summary(deadline),
-                    )),
-                    Admission::Changed(reason) => waits.push(Wait::new("state_changed", reason)),
-                    Admission::Suspended(reason) => waits.push(Wait::new("paused", reason)),
-                    Admission::Ineligible => waits.push(Wait::new(
-                        "task",
-                        "task removed or automatic scheduling disabled; \
+                        Admission::Expired(deadline) => waits.push(Wait::new(
+                            "start_deadline_exceeded",
+                            queue::expired_summary(deadline),
+                        )),
+                        Admission::Changed(reason) => {
+                            waits.push(Wait::new("state_changed", reason))
+                        }
+                        Admission::Suspended(reason) => waits.push(Wait::new("paused", reason)),
+                        Admission::Ineligible => waits.push(Wait::new(
+                            "task",
+                            "task removed or automatic scheduling disabled; \
                          the run is cancelled at dispatch"
-                            .into(),
-                    )),
-                    Admission::Locked(blocker) => {
-                        let reason = format!(
-                            "run {blocker} of this task holds its lock; \
+                                .into(),
+                        )),
+                        Admission::Locked(blocker) => {
+                            let reason = format!(
+                                "run {blocker} of this task holds its lock; \
                              this run is skipped at dispatch"
-                        );
-                        // A run that blocks its task is tracked.
-                        let blockers = tracked
-                            .iter()
-                            .filter(|other| other.id == blocker)
-                            .map(|other| other.id.as_str())
-                            .collect();
-                        waits.push(Wait {
-                            blockers,
-                            ..Wait::new("task_lock", reason)
-                        });
-                    }
-                    Admission::Full(name, limit) => {
-                        let mut held = 0;
-                        let mut blockers = Vec::new();
-                        if let Some(pool) = pools.get_mut(name) {
-                            held = pool.holders.len();
-                            blockers.extend(pool.holders.iter().map(|holder| holder.run));
-                            blockers.extend(&pool.ahead);
-                            pool.waiting.push(RunRef {
-                                run: &run.id,
-                                task: &run.task_id,
+                            );
+                            // A run that blocks its task is tracked.
+                            let blockers = tracked
+                                .iter()
+                                .filter(|other| other.id == blocker)
+                                .map(|other| other.id.as_str())
+                                .collect();
+                            waits.push(Wait {
+                                blockers,
+                                ..Wait::new("task_lock", reason)
                             });
                         }
-                        let reason = if held >= limit {
-                            format!("resource '{name}' is at its limit of {limit}")
-                        } else {
-                            format!(
-                                "runs ahead in the queue take the room left in resource \
+                        Admission::Full(name, limit) => {
+                            let mut held = 0;
+                            let mut blockers = Vec::new();
+                            if let Some(pool) = pools.get_mut(name) {
+                                held = pool.holders.len();
+                                blockers.extend(pool.holders.iter().map(|holder| holder.run));
+                                blockers.extend(&pool.ahead);
+                                pool.waiting.push(RunRef {
+                                    run: &run.id,
+                                    task: &run.task_id,
+                                });
+                            }
+                            let reason = if held >= limit {
+                                format!("resource '{name}' is at its limit of {limit}")
+                            } else {
+                                format!(
+                                    "runs ahead in the queue take the room left in resource \
                                  '{name}' (limit {limit})"
-                            )
-                        };
-                        waits.push(Wait {
-                            resource: Some(name),
-                            blockers,
-                            ..Wait::new("resource", reason)
-                        });
-                    }
-                    Admission::Budget(block) => {
-                        let reason = match block {
-                            budget::Block::Checking => "checking task budget".to_owned(),
-                            budget::Block::Exceeded(why) => format!("{why}; skipped at dispatch"),
-                        };
-                        waits.push(Wait::new("budget", reason));
-                    }
-                    Admission::Dropped(block) => waits.push(Wait::new(
-                        "usage",
-                        format!(
-                            "usage is low ({}); this early run is dropped at dispatch",
-                            block.why
-                        ),
-                    )),
-                    Admission::Deferred(task, block) => {
-                        let reason = match self.manual_due(&task.id) {
-                            Some(due) => format!(
-                                "usage is low ({}); the run is skipped and the manual override for {due} kept",
+                                )
+                            };
+                            waits.push(Wait {
+                                resource: Some(name),
+                                blockers,
+                                ..Wait::new("resource", reason)
+                            });
+                        }
+                        Admission::Budget(block) => {
+                            let reason = match block {
+                                budget::Block::Checking => "checking task budget".to_owned(),
+                                budget::Block::Exceeded(why) => {
+                                    format!("{why}; skipped at dispatch")
+                                }
+                            };
+                            waits.push(Wait::new("budget", reason));
+                        }
+                        Admission::Dropped(block) => waits.push(Wait::new(
+                            "usage",
+                            format!(
+                                "usage is low ({}); this early run is dropped at dispatch",
                                 block.why
                             ),
-                            None => format!(
-                                "usage is low ({}); the run is deferred at dispatch until after {}",
-                                block.why, block.until
-                            ),
-                        };
-                        waits.push(Wait::new("usage", reason));
+                        )),
+                        Admission::Deferred(task, block) => {
+                            let reason = match self.manual_due(&task.id) {
+                                Some(due) => format!(
+                                    "usage is low ({}); the run is skipped and the manual override for {due} kept",
+                                    block.why
+                                ),
+                                None => format!(
+                                    "usage is low ({}); the run is deferred at dispatch until after {}",
+                                    block.why, block.until
+                                ),
+                            };
+                            waits.push(Wait::new("usage", reason));
+                        }
                     }
                 }
                 Some(waits)
@@ -295,6 +343,7 @@ impl Engine {
             runs.push(StatusRun {
                 run: self.flagged(run)?,
                 holds_slot: occupies_slot(run),
+                preflight: self.screening_status(run),
                 waiting,
             });
         }
@@ -318,6 +367,8 @@ impl Engine {
             "config_error": self.config_error,
             "max_concurrent": max,
             "occupied_slots": occupied,
+            "max_preflight_concurrent": max_preflight,
+            "occupied_preflight_slots": occupied_preflight,
             "worker_id": config.settings.worker_id,
             "worker_name": config.settings.worker_name,
             "backend_uncertain": self.backend_uncertain(),

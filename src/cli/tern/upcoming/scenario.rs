@@ -146,6 +146,7 @@ impl<'a> Scenario<'a> {
         let limits = &config.settings.resource_limits;
         let capacity = Capacity {
             slots: config.settings.max_concurrent,
+            preflight_slots: config.settings.max_preflight_concurrent,
             resources: limits.values().copied().collect(),
             tasks: config
                 .tasks
@@ -180,7 +181,7 @@ impl<'a> Scenario<'a> {
                 if let Some((estimate, since)) = estimate.zip(run.started_at) {
                     let task = place(&run.task_id);
                     let elapsed = (now - since).as_seconds_f64();
-                    let mut reserve = |task, weight: f64, duration: f64| {
+                    let mut reserve = |task, probing: bool, weight: f64, duration: f64| {
                         let secs = duration - elapsed;
                         if secs <= 0.0 || weight <= 0.0 {
                             return None;
@@ -191,11 +192,12 @@ impl<'a> Scenario<'a> {
                             task,
                             weight,
                             until,
+                            probing,
                         });
                         Some(until)
                     };
                     if progress == Some(&ProbeProgress::Running) {
-                        if let Some(end) = reserve(None, 1.0, estimate.probe.secs)
+                        if let Some(end) = reserve(None, true, 1.0, estimate.probe.secs)
                             && let Some(task) = task
                             && (estimate.rate > 0. || estimate.stopped.weight > 0.)
                         {
@@ -211,10 +213,10 @@ impl<'a> Scenario<'a> {
                             sources.push(Source::Queued(index));
                         }
                     } else if run.prompt_submitted || run.segment > 0 {
-                        reserve(task, 1., estimate.run_secs);
+                        reserve(task, false, 1., estimate.run_secs);
                     } else {
-                        reserve(task, estimate.rate, estimate.run_secs);
-                        reserve(task, estimate.stopped.weight, estimate.stopped.secs);
+                        reserve(task, false, estimate.rate, estimate.run_secs);
+                        reserve(task, false, estimate.stopped.weight, estimate.stopped.secs);
                     }
                 }
                 running.push((index, remaining));
@@ -227,7 +229,38 @@ impl<'a> Scenario<'a> {
                 else {
                     continue;
                 };
-                if let Some(estimate) = estimate.filter(|estimate| estimate.load_secs() > 0.0) {
+                if progress == Some(&ProbeProgress::Running) {
+                    if let Some(estimate) = estimate {
+                        let elapsed = (now - run.updated_at).as_seconds_f64().max(0.0);
+                        let secs = estimate.probe.secs - elapsed;
+                        let end = if secs > 0.0 {
+                            let until = now + TimeDelta::microseconds((secs * 1e6) as i64);
+                            holders.push(Holder {
+                                task: None,
+                                weight: 1.0,
+                                until,
+                                probing: true,
+                            });
+                            until
+                        } else {
+                            now
+                        };
+                        if estimate.rate > 0. || estimate.stopped.weight > 0. {
+                            jobs.push(Job::new(
+                                end,
+                                task,
+                                false,
+                                Estimate {
+                                    probe: Default::default(),
+                                    ..estimate
+                                },
+                            ));
+                            sources.push(Source::Queued(index));
+                        }
+                    }
+                } else if let Some(estimate) =
+                    estimate.filter(|estimate| estimate.load_secs() > 0.0)
+                {
                     jobs.push(Job::new(run.scheduled_at.min(now), task, false, estimate));
                     sources.push(Source::Queued(index));
                 }
@@ -305,6 +338,9 @@ impl<'a> Scenario<'a> {
 
     /// The name of pool `index` of the projection.
     fn pool_name(&self, index: usize) -> &str {
+        if index == self.projection.pools.len() {
+            return "preflight";
+        }
         let mut resources = self.config.settings.resource_limits.keys();
         match index.checked_sub(1) {
             Some(resource) => resources.nth(resource).map_or("", String::as_str),
@@ -464,9 +500,14 @@ impl<'a> Scenario<'a> {
                 entry
             })
             .collect();
-        let waiting: f64 = projection.pools.iter().map(|used| used.waiting).sum();
+        let waiting: f64 = projection
+            .pools
+            .iter()
+            .chain(projection.preflight.iter())
+            .map(|used| used.waiting)
+            .sum();
         let [occurrences, checks, unknown_running, unknown_queued] = self.unknown();
-        json!({
+        let mut value = json!({
             "slots": pool(&projection.pools[0]),
             "resources": resources,
             "waits": {
@@ -489,7 +530,11 @@ impl<'a> Scenario<'a> {
                 "queued": unknown_queued,
             },
             "not_projected": self.not_projected().into_iter().map(Limitation::key).collect::<Vec<_>>(),
-        })
+        });
+        if let Some(preflight) = &projection.preflight {
+            value["preflight"] = pool(preflight);
+        }
+        value
     }
 
     /// What bucket `index`, `secs` long when whole, holds of the
@@ -511,11 +556,15 @@ impl<'a> Scenario<'a> {
             .zip(&pools[1..])
             .map(|(name, pool)| (name.clone(), used(pool)))
             .collect();
-        json!({
+        let mut value = json!({
             "slots": used(&pools[0]),
             "resources": resources,
             "waiting_secs": self.projection.waiting[index],
-        })
+        });
+        if let Some(preflight) = &self.projection.preflight {
+            value["preflight"] = used(preflight);
+        }
+        value
     }
 }
 

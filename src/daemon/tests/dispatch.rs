@@ -375,7 +375,9 @@ printf '{"path":"%s"}\n' "$dir"
     let response = engine.command(request).await.unwrap();
     let mut once = engine.record(response["id"].as_str().unwrap()).unwrap();
     let task = engine.config.tasks[&task.id].clone();
-    engine.reserve_slot(&mut once, &task, Utc::now()).unwrap();
+    engine
+        .reserve_slot(&mut once, &task, None, Utc::now())
+        .unwrap();
     let once = working_run(&mut engine, once);
     report(
         &mut engine,

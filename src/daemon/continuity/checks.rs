@@ -20,6 +20,7 @@ enum WaitKind {
     Usage,
     TaskLock,
     Tern,
+    Preflight,
     Global,
     Resource,
 }
@@ -140,8 +141,10 @@ struct Capacity<'a> {
     slots: Vec<Slot<'a>>,
     occupied: usize,
     ordinary: usize,
+    preflight_slots: Vec<Slot<'a>>,
+    preflight_occupied: usize,
+    preflight_ordinary: usize,
     config: &'a Config,
-    engine: &'a Engine,
 }
 
 impl<'a> Capacity<'a> {
@@ -157,6 +160,12 @@ impl<'a> Capacity<'a> {
             .map(Slot::Run)
             .collect();
         let occupied = slots.len();
+        let preflight_slots: Vec<_> = tracked
+            .iter()
+            .filter(|run| engine.is_screening_running(run))
+            .map(Slot::Run)
+            .collect();
+        let preflight_occupied = preflight_slots.len();
         let resources =
             engine.resource_use(config, tracked.iter().filter(|run| occupies_slot(run)));
         let mut result = Self {
@@ -164,46 +173,78 @@ impl<'a> Capacity<'a> {
             slots,
             occupied,
             ordinary: 0,
+            preflight_slots,
+            preflight_occupied,
+            preflight_ordinary: 0,
             config,
-            engine,
         };
-        for run in tracked
+        let mut queued: Vec<&RunRecord> = tracked
             .iter()
             .filter(|run| run.status == RunStatus::Queued && !run.released)
-        {
-            if result.slots.len() >= config.settings.max_concurrent {
+            .collect();
+        queued.sort_by_key(|run| engine.is_queued_follow_up(run));
+        for run in queued {
+            if engine.is_screening_running(run) {
+                continue;
+            }
+            let exec_full = result.slots.len() >= config.settings.max_concurrent;
+            let preflight_full =
+                result.preflight_slots.len() >= config.settings.max_preflight_concurrent;
+            if exec_full && preflight_full {
                 break;
             }
+            let screening = config
+                .tasks
+                .get(&run.task_id)
+                .is_some_and(|task| engine.needs_screening(run, task));
+            if exec_full && !screening {
+                continue;
+            }
             if let Admission::Start(task) = engine.admission(run, config, &result.resources, now)? {
-                result.hold(task, Slot::Run(run));
-                result.ordinary += 1;
+                if screening {
+                    if !preflight_full {
+                        result.preflight_slots.push(Slot::Run(run));
+                        result.preflight_ordinary += 1;
+                    }
+                } else if !exec_full {
+                    result.resources.hold(task);
+                    result.slots.push(Slot::Run(run));
+                    result.ordinary += 1;
+                }
             }
         }
         Ok(result)
     }
 
     fn hold(&mut self, task: &'a Task, slot: Slot<'a>) {
-        if self.claims(slot) {
+        if ScreenPlan::for_task(task, self.config.settings.max_preflight_concurrent).needed() {
+            self.preflight_slots.push(slot);
+        } else {
             self.resources.hold(task);
+            self.slots.push(slot);
         }
-        self.slots.push(slot);
     }
 
     fn claims(&self, slot: Slot<'_>) -> bool {
         match slot {
-            Slot::Run(run) => self.engine.claims_resources(run),
-            Slot::Check(check) => self.config.tasks[&check.task_id].probe.is_empty(),
+            Slot::Run(_) => true,
+            Slot::Check(check) => !ScreenPlan::for_task(
+                &self.config.tasks[&check.task_id],
+                self.config.settings.max_preflight_concurrent,
+            )
+            .needed(),
         }
     }
 
     fn wait(&self, task: &'a Task) -> Option<Wait> {
-        if let Some(check) = self.slots[self.occupied + self.ordinary..]
+        let ahead_same_task = self.slots[self.occupied + self.ordinary..]
             .iter()
+            .chain(&self.preflight_slots[self.preflight_occupied + self.preflight_ordinary..])
             .find_map(|slot| match *slot {
                 Slot::Check(check) if check.task_id == task.id => Some(check),
                 _ => None,
-            })
-        {
+            });
+        if let Some(check) = ahead_same_task {
             return Some(Wait {
                 ahead_source: Some(check.source_run.clone()),
                 ..Wait::new(
@@ -211,6 +252,31 @@ impl<'a> Capacity<'a> {
                     format!("Follow-up {} is ahead for this task", check.key),
                 )
             });
+        }
+        let max_preflight = self.config.settings.max_preflight_concurrent;
+        if ScreenPlan::for_task(task, max_preflight).needed() {
+            if self.preflight_slots.len() >= max_preflight {
+                let ahead_source = self
+                    .preflight_slots
+                    .iter()
+                    .find_map(|slot| slot.check_source());
+                let reason = if self.preflight_occupied >= max_preflight {
+                    format!("All {max_preflight} preflight slots are in use")
+                } else {
+                    let ahead = ahead_label(self.preflight_ordinary > 0, ahead_source.is_some());
+                    format!("{ahead} take the available preflight slots (limit {max_preflight})")
+                };
+                return Some(Wait {
+                    blockers: self
+                        .preflight_slots
+                        .iter()
+                        .filter_map(|slot| slot.run().map(str::to_owned))
+                        .collect(),
+                    ahead_source: ahead_source.map(str::to_owned),
+                    ..Wait::new(WaitKind::Preflight, reason)
+                });
+            }
+            return None;
         }
         let max = self.config.settings.max_concurrent;
         if self.slots.len() >= max {
@@ -230,9 +296,6 @@ impl<'a> Capacity<'a> {
                 ahead_source: ahead_source.map(str::to_owned),
                 ..Wait::new(WaitKind::Global, reason)
             });
-        }
-        if !task.probe.is_empty() {
-            return None;
         }
         let (name, limit) = self.resources.full(task)?;
         let (mut held, mut queued) = (0, 0);
@@ -332,6 +395,18 @@ impl Engine {
         Ok(ready)
     }
 
+    pub(in crate::daemon) fn check_can_screen(
+        &self,
+        check: &FollowUp,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        Ok(check.expires_at > now
+            && matches!(
+                self.follow_up_policy(&check.task_id, now)?,
+                Policy::Eligible
+            ))
+    }
+
     pub(in crate::daemon) fn check_can_start<'a>(
         &self,
         check: &FollowUp,
@@ -340,7 +415,7 @@ impl Engine {
         now: DateTime<Utc>,
     ) -> Result<bool> {
         Ok(check.expires_at > now
-            && (!task.probe.is_empty() || resources.full(task).is_none())
+            && resources.full(task).is_none()
             && matches!(
                 self.follow_up_policy(&check.task_id, now)?,
                 Policy::Eligible

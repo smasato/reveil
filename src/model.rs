@@ -36,6 +36,10 @@ fn digest(value: &(impl Serialize + ?Sized), suffix: &[u8]) -> String {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
     pub max_concurrent: usize,
+    /// Concurrent pre-launch screening checks (`probe`, resource-free
+    /// `preflight`, and `sources` comparisons) that run outside execution slots.
+    #[serde(default = "max_preflight_concurrent_default")]
+    pub max_preflight_concurrent: usize,
     /// The Tern session whose tabs hold the runs.
     #[serde(default = "tern_session_default")]
     pub tern_session: String,
@@ -371,6 +375,10 @@ pub struct TernTarget {
 
 fn tern_session_default() -> String {
     "reveil".into()
+}
+
+fn max_preflight_concurrent_default() -> usize {
+    2
 }
 
 /// What caused a run to be queued, independent of its current segment.

@@ -368,6 +368,7 @@ pub(super) fn fields<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
         .map(|&field| {
             let help = match field {
                 "max_concurrent" => "Maximum concurrent runs",
+                "max_preflight_concurrent" => "Maximum concurrent preflight screening checks",
                 "tern_session" => "Tern session for run tabs",
                 "worker_id" => "Unique Tern worker widget id",
                 "worker_name" => "Worker display name",

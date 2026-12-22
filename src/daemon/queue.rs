@@ -46,6 +46,9 @@ impl Engine {
                 }
             }
         }
+        // Keep follow-up runs behind ordinary queued runs so a screened
+        // follow-up never overtakes regular work for an execution slot.
+        queue.sort_by_key(|run| self.is_queued_follow_up(run));
         Ok(Batch {
             queue,
             holders,
@@ -159,12 +162,12 @@ impl Engine {
         {
             return None;
         }
-        if let Some(Probe::Passed {
-            check_expires: Some(expires),
-            ..
-        }) = self.probes.get(&run.id)
+        if let Some(expires) = self
+            .screenings
+            .get(&run.id)
+            .and_then(Screening::check_expires)
         {
-            return Some(*expires);
+            return Some(expires);
         }
         deadline(self.config.tasks.get(&run.task_id)?, run.scheduled_at)
     }
@@ -176,7 +179,7 @@ impl Engine {
             .tasks
             .values()
             .any(|task| task.max_start_delay_secs.is_some())
-            && self.probes.is_empty()
+            && self.screenings.is_empty()
         {
             return Ok(());
         }

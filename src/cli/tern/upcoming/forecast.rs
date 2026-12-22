@@ -27,6 +27,8 @@ const LONGEST: usize = 5;
 pub(super) struct Capacity {
     /// Runs the daemon starts side by side.
     pub slots: usize,
+    /// Concurrent pre-launch screening checks outside execution slots.
+    pub preflight_slots: usize,
     /// For each limited resource, the number of runs that may hold it.
     pub resources: Vec<usize>,
     /// For each task, the places in `resources` of those its runs hold.
@@ -76,7 +78,7 @@ impl Job {
     }
 }
 
-/// A run that holds its slot when the window starts.
+/// A run that holds an execution or preflight slot when the window starts.
 pub(super) struct Holder {
     /// Place of its task in [`Capacity::tasks`], when the configuration
     /// has the task.
@@ -84,6 +86,9 @@ pub(super) struct Holder {
     /// Expected share of the run that goes on to its expected end.
     pub weight: f64,
     pub until: DateTime<Utc>,
+    /// True when the holder occupies a preflight screening slot rather than an
+    /// execution slot.
+    pub probing: bool,
 }
 
 /// Occupancy and contention inside one time bucket.
@@ -126,6 +131,8 @@ pub(super) struct Delay {
 pub(super) struct Projection {
     /// The slots, then each resource in the order given.
     pub pools: Vec<PoolUse>,
+    /// Dedicated preflight screening pool when `preflight_slots > 0`.
+    pub preflight: Option<PoolUse>,
     /// Expected run-seconds of waiting inside each bucket.
     pub waiting: Vec<f64>,
     /// Expected number of runs that start late.
@@ -156,7 +163,8 @@ struct Waiting {
 struct Running {
     weight: f64,
     task: Option<usize>,
-    /// Only a slot-only probe can return to the queue.
+    probing: bool,
+    /// Only a screening phase can return to the queue for execution.
     continuation: Option<(usize, bool)>,
 }
 
@@ -182,6 +190,8 @@ struct Sim<'a> {
     held: Vec<f64>,
     /// Queued shares that each pool keeps from starting.
     kept: Vec<f64>,
+    preflight_held: f64,
+    preflight_kept: f64,
     /// Started shares by when they end, with their place in `shares`.
     running: BinaryHeap<Reverse<(i64, usize)>>,
     /// Each started share and the task whose resources it holds.
@@ -198,9 +208,16 @@ struct Sim<'a> {
 }
 
 impl Sim<'_> {
-    /// Count `weight` more of a run of `task` as holding a slot and the
-    /// task's resources; less for a negative weight.
-    fn hold(&mut self, task: Option<usize>, weight: f64) {
+    /// Count `weight` more of a run as holding either a preflight slot or an
+    /// execution slot plus its task's resources; less for a negative weight.
+    fn hold(&mut self, task: Option<usize>, probing: bool, weight: f64) {
+        if probing && self.capacity.preflight_slots > 0 {
+            self.preflight_held += weight;
+            if self.preflight_held.abs() < EPS {
+                self.preflight_held = 0.0;
+            }
+            return;
+        }
         let capacity = self.capacity;
         let resources = capacity.held_by(task).iter().map(|resource| resource + 1);
         for pool in std::iter::once(0).chain(resources) {
@@ -214,7 +231,7 @@ impl Sim<'_> {
 
     /// Start a share of a run of `task` that ends at `until`.
     fn start(&mut self, run: Running, until: i64) {
-        self.hold(run.task, run.weight);
+        self.hold(run.task, run.probing, run.weight);
         self.running.push(Reverse((until, self.shares.len())));
         self.shares.push(run);
     }
@@ -228,9 +245,10 @@ impl Sim<'_> {
             let Running {
                 weight,
                 task,
+                probing,
                 continuation,
             } = self.shares[share];
-            self.hold(task, -weight);
+            self.hold(task, probing, -weight);
             if let Some((job, delayed)) = continuation {
                 self.enqueue(
                     job,
@@ -257,13 +275,16 @@ impl Sim<'_> {
             };
             let secs = (stop - self.clock) as f64 / 1e6;
             let since = DateTime::from_timestamp_micros(self.clock);
-            for (pool, used) in self.out.pools.iter_mut().enumerate() {
-                let held = self.held[pool];
-                let (busy, waiting) = (held * secs, self.kept[pool] * secs);
+            let record = |used: &mut PoolUse,
+                          held: f64,
+                          kept: f64,
+                          bucket_idx: usize,
+                          wait_acc: &mut f64| {
+                let (busy, waiting) = (held * secs, kept * secs);
                 used.busy += busy;
                 used.waiting += waiting;
-                self.out.waiting[self.bucket] += waiting;
-                let bucket = &mut used.buckets[self.bucket];
+                *wait_acc += waiting;
+                let bucket = &mut used.buckets[bucket_idx];
                 bucket.busy += busy;
                 bucket.peak = bucket.peak.max(held);
                 bucket.waiting += waiting;
@@ -274,6 +295,24 @@ impl Sim<'_> {
                     used.full += secs;
                     bucket.full += secs;
                 }
+            };
+            for (pool, used) in self.out.pools.iter_mut().enumerate() {
+                record(
+                    used,
+                    self.held[pool],
+                    self.kept[pool],
+                    self.bucket,
+                    &mut self.out.waiting[self.bucket],
+                );
+            }
+            if let Some(used) = self.out.preflight.as_mut() {
+                record(
+                    used,
+                    self.preflight_held,
+                    self.preflight_kept,
+                    self.bucket,
+                    &mut self.out.waiting[self.bucket],
+                );
             }
             self.clock = stop;
         }
@@ -347,10 +386,12 @@ impl Sim<'_> {
     /// finds no room is counted as kept by the pool that has none.
     fn dispatch(&mut self, at: i64) {
         self.kept.fill(0.0);
+        self.preflight_kept = 0.0;
         if self.waiting == 0 {
             return;
         }
         let (jobs, tasks) = (self.jobs, self.capacity.tasks.len());
+        let preflight_pool = self.out.pools.len();
         let head = |line: usize, entry: &Waiting| {
             Reverse((line >= tasks, jobs[entry.job].due, entry.job, line))
         };
@@ -364,14 +405,25 @@ impl Sim<'_> {
             let task = index % tasks;
             let probing = self.lines[index].entries[0].probing;
             let (room, pool) = if probing {
-                (self.capacity.slots as f64 - self.held[0], 0)
+                if self.capacity.preflight_slots > 0 {
+                    (
+                        self.capacity.preflight_slots as f64 - self.preflight_held,
+                        preflight_pool,
+                    )
+                } else {
+                    (self.capacity.slots as f64 - self.held[0], 0)
+                }
             } else {
                 self.room(task)
             };
             let line = &mut self.lines[index];
             if room <= EPS {
                 line.kept_by = pool;
-                self.kept[pool] += line.weight;
+                if pool == preflight_pool {
+                    self.preflight_kept += line.weight;
+                } else {
+                    self.kept[pool] += line.weight;
+                }
                 continue;
             }
             let entry = line.entries.front_mut().expect("a listed line holds a run");
@@ -397,6 +449,7 @@ impl Sim<'_> {
                 Running {
                     weight: share,
                     task: (!probing).then_some(task),
+                    probing,
                     continuation: probing.then_some((job, delayed || waited > 0.0)),
                 },
                 at + (secs * 1e6).round() as i64,
@@ -480,6 +533,11 @@ pub(super) fn project(
             ..PoolUse::default()
         })
         .collect();
+    let preflight = (capacity.preflight_slots > 0).then(|| PoolUse {
+        limit: capacity.preflight_slots,
+        buckets: vec![BucketUse::default(); buckets],
+        ..PoolUse::default()
+    });
     let mut sim = Sim {
         capacity,
         jobs,
@@ -488,6 +546,8 @@ pub(super) fn project(
         clock: start,
         held: vec![0.0; pools.len()],
         kept: vec![0.0; pools.len()],
+        preflight_held: 0.0,
+        preflight_kept: 0.0,
         running: BinaryHeap::new(),
         shares: Vec::new(),
         lines: (0..2 * capacity.tasks.len())
@@ -497,6 +557,7 @@ pub(super) fn project(
         started: vec![(0.0, 0.0, 0); jobs.len()],
         out: Projection {
             pools,
+            preflight,
             waiting: vec![0.0; buckets],
             ..Projection::default()
         },
@@ -508,6 +569,7 @@ pub(super) fn project(
                 Running {
                     task: holder.task,
                     weight: holder.weight,
+                    probing: holder.probing,
                     continuation: None,
                 },
                 until,
@@ -570,6 +632,7 @@ mod tests {
     fn capacity(slots: usize, resources: &[usize], tasks: &[&[usize]]) -> Capacity {
         Capacity {
             slots,
+            preflight_slots: 0,
             resources: resources.to_vec(),
             tasks: tasks.iter().map(|held| held.to_vec()).collect(),
         }
@@ -700,12 +763,36 @@ mod tests {
     }
 
     #[test]
+    fn preflight_slots_screen_without_consuming_execution_slots_or_resources() {
+        let mut cap = capacity(1, &[1], &[&[0], &[0]]);
+        cap.preflight_slots = 2;
+        let mut checked = job(1, 0, 0.25, 60.);
+        checked.probe = Phase {
+            weight: 1.,
+            secs: 10.,
+        };
+        checked.stopped = Phase {
+            weight: 0.75,
+            secs: 4.,
+        };
+        let out = project(&cap, &[], &[job(0, 0, 1., 30.), checked], &[at(0), at(120)]);
+        // Execution slot is full during [0, 30), yet the probe ran in [0, 10)
+        // on the dedicated preflight pool.
+        assert_eq!(out.preflight.as_ref().unwrap().busy, 10.);
+        assert_eq!(out.pools[0].busy, 48.);
+        assert_eq!(out.pools[1].busy, 48.);
+        assert_eq!(out.pools[0].waiting, 20.);
+        assert_eq!(out.longest, [delay(1, 20., 0)]);
+    }
+
+    #[test]
     fn a_check_goes_after_the_ordinary_queue_and_the_window_cuts_what_is_left() {
         let one = capacity(1, &[], &[&[], &[]]);
         let working = [Holder {
             task: Some(0),
             weight: 1.0,
             until: at(300),
+            probing: false,
         }];
         // The check is listed first and due no later, yet it goes last.
         let jobs = [

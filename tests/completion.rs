@@ -403,7 +403,13 @@ fn set_suggests_editable_fields_and_only_values_of_the_selected_field() {
     assert_choices(
         path,
         "reveil config set settings ",
-        &["max_concurrent", "tern_session", "worker_id", "worker_name"],
+        &[
+            "max_concurrent",
+            "max_preflight_concurrent",
+            "tern_session",
+            "worker_id",
+            "worker_name",
+        ],
     );
     assert_choices(
         path,

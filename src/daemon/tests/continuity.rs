@@ -186,7 +186,9 @@ async fn an_older_conversation_cannot_replace_memory_or_suppress_other_handoffs(
     .await;
     let revised = engine.store.task_memory(&task).unwrap().unwrap();
     assert_eq!(revised.memory.decision, "Keep the verified v1 release");
-    engine.reserve_slot(&mut next, &task, Utc::now()).unwrap();
+    engine
+        .reserve_slot(&mut next, &task, None, Utc::now())
+        .unwrap();
     let next = working_run(&mut engine, next);
     report(&mut engine, &next, &memory_report("Use v3 instead")).await;
     let current = engine.store.task_memory(&task).unwrap().unwrap();
