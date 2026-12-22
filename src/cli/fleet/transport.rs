@@ -333,7 +333,7 @@ mod tests {
         let workers = parse(
             r#"[
                 { "id": "mini", "local": true },
-                { "id": "studio", "ssh": "smasato-studio" },
+                { "id": "studio", "ssh": "studio.example" },
                 { "id": "lab", "local": false, "ssh": "me@lab.example", "binary": "/opt/homebrew/bin/reveil" }
             ]"#,
         )
@@ -346,7 +346,7 @@ mod tests {
             seen,
             [
                 ("mini", None, None),
-                ("studio", Some("smasato-studio"), None),
+                ("studio", Some("studio.example"), None),
                 (
                     "lab",
                     Some("me@lab.example"),
@@ -517,13 +517,13 @@ mod tests {
 
     #[test]
     fn remote_command_is_fixed_except_for_checked_words() {
-        let studio = remote("smasato-studio", None);
+        let studio = remote("studio.example", None);
         let status = ssh_args(&studio, None).unwrap();
         assert_eq!(
             status[SSH_OPTIONS.len()..],
             [
                 "--",
-                "smasato-studio",
+                "studio.example",
                 "exec",
                 r#""$HOME/.local/bin/reveil""#,
                 "--json",

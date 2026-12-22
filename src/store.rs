@@ -1035,20 +1035,20 @@ mod tests {
             first_started_at: Some(base() + ChronoDuration::seconds(6)),
             finished_at: None,
             status: RunStatus::Working,
-            repo: PathBuf::from("/Users/smasato/dev/repo"),
+            repo: PathBuf::from("/Users/test/dev/repo"),
             timeout_secs: 7200,
             branch: "omp/1791000004-nightly".into(),
             worktree: Some(PathBuf::from(
-                "/Users/smasato/dev/repo.omp-1791000004-nightly",
+                "/Users/test/dev/repo.omp-1791000004-nightly",
             )),
             cleanup: None,
-            result_path: PathBuf::from("/Users/smasato/.local/state/reveil/runs/run-1/result.json"),
+            result_path: PathBuf::from("/Users/test/.local/state/reveil/runs/run-1/result.json"),
             target: Some(TernTarget {
                 window: String::new(),
                 session: "reveil".into(),
                 launch_id: "01launch".into(),
                 launch_dir: PathBuf::from(
-                    "/Users/smasato/.local/state/reveil/runs/run-1/launches/01launch",
+                    "/Users/test/.local/state/reveil/runs/run-1/launches/01launch",
                 ),
             }),
             native_session: Some(NativeSession {

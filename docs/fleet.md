@@ -27,7 +27,7 @@ Tern の Widget Bar の編集画面で **Studio**（`reveil/studio`）を追加�
 ```json
 [
   { "id": "mini", "local": true },
-  { "id": "studio", "ssh": "smasato-studio" }
+  { "id": "studio", "ssh": "studio.example" }
 ]
 ```
 
@@ -36,7 +36,7 @@ Tern の Widget Bar の編集画面で **Studio**（`reveil/studio`）を追加�
 Fleet は Tern Remote とは別に各リモート Worker へ SSH 接続を維持します。事前にホスト鍵を照合して登録し、Tern デーモンの実行ユーザーが対話なしで接続できることを確認してください。
 
 ```sh
-ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes smasato-studio \
+ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes studio.example \
   '"$HOME/.local/bin/reveil" --json status --worker'
 ```
 
