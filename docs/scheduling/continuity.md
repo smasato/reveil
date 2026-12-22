@@ -1,114 +1,114 @@
-# 引き継ぎと追加確認
+# Task memory and follow-ups
 
-omp は `success` / `no_changes` の[レポート](../runs/recovery.md#レポートと片付け)に、次の実行への引き継ぎを `memory` として残せます。別の時刻に追加で確認したい場合は `follow_up` を使います。[`next_run`](index.md#omp-に次回を指定させる) と違い、通常の予定を置き換えません。
+omp can leave a handoff for the next run in the `memory` field of a `success` or `no_changes` [report](../runs/recovery.md#reports-and-cleanup). Use `follow_up` to check something again at a different time. Unlike [`next_run`](index.md#let-omp-set-the-next-run-time), it does not replace the regular schedule.
 
-たとえば PR の作成がゴールなら、作成を報告し、2 時間後に CI だけを確認できます。定期実行が有効なタスクに `reveil task set TASK follow_up true` で予約を許可し、何を再確認するかを `prompt` に書きます。CI の通過までが今回の完了条件なら、結果待ちのまま成功とは報告しません。
+For example, if the goal is to open a PR, omp can report that it opened the PR and check only CI two hours later. On a task with scheduled runs enabled, allow follow-ups with `reveil task set TASK follow_up true`, then describe what to recheck in the `prompt`. If passing CI is part of the current run's completion criteria, do not report success while CI is still pending.
 
 ```json
 {
   "outcome": "success",
-  "summary": "依存関係を更新する PR #123 を作成しました。",
+  "summary": "Opened PR #123 to update dependencies.",
   "artifacts": ["https://github.com/OWNER/REPO/pull/123"],
   "memory": {
-    "decision": "互換性のため v2 系に限定しました。",
+    "decision": "Stayed on v2 for compatibility.",
     "watch": ["https://github.com/OWNER/REPO/pull/123"],
-    "next_check": "v3 への移行条件が変わったか確認する"
+    "next_check": "Check whether the requirements for migrating to v3 have changed"
   },
   "follow_up": {
     "after": "2h",
     "key": "pr-123-ci",
-    "reason": "PR #123 の CI 結果を確認する",
+    "reason": "Check the CI results for PR #123",
     "ref": "https://github.com/OWNER/REPO/pull/123"
   }
 }
 ```
 
-## 次の実行に判断を残す
+## Leave a decision for the next run
 
-`memory` は設定を変えずに使えます。判断と理由を `decision`、参照先の絶対 HTTP(S) URL の配列を `watch`、次に確認する点を `next_check` に書きます。少なくとも 1 項目に内容が必要で、`memory` 全体で 4 KiB までです。`next_check` だけでは実行を予約しません。
+You can use `memory` without changing any settings. Put the decision and its rationale in `decision`, an array of absolute HTTP(S) reference URLs in `watch`, and what to check next in `next_check`. At least one field must have content, and `memory` cannot exceed 4 KiB in total. `next_check` does not schedule a run on its own.
 
-タスクごとに 1 件を保存します。`memory` を省略すれば前の内容が残ります。新規実行では omp に参考情報として渡し、現在の状態を確認するよう指示します。指示や承認としては扱いません。`resume` は元の会話を使います。
+reveil saves one memory record per task. If a report omits `memory`, the previous record stays in place. For new runs, reveil passes memory to omp as context and tells it to check the current state. Memory is neither an instruction nor an approval. `resume` uses the original conversation.
 
-プロンプトやモデルなどの[実行内容](preflight.md#前回と同じ状態なら-omp-を起動しない)を変更しても、引き継ぎは残ります。引き継ぎを書いた実行の開始時と現在の実行内容が違えば、`task_changed: true` を付けて omp に渡し、現在の指示を優先するよう伝えます。変更前の判断を根拠に omp の起動を省かないよう、起動前チェックには渡しません。タスクの目的やリポジトリを変えて前の判断が不要になった場合は、`reveil task memory clear TASK` で削除してください。タスクを削除すると引き継ぎも消え、同じ ID で作り直しても戻りません。
+Memory survives changes to [execution settings](preflight.md#skip-omp-when-nothing-has-changed-since-the-last-run) such as the prompt or model. If the current execution settings differ from those at the start of the run that wrote the memory, reveil passes it to omp with `task_changed: true` and tells omp to prioritize the current instructions. reveil does not pass that memory to preflight checks, so a decision made before the change cannot cause them to skip starting omp. If the task's purpose or repository changes and the old decision is no longer useful, remove it with `reveil task memory clear TASK`. Deleting the task clears its memory. Recreating it with the same ID does not restore the memory.
 
-引き継ぎを更新できるのは、現在の内容を残した実行と、その保存後に新しく開始した実行です。たとえば、実行 B が引き継ぎを保存した後で、それより古い実行 A を再開しても、A の `memory` は B の内容を上書きしません。`reveil task memory clear TASK` で削除すると、削除前からある会話は元の書き手も含めて引き継ぎを復活させられません。
+Only the run that saved the current memory and runs that started after it was saved can update it. For example, if run B saves memory and you resume an older run A, A's `memory` does not overwrite B's. After `reveil task memory clear TASK` deletes memory, no conversation that existed before the deletion can restore it, including the one that originally wrote it.
 
-この場合も実行結果は保存し、`follow_up` や `hold` はそれぞれの条件で判断します。`reveil ui` の実行詳細では **Events** に **Task memory protected** と表示します。`reveil --json show RUN_ID` では該当イベントの `data.memory_ignored` が `stale` になります。
+reveil still saves the run result and evaluates `follow_up` and `hold` under their own rules. In `reveil ui`, run details show **Task memory protected** under **Events**. In `reveil --json show RUN_ID`, that event has `data.memory_ignored` set to `stale`.
 
-同じ会話で作業を続けても、その実行が残した引き継ぎと未開始の追加確認は、作業中や承認待ちには消えません。再開後に失敗、結果不明、`needs_attention` の報告で終わった場合は破棄します。中断や時間切れの場合は、デーモンが停止を確認するまで保持します。
+If you continue work in the same conversation, the memory and any unstarted follow-ups from that run stay in place while work is active or waiting for approval. reveil discards them if the resumed run ends in failure, with an unknown outcome, or with a `needs_attention` report. If the run is interrupted or times out, reveil keeps them until the daemon confirms that the run has stopped.
 
-確認した引き継ぎだけを削除するには、次の 1 行目が返した `source_run` と `revision` を、それぞれ `RUN_ID` と `REVISION` に指定します。
+To clear only the memory you reviewed, use the `source_run` and `revision` returned by the first command as `RUN_ID` and `REVISION` in the second:
 
 ```sh
 reveil --json task memory show TASK
 reveil --json task memory clear TASK --if-source RUN_ID --if-revision REVISION
 ```
 
-2 つの条件は必ず一緒に指定します。同じ会話が内容を更新した場合も `revision` が変わります。確認後に更新または削除されていれば、操作せず `state_changed` を返します。最新の内容を読み直してください。両方の条件を省くと、削除時点の引き継ぎが対象になります。
+Always specify both conditions together. The `revision` changes even if the same conversation updates the memory. If the memory was updated or cleared after you read it, reveil returns `state_changed` without making changes. Read the latest record and try again. If you omit both conditions, reveil clears whichever record is current when the command runs.
 
-`reveil ui` ではタスク詳細の **Context** で **Task memory** を確認し、**Clear memory** を選びます。確認画面の実行 ID と世代が一致する場合だけ削除します。古い履歴で世代を取得できない場合は、デーモンを更新してから読み直してください。予約済みの追加確認、過去のレポート、指示全文、会話は消えません。認証情報や秘密は書かないでください。
+In `reveil ui`, open the task details, find **Task memory** under **Context**, and select **Clear memory**. reveil clears the record only if the run ID and revision on the confirmation screen still match. If an older record has no revision, update the daemon and reload the record. Clearing memory does not delete scheduled follow-ups, past reports, full instructions, or conversations. Do not put credentials or secrets in memory.
 
-## 保留中の PR を引き継ぐ
+## Carry over a held pull request
 
-リリース待ちなどで後日同じ PR の作業を続ける場合、`success` または `no_changes` の `result.json` に `hold` を付けます。`summary` から URL やコミットを読み取る必要はありません。
+If you plan to continue work on the same PR later, for example after a release, add `hold` to a `success` or `no_changes` `result.json`. There is no need to extract the URL or commit from `summary`.
 
 ```json
 {
   "outcome": "no_changes",
-  "summary": "リリース後に既存の PR を更新します。",
+  "summary": "Will update the existing PR after the release.",
   "artifacts": [],
   "hold": {
     "pr": "https://github.com/OWNER/REPO/pull/123",
     "head": "0123456789abcdef0123456789abcdef01234567",
-    "reason": "リリース PR #456 のマージ待ち"
+    "reason": "Waiting for release PR #456 to merge"
   }
 }
 ```
 
-`pr` は認証情報、クエリ、フラグメントを含まない PR の HTTP(S) URL で、最大 2048 バイトです。`head` は 40 桁または 64 桁の完全なコミット ID、`reason` は空でない 1 行、240 文字以内です。
+`pr` is an HTTP(S) URL for the PR, at most 2048 bytes, with no credentials, query, or fragment. `head` is the full 40- or 64-digit commit ID. `reason` is one nonempty line of at most 240 characters.
 
-`reveil --json task hold show TASK` は記録に `source_run` と `updated_at` を加えて返します。記録がなければ `null` です。Tern のタスク詳細では **Held pull request** に表示します。
+`reveil --json task hold show TASK` returns the record with `source_run` and `updated_at`. If there is no record, it returns `null`. In Tern, the task details display the record under **Held pull request**.
 
-タスクごとに 1 件を保存します。省略すれば前の記録を保持します。解決後は `"hold": {"resolved": "https://github.com/OWNER/REPO/pull/123"}` のように同じ URL を指定します。古い会話を再開しても、その後の実行が更新・解決した情報を上書きできません。
+reveil saves one record per task. If a report omits `hold`, the previous record stays in place. After resolving the hold, report the same URL, for example `"hold": {"resolved": "https://github.com/OWNER/REPO/pull/123"}`. Resuming an old conversation cannot overwrite a hold that a later run updated or resolved.
 
-プロンプトの変更やタスクの無効化では消えません。タスクを削除した場合や、記録した実行の成功が取り消された場合は破棄します。保留は作業の許可でもロックでもなく、次回の実行時刻も変えません。作業を続ける前に、PR が開いていること、対象リポジトリと HEAD が記録に合うことを確認してください。
+Changing the prompt or disabling the task does not clear the hold. reveil discards it if you delete the task or if the successful outcome of the run that recorded it is withdrawn. A hold does not grant permission, lock anything, or change the next scheduled time. Before continuing, check that the PR is open and that its repository and HEAD match the record.
 
-## 追加確認を予約する
+## Schedule a follow-up
 
-レポート 1 件につき `follow_up` を 1 件指定できます。`reschedule = true` は不要です。
+Each report can include one `follow_up`. You do not need `reschedule = true`.
 
-| 項目 | 指定方法 |
+| Field | What to specify |
 | --- | --- |
-| `after` | レポートを読んでからの時間。`15m` 以上 `7d` 未満。範囲外は予約しない |
-| `key` | 同じ確認に使い続けるキー。先頭は ASCII 英数字、以降は ASCII 英数字と `-`、`_`、`.`、`:`。最大 128 バイト |
-| `reason` | 確認する内容と理由を 1 行、240 文字以内で指定 |
-| `ref` | 任意。参照先の絶対 HTTP(S) URL。最大 2048 バイト |
+| `after` | Time from when reveil reads the report. At least `15m` and less than `7d`. Values outside that range do not schedule a follow-up |
+| `key` | A stable key for the same check. Start with an ASCII letter or digit. The remaining characters can be ASCII letters or digits, `-`, `_`, `.`, or `:`. At most 128 bytes |
+| `reason` | What to check and why, on one line of at most 240 characters |
+| `ref` | Optional absolute HTTP(S) reference URL. At most 2048 bytes |
 
-同じタスクで同じキーの有効な予約が残っていれば、先の予約を維持します。追加確認から再予約できるのは同じキーだけです。初回を含めて最大 3 回で、最初の依頼から 7 日で失効します。失効後は通常の実行から同じキーで新しく予約できます。追加確認から `next_run` は変更できません。[先取り](budgets-and-usage.md#先取り)した実行からの予約も受け付けません。
+If a task already has a valid reservation for the same key, reveil keeps the earlier reservation. A follow-up can schedule another follow-up only under the same key. Up to three runs are allowed, including the first follow-up, and the reservation expires seven days after the original request. After expiry, a regular run can schedule a new follow-up under the same key. A follow-up cannot change `next_run`. A run that was [pulled forward](budgets-and-usage.md#pull-runs-forward) cannot schedule a follow-up either.
 
-追加確認は新しい実行です。デーモンの停止中に予定時刻を過ぎても、未開始の予約は期限内なら再起動後に実行できます。人が指定した次回の予定が残っている間や、同じタスクのロック、実行枠、使用量の制限で開始できない間は、期限まで待ちます。承認待ちの作業を自動で再開することはありません。
+A follow-up starts a new run. If its scheduled time passes while the daemon is down, an unstarted reservation can still run after restart if it has not expired. It waits until its deadline if a human-set next run is still pending, the same task is locked, no run slot is available, or a usage limit prevents it from starting. A follow-up never automatically resumes work waiting for approval.
 
-`reveil ui` の Overview とタスク詳細の **Schedule** では、**Pending follow-ups** で依頼理由（**Requested because**）と現在の待機理由（**Current wait**）を分けて表示します。失効までの残り時間を確認し、予約元や開始を妨げている実行を開けます。タスク詳細では、最新の状態と予約 ID が一致しなければ待機理由を表示しません。
+In `reveil ui`, **Pending follow-ups** appears in Overview and under **Schedule** in the task details. It shows the request reason (**Requested because**) separately from why the follow-up is currently waiting (**Current wait**). You can see how much time remains before expiry and open the run that scheduled the follow-up or the run blocking it. The task details show the wait reason only if it matches the reservation ID in the latest state.
 
-取り消すには **Schedule** の **Cancel follow-up** を選ぶか、CLI で一覧の **Reservation ID** を指定します。
+To cancel a follow-up, select **Cancel follow-up** under **Schedule** or pass the **Reservation ID** shown in the CLI list:
 
 ```sh
 reveil task follow-up list TASK
 reveil task follow-up cancel TASK KEY --if-reservation ID
 ```
 
-キーは再利用できますが、予約 ID は予約ごとに変わります。UI と `--if-reservation` 付きの CLI は、確認した予約が失効・終了したり、別の予約に置き換わったりすると `state_changed` を返し、新しい予約を残します。`--if-reservation` を省くと、操作時点でそのキーに該当する予約を取り消します。古いデータに予約 ID がない場合は、更新後のデーモンを起動して一覧を読み直してください。
+You can reuse a key, but every reservation gets a new ID. The UI and the CLI with `--if-reservation` return `state_changed` if the reservation you reviewed expired, ended, or was replaced, leaving any new reservation in place. Omit `--if-reservation` to cancel whichever reservation currently matches the key. If older data has no reservation ID, start the updated daemon and list the reservations again.
 
-`reveil --json status` の `follow_ups` は失効が近い順です。`reason` は依頼理由、`wait.kind` と `wait.reason` は現在の状態と理由、`remaining_seconds` は失効までの秒数です。たとえば `wait.kind` が `task_lock` なら `wait.blockers` にロックを保持する実行 ID が入ります。
+`reveil --json status` sorts `follow_ups` by soonest expiry. `reason` is why the follow-up was requested, `wait.kind` and `wait.reason` describe its current state and why it is waiting, and `remaining_seconds` gives the seconds until expiry. For example, when `wait.kind` is `task_lock`, `wait.blockers` contains the ID of the run holding the lock.
 
-予定時刻を過ぎても開始できず、失効まで 24 時間以内になった予約には 1 回だけ予告します。まだ予定時刻が来ていない予約や、起動直前に Tern の状態を照会しているだけの予約は対象外です。開始できないまま失効したら、予告とは別に[通知](../notifications.md)します。
+reveil sends one advance warning if a reservation is past its scheduled time, still cannot start, and has 24 hours or less before expiry. It does not warn about reservations whose scheduled time has not arrived or those that are only waiting for reveil to check Tern's state just before starting. If a reservation expires without starting, reveil sends a separate [notification](../notifications.md).
 
-実行詳細の **Timeline** は予約元の実行 ID で関連付けます。後日同じキーを使っても別の案件です。各実行の結果と成果物、現在の待機理由、次回予定と失効期限、累計費用、実行時間、人の対応待ち時間を確認できます。会話を読めない場合や単価が不明な場合は、判明した分の下限と不明な分を区別します。
+The **Timeline** in the run details groups related runs by the ID of the run that made the reservation. Reusing the key later starts a separate group. You can see each run's outcome and artifacts, the current wait reason, the next scheduled time and expiry, total cost, run time, and time spent waiting for a person. If conversations are unreadable or pricing is unknown, the timeline distinguishes the known lower bound from the unknown portion.
 
-**Human wait** には通常のマージ待ちを含めません。[PR の監視](../runs/recovery.md#マージ後の自動解除)で確認不能や要手動確認になった場合は、異常を検知してから正常なマージ待ちに戻るか、人の対応待ちが終わるまでを計上します。
+**Human wait** does not include ordinary waits for a merge. If [PR monitoring](../runs/recovery.md#automatically-release-the-lock-after-a-merge) cannot check the PR or requires a manual check, the timeline counts from the time it detects the problem until the PR returns to normal merge waiting or the wait for a person ends.
 
-タスクを無効にしたり、プロンプトや `follow_up` などの[実行内容](preflight.md#前回と同じ状態なら-omp-を起動しない)を変更したりすると、未開始の予約を取り消します。引き継ぎは残ります。タスクを削除すると、予約と引き継ぎの両方を破棄します。
+Disabling a task or changing its [execution settings](preflight.md#skip-omp-when-nothing-has-changed-since-the-last-run), such as its prompt or `follow_up`, cancels unstarted reservations but leaves memory intact. Deleting a task discards both its reservations and its memory.
 
-失効や取り消しの理由は **Timeline** と予約元の `show RUN_ID` に残ります。イベントの `data.follow_up_end` で、期限切れ（`expired`）、手動取消（`manual_cancel`）、タスクの変更・無効化・削除（`task_changed`、`task_disabled`、`task_removed`）、追加確認の無効化（`follow_ups_disabled`）、予約元の結果の撤回（`source_withdrawn`）を区別できます。
+Expiry and cancellation reasons appear in **Timeline** and in `show RUN_ID` for the run that made the reservation. The event field `data.follow_up_end` distinguishes expiry (`expired`), manual cancellation (`manual_cancel`), a task change, disablement, or deletion (`task_changed`, `task_disabled`, `task_removed`), disabling follow-ups (`follow_ups_disabled`), and withdrawal of the source run's result (`source_withdrawn`).
 
-実行開始時とレポートを読む時点でタスクの実行内容が違う場合、古い実行の `next_run`、`follow_up`、`candidates` は反映しません。`memory` は[実行内容の変更前](#次の実行に判断を残す)に書かれたものとして保存します。実行結果は保存し、採用しなかった理由を `reveil show RUN_ID` のイベントに残します。
+If the task's execution settings change between the start of a run and the time reveil reads its report, reveil does not apply `next_run`, `follow_up`, or `candidates` from the old run. It saves `memory` as having been written [before the execution settings changed](#leave-a-decision-for-the-next-run). It saves the run result and records why the other fields were not applied in the events shown by `reveil show RUN_ID`.

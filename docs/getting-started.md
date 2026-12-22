@@ -1,74 +1,74 @@
-# クイックスタート
+# Quickstart
 
-README のセットアップ手順を要約するタスクを手動で 1 回だけ試します。定期実行は最後に有効にします。事前に[インストール](installing.md)を済ませ、Tern を起動しておいてください。
+Run a task once by hand to summarize the setup instructions in a README. You'll enable the schedule at the end. [Install reveil](installing.md) and start Tern first.
 
-## 1. タスクを作る
+## 1. Create a task
 
-`README.md` がある**対象リポジトリのルート**で実行します。`origin/main` 以外を使う場合は `--base-remote` と `--base-branch` を変更してください。
+Run these commands from **the root of the target repository**, which must contain `README.md`. If you use a base other than `origin/main`, adjust `--base-remote` and `--base-branch`.
 
 ```sh
 reveil config init
 ```
 
-`~/.config/reveil/config.toml` が既にある場合は `init` を省きます。`task add` は定期実行を無効にした状態で、このファイルにタスクを追加します。
+Skip `init` if `~/.config/reveil/config.toml` already exists. `task add` adds the task to this file with scheduling disabled.
 
 ```sh
 reveil task add readme-check \
   --repo "$PWD" --base-remote origin --base-branch main \
   --timezone Asia/Tokyo --rrule "FREQ=DAILY" --dtstart "2026-01-01T09:00:00" \
   --timeout 10m \
-  --prompt "README.md だけを読み、セットアップ手順を日本語で短く要約してください。
-ファイルの変更、スクリプトの実行、インストール、コミット、push はしないでください。
-確認できたら no_changes で報告し、summary に要約を入れてください。
-確認できなければ成功扱いにせず、理由を報告してください。"
+  --prompt "Read only README.md and briefly summarize the setup instructions in Japanese.
+Do not modify files, run scripts, install anything, commit, or push.
+If you can verify the instructions, report no_changes and use the summary field for your response.
+Otherwise, explain why you could not verify them instead of reporting success."
 
 reveil config check
 reveil task show readme-check
 ```
 
-`config check` は設定全体を検証します。リモートへの接続、`wt` のフック、omp の起動は手動実行で確認します。
+`config check` validates the entire configuration. A manual run tests access to the remote, `wt` hooks, and whether omp starts.
 
-## 2. デーモンを起動する
+## 2. Start the daemon
 
-別のターミナルで次のコマンドを実行し、起動したままにします。既に常駐している場合は次に進んでください。同じ設定ファイルまたは状態ディレクトリを使うデーモンは多重起動できません。
+Run the following command in a second terminal and leave it running. Skip this step if the daemon is already running. Two daemons cannot share a configuration file or state directory.
 
 ```sh
 reveil daemon run
 ```
 
-## 3. 手動で実行して結果を見る
+## 3. Run the task and inspect the result
 
-元のターミナルで実行します。
+In the original terminal, run:
 
 ```sh
 reveil daemon status
 reveil run readme-check
 ```
 
-`run` は実行をキューに追加し、完了を待たずに戻ります。表示された `id` で次の `RUN_ID` を置き換えてください。
+`run` queues the run and returns immediately. Replace `RUN_ID` below with the `id` it prints.
 
 ```sh
 reveil wait RUN_ID
 reveil show RUN_ID
 ```
 
-`status` が `no_changes` で、`summary` に要約があれば成功です。タブが閉じた後も `reveil history readme-check` で履歴を確認できます。進まない場合は[結果・復旧・片付け](runs/recovery.md)を参照してください。
+The run succeeded if `status` is `no_changes` and `summary` contains the requested summary. You can still view the history with `reveil history readme-check` after the tab closes. If the run stalls, see [Results, recovery, and cleanup](runs/recovery.md).
 
-## 4. 定期実行を有効にする（任意）
+## 4. Enable scheduled runs (optional)
 
-試すだけなら `reveil daemon stop` で手順 2 のデーモンを終了します。毎朝 9 時（日本時間）に実行するには、次のコマンドで予定を有効にします。
+If you only wanted to try a manual run, stop the daemon you started in step 2 with `reveil daemon stop`. To run the task every morning at 9:00 Japan time, enable its schedule:
 
 ```sh
 reveil task enable readme-check
 reveil task list
 ```
 
-`NEXT RUN` は端末の現地時刻です。ログイン時にデーモンを自動起動するには、[launchd による常駐](daemon.md)に進んでください。
+`NEXT RUN` uses your terminal's local time. To start the daemon automatically at login, see [Run the daemon with launchd](daemon.md).
 
-定期実行だけを止めるには `reveil task disable readme-check` を使います。既に始まった作業は止まりません。
+Use `reveil task disable readme-check` to stop future scheduled runs. This does not interrupt work already in progress.
 
-## 次のステップ
+## Next steps
 
-- 複数ファイルの分割や共通スニペットの使い方は、[設定](configuration.md)と[タスクファイルとスニペット](configuration/tasks-and-snippets.md)を参照してください。
-- 日々の確認や操作は、[Tern のダッシュボード](dashboard.md)と[CLI リファレンス](cli/index.md)を参照してください。
-- 変更がない回を省く方法は、[起動前チェックと差分判定](scheduling/preflight.md)を参照してください。
+- To split your configuration across files and reuse snippets, see [Configuration](configuration.md) and [Task files and snippets](configuration/tasks-and-snippets.md).
+- For everyday monitoring and controls, see the [Tern dashboard](dashboard.md) and [CLI reference](cli/index.md).
+- To skip runs when nothing has changed, see [Preflight checks and change detection](scheduling/preflight.md).

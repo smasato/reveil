@@ -1,16 +1,16 @@
-# タスクファイルとスニペット
+# Task files and snippets
 
-タスク数が増えてきたら、`config.toml` と同じディレクトリに `tasks/*.toml` と `snippets/*.md` を置いて設定を分割できます。優先順位や編集コマンドの全体像は[設定](../configuration.md)を参照してください。
+As you add tasks, you can split your configuration into `tasks/*.toml` and `snippets/*.md` alongside `config.toml`. See [Configuration](../configuration.md) for precedence rules and editing commands.
 
-## 記述例
+## Example
 
-たとえば、次の文章を `~/.config/reveil/snippets/read-only.md` に保存します。
+Save the following text to `~/.config/reveil/snippets/read-only.md`.
 
 ```markdown
-リポジトリを変更せず、調べたファイルと判断の根拠を summary に書いてください。
+Do not modify the repository. In the summary, list the files you inspected and explain how you reached your conclusions.
 ```
 
-`~/.config/reveil/tasks/review.toml` から取り込む例です。
+Include it from `~/.config/reveil/tasks/review.toml` like this:
 
 ```toml
 [defaults]
@@ -19,31 +19,31 @@ base_branch = "main"
 timeout = "30m"
 
 [prompt]
-header = "日本語で報告してください。"
+header = "Report in Japanese."
 footer = "{{include read-only}}"
 
 [tasks.docs-review]
-description = "手順書とビルド設定の差を調べる"
+description = "Check for differences between the build instructions and configuration"
 sources = ["README.md", "mise.toml"]
-prompt = "README.md のビルド手順と mise.toml のタスクを比較してください。"
+prompt = "Compare the build instructions in README.md with the tasks in mise.toml."
 rrule = "FREQ=WEEKLY;BYDAY=MO"
 dtstart = "2026-01-05T09:00:00"
 ```
 
-## 読み込み規則
+## Loading rules
 
-- `tasks/` 直下にある `.toml` ファイルを名前順に読みます。`.` で始まるファイルは除外します。
-- `[defaults]` はそのファイル内のタスクにだけ適用します。メイン設定の `[defaults]` を上書きし、各タスクの個別設定より優先度は低くなります。
-- `[prompt]` はそのファイルの各タスクにだけ適用します。`header`、タスクの `prompt`、`footer` を空行で区切って結合します。
-- `{{include 名前}}` は `prompt`、`header`、`footer` の独立した行に書きます。前後の空白を無視し、行全体をスニペットの内容に置き換えます。名前に使えるのは ASCII 英数字と `-`、`_` です。
-- 参照先がない、空、別の `{{include` を含む、または指示の途中に `{{include` を書いた場合は設定エラーです。スニペットの入れ子は使えません。
+- reveil reads `.toml` files directly under `tasks/` in name order and skips files whose names start with `.`.
+- `[defaults]` applies only to tasks in the same file. It overrides `[defaults]` in the main configuration, but settings on individual tasks take precedence.
+- `[prompt]` applies only to tasks in the same file. reveil joins `header`, the task's `prompt`, and `footer` with blank lines.
+- Put `{{include NAME}}` on its own line in `prompt`, `header`, or `footer`. reveil ignores leading and trailing whitespace and replaces the whole line with the snippet. Names can contain only ASCII letters, digits, `-`, and `_`.
+- A missing or empty snippet, a snippet containing another `{{include`, or an inline `{{include` is a configuration error. Snippets cannot be nested.
 
-## 参照中のタスクを調べる
+## Find tasks that use a snippet
 
-スニペットを編集する前に、どのタスクが取り込んでいるかを確認できます。
+Before editing a snippet, check which tasks include it.
 
 ```sh
 reveil --json config affected --snippet read-only
 ```
 
-`config affected` には拡張子を除いたスニペット名を指定します。無効なタスクも含め、参照しているタスクの定義元 `source` と、取り込み箇所 `parts`（`header`、`body`、`footer`）を確認できます。展開後のプロンプトと採用元を確認するには [`reveil task show TASK --explain`](../configuration.md#継承元とプロンプトの組み立てを調べる) を使います。
+Pass the snippet name without its extension to `config affected`. The output includes disabled tasks. For each task that references the snippet, `source` shows where the task is defined and `parts` shows where the snippet is included (`header`, `body`, or `footer`). To see the expanded prompt and where its values came from, use [`reveil task show TASK --explain`](../configuration.md#trace-inherited-values-and-prompt-assembly).

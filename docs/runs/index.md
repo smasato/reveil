@@ -1,27 +1,27 @@
-# Tern での実行
+# Running tasks in Tern
 
-reveil はタスクの実行ごとに専用の worktree と Tern タブを作成し、同梱の拡張を通じて omp の状態を追跡します。実行結果の見方、再開、片付けは[結果・復旧・片付け](recovery.md)を参照してください。
+For each task run, reveil creates a dedicated worktree and Tern tab and tracks omp's state through the bundled extension. To inspect results, resume work, or clean up, see [Results, recovery, and cleanup](recovery.md).
 
-## 作業場所とブランチ
+## Worktree and branch
 
-デーモンは `base_remote` から `base_branch` を fetch し、取得したコミットの SHA を `wt switch --create` の `--base` に渡します。差分判定の後に別の fetch でリモート追跡ブランチが動いても、判定したコミットから作業を始めます。元のチェックアウトの未コミット変更や未 push のコミットは取り込みません。プロジェクトの指示やスキルも新しい worktree から読み込みます。
+The daemon fetches `base_branch` from `base_remote` and passes the fetched commit SHA as `--base` to `wt switch --create`. If another fetch moves the remote-tracking branch after reveil checks for changes, the run still starts from the commit it checked. The worktree does not include uncommitted changes or unpushed commits from the original checkout. omp also loads project instructions and skills from the new worktree.
 
-同じリポジトリの fetch は準備・片付けを通して直列に実行します。準備時に失敗したら 10 秒後に 1 回だけ再試行し、再び失敗したら古い参照を使わず `failed` にします。
+The daemon runs fetches for the same repository one at a time across setup and cleanup. If a fetch fails during setup, the daemon retries once after 10 seconds. If it fails again, the daemon marks the run `failed` rather than using a stale ref.
 
-ブランチ名は `omp/<Unix 秒>-<slug>` です。`slug` はタスクキーの英数字・`-`・`_` 以外を `-` に変えた先頭 40 文字です。履歴、ローカル、リモートと重複する場合は `-2`、`-3` と末尾に番号を付けます。omp にはこのブランチで作業し、元のチェックアウトを変更しないよう指示します。
+The branch name is `omp/<Unix seconds>-<slug>`. To get `slug`, reveil replaces any character in the task key other than a letter, digit, `-`, or `_` with `-`, then takes the first 40 characters. If the name already exists in run history, locally, or on the remote, reveil appends `-2`, `-3`, and so on. reveil tells omp to work on this branch and leave the original checkout untouched.
 
-## 会話とタブ
+## Conversation and tab
 
-`tern_session` に `reveil TASK` というタブを作り、worktree を作業ディレクトリにしてログインシェルから omp を起動します。新しい実行では自動再開を無効にし、advisor は標準のサービス階層を使います。承認への自動回答や権限の緩和は行いません。
+reveil creates a tab named `reveil TASK` in `tern_session` and launches omp from a login shell with the worktree as its working directory. New runs disable automatic resume and use the standard service tier for the advisor. reveil does not answer approval prompts automatically or relax permissions.
 
-初回の指示全文は `initial-prompt.txt` に保存し、そのファイルを読むよう伝える短い指示を 1 回だけ貼り付けます。omp が反応するまでは 3 秒おきに最長 30 秒、Enter だけを再送します。状態は画面の文字ではなく、同梱の [omp 拡張](../../src/launch/extension.ts) が書く `state.json` で確認します。拡張の起動を確認できなければ、指示を送りません。
+reveil saves the full initial prompt in `initial-prompt.txt` and pastes a short instruction to read it, only once. Until omp responds, reveil resends only Enter every 3 seconds for up to 30 seconds. It reads state from `state.json`, which the bundled [omp extension](../../src/launch/extension.ts) writes, rather than reading text from the screen. If reveil cannot confirm that the extension has started, it does not send the prompt.
 
-実行タブで `/new`、`/resume`、`/branch` による会話の置き換えはできません。同じ会話内を移動する `/tree` は使えます。Tern の自動復元や `/fork` によるコマンドの再実行も起動ガードが拒否します。会話の切り替えや複数の会話ファイルを検出した場合は、別の会話に入力したりタブを閉じたりせず、進行中の実行を `interrupted` にします。
+In a run tab, you cannot replace the conversation with `/new`, `/resume`, or `/branch`. You can use `/tree` to navigate within the same conversation. The launch guard also blocks command replay through Tern's automatic restore or `/fork`. If reveil detects a conversation switch or multiple conversation files, it marks the active run `interrupted` without sending input to another conversation or closing the tab.
 
-## タイムアウト
+## Timeout
 
-`timeout` は実行枠を確保してから数えます。起動前チェック、fetch、`wt` のフック、CI やツールの待ち時間を含みます。キュー待ちや人の対応待ちは含みません。デーモンを再起動しても期限は延びません。
+The `timeout` starts when reveil reserves a run slot. It includes preflight checks, fetches, `wt` hooks, and time spent waiting for CI or tools. Time in the queue or waiting for human action does not count. Restarting the daemon does not extend the deadline.
 
-初回と `resume` の指示には、現在の区間の開始時刻、締め切り、指示作成時点の残り時間を含めます。`timeout = "30m"` で準備に 8 分かかれば、残りは 22 分です。保存した初回の指示を再読しても期限は延びません。実行詳細では残り時間と期限超過を確認できます。
+The initial and `resume` prompts include the start time and deadline of the current run segment, plus the time remaining when the prompt was written. With `timeout = "30m"`, if setup takes 8 minutes, 22 minutes remain. Rereading the saved initial prompt does not extend the deadline. Run details show the time remaining and whether the deadline has passed.
 
-手動で続行すると新しい実行区間になり、その時点のタスクの `timeout` で期限を設定し直します。`show` の `first_started_at` は最初の開始時刻、`started_at` は現在の区間の開始時刻です。Tern の Started と Duration も現在の区間を表します。
+Resuming manually starts a new run segment and sets a new deadline using the task's current `timeout`. In `show`, `first_started_at` is the original start time and `started_at` is the start of the current segment. Tern's Started and Duration also refer to the current segment.

@@ -1,27 +1,27 @@
-# 保存先とデータ互換性
+# Storage paths and data compatibility
 
-設定は `XDG_CONFIG_HOME`、状態は `XDG_STATE_HOME` に従います。設定ファイルは `--config` / `REVEIL_CONFIG`、状態ディレクトリは `--state-dir` / `REVEIL_STATE_DIR` で個別に変更できます。CLI とデーモンには同じパスを指定します。
+reveil uses `XDG_CONFIG_HOME` for configuration and `XDG_STATE_HOME` for state. Override the configuration file with `--config` or `REVEIL_CONFIG`, and the state directory with `--state-dir` or `REVEIL_STATE_DIR`. Use the same paths for the CLI and daemon.
 
-## 状態ディレクトリの構成
+## State directory layout
 
-状態ディレクトリの既定は `~/.local/state/reveil/` です。
+The default state directory is `~/.local/state/reveil/`.
 
-| 相対パス | 内容 |
+| Relative path | Contents |
 | --- | --- |
-| `state.sqlite3` | 実行状態、承認待ちの詳細、履歴、イベント、会話参照、引き継ぎ、PR の保留と監視状態、追加確認の予約、通知の送信待ちと診断記録、予算の通知記録、スケジュールの進捗、起動失敗と停止範囲、次回の変更、名前付きロック、手動実行の再試行用キー |
-| `daemon.sock` | CLI とデーモン間の Unix ソケット |
-| `daemon.log` | LaunchAgent の標準出力と標準エラー |
-| `runs/RUN_ID/initial-prompt.txt` | 作業場所や報告方法を含む初回の指示全文 |
-| `runs/RUN_ID/memory.json` | 起動前チェックに渡す引き継ぎの写し。現在の実行内容で書かれた引き継ぎと、チェックがある場合のみ作成 |
-| `runs/RUN_ID/candidates.json` | 起動前チェックが書いた候補一覧 |
-| `runs/RUN_ID/pending-candidates.json` | 調査済みの候補を除いて omp に渡した一覧 |
-| `runs/RUN_ID/*.log` | `probe.log`、`preflight.log`、`setup.log`、`worktree-preflight.log`、`cleanup.log` |
-| `runs/RUN_ID/result.json` | 初回の結果レポート。`resume` 後は `segment-N/result.json` |
-| `runs/RUN_ID/sessions/` | omp が保存する実行の会話ファイル。SQLite には参照を保存 |
-| `runs/RUN_ID/launches/` | 起動ごとの記録、拡張が報告する `state.json`、拒否した再起動の `refusals.jsonl` |
+| `state.sqlite3` | Run state, details of pending approvals, history, events, conversation references, task memory, held PRs and their watch state, scheduled follow-ups, queued notifications and notification diagnostics, budget notification records, schedule progress, startup failures and the scope of suspensions, next-run overrides, named locks, and retry keys for manual runs |
+| `daemon.sock` | Unix socket between the CLI and daemon |
+| `daemon.log` | LaunchAgent standard output and standard error |
+| `runs/RUN_ID/initial-prompt.txt` | Full initial instructions, including where to work and how to report results |
+| `runs/RUN_ID/memory.json` | Copy of the task memory passed to preflight checks. reveil creates this file only if there are checks and the memory was written for the current task definition |
+| `runs/RUN_ID/candidates.json` | Candidate list written by preflight checks |
+| `runs/RUN_ID/pending-candidates.json` | Candidate list passed to omp, excluding candidates already investigated |
+| `runs/RUN_ID/*.log` | `probe.log`, `preflight.log`, `setup.log`, `worktree-preflight.log`, and `cleanup.log` |
+| `runs/RUN_ID/result.json` | Report for the initial run. After `resume`, the report is in `segment-N/result.json` |
+| `runs/RUN_ID/sessions/` | Run conversation files saved by omp. SQLite stores references to them |
+| `runs/RUN_ID/launches/` | Per-launch records, `state.json` reported by the extension, and `refusals.jsonl` for rejected restarts |
 
-## データベースの互換性
+## Database compatibility
 
-この版が読み書きする SQLite のスキーマは **v8 のみ**です。非対応のデータベースは自動移行・初期化せず、変更を加えずにエラーを返します。履歴、結果、会話は自動削除しません。
+This version reads and writes only SQLite schema **v8**. If it encounters an unsupported database, reveil returns an error and leaves the database untouched. It does not automatically migrate or initialize it. reveil does not automatically delete history, results, or conversations.
 
-既存の v8 の履歴はそのまま使えます。`kind` がない旧イベントも復旧や集計に使います。ただし、以前の実行内容を照合できない履歴からは、キーや `sources` による起動の省略は行いません。
+Existing v8 history works as is. reveil still uses older events without `kind` for recovery and reporting. If a history entry lacks enough information to match the previous run's task definition, however, reveil does not use that entry to skip launches based on keys or `sources`.

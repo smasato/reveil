@@ -1,8 +1,8 @@
-# launchd による常駐
+# Run the daemon with launchd
 
-ログイン中のユーザーの LaunchAgent として登録します。`sudo` は不要です。フォアグラウンドで `daemon run` を起動している場合は、先に `reveil daemon stop` で正常終了してください。
+Register reveil as a LaunchAgent for the logged-in user. You don't need `sudo`. If `daemon run` is running in the foreground, shut it down cleanly with `reveil daemon stop` first.
 
-## 登録と操作
+## Install and manage the service
 
 ```sh
 "$HOME/.local/bin/reveil" service install
@@ -10,26 +10,26 @@ reveil service status
 reveil daemon status
 ```
 
-`service install` は実行したバイナリの絶対パスを登録し、plist の作成、launchd への登録、起動、応答確認まで行います。ビルドディレクトリのバイナリから登録しないでください。
+`service install` registers the absolute path of the binary you run. It creates the plist, registers the service with launchd, starts it, and checks that it responds. Don't install the service from a binary in the build directory.
 
-| コマンド | 動作 |
+| Command | Behavior |
 | --- | --- |
-| `reveil service install` | 新規登録または更新。停止中なら起動し、登録に変更がなく正常に動作中なら再起動しない |
-| `reveil service status` | plist、登録状態、管理対象デーモンの稼働と PID、ログの場所を確認 |
-| `reveil service restart` | 登録内容を更新し、登録済みのデーモンを明示的に再起動 |
-| `reveil service uninstall` | 管理対象デーモンを停止し、登録と所有する plist だけを削除 |
+| `reveil service install` | Register or update the service. Start it if stopped. Leave a healthy service running if the registration hasn't changed. |
+| `reveil service status` | Show the plist, registration status, managed daemon status and PID, and log locations. |
+| `reveil service restart` | Update the registration and explicitly restart the registered daemon. |
+| `reveil service uninstall` | Stop the managed daemon and remove only its registration and the plist it owns. |
 
-ログイン時に起動し、異常終了時だけ再起動します。`daemon stop` で正常終了した直後には再起動しません。再び起動するには `service install` または `service restart` を実行します。
+The daemon starts at login. launchd restarts it only after an abnormal exit, not immediately after a clean `daemon stop`. Use `service install` or `service restart` to start it again.
 
-**デーモンの停止・再起動・登録解除では、実行中の omp は止まりません。** 停止中はタイムアウトによる割り込みもできません。作業自体を止める場合は、先に `reveil interrupt RUN_ID` を実行し、停止を確認してください。登録解除後も設定、履歴、会話、worktree は残ります。
+**Stopping, restarting, or uninstalling the daemon does not stop running omp processes.** While the daemon is down, it cannot interrupt runs that time out. To stop the work itself, run `reveil interrupt RUN_ID` first and confirm that the run has stopped. Uninstalling the service leaves your configuration, history, conversations, and worktrees intact.
 
-## 常駐版の更新
+## Update the installed service
 
-同じパスのバイナリを入れ替えた後は `reveil service restart` を使います。このリポジトリでは `mise run deploy` で release ビルド、`~/.local/bin/reveil` へのインストール、`service restart` をまとめて実行できます。初回登録には使えません。
+After replacing the binary at the same path, run `reveil service restart`. In this repository, `mise run deploy` builds the release binary, installs it at `~/.local/bin/reveil`, and runs `service restart`. It cannot register the service for the first time.
 
-## 登録内容と競合
+## Registration details and conflicts
 
-- 登録はユーザーごとに 1 つです。plist は `~/Library/LaunchAgents/com.github.smasato.reveil.plist` です。reveil が管理するため、dotfiles などで別途配布しないでください。
-- 登録時の `PATH` と設定ファイル・状態ディレクトリの絶対パスを保存します。シェルの環境全体や認証情報はコピーしません。既定以外の保存先を使う場合は、以後の操作でも同じパスを指定します。`mise run deploy` には `REVEIL_CONFIG` / `REVEIL_STATE_DIR` を使います。
-- 別のプログラムや異なる設定・状態ディレクトリを指す登録は上書きしません。切り替える場合は元のパスで `service uninstall` を実行した後、新しいパスで `service install` を実行します。シンボリックリンクなど通常ファイルでない plist も拒否します。
-- 既存の登録を引き継ぐ場合は `KeepAlive.SuccessfulExit=false` と正の `ThrottleInterval` を維持します。新規登録時の `ThrottleInterval` は 10 秒です。異なる再起動方針は上書きしません。
+- Each user can register one service. reveil manages `~/Library/LaunchAgents/com.github.smasato.reveil.plist`. Don't distribute a separate copy through your dotfiles or another tool.
+- Registration saves the current `PATH` and the absolute paths of the configuration file and state directory. It does not copy the entire shell environment or credentials. If you use nondefault paths, specify the same paths for subsequent commands. Set `REVEIL_CONFIG` and `REVEIL_STATE_DIR` for `mise run deploy`.
+- reveil won't overwrite a registration that points to another program, configuration file, or state directory. To switch, run `service uninstall` with the old paths, then `service install` with the new paths. reveil also rejects symlinks and other plists that aren't regular files.
+- When taking over an existing registration, reveil preserves `KeepAlive.SuccessfulExit=false` and a positive `ThrottleInterval`. New registrations use a `ThrottleInterval` of 10 seconds. reveil won't overwrite a different restart policy.

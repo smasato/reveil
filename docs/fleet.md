@@ -1,10 +1,10 @@
-# Tern の Worker と Fleet
+# Tern workers and Fleet
 
-タスクを実行する端末を **Worker** と呼びます。端末ごとに確認するなら個別ウィジェット、複数台の実行枠や復旧待ちをまとめて確認するなら **Reveil Fleet** を使います。Fleet は監視専用です。各 Worker が独立してスケジュールとロックを管理します。
+A **Worker** is a machine that runs tasks. Use an individual widget to monitor one Worker, or **Reveil Fleet** to see run slots and recovery waits across multiple Workers. Fleet is read-only. Each Worker manages its own schedules and locks.
 
-## 個別の Worker を表示する
+## Display an individual Worker
 
-各 Worker で reveil の CLI と常駐版を更新します。複数台を使う場合は、各端末の `config.toml` の `[settings]` に異なる ID を設定してください。
+Update the reveil CLI and daemon on each Worker. If you use multiple Workers, set a different ID in `[settings]` in each machine's `config.toml`.
 
 ```toml
 [settings]
@@ -12,17 +12,17 @@ worker_id = "studio"
 worker_name = "Studio"
 ```
 
-設定を反映したら、`reveil --json status --worker` で `online` が `true`、`worker_id` が指定した値になっていることを確認します。個別表示する Worker で、リポジトリのルートから次を実行します。
+After applying the settings, run `reveil --json status --worker` and check that `online` is `true` and `worker_id` matches the value you set. On the Worker you want to display, run this from the repository root:
 
 ```sh
 tern plugin install ./plugins/reveil
 ```
 
-Tern の Widget Bar の編集画面で **Studio**（`reveil/studio`）を追加します。1 台だけなら ID と名前を省略し、**Reveil**（`reveil/status`）を選べます。Tern Remote で接続しているウィンドウにも表示できます。個別表示だけなら SSH は不要です。
+In Tern's Widget Bar editor, add **Studio** (`reveil/studio`). If you only have one Worker, you can leave out the ID and name and select **Reveil** (`reveil/status`). The widget can also appear in a window connected through Tern Remote. You do not need SSH to display an individual Worker.
 
-## Fleet で集計する
+## Combine Workers in Fleet
 
-集計端末に同じプラグインをインストールします。Tern デーモンが読む `~/.config/reveil/fleet.json`（`XDG_CONFIG_HOME` 設定時はその下の `reveil/fleet.json`）に、監視対象を 1〜27 台指定します。
+Install the same plugin on the monitoring machine. List 1 to 27 Workers in `~/.config/reveil/fleet.json`, which the Tern daemon reads. If `XDG_CONFIG_HOME` is set, use `reveil/fleet.json` under that directory instead.
 
 ```json
 [
@@ -31,34 +31,34 @@ Tern の Widget Bar の編集画面で **Studio**（`reveil/studio`）を追加�
 ]
 ```
 
-この例では集計端末自身も `worker_id = "mini"` の Worker です。監視だけに使う端末では `local` の行を除きます。各 `id` は接続先の `worker_id` と一致させ、ID と接続先を重複させないでください。
+In this example, the monitoring machine is also a Worker with `worker_id = "mini"`. On a machine that only monitors Workers, omit the `local` entry. Each `id` must match the target Worker's `worker_id`. Do not reuse IDs or connection targets.
 
-Fleet は Tern Remote とは別に各リモート Worker へ SSH 接続を維持します。事前にホスト鍵を照合して登録し、Tern デーモンの実行ユーザーが対話なしで接続できることを確認してください。
+Fleet maintains an SSH connection to each remote Worker independently of Tern Remote. Verify and register the host keys ahead of time, then check that the user running the Tern daemon can connect without interaction.
 
 ```sh
 ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes studio.example \
   '"$HOME/.local/bin/reveil" --json status --worker'
 ```
 
-リモートの実行ファイルが別の場所にある場合は、該当する行に `"binary": "/opt/homebrew/bin/reveil"` のように絶対パスを指定します。集計用の JSON にプロンプト、会話、承認内容、エラーの詳細は含みません。
+If the remote executable is elsewhere, specify its absolute path in that entry, for example `"binary": "/opt/homebrew/bin/reveil"`. The JSON Fleet uses does not include prompts, conversations, approval details, or error details.
 
-`fleet.json` を作成・変更したら `tern plugin reload reveil` を実行し、Widget Bar に **Reveil Fleet**（`reveil/fleet`）を追加します。集計端末のプラグインは Fleet だけを提供します。個別表示に戻すには `fleet.json` を別の場所へ移し、再読み込みします。
+After creating or changing `fleet.json`, run `tern plugin reload reveil` and add **Reveil Fleet** (`reveil/fleet`) to the Widget Bar. The plugin on the monitoring machine provides only Fleet. To return to an individual Worker widget, move `fleet.json` elsewhere and reload the plugin.
 
-`Fleet 2/2 online · 1/6` は、2 台とも接続中で、合計 6 枠のうち 1 枠を使用中という意味です。ポインターを重ねると、対応待ちの内訳、最長待ち時間、マージ待ち、キューと各端末の状態を確認できます。復旧待ちのある端末を先頭に表示します。マージを待つだけの実行は警告に含めません。
+`Fleet 2/2 online · 1/6` means both Workers are online and one of their six total run slots is in use. Hover over the widget to see the breakdown of items needing attention, the longest wait, merge waits, the queue, and each Worker's status. Workers awaiting recovery appear first. Runs that are only waiting for a merge do not count as warnings.
 
-macOS の集計端末では、リモート Worker で新たに対応が必要になると通知します。初回の取得では通知しません。切断後も同じ対応待ちは再通知しません。ローカルの通知は従来どおり各端末のデーモンが担当します。新着を区別するため、`status --worker` は実行 ID の代わりにハッシュ化した識別子 `action_tokens` を返します。旧版の Worker では新着通知を利用できません。
+On a macOS monitoring machine, Fleet sends a notification when a new item needs attention on a remote Worker. It does not notify on the first fetch or notify again about the same item after a disconnect. Each machine's daemon still handles its own local notifications. To distinguish new items, `status --worker` returns hashed identifiers in `action_tokens` instead of run IDs. New-item notifications are not available for older Workers.
 
-待ち時間は Worker が報告または失敗を記録した時刻から数えます。実行中の承認待ちは依頼時刻を使います。PR の確認に失敗した場合も、失敗を検出した時刻ではなく実行の報告時刻が起点です。
+Wait times start when the Worker records a report or failure. If an active run is waiting for approval, the wait starts when it requested approval. If a PR check fails, the wait still starts when the run reported, not when the failure was detected.
 
-- **Daemon offline**: CLI は応答していますが、reveil デーモンが停止しています。
-- **Worker ID mismatch**: 接続先の ID が設定と異なります。SSH の接続先と両端末の設定を確認します。
-- **Disconnected** / **Stale**: SSH 接続が切れたか、15 秒を超えて更新がありません。プラグインが再接続を試みます。
+- **Daemon offline**: The CLI is responding, but the reveil daemon is stopped.
+- **Worker ID mismatch**: The target's ID differs from the configured ID. Check the SSH target and the settings on both machines.
+- **Disconnected** / **Stale**: The SSH connection dropped, or more than 15 seconds have passed without an update. The plugin tries to reconnect.
 
-これらの端末は、正常な応答が戻るまで実行枠と件数の合計から除外します。
+Fleet excludes these Workers from slot and run totals until they respond normally again.
 
-## CLI で Fleet を監視する
+## Monitor Fleet from the CLI
 
-集計端末では Tern を開かずに同じ `fleet.json` を使えます。CLI は `config.toml` の隣を探します。`--config` または `REVEIL_CONFIG` で設定ファイルを変えた場合も、その隣に置きます。監視だけなら集計端末で reveil デーモンを動かす必要はありません。
+On the monitoring machine, you can use the same `fleet.json` without opening Tern. The CLI looks for it next to `config.toml`. If you use `--config` or `REVEIL_CONFIG` to select a different config file, put `fleet.json` next to that file. The monitoring machine does not need a running reveil daemon if it only monitors Workers.
 
 ```sh
 reveil fleet status
@@ -68,14 +68,14 @@ reveil fleet doctor
 reveil fleet schedule --next 12h
 ```
 
-`status` は実行枠、キュー、対応待ちの内訳と最終応答を一度表示します。`dashboard` と `status --watch` は同じ画面を 5 秒ごとに更新します。終了は Ctrl-C です。`attention` と `doctor` も `--watch` を使えます。`--json` と組み合わせると、更新ごとに JSON を 1 行出力します。
+`status` shows run slots, the queue, a breakdown of items needing attention, and the last response in a single snapshot. `dashboard` and `status --watch` update the same view every 5 seconds. Press Ctrl-C to exit. `attention` and `doctor` also support `--watch`. Combine it with `--json` to print one line of JSON per update.
 
-`attention` の `REPLY` は返答待ち、`RECOVERY` は復旧待ち、`REVIEW` は手動確認です。`CHECK` は PR の確認失敗、`CLOSED` は未マージでの終了、`UNKNOWN` は未分類です。`MERGE` はマージ待ちで、対応件数と最長待ち時間 `OLDEST` には含めません。旧版の Worker が返せない内訳は `-` で表示します。個別の実行を調べるには、その Worker で `reveil attention` を実行してください。
+In `attention`, `REPLY` means awaiting a reply, `RECOVERY` means awaiting recovery, and `REVIEW` means manual review. `CHECK` means a PR check failed, `CLOSED` means the PR closed without merging, and `UNKNOWN` means unclassified. `MERGE` means awaiting merge and does not count toward the number of items needing attention or the longest wait, `OLDEST`. A `-` marks a breakdown that an older Worker cannot report. To investigate a specific run, use `reveil attention` on that Worker.
 
-`doctor` は SSH 接続、CLI、デーモン、Worker ID を順に確認します。CLI とデーモンのバージョンが違う場合も `FAIL` です。単発の診断で `FAIL` があれば終了コードは 1 です。`doctor --watch` の最終正常応答と再接続回数は、そのコマンドの起動中だけ記録します。別の端末に接続した場合や認証に失敗した場合は、まず `fleet.json` の `id` と SSH の接続先を照合してください。
+`doctor` checks the SSH connection, CLI, daemon, and Worker ID in that order. It also reports `FAIL` if the CLI and daemon versions differ. A one-time diagnostic exits with code 1 if any check reports `FAIL`. `doctor --watch` tracks the last successful response and the reconnect count only while the command is running. If it connects to the wrong machine or authentication fails, first compare the `id` in `fleet.json` with the SSH target.
 
-## Worker ごとの混雑を予測する
+## Forecast load per Worker
 
-`reveil fleet schedule --next 12h` は各 Worker で [`schedule --group-by hour --estimate-load`](cli/analytics.md#実績と予定を分析する) と同じ予測を計算し、集計端末の時刻で並べます。`--next` は既定で `24h`、1 秒から 366 日までの秒単位です。各 Worker の CLI と常駐版を更新してから使ってください。
+`reveil fleet schedule --next 12h` calculates the same forecast as [`schedule --group-by hour --estimate-load`](cli/analytics.md#analyze-run-history-and-schedules) for each Worker and orders the results using the monitoring machine's time zone. `--next` defaults to `24h` and accepts durations from 1 second to 366 days, in whole seconds. Update the CLI and daemon on each Worker before using it.
 
-`Use` は枠の予測使用率、`Queue` はその時間帯に待つ実行の平均件数、`Wait` は延べ待ち時間です。`At limit` で枠やリソースが上限に達する時間帯を確認できます。`No estimate` は見積もれなかった予定です。別の Worker に空きがあっても待ち時間は減りません。Fleet はタスクを移動しません。
+`Use` is the estimated slot utilization, `Queue` is the average number of runs waiting during that time window, and `Wait` is their cumulative wait time. `At limit` identifies time windows when slots or resources reach their limits. `No estimate` marks scheduled occurrences that could not be estimated. Spare capacity on another Worker does not reduce wait times. Fleet does not move tasks.

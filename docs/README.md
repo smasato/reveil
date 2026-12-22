@@ -1,58 +1,58 @@
-# reveil ドキュメント
+# reveil documentation
 
-reveil のドキュメントは、役割ごとに `docs/` 配下へ分割して管理しています。
+The guides under `docs/` are organized by topic.
 
-## 目次
+## Contents
 
-### はじめに
+### Getting started
 
-- [インストール](installing.md): 必要な環境、ソースからのビルド、既存環境を更新するときの確認事項
-- [クイックスタート](getting-started.md): タスクの作成、デーモン起動、手動実行、定期実行の有効化まで
-- [シェル補完](shell-setup.md): `reveil completion` の設定方法と動的補完の動作
+- [Installation](installing.md): Requirements, building from source, and what to check before upgrading.
+- [Quickstart](getting-started.md): Create a task, start the daemon, try a manual run, and enable the schedule.
+- [Shell completion](shell-setup.md): Set up `reveil completion` and see how dynamic suggestions work.
 
-### 設定
+### Configuration
 
-- [設定](configuration.md): ファイル構成、優先順位、検証と編集、デーモンの再読み込み
-- [設定項目リファレンス](configuration/reference.md): `[settings]`、`[tasks.<キー>]`、`[defaults]` の全項目
-- [タスクファイルとスニペット](configuration/tasks-and-snippets.md): `tasks/*.toml`、`[prompt]`、`snippets/*.md` の `{{include}}`
+- [Configuration](configuration.md): File layout, precedence, validation, editing, and how the daemon reloads changes.
+- [Configuration reference](configuration/reference.md): All fields in `[settings]`, `[tasks.<key>]`, and `[defaults]`.
+- [Task files and snippets](configuration/tasks-and-snippets.md): Use `tasks/*.toml`, `[prompt]`, and `{{include}}` with `snippets/*.md`.
 
-### スケジュールと実行制御
+### Scheduling and run controls
 
-- [スケジュール](scheduling/index.md): RRULE、`dtstart`、開始期限、最終確認、次回実行の変更、omp による次回指定
-- [起動前チェックと差分判定](scheduling/preflight.md): `probe`・`preflight`・`worktree_preflight`、先行枠、候補ごとの記録、キー比較、`inputs`、`sources`
-- [引き継ぎと追加確認](scheduling/continuity.md): `memory`、`hold`、`follow_up` の仕組みと操作
-- [同時実行とロック](scheduling/concurrency.md): 実行全体の上限、`resource_limits`、名前付きロック
-- [費用予算と使用量調整](scheduling/budgets-and-usage.md): タスクごとの日次・週次予算、`[usage]` による先送りと先取り
+- [Scheduling](scheduling/index.md): RRULE, `dtstart`, start deadlines, last checks, schedule overrides, and how omp can set the next run.
+- [Preflight checks and change detection](scheduling/preflight.md): `probe`, `preflight`, `worktree_preflight`, screening slots, per-candidate records, key comparisons, `inputs`, and `sources`.
+- [Task memory and follow-ups](scheduling/continuity.md): How to use `memory`, `hold`, and `follow_up`.
+- [Concurrency and locks](scheduling/concurrency.md): Overall concurrency limits, `resource_limits`, and named locks.
+- [Cost budgets and usage adjustments](scheduling/budgets-and-usage.md): Daily and weekly budgets per task and how `[usage]` defers runs or pulls them forward.
 
-### 実行と復旧
+### Runs and recovery
 
-- [Tern での実行](runs/index.md): worktree とブランチ、会話とタブ、タイムアウト
-- [結果・復旧・片付け](runs/recovery.md): 状態一覧、再開と解除、レポートと自動片付け、残った worktree の確認、PR マージ後の自動解除
+- [Running tasks in Tern](runs/index.md): Worktrees and branches, conversations and tabs, and timeouts.
+- [Results, recovery, and cleanup](runs/recovery.md): Run states, resuming and clearing runs, reports, automatic cleanup, inspecting remaining worktrees, and clearing runs after a PR merges.
 
-### ダッシュボードと Fleet
+### Dashboard and Fleet
 
-- [Tern のダッシュボード](dashboard.md): `reveil ui` のタブ、Insights、Timeline、承認待ち、キー操作
-- [Tern の Worker と Fleet](fleet.md): 個別 Worker ウィジェット、`fleet.json` による集計、CLI 監視、混雑予測
+- [Tern dashboard](dashboard.md): `reveil ui` tabs, Insights, Timeline, pending approvals, and keyboard shortcuts.
+- [Tern workers and Fleet](fleet.md): Individual worker widgets, aggregation with `fleet.json`, CLI monitoring, and load forecasts.
 
-### CLI と自動化
+### CLI and automation
 
-- [CLI リファレンス](cli/index.md): 操作コマンド一覧、出力形式、`--json` の主なフィールド、エラーと保存結果
-- [スクリプト実行と条件付き操作](cli/automation.md): `attention`、イベントと履歴の絞り込み、`--if-guard`・`--idempotency-key`、一時的なモデル変更、`wait`
-- [実績分析・予測・レポート](cli/analytics.md): `insights`、`schedule --estimate-load`、`simulate`、日次・週次レポート
+- [CLI reference](cli/index.md): Commands, output formats, key `--json` fields, errors, and saved results.
+- [Scripting and conditional operations](cli/automation.md): `attention`, event and history filters, `--if-guard`, `--idempotency-key`, temporary model overrides, and `wait`.
+- [Run analytics, forecasts, and reports](cli/analytics.md): `insights`, `schedule --estimate-load`, `simulate`, and daily and weekly reports.
 
-### 運用とヘルプ
+### Operations and support
 
-- [launchd による常駐](daemon.md): LaunchAgent の登録・更新・解除、登録内容と競合
-- [保存先とデータ互換性](directories.md): XDG 設定、状態ディレクトリのファイル構成、SQLite スキーマ互換性
-- [通知](notifications.md): macOS 通知の対象、Outbox による再送と破棄、テスト通知、`status.outbox`
-- [トラブルシューティング](troubleshooting.md): `reveil doctor`、症状別の確認と対処、起動失敗による停止の解除
+- [Run the daemon with launchd](daemon.md): Install, update, or remove the LaunchAgent and resolve registration conflicts.
+- [Storage paths and data compatibility](directories.md): XDG settings, state directory layout, and SQLite schema compatibility.
+- [Notifications](notifications.md): Which events trigger macOS notifications, how the outbox retries or discards them, test notifications, and `status.outbox`.
+- [Troubleshooting](troubleshooting.md): `reveil doctor`, checks and fixes by symptom, and how to lift a suspension after startup failures.
 
-### 開発
+### Development
 
-- [開発](development.md): Rust 2024、`mise.toml` タスク、`hk`、macOS SDK のビルド手順
+- [Development](development.md): Rust 2024, `mise.toml` tasks, `hk`, and building with the macOS SDK.
 
-## ドキュメントの配置ルール
+## Where to document changes
 
-- プロジェクトの概要、短いクイックスタート、日常コマンド表、全体へのリンクはルートの [README.md](../README.md) に置きます。
-- 詳細な仕様や設定リファレンスは該当する機能ページに 1 か所だけ書き、他ページからは相対パスの `.md` リンクで参照します。
-- ページを追加・移動した場合は、このファイルとルートの [README.md](../README.md) のリンクを合わせて更新します。
+- Keep the overview, short quickstart, common commands table, and links to all guides in the root [README.md](../README.md).
+- Document each detailed specification or setting once, on the relevant feature page. Link to it from other pages with relative `.md` links.
+- When adding or moving a page, update the links here and in the root [README.md](../README.md).

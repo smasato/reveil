@@ -1,19 +1,19 @@
-# インストール
+# Installation
 
-reveil をソースからビルドして `~/.local/bin/reveil` にインストールする手順です。
+Build reveil from source and install it at `~/.local/bin/reveil`.
 
-## 必要なもの
+## Requirements
 
-- macOS、開発ツール、Rust 1.95 以上。以下の手順では [mise](https://mise.jdx.dev/) で [mise.toml](../mise.toml) に指定した Rust をインストールします。
-- 起動済みの Tern。reveil は `PATH` 上の `tern`、なければ `/Applications/Tern.app/Contents/MacOS/tern` を使います。Tern 自体は起動・停止しません。
-- 同じユーザーのログインシェルで認証済みの `omp` と、対象リポジトリで `git fetch` できる環境。
-- worktree の配置とフックを設定した Worktrunk（`wt`）。プロジェクトフックを使う場合は、対象リポジトリで内容を確認し、`wt config approvals add` で承認してください。
+- macOS, developer tools, and Rust 1.95 or later. The steps below use [mise](https://mise.jdx.dev/) to install the Rust version pinned in [mise.toml](../mise.toml).
+- A running instance of Tern. reveil looks for `tern` on `PATH`, then falls back to `/Applications/Tern.app/Contents/MacOS/tern`. It never starts or stops Tern itself.
+- A login shell where the user running reveil has authenticated `omp` and can run `git fetch` in the target repository.
+- Worktrunk (`wt`) with worktree locations and hooks configured. If you use project hooks, review them in the target repository and approve them with `wt config approvals add`.
 
-デーモンは端末なしで `wt` を実行し、`--yes` は渡しません。エディタを開くなど、手動操作のときだけ必要なフックは、reveil が `wt` に渡す `REVEIL_RUN=1` で判別できます。
+The daemon runs `wt` without a terminal and does not pass `--yes`. It sets `REVEIL_RUN=1` for `wt`, so hooks can skip actions meant only for interactive use, such as opening an editor.
 
-## ソースからビルドする
+## Build from source
 
-`~/.local/bin` を `PATH` に含め、reveil のリポジトリのルートで実行します。
+Add `~/.local/bin` to `PATH`, then run these commands from the root of the reveil repository:
 
 ```sh
 mise trust
@@ -24,10 +24,10 @@ install -m 755 target/release/reveil "$HOME/.local/bin/reveil"
 reveil --version
 ```
 
-インストールだけではデーモンは起動しません。既存の環境を更新する場合は、[保存先とデータ互換性](directories.md)と[常駐版の更新](daemon.md#常駐版の更新)も確認してください。
+Installing reveil does not start the daemon. If you're upgrading, see [Storage paths and data compatibility](directories.md) and [Update the installed service](daemon.md#update-the-installed-service).
 
-## 次のステップ
+## Next steps
 
-- 初めて使う場合は、[クイックスタート](getting-started.md)で手動実行まで試してください。
-- シェル補完を有効にするには、[シェル補完](shell-setup.md)を参照してください。
-- ログイン時にデーモンを自動起動するには、[launchd による常駐](daemon.md)を参照してください。
+- Try a manual run with the [Quickstart](getting-started.md).
+- Set up [shell completion](shell-setup.md).
+- [Run the daemon with launchd](daemon.md) to start it automatically at login.

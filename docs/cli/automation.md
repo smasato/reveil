@@ -1,8 +1,8 @@
-# スクリプト実行と条件付き操作
+# Scripting and conditional operations
 
-スクリプトやエージェントから reveil を安全に参照・操作するための絞り込み、ページング、条件付き実行、待機方法です。基本のコマンドと `--json` のエラー形式は[CLI リファレンス](index.md)を参照してください。
+Use field selection, pagination, conditions, and waiting to query and operate reveil safely from scripts or agents. See the [CLI reference](index.md) for basic commands and the `--json` error format.
 
-## 対応が必要な実行を調べる
+## Find runs that need attention
 
 ```sh
 reveil --json attention
@@ -11,19 +11,19 @@ reveil --json task list --summary
 reveil --json task list --fields id,enabled,model,next_run
 ```
 
-`attention` は Tern の **Needs action** と同じ基準で実行を選びます。各行の `run_id`、`task_id`、`status`、`segment`、`summary`、`artifacts` に加えて、`blocks_task` で次の実行を妨げているか、`available_actions` で操作候補を確認できます。デーモン停止中は保存済みの状態を使い、操作候補は空になります。
+`attention` selects runs using the same criteria as **Needs action** in Tern. Each row includes `run_id`, `task_id`, `status`, `segment`, `summary`, and `artifacts`. `blocks_task` tells you whether the run blocks the task's next run, and `available_actions` lists the actions you can take. When the daemon is stopped, the command uses saved state and returns no available actions.
 
-`category` は `needs_reply`（返答や判断待ち）、`needs_recovery`（失敗などからの復旧待ち）、`check_unavailable`（PR の確認に連続失敗）、`manual_review`（PR の手動確認が必要）、`pr_closed`（未マージで終了）、`unclassified`（返答待ちかマージ待ちか未確認）のいずれかです。`attention --all` は追跡中の `waiting_for_merge`（マージ待ち）と `released`（解除済み）も含めます。
+`category` is one of `needs_reply` (waiting for a reply or decision), `needs_recovery` (waiting for recovery from a failure or similar problem), `check_unavailable` (repeated PR check failures), `manual_review` (the PR needs manual review), `pr_closed` (closed without merging), or `unclassified` (not yet determined whether the run is waiting for a reply or a merge). `attention --all` also includes tracked runs marked `waiting_for_merge` or `released`.
 
-ツールの承認待ちも `needs_reply` です。詳細を取得できた場合、`reveil --json attention` の行と `status`、`show` の実行に `approval` が付きます。`tool` はツール名、`target` は判別できた操作、`requested_at` は拡張が要求を受けた時刻、`pending` は未回答の件数です。複数あるときは最も古い要求を表示します。
+Runs waiting for tool approval also use `needs_reply`. When approval details are available, `reveil --json attention` includes `approval` on the corresponding row, and `status` and `show` include it on the run. `tool` is the tool name, `target` is the identified operation, `requested_at` is when the extension received the request, and `pending` is the number of unanswered requests. If more than one request is pending, reveil shows the oldest.
 
-承認の詳細には、あらかじめ許可したツール名と Git・GitHub の操作名だけを使います。判別できない項目は `null` です。コマンド全文、引数、承認画面の本文は転記しません。古い拡張などで詳細を取得できない場合は、対象の Tern タブで確認してください。
+Approval details include only allowlisted tool names and Git or GitHub operation names. Fields reveil cannot identify are `null`. reveil does not copy the full command, its arguments, or the approval dialog text. If details are unavailable, for example with an older extension, check the relevant Tern tab.
 
-`task list --summary` はタスクキーごとに `id`、`enabled`、`model`、`next_run`、`last_status`、`source` を返し、プロンプトを省きます。`--fields` で必要な項目だけを選べます。
+`task list --summary` returns `id`, `enabled`, `model`, `next_run`, `last_status`, and `source` for each task key, omitting prompts. Use `--fields` to select only the fields you need.
 
-## 実行のイベントを絞り込む
+## Filter run events
 
-`show RUN_ID` は実行と全イベントを返します。イベントの合計がデーモンの 1 応答の上限（4 MiB）を超えても、CLI が分けて読み込みます。実行のスナップショットが不要なら、`--events-only` に `--fields` を付けると取得量を減らせます。
+`show RUN_ID` returns the run and all its events. If the events exceed the daemon's 4 MiB response limit, the CLI fetches them in batches. If you do not need the run snapshot, use `--events-only` with `--fields` to fetch less data.
 
 ```sh
 reveil --json show RUN_ID --events-only --fields at,kind,reason,status
@@ -31,12 +31,12 @@ reveil --json show RUN_ID --events-only --page --limit 50 --fields at,kind,reaso
 reveil --json show RUN_ID --events-only --cursor CURSOR --limit 50 --fields at,kind,reason
 ```
 
-- `--events-only` は古い順のイベント配列を返します。`--limit N` で先頭から N 件に絞れます。N は 1 以上です。
-- `--page` または `--cursor` を付けると `{"events": [...], "next_cursor": ...}` を返します。既定は 20 件です。`next_cursor` が `null` になるまで、同じ実行 ID に対して続きを取得できます。
-- `--fields` にはイベント直下の `version`、`kind`、`at`、`status`、`reason`、`run`、`window`、`remaining`、`resets_at`、`follow_up`、`fingerprint`、`due_at`、`source_run`、`base_sha`、`data` を指定できます。そのイベントにない項目は `null` です。
-- `show` で `--limit`、`--page`、`--cursor`、`--fields` を使うには `--events-only` が必要です。
+- `--events-only` returns an array of events, oldest first. Use `--limit N` to keep the first N events. N must be at least 1.
+- `--page` or `--cursor` returns `{"events": [...], "next_cursor": ...}`. The default page size is 20. Fetch more pages for the same run ID until `next_cursor` is `null`.
+- `--fields` accepts the top-level event fields `version`, `kind`, `at`, `status`, `reason`, `run`, `window`, `remaining`, `resets_at`, `follow_up`, `fingerprint`, `due_at`, `source_run`, `base_sha`, and `data`. Fields absent from an event are `null`.
+- `show` requires `--events-only` when you use `--limit`, `--page`, `--cursor`, or `--fields`.
 
-## 履歴を絞り込む
+## Filter history
 
 ```sh
 reveil --json history --since 7d --status failed,timed_out --all --fields id,task_id,status,summary
@@ -45,13 +45,13 @@ reveil --json history --reason preflight_unchanged --all
 reveil --json history --needs-action --agent-started
 ```
 
-- `--since` は指定時刻を含み、`--until` は含みません。RFC 3339 の時刻か、現在からさかのぼる期間（`7d`、`90m` など）を指定します。
-- `--time-field` は絞り込みと降順の並べ替えに使う時刻です。既定は `created_at`。`finished_at` は直近の区間の終了時刻、`first_result_at` は最初に終了を記録したイベントの時刻で、再開しても変わりません。指定した時刻のない実行は除きます。
-- `--status` は列挙した状態のいずれか、`--reason` は指定した `kind` のイベントがある実行を選びます。たとえば `--reason pr_closed` は PR を再オープンした後も該当します。現在も対応が必要な実行には `--needs-action` を使います。`--agent-started` は omp を起動した実行だけを選びます。
-- 既定では条件に合う最新 20 件を配列で返します。`--limit N` で件数を変えられます。`--all` は `--limit` を無視して全件を取得します。
-- `--fields` を指定すると、必要な項目だけを取得します。実行の各項目に加え `first_result_at`、[`start_deadline`](../scheduling/index.md#キューの開始期限)、`auto_clear_candidate`、`pr_closed_unmerged`、`pr_check` を指定できます。デーモン停止中は開始期限と PR 監視の 3 項目が `null` です。列名が空または不明なら、該当する実行がなくても `invalid_arguments` です。
+- `--since` is inclusive and `--until` is exclusive. Specify an RFC 3339 timestamp or a duration measured back from now, such as `7d` or `90m`.
+- `--time-field` selects the timestamp used for filtering and sorting newest first. The default is `created_at`. `finished_at` is when the latest segment ended. `first_result_at` is the timestamp of the first event that recorded an end to the run and does not change when a run resumes. Runs without the specified timestamp are excluded.
+- `--status` selects runs in any of the listed states. `--reason` selects runs with an event of the specified `kind`. For example, `--reason pr_closed` still matches after the PR reopens. Use `--needs-action` for runs that currently need attention. `--agent-started` selects only runs that launched omp.
+- By default, the command returns the 20 most recent matches as an array. Use `--limit N` to change the count. `--all` ignores `--limit` and fetches all matches.
+- Use `--fields` to fetch only the fields you need. In addition to the fields on the run, you can select `first_result_at`, [`start_deadline`](../scheduling/index.md#queue-start-deadline), `auto_clear_candidate`, `pr_closed_unmerged`, and `pr_check`. When the daemon is stopped, the start deadline and all three PR monitoring fields are `null`. Empty or unknown field names return `invalid_arguments` even when no runs match.
 
-大量の履歴を少しずつ取得する場合は、`--all` の代わりに `--page` を使います。次の例は最後のページです。
+To fetch a large history in batches, use `--page` instead of `--all`. The example shows the last page.
 
 ```sh
 reveil --json history --page --limit 100 --fields id,status
@@ -61,71 +61,71 @@ reveil --json history --page --limit 100 --fields id,status
 {"runs":[{"id":"01KEXAMPLE","status":"success"}],"next_cursor":null}
 ```
 
-`next_cursor` が文字列なら、同じ条件に `--cursor` とその値を付けて続きを取得します。取得中に対象期間を動かしたくない場合は、`--since` と `--until` に絶対時刻を指定してください。
+If `next_cursor` is a string, fetch the next page with the same options and pass that value to `--cursor`. To keep the time range fixed while paging, use absolute timestamps for `--since` and `--until`.
 
-## 実行前の確認と条件付き操作
+## Preview runs and apply conditions
 
-`run --dry-run` は設定、実行停止の有無、タスクのロックを調べます。`would_enqueue: true` はキューに入れられるという意味で、すぐに実行できる保証ではありません。キューへの追加、起動前チェック、worktree の作成は行いません。
+`run --dry-run` checks the configuration, whether dispatch is suspended, and whether the task is locked. `would_enqueue: true` means the run can join the queue, not that it can start immediately. The command does not enqueue the run, perform checks before launch, or create a worktree.
 
-確認した設定でだけ実行したい場合は、まず結果を保存し、リポジトリ、起点のブランチ、モデルなどを確認します。
+To make sure a run uses the configuration you reviewed, first save the preview and check details such as the repository, base branch, and model.
 
 ```sh
 preview=$(reveil --json run readme-check --dry-run) && printf '%s\n' "$preview"
 ```
 
-実行すると決めたら、同じシェルで保存済みの `guard` を渡します。この例では `jq` を使います。実行直前に `--dry-run` をやり直すと、確認後の変更を検知できません。
+When you decide to run the task, pass the saved `guard` in the same shell. This example uses `jq`. If you repeat `--dry-run` right before running the task, you will miss changes made after you reviewed the preview.
 
 ```sh
 guard=$(printf '%s\n' "$preview" | jq -ce '.guard') &&
   reveil --json run readme-check --if-guard "$guard"
 ```
 
-- 受付時に設定が違えば `state_changed` と変更項目を返し、キューに追加しません。`reveil ui` の **Run now** は確認画面を開いたときの設定を使って照合します。
-- 受付後は `--if-guard` を省いた手動実行も起動前に照合します。待機中に設定が変われば `cancelled` にしてロックを解放し、通知します。`show RUN_ID` の `summary` で変更項目を確認してから実行し直してください。
+- If the configuration differs when the daemon receives the request, it returns `state_changed` and the changed fields without adding the run to the queue. **Run now** in `reveil ui` checks against the configuration in effect when you opened the confirmation dialog.
+- After accepting a manual run, the daemon checks again before launch, even if you omitted `--if-guard`. If the configuration changes while the run is queued, the daemon marks it `cancelled`, releases the lock, and sends a notification. Check `summary` in `show RUN_ID` for the changed fields before running it again.
 
-照合するのは展開後のプロンプト、起動前チェック、起点のブランチ、`timeout`、リソース、Tern セッションなどの実効値です。説明文や実行枠の空き状況は含みません。ブランチの先端のコミットや `inputs` に指定したファイルの内容を固定する機能ではありません。
+The check compares effective values such as the expanded prompt, checks before launch, base branch, `timeout`, resources, and Tern session. It excludes the description and slot availability. It does not pin the commit at the tip of the branch or the contents of files listed in `inputs`.
 
-応答を受け取れなかった `run` を安全に再試行するには、最初の要求から `--idempotency-key` を付けます。
+To safely retry a `run` request that did not get a response, include `--idempotency-key` starting with the first request.
 
 ```sh
 reveil --json run readme-check --idempotency-key deploy-20261222-1
 ```
 
-- 同じキーの要求は、最初に作った実行を返します。実行が終わった後や、デーモンの再起動後、設定の変更後も新しい実行は作りません。`replayed` は、既存の実行を返したときに `true` です。`status` で現在の状態を確認してください。
-- 同じキーでタスク、`--model`、`--thinking` を変えると `invalid_arguments` です。もう一度実行したいときは新しいキーを使います。キーに期限はありません。
-- キーは全タスクで共通です。先頭は ASCII 英数字、以降は ASCII 英数字と `-`、`_`、`.`、`:` で、最大 128 バイトです。
-- `--if-guard` と併用できます。要求が拒否されて実行を作らなかった場合、キーは使用済みになりません。`--dry-run` とは併用できません。
+- Requests with the same key return the original run. They do not create a new run after completion, after the daemon restarts, or after a configuration change. `replayed` is `true` when the request returns an existing run. Check `status` for its current state.
+- Reusing a key with a different task, `--model`, or `--thinking` returns `invalid_arguments`. Use a new key to run the task again. Keys do not expire.
+- Keys are shared across all tasks. Start with an ASCII letter or digit, followed by ASCII letters, digits, or the characters `-`, `_`, `.`, and `:`. The maximum length is 128 bytes.
+- You can combine `--idempotency-key` with `--if-guard`. If the daemon rejects the request without creating a run, the key remains unused. You cannot use it with `--dry-run`.
 
-次の操作でも、待機と状態の確認を組み合わせられます。
+You can also wait for a run and check its state before acting on it:
 
 ```sh
 reveil --json wait RUN_ID --timeout 30m
 reveil --json clear RUN_ID --if-status failed --if-segment 1
 ```
 
-`interrupt`、`clear`、`resume` は `--if-status` と `--if-segment` を単独でも併用でも指定できます。指定した値と操作時の状態が違えば、デーモンは操作せず `state_changed` を返します。たとえば `interrupt RUN_ID --if-status working` は、中断前の確認で承認待ちに変わっていれば `Esc` を送りません。`attention` や `show` で新しい状態を確認してから操作を選び直してください。
+`interrupt`, `clear`, and `resume` accept `--if-status` and `--if-segment` separately or together. If the state at the time of the operation does not match the specified values, the daemon returns `state_changed` without acting. For example, `interrupt RUN_ID --if-status working` does not send `Esc` if the run is waiting for approval by the time of the check. Check the new state with `attention` or `show` before choosing an action again.
 
-条件を省略しても、現在の状態で許されない操作はできません。たとえば、取り消した実行にもう一度 `interrupt` を指定しても、履歴は `cancelled` のままです。
+Omitting the conditions does not make an operation valid in a state that does not allow it. For example, attempting to `interrupt` a cancelled run again leaves its history status as `cancelled`.
 
-## モデルと推論レベルを一時的に変える
+## Override the model and thinking level for one run
 
-`run` に `--model` と `--thinking` を付けると、その実行だけに使います。設定ファイルは変わらず、次の定期実行や追加確認はタスクの設定で動きます。
+Pass `--model` or `--thinking` to `run` to override that setting for one run. This leaves the configuration file unchanged. The next scheduled run and any follow-ups use the task's settings.
 
 ```sh
 reveil run readme-check --thinking high --dry-run
 reveil run readme-check --thinking high
 ```
 
-- 省いた項目にはタスクの実効値を使います。`""` を渡した項目は指定を外し、omp の設定に任せます。
-- `--dry-run` の `model` と `thinking` は一時指定を反映した値です。omp の設定に任せる項目は `omp default` と表示します。`--json` では `null` です。`guard` はタスクの設定だけを照合します。`--if-guard` で実行するときも、同じ `--model` と `--thinking` を付けてください。
-- 結果は通常の手動実行と同じく、引き継ぎ、次回の予定、追加確認に反映されます。ただし `candidates` の判断は保存しません。
-- タスクの `fallback_chains` は一時指定したモデルにも適用されます。omp が別のモデルに切り替える場合があります。
-- `resume` は保存済みの会話を再開し、`--model` と `--thinking` を omp に渡し直しません。
+- If you omit an option, reveil uses the task's effective value. Pass `""` to unset that value for the run and let omp use its own configuration.
+- The `model` and `thinking` in `--dry-run` output reflect the overrides. A field left to omp appears as `omp default`, or `null` in `--json` output. The `guard` checks only the task's configuration. Pass the same `--model` and `--thinking` options when you run with `--if-guard`.
+- The result affects task memory, the next scheduled run, and follow-ups just as it does for a normal manual run. reveil does not save decisions about `candidates`.
+- The task's `fallback_chains` also apply to an overridden model. omp may switch to another model.
+- `resume` continues the saved conversation without passing `--model` or `--thinking` to omp again.
 
-`--model` の末尾に `:high` などを付けても、タスクに `thinking` があればその値も omp に渡します。推論レベルは `--thinking` で指定してください。
+If you append a suffix like `:high` to `--model`, reveil still passes the task's `thinking` value to omp if one is set. Use `--thinking` to specify the thinking level.
 
-使った指定は `reveil --json show RUN_ID --events-only` の最初のイベントの `settings` で確認できます。タスクの設定と同じ値を指定した場合は、通常の手動実行として扱うため `settings` は付きません。
+To see the overrides used, check `settings` on the first event from `reveil --json show RUN_ID --events-only`. If you specified the same values as the task's settings, reveil treats it as a normal manual run and omits `settings`.
 
-## 実行の終了を待つ
+## Wait for a run to finish
 
-`wait` は停止処理が終わるまで待ち、実行レコードを返します。終了コードは `success` / `no_changes` なら 0、`attention` なら 4、その他の結果は 1 です。制限時間（既定 30 分）を超えると `wait_timeout` で 124 を返します。待つのをやめるだけで、実行は中断しません。
+`wait` waits for shutdown processing to finish and returns the run record. The exit code is 0 for `success` or `no_changes`, 4 for `attention`, and 1 for other results. If the time limit (30 minutes by default) expires, the command returns `wait_timeout` and exits with code 124. This stops the wait, not the run.

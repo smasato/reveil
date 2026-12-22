@@ -1,22 +1,22 @@
-# 開発
+# Development
 
-Rust 2024 を使います。Rust、hk、pkl のバージョンは [mise.toml](../mise.toml) に固定しています。一部のテストは omp 拡張を `bun` で実行するため、`bun` を `PATH` に含めてください。
+reveil uses Rust 2024. [mise.toml](../mise.toml) pins the versions of Rust, hk, and pkl. Some tests use `bun` to run the omp extension, so make sure `bun` is on `PATH`.
 
-## タスク一覧
+## Tasks
 
-| コマンド | 内容 |
+| Command | Purpose |
 | --- | --- |
-| `mise run fmt` | Rust コードを整形 |
-| `mise run check` | 全ターゲットを型チェック |
-| `mise run clippy` | 警告をエラーとして Clippy を実行 |
-| `mise run test` | テストを実行 |
-| `mise run ci` | フォーマット確認、Clippy、テストを順に実行 |
+| `mise run fmt` | Format all Rust code. |
+| `mise run check` | Type-check all targets. |
+| `mise run clippy` | Run Clippy and treat warnings as errors. |
+| `mise run test` | Run the test suite. |
+| `mise run ci` | Check formatting, run Clippy, then run the tests. |
 
-`hk check` / `hk fix` も使えます。Git フックは自動インストールしません。`mise run deploy` は検証ではなく[常駐版の更新](daemon.md#常駐版の更新)です。
+You can also use `hk check` and `hk fix`. Git hooks aren't installed automatically. `mise run deploy` [updates the installed service](daemon.md#update-the-installed-service). It is not a verification command.
 
-## macOS SDK 27 環境でのビルド
+## Build with macOS SDK 27 installed
 
-macOS SDK 27 でリンクエラーになる環境では、次のパスに SDK 26.5 がインストールされている場合に限り、明示的に指定してビルドできます。
+If you encounter linker errors with macOS SDK 27 and have SDK 26.5 installed at the path below, you can select it explicitly for the build:
 
 ```sh
 SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk \

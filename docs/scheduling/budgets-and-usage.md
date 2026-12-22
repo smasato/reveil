@@ -1,26 +1,26 @@
-# 費用予算と使用量調整
+# Cost budgets and usage adjustments
 
-タスクごとの日次・週次の費用上限と、モデルプロバイダーの使用量に応じた自動調整を設定できます。
+You can set daily and weekly cost limits for each task and let reveil adjust the schedule based on model provider usage.
 
-## タスクごとの費用予算
+## Per-task cost budgets
 
-`[defaults]` または対象タスクに、米ドルで正の金額を指定します。日次・週次の片方だけでも構いません。タスクに書いた `budget` は既定の `budget` 全体を置き換えます。
+Specify positive amounts in US dollars under `[defaults]` or on the task. You can set either a daily or a weekly limit, or both. A task's `budget` replaces the entire default `budget`.
 
 ```toml
 budget = { daily_usd = 5, weekly_usd = 20 }
 ```
 
-予算の判定では、リクエストごとの費用を 0.000000001 米ドル単位に四捨五入してから合算します。たとえば 0.10 米ドルのリクエスト 10 件で 1 米ドルの上限に達します。集計はタスクの `timezone` に従い、日次は午前 0 時、週次は月曜の午前 0 時にリセットします。
+To check a budget, reveil rounds each request's cost to the nearest 0.000000001 US dollars before adding the costs together. For example, ten $0.10 requests reach a $1 limit. The totals follow the task's `timezone`. Daily totals reset at midnight, and weekly totals reset at midnight on Monday.
 
-どちらかの上限に達すると、その期間と上限ごとに 1 回通知します。両方が予算内になるまで、定期実行と次回指定は `skipped`、先取りは停止、追加確認は期限まで待機します。見送った定期実行は後でまとめて実行しません。
+When a limit is reached, reveil sends one notification per limit per period. Until spending is below both limits, reveil marks regular runs and runs with an overridden next time `skipped`, stops pulling runs forward, and leaves follow-up checks waiting until their deadlines. It does not make up skipped regular runs later.
 
-予算は新しい自動起動を止める設定です。進行中の実行は中断しません。手動の `run` と `resume` は可能で、その費用も含めます。会話の記録から確認できた金額を使うため、実際の請求額の上限は保証しません。
+Budgets stop new automatic runs but don't interrupt runs already in progress. You can still use `run` and `resume` manually, and their costs count toward the budget. reveil uses the costs it can read from conversation records, so a budget does not guarantee a cap on your actual bill.
 
-`reveil --json status` の `budgets.<タスクキー>` で `limits`、`spent`、`state` を確認できます。`checking` は集計待ち、`available` は予算内、`exceeded` は上限到達です。`spent.incomplete` が `true` の場合は単価不明や会話の欠落などがあり、金額は下限です。Tern では **Task budgets** に表示します。見送った実行は `reveil --json history --reason budget_exceeded` で調べられます。
+In `reveil --json status`, check `budgets.<task key>` for `limits`, `spent`, and `state`. `checking` means totals are pending, `available` means the task is within budget, and `exceeded` means it has reached a limit. If `spent.incomplete` is `true`, some prices may be unknown or conversations may be missing, so the amount is a lower bound. In Tern, see **Task budgets**. To inspect skipped runs, use `reveil --json history --reason budget_exceeded`.
 
-## 使用量に合わせた先送りと先取り
+## Defer or pull runs forward based on usage
 
-`config.toml` に `[usage]` を追加すると、デーモンが `omp usage --json` の残量とリセット時刻を見て実行時刻を調整します。省略時は調整しません。
+Add `[usage]` to `config.toml` to let the daemon adjust run times using the remaining capacity and reset times reported by `omp usage --json`. Without this section, the daemon leaves run times unchanged.
 
 ```toml
 [usage]
@@ -42,29 +42,29 @@ pull_within = "24h"
 pull_min_remaining = 30
 ```
 
-`command`、`refresh`、`defer_margin`、`pull_lookahead` は上の値が既定です。`refresh` は 1 分以上です。`advisor_provider` は任意で、`advisor_model` 未指定時の判定にだけ使います。omp のモデル設定は変更しません。
+The values above are the defaults for `command`, `refresh`, `defer_margin`, and `pull_lookahead`. `refresh` must be at least one minute. `advisor_provider` is optional and is used for these checks only when `advisor_model` is unset. It does not change omp's model settings.
 
-`windows` には `<provider>/<scope.windowId>` を 1 件以上指定します。割合はすべて使用済みではなく**残りのパーセント**（0～100）です。`model` と `advisor_model` の `/` より前をプロバイダー名として照合します。メインの `model` が未指定なら、通常の omp 設定からプロバイダーを推測して先送りすることはありません。
+Specify at least one `<provider>/<scope.windowId>` under `windows`. All percentages are **percent remaining** (0 to 100), not percent used. reveil matches provider names against the part of `model` and `advisor_model` before the `/`. If the main `model` is unset, reveil does not infer a provider from omp's normal settings to decide whether to defer a run.
 
-設定にない枠、モデル固有の上限、リセット時刻がない上限は使いません。読み取りに失敗した場合や、結果が `refresh` の 3 倍より古い場合は、新たな先送り・先取りを行いません。エラーは `reveil --json status` の `usage.error` で確認できます。
+reveil ignores unconfigured windows, model-specific limits, and limits without reset times. If it can't read usage or the result is older than three times `refresh`, it does not defer or pull forward any new runs. Check `usage.error` in `reveil --json status` for errors.
 
-### 先送り
+### Defer runs
 
-予定の実行を始めるとき、メインモデルのどのアカウントにも `defer_below` 未満の枠があれば、その回を `skipped` にします。いずれかのアカウントで不足した枠がすべてリセットされる最も早い時刻に `defer_margin` を足し、[次回の予定](index.md#次回実行の変更)に設定します。`task list` で `usage:` から始まる理由を確認でき、`task reschedule TASK --clear` で取り消せます。
+When a scheduled run is about to start, reveil marks it `skipped` if every account for the main model has at least one window below `defer_below`. It finds the earliest time when all low windows on any one account will have reset, adds `defer_margin`, and sets that as the [next run time](index.md#reschedule-the-next-run). `task list` shows the reason, which starts with `usage:`. To cancel the override, use `task reschedule TASK --clear`.
 
-キューで待っている間に `reveil task reschedule` で次回の時刻を指定した場合も、先送りの条件を満たせば待機中の回は `skipped` になります。ただし、手動で指定した次回の時刻は変更しません。
+If you set the next run time with `reveil task reschedule` while a run is queued, reveil still marks the queued run `skipped` if it meets the deferral conditions. It leaves the manually selected next run time unchanged.
 
-advisor の残量だけでは先送りしません。手動の `run` と `usage_defer = false` のタスクも先送りしません。
+Low advisor capacity alone does not trigger deferral. reveil also does not defer manual `run` requests or tasks with `usage_defer = false`.
 
-### 先取り
+### Pull runs forward
 
-リセットまでが `pull_within` 以内で、残量が `pull_min_remaining` 以上の枠があるとき、次の予定が `pull_lookahead` 以内のタスクを早めに実行します。`pull_within` と `pull_min_remaining` は対で指定します。
+If a window resets within `pull_within` and has at least `pull_min_remaining` percent remaining, reveil can run tasks whose next occurrence is within `pull_lookahead` ahead of schedule. Set `pull_within` and `pull_min_remaining` together.
 
-- メインモデルと advisor のうち、レポートに載っているプロバイダーごとに、どの枠も `defer_below` を下回らず、すべての `pull_floor` を満たすアカウントが必要です。レポートにないプロバイダーは、`pull_floor` の指定がなければ判定から外し、指定があれば先取りしません。
-- `pull_floor` を指定した枠がレポートにない場合も先取りしません。上の例では 7 日枠に余裕があっても、5 時間枠の残りが 50% 未満なら先取りしません。
-- 有効なタスクを予定の近い順に選びます。実行中と待機中の分を除いて、全体と必要なリソースの両方に空きがある場合だけ起動します。同じ枠の同じリセットまでに先取りするのは 1 タスクにつき 1 回です。
-- 開始前にメインモデルの残量が不足した場合は、先取り分だけを `skipped` にします。次回の予定は変更しません。
+- For each provider used by the main model or advisor that appears in the report, reveil needs an account where no window is below `defer_below` and every `pull_floor` is met. If a provider is missing from the report, reveil excludes it from the check if it has no `pull_floor`; otherwise it does not pull the run forward.
+- reveil also does not pull a run forward if a window with a configured `pull_floor` is missing from the report. In the example above, a run won't start early if the five-hour window has less than 50% remaining, even if the seven-day window has room.
+- reveil considers enabled tasks in order of their next scheduled time. It starts a run early only if there is room under both the global limit and the required resource limits after accounting for active and queued runs. It pulls each task forward at most once per window and reset time.
+- If the main model has too little capacity before the run starts, reveil marks only the early run `skipped`. The next scheduled time stays unchanged.
 
-先取りで **omp への指示の送信段階まで進んだ場合**、`pull_lookahead` 内の最初の通常予定は `skipped` になります。イベントに `occurrence covered by an early run`、要約に先取りした実行の ID が残ります。起動前チェックで終了した場合は通常予定を残します。ただし準備中に予定が来た場合は、同じタスクの重複として扱います。
+If the early run **reaches the stage where reveil sends instructions to omp**, reveil marks the first regular occurrence within `pull_lookahead` as `skipped`. The event says `occurrence covered by an early run`, and the summary includes the early run's ID. If the early run ends during preflight, reveil keeps the regular occurrence. If that occurrence comes due while the early run is still being prepared, reveil treats it as an overlapping run of the same task.
 
-先取りは RRULE を変えず、変更済みの次回実行も置き換えません。先取りした実行がレポートで指定した `next_run` は無視します。omp が次回の時刻を決めるタスクや、予定より早く始めたくないタスクには `pull = false` を指定してください。
+Pulling a run forward does not change the RRULE or replace an existing next run override. reveil ignores `next_run` in an early run's report. Set `pull = false` for tasks where omp sets the next run time or where runs should never start ahead of schedule.

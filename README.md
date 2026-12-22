@@ -1,32 +1,32 @@
 <h1 align="center">
-  <img src="docs/public/reveil.svg" alt="reveil のロゴ" width="160" height="160">
+  <img src="docs/public/reveil.svg" alt="reveil logo" width="160" height="160">
   <br>
   reveil
 </h1>
 
 <p align="center">
-  <a href="docs/installing.md#必要なもの"><img alt="macOS" src="https://img.shields.io/badge/platform-macOS-416B78?style=for-the-badge"></a>
-  <a href="Cargo.toml"><img alt="Rust 1.95 以上" src="https://img.shields.io/badge/Rust-1.95%2B-A44C30?style=for-the-badge"></a>
+  <a href="docs/installing.md#requirements"><img alt="macOS" src="https://img.shields.io/badge/platform-macOS-416B78?style=for-the-badge"></a>
+  <a href="Cargo.toml"><img alt="Rust 1.95 or later" src="https://img.shields.io/badge/Rust-1.95%2B-A44C30?style=for-the-badge"></a>
 </p>
 
-<p align="center"><strong>手元の Mac で omp の定期実行を管理する CLI</strong></p>
+<p align="center"><strong>A CLI for scheduling omp runs on your Mac</strong></p>
 
 <p align="center">
-  <a href="docs/installing.md">インストール</a> ·
-  <a href="docs/getting-started.md">クイックスタート</a> ·
+  <a href="docs/installing.md">Installation</a> ·
+  <a href="docs/getting-started.md">Quickstart</a> ·
   <a href="docs/cli/index.md">CLI</a> ·
-  <a href="docs/dashboard.md">ダッシュボード</a> ·
-  <a href="docs/README.md">ドキュメント</a>
+  <a href="docs/dashboard.md">Dashboard</a> ·
+  <a href="docs/README.md">Documentation</a>
 </p>
 
 > [!CAUTION]
-> **reveil は私が自分のために作っているツールです。**
-> 私の開発環境や作業手順に合わせており、第三者の利用は想定していません。
+> **I built reveil for my own use.**
+> It's tailored to my development environment and workflow and isn't intended for general use.
 
-## reveil とは
+## What is reveil?
 
-reveil は、指定した時刻にリポジトリごとのプロンプトを omp に渡すスケジューラです。
-たとえば、平日の朝 9 時に README と `Cargo.toml` の Rust 要件を照合するタスクを、`~/.config/reveil/config.toml` にこう書けます。
+reveil sends repository-specific prompts to omp on a schedule.
+For example, add this task to `~/.config/reveil/config.toml` to compare the Rust requirements in the README and `Cargo.toml` every weekday at 9:00 a.m.:
 
 ```toml
 [tasks.rust-version]
@@ -38,24 +38,24 @@ rrule = "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"
 dtstart = "2026-01-05T09:00:00"
 sources = ["Cargo.toml", "README.md"]
 prompt = """
-Cargo.toml の rust-version と README.md の Rust 要件を比べてください。
-異なる場合は両方の値と該当箇所を報告してください。ファイルは変更しないでください。
+Compare the Rust version requirements in Cargo.toml and README.md.
+If they differ, report both values and their locations. Do not modify any files.
 """
 ```
 
-- [変更があるときだけ実行する](docs/scheduling/preflight.md#対象ファイルに変更があるときだけ実行する)。前回の確認後に対象ファイルもタスクの内容も変わっていなければ、`sources` の指定により omp の起動を省きます。
-- [専用の worktree で作業する](docs/runs/index.md#作業場所とブランチ)。この例では `origin/main` を fetch し、取得したコミットから作業を始めます。手元の未コミットの変更は含みません。
-- [Tern で結果を確認する](docs/dashboard.md)。reveil は実行ごとにタブを開き、結果と会話を保存します。承認や返答が必要なときはタブを残し、macOS に通知します。
+- [Run only when files change](docs/scheduling/preflight.md#run-only-when-matching-files-change). With `sources` set, reveil skips starting omp if neither the files nor the task definition have changed since the last check.
+- [Work in a dedicated worktree](docs/runs/index.md#worktree-and-branch). In this example, reveil fetches `origin/main` and starts from the fetched commit. Your local uncommitted changes stay out of the run.
+- [Review results in Tern](docs/dashboard.md). reveil opens a tab for each run and saves the result and conversation. If omp needs approval or a reply, reveil leaves the tab open and sends a macOS notification.
 
-依存関係の更新や PR の作成もプロンプトで指示できます。専用の PR・CI ワークフローや Web UI はありません。
+You can also prompt omp to update dependencies or open a pull request. reveil has no dedicated PR or CI workflow and no web UI.
 
-## クイックスタート
+## Quickstart
 
-macOS、起動済みの Tern、認証済みの `omp`、Worktrunk（`wt`）が必要です。前提条件の詳細は[インストール](docs/installing.md)を参照してください。
+You'll need macOS, a running instance of Tern, an authenticated `omp` installation, and Worktrunk (`wt`). See [Installation](docs/installing.md) for the full requirements.
 
-### 1. ソースからビルドする
+### 1. Build from source
 
-`~/.local/bin` を `PATH` に含め、このリポジトリのルートで実行します。
+Add `~/.local/bin` to `PATH`, then run these commands from the root of this repository:
 
 ```sh
 mise trust
@@ -66,9 +66,9 @@ install -m 755 target/release/reveil "$HOME/.local/bin/reveil"
 reveil --version
 ```
 
-### 2. タスクを作る
+### 2. Create a task
 
-`README.md` がある対象リポジトリのルートで実行します。`~/.config/reveil/config.toml` が既にある場合は `init` を省きます。
+Run these commands from the root of a target repository that contains `README.md`. Skip `init` if `~/.config/reveil/config.toml` already exists.
 
 ```sh
 reveil config init
@@ -76,16 +76,16 @@ reveil task add readme-check \
   --repo "$PWD" --base-remote origin --base-branch main \
   --timezone Asia/Tokyo --rrule "FREQ=DAILY" --dtstart "2026-01-01T09:00:00" \
   --timeout 10m \
-  --prompt "README.md だけを読み、セットアップ手順を日本語で短く要約してください。
-ファイルの変更、スクリプトの実行、インストール、コミット、push はしないでください。
-確認できたら no_changes で報告し、summary に要約を入れてください。
-確認できなければ成功扱いにせず、理由を報告してください。"
+  --prompt "Read only README.md and briefly summarize the setup instructions in Japanese.
+Do not modify files, run scripts, install anything, commit, or push.
+If you can verify the instructions, report no_changes and use the summary field for your response.
+Otherwise, explain why you could not verify them instead of reporting success."
 reveil config check
 ```
 
-### 3. デーモンを起動して 1 回試す
+### 3. Start the daemon and run the task once
 
-別のターミナルで `reveil daemon run` を起動したままにし、元のターミナルで手動実行します。表示された `id` で `RUN_ID` を置き換えてください。
+In a second terminal, start `reveil daemon run` and leave it running. Back in the original terminal, run the task and replace `RUN_ID` with the `id` it prints.
 
 ```sh
 reveil run readme-check
@@ -93,46 +93,46 @@ reveil wait RUN_ID
 reveil show RUN_ID
 ```
 
-### 4. 定期実行を有効にする（任意）
+### 4. Enable scheduled runs (optional)
 
 ```sh
 reveil task enable readme-check
 reveil task list
 ```
 
-詳しい手順と解説は[クイックスタート](docs/getting-started.md)、ログイン時の自動起動は[launchd による常駐](docs/daemon.md)を参照してください。
+See the [Quickstart](docs/getting-started.md) for a walkthrough. To start the daemon automatically at login, see [Run the daemon with launchd](docs/daemon.md).
 
-## よく使うコマンド
+## Common commands
 
-| コマンド | 目的 |
+| Command | Purpose |
 | --- | --- |
-| `reveil task list` | タスクを次回の実行時刻順に見る |
-| `reveil task show TASK` | 設定、展開後のプロンプト、次回の予定、最終確認、直近 10 件の履歴を見る |
-| `reveil run TASK --dry-run` | 起動せずにキューに追加できるか調べ、`guard` を得る |
-| `reveil run TASK` | 定期実行の有効・無効を問わず 1 回実行する |
-| `reveil status` | 実行枠、キュー、追跡中の実行、設定エラーを調べる |
-| `reveil attention` | 人の対応が必要な実行と、可能な操作を見る |
-| `reveil history [TASK] [--limit N]` | 新しい順に履歴を見る。既定は 20 件 |
-| `reveil show RUN_ID` | 結果、作業場所、成果物、時系列のイベントを見る |
-| `reveil interrupt RUN_ID` | 未開始なら取り消し、開始後なら中断する |
-| `reveil resume RUN_ID` | 同じ worktree と会話で作業を再開する |
-| `reveil clear RUN_ID` | 作業を再開せず、同じタスクの次の実行を許可する |
-| `reveil ui` | [Tern のダッシュボード](docs/dashboard.md)を開く |
-| `reveil fleet dashboard` | [複数の Worker の状況](docs/fleet.md#cli-で-fleet-を監視する)をターミナルで監視する |
-| `reveil doctor` | 設定、常駐環境、ツール、Tern への接続を[診断する](docs/troubleshooting.md) |
-| `reveil cleanup list` | [残った worktree](docs/runs/recovery.md#残った-worktree-を調べる) の場所、経過時間、理由、関連 PR を見る |
+| `reveil task list` | List tasks in order of their next scheduled run. |
+| `reveil task show TASK` | Show the configuration, expanded prompt, upcoming runs, last check, and 10 most recent runs. |
+| `reveil run TASK --dry-run` | Check whether the run can be queued and get a `guard` without starting it. |
+| `reveil run TASK` | Queue a manual run even if scheduling is disabled. |
+| `reveil status` | Inspect run slots, the queue, tracked runs, and configuration errors. |
+| `reveil attention` | List runs that need human input and the actions available for each. |
+| `reveil history [TASK] [--limit N]` | List runs newest first. The default limit is 20. |
+| `reveil show RUN_ID` | Inspect the result, working directory, artifacts, and event timeline. |
+| `reveil interrupt RUN_ID` | Cancel a queued run or interrupt one already in progress. |
+| `reveil resume RUN_ID` | Resume work in the same worktree and conversation. |
+| `reveil clear RUN_ID` | Allow the next run of the same task without resuming this one. |
+| `reveil ui` | Open the [Tern dashboard](docs/dashboard.md). |
+| `reveil fleet dashboard` | [Monitor multiple workers](docs/fleet.md#monitor-fleet-from-the-cli) in the terminal. |
+| `reveil doctor` | [Diagnose problems](docs/troubleshooting.md) with the configuration, service environment, tools, and Tern connection. |
+| `reveil cleanup list` | Inspect [remaining worktrees](docs/runs/recovery.md#inspect-leftover-worktrees), their age, why they remain, and related PRs. |
 
-主なコマンド一覧、デーモン要否、`--json` 出力の仕様は[CLI リファレンス](docs/cli/index.md)を参照してください。全サブコマンドとオプションは `reveil --help` または `reveil COMMAND --help` で確認できます。
+See the [CLI reference](docs/cli/index.md) for common commands, daemon requirements, and `--json` output. Use `reveil --help` or `reveil COMMAND --help` for the full list of subcommands and options.
 
-## ドキュメント
+## Documentation
 
-| 分類 | ガイド |
+| Topic | Guides |
 | --- | --- |
-| はじめに | [インストール](docs/installing.md) · [クイックスタート](docs/getting-started.md) · [シェル補完](docs/shell-setup.md) |
-| 設定 | [設定](docs/configuration.md) · [設定項目リファレンス](docs/configuration/reference.md) · [タスクファイルとスニペット](docs/configuration/tasks-and-snippets.md) |
-| スケジュールと実行制御 | [スケジュール](docs/scheduling/index.md) · [起動前チェックと差分判定](docs/scheduling/preflight.md) · [引き継ぎと追加確認](docs/scheduling/continuity.md) · [同時実行とロック](docs/scheduling/concurrency.md) · [費用予算と使用量調整](docs/scheduling/budgets-and-usage.md) |
-| 実行と復旧 | [Tern での実行](docs/runs/index.md) · [結果・復旧・片付け](docs/runs/recovery.md) |
-| ダッシュボードと Fleet | [Tern のダッシュボード](docs/dashboard.md) · [Tern の Worker と Fleet](docs/fleet.md) |
-| CLI と自動化 | [CLI リファレンス](docs/cli/index.md) · [スクリプト実行と条件付き操作](docs/cli/automation.md) · [実績分析・予測・レポート](docs/cli/analytics.md) |
-| 運用とヘルプ | [launchd による常駐](docs/daemon.md) · [保存先とデータ互換性](docs/directories.md) · [通知](docs/notifications.md) · [トラブルシューティング](docs/troubleshooting.md) |
-| 開発 | [開発](docs/development.md) · [ドキュメント目次](docs/README.md) |
+| Getting started | [Installation](docs/installing.md) · [Quickstart](docs/getting-started.md) · [Shell completion](docs/shell-setup.md) |
+| Configuration | [Configuration](docs/configuration.md) · [Configuration reference](docs/configuration/reference.md) · [Task files and snippets](docs/configuration/tasks-and-snippets.md) |
+| Scheduling and run controls | [Scheduling](docs/scheduling/index.md) · [Preflight checks and change detection](docs/scheduling/preflight.md) · [Task memory and follow-ups](docs/scheduling/continuity.md) · [Concurrency and locks](docs/scheduling/concurrency.md) · [Cost budgets and usage adjustments](docs/scheduling/budgets-and-usage.md) |
+| Runs and recovery | [Running tasks in Tern](docs/runs/index.md) · [Results, recovery, and cleanup](docs/runs/recovery.md) |
+| Dashboard and Fleet | [Tern dashboard](docs/dashboard.md) · [Tern workers and Fleet](docs/fleet.md) |
+| CLI and automation | [CLI reference](docs/cli/index.md) · [Scripting and conditional operations](docs/cli/automation.md) · [Run analytics, forecasts, and reports](docs/cli/analytics.md) |
+| Operations and support | [Run the daemon with launchd](docs/daemon.md) · [Storage paths and data compatibility](docs/directories.md) · [Notifications](docs/notifications.md) · [Troubleshooting](docs/troubleshooting.md) |
+| Development | [Development](docs/development.md) · [Documentation index](docs/README.md) |

@@ -1,17 +1,17 @@
-# シェル補完
+# Shell completion
 
-`reveil completion SHELL` で補完スクリプトを出力します。対応シェルは `bash`、`elvish`、`fish`、`nu`、`powershell`、`zsh` です。
+`reveil completion SHELL` prints a completion script for `bash`, `elvish`, `fish`, `nu`, `powershell`, or `zsh`.
 
-## zsh での設定例
+## Set up zsh
 
-たとえば次のように補完ファイルを作ります。
+Create a completion file:
 
 ```sh
 mkdir -p "$HOME/.zfunc"
 reveil completion zsh > "$HOME/.zfunc/_reveil"
 ```
 
-`~/.zshrc` で `compinit` より前に `fpath` を設定し、新しいシェルを開きます。既に `compinit` を呼んでいる場合は 1 行目だけ追加します。
+Set `fpath` before `compinit` in `~/.zshrc`, then open a new shell. If you already call `compinit`, add only the first line.
 
 ```zsh
 fpath=("$HOME/.zfunc" $fpath)
@@ -19,12 +19,12 @@ autoload -Uz compinit
 compinit
 ```
 
-## 動的補完の動作
+## How dynamic completion works
 
-補完は設定と SQLite を直接読みます。デーモンは不要です。`--config` / `--state-dir` を使う場合は、補完したい引数より前に指定してください。
+Completion reads the configuration and SQLite database directly. It doesn't need a running daemon. If you use `--config` or `--state-dir`, put them before the argument you want to complete.
 
-- `task enable` は無効なタスク、`task disable` は有効なタスクを候補にします。`run` は両方、`history` は設定から削除したタスクも対象です。
-- `task reschedule --clear` の後では、現在も有効な変更があるタスクだけを候補にします。
-- `task follow-up cancel TASK` の後では予約中のキーを、`TASK KEY --if-reservation` の後ではその予約 ID を補完します。
-- `resume`、`interrupt`、`clear` は操作に応じて実行 ID を絞ります。`lock release NAME --run` ではそのロックの保持者を補完します。
-- `config set` / `task set` は編集できるキーと、真偽値や `thinking` の候補を表示します。`run --thinking` も推論レベルを補完します。`task add --file` は既存のタスクファイル名を補完します。`repo` に相対パスを入力して補完すると、設定に保存できる絶対パスを提示します。
+- `task enable` suggests disabled tasks, and `task disable` suggests enabled tasks. `run` suggests both. `history` also includes tasks removed from the configuration.
+- After `task reschedule --clear`, completion lists only tasks with an active schedule override.
+- After `task follow-up cancel TASK`, completion suggests keys for pending follow-ups. After `TASK KEY --if-reservation`, it suggests the matching reservation ID.
+- `resume`, `interrupt`, and `clear` suggest only run IDs eligible for that action. `lock release NAME --run` suggests the run that holds the lock.
+- `config set` and `task set` suggest editable keys and values for booleans and `thinking`. `run --thinking` also suggests reasoning levels. `task add --file` suggests existing task filenames. If you enter a relative path for `repo`, completion suggests an absolute path you can save in the configuration.

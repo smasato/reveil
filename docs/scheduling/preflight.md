@@ -1,18 +1,18 @@
-# 起動前チェックと差分判定
+# Preflight checks and change detection
 
-omp に依頼する前に、実行できる状態か、作業対象があるかをシェルコマンドやファイル差分で判定できます。
+Before starting omp, you can use shell commands and file diffs to check whether a run can start and whether there is work to do.
 
-## チェックの段階と先行枠
+## Check stages and dedicated slots
 
-| 設定 | 実行場所とタイミング | 1 コマンドの上限 | 実行ディレクトリ内のログ |
+| Setting | Where and when it runs | Limit per command | Log in the run directory |
 | --- | --- | --- | --- |
-| `probe` | `repo`。実行枠と `resources` の確保前に先行枠で実行 | 60 秒 | `probe.log` |
-| `preflight` | `repo`。`resources` が空なら先行枠、`resources` ありなら確保後に実行 | 60 秒 | `preflight.log` |
-| `worktree_preflight` | 新しい worktree。`wt` のフック完了後、タブ作成前 | 5 分 | `worktree-preflight.log` |
+| `probe` | In `repo`, in a dedicated preflight slot before acquiring a run slot and `resources` | 60 seconds | `probe.log` |
+| `preflight` | In `repo`, in a dedicated preflight slot if `resources` is empty, or after acquiring `resources` otherwise | 60 seconds | `preflight.log` |
+| `worktree_preflight` | In the new worktree, after the `wt` hooks finish and before creating a tab | 5 minutes | `worktree-preflight.log` |
 
-`settings.max_preflight_concurrent`（既定値 `2`）が 1 以上のとき、対象となるチェック（`probe`、`resources` を宣言していないタスクの `preflight`、および後続チェックがないタスクの `sources` 比較）は、実行枠（`max_concurrent`）が空いているかどうかにかかわらず専用の先行枠で先に実行されます。`max_preflight_concurrent = 0` にすると先行枠を使わず、実行枠と `resources` の確保後にまとめて実行します。
+When `settings.max_preflight_concurrent` is at least 1 (the default is `2`), eligible checks run first in dedicated preflight slots, whether or not a run slot (`max_concurrent`) is free. Eligible checks include `probe`, `preflight` for tasks that do not declare `resources`, and `sources` comparisons for tasks with no later checks. Set `max_preflight_concurrent = 0` to disable dedicated slots and run these checks together after acquiring a run slot and `resources`.
 
-たとえば、更新候補があるときだけ共有ブラウザを使う場合は、候補を探す処理とブラウザの確認を分けます。
+For example, if you only need a shared browser when there are updates to consider, check for updates separately from checking the browser:
 
 ```toml
 resources = ["browser"]
@@ -20,43 +20,43 @@ probe = ["$HOME/.config/reveil/bin/find-updates"]
 preflight = ["$HOME/.config/reveil/bin/check-browser"]
 ```
 
-`find-updates` が `10` を返せば実行枠もブラウザも確保せずに終了します。通過した実行はキューに残って全体枠と `browser` の空きを待ち、本起動時に `check-browser` を実行します。
+If `find-updates` returns `10`, the run ends without acquiring a run slot or the browser. If the check passes, the run stays queued until both a run slot and `browser` are available, then runs `check-browser` at startup.
 
-- **待機中の鮮度**: 先行枠で実行した `probe` や `resources` なしの `preflight` は、通過後にキューで長く待った場合でも本起動時に再実行しません。そのため、チェック結果は待機中に古くなることがあります。共有リソースを使う操作や作業直前に再確認したい条件は、`resources` を宣言したタスクの `preflight` または `worktree_preflight` に置いてください。
-- **`sources` の先行比較と再取得**: `sources` を先行枠で比較して通過した場合、fetch した起点コミットは 60 秒以内であれば本起動に再利用し、それを超えた場合は本起動時に再 fetch します。いずれの場合も、実際に worktree を作成する起点コミットに対して候補選択と `sources` 判定を確定します。
-- **リポジトリ排他と時間切れ**: 同じリポジトリの `probe`、`preflight`、reveil の fetch は同時に実行しません。先行枠はリポジトリロックを非待機で取得し、ほかの実行がロック中のリポジトリは飛ばして空いているリポジトリを先に処理します。先行チェック全体が `timeout` や開始期限を超えた場合はタスクをロックせず `skipped` にします。
+- **Freshness while queued.** reveil does not repeat a `probe` or a `preflight` without `resources` at startup if it passed in a dedicated slot, even after a long wait in the queue. The result can go stale while the run waits. Put operations that use shared resources, or conditions you want to recheck just before work begins, in `preflight` on a task that declares `resources`, or in `worktree_preflight`.
+- **Early `sources` comparisons and refetching.** If a `sources` comparison passes in a dedicated slot, reveil reuses the fetched base commit at startup if it was fetched within the last 60 seconds. Otherwise it fetches again. Either way, reveil finalizes candidate selection and the `sources` comparison against the base commit it actually uses to create the worktree.
+- **Repository locking and time limits.** For a given repository, reveil never runs `probe`, `preflight`, and its own fetch concurrently. A dedicated slot tries to acquire the repository lock without waiting. If another run holds the lock, it moves on to an available repository. If early checks as a whole exceed `timeout` or the start deadline, reveil marks the run `skipped` without locking the task.
 
-`probe` と `preflight` は元のチェックアウトで動きます。最新のリモートの内容で判断するには、たとえば `worktree_preflight = ["test -f README.md || exit 10"]` とします。
+`probe` and `preflight` run in the original checkout. To check the latest remote contents, use `worktree_preflight`, for example `worktree_preflight = ["test -f README.md || exit 10"]`.
 
-各コマンドはデーモンの環境で `/bin/sh -c` により順に実行します。`worktree_preflight` にはリポジトリ排他がないため、その中で起点のブランチを fetch しないでください。
+reveil runs each command in order with `/bin/sh -c` in the daemon's environment. `worktree_preflight` does not hold the repository lock, so do not fetch the base branch from it.
 
-## 終了コードと環境変数
+## Exit codes and environment variables
 
-| 終了コード | その回の扱い |
+| Exit code | Effect on the run |
 | --- | --- |
-| `0` | 次のチェックへ進む |
-| `10` | 作業対象なし。残りのチェックと omp を実行せず `no_changes`。通知なし |
-| `11` | 判定不能。残りのチェックを続け、すべて通ればキーや `sources` が同じでも omp を起動 |
-| その他・時間切れ | 残りのチェックと omp を実行せず `skipped`。失敗したコマンドと出力末尾を `summary` に残して通知 |
+| `0` | Continue to the next check |
+| `10` | No work to do. Skip the remaining checks and omp, and record `no_changes` without sending a notification |
+| `11` | Inconclusive. Continue with the remaining checks. If they all pass, start omp even if the key or `sources` are unchanged |
+| Other code or timeout | Skip the remaining checks and omp, and record `skipped`. Include the failed command and the end of its output in `summary`, and send a notification |
 
-チェックで終了しても同じタスクはブロックしません。作成済みの worktree は片付けます。定期実行、手動の `run`、追加確認でチェックしますが、`resume` やタブでの続行時には実行しません。
+A run that ends during checks does not block future runs of the same task. reveil cleans up any worktree it already created. Checks run on scheduled runs, manual `run` invocations, and follow-ups. They do not run on `resume` or when you continue in a tab.
 
-外部 API から対象を取得できず、omp に判断を任せたい場合は `exit 11` を使います。後続のチェックが `10` やエラーを返した場合は、その結果で止まります。以前 `11` をエラーとして使っていたチェックは、停止させるなら `1` などに変更してください。
+If an external API cannot provide the items to check and you want omp to decide what to do, use `exit 11`. If a later check returns `10` or an error, the run stops with that result. If an existing check used `11` as an error and should still stop the run, change it to another code such as `1`.
 
-どの段階のチェックでも次の環境変数を使えます。該当する情報がない変数は未設定です。
+The following environment variables are available at every check stage. A variable is unset if the information does not apply.
 
-| 環境変数 | 内容 |
+| Environment variable | Contents |
 | --- | --- |
-| `REVEIL_RUN_ID` / `REVEIL_TASK_ID` | 今回の実行 ID とタスクキー |
-| `REVEIL_TRIGGER` | `regular`、`manual`、`rescheduled`、`pulled_forward`、`follow_up` のいずれか |
-| `REVEIL_FOLLOW_UP_KEY` / `REVEIL_FOLLOW_UP_REF` | 追加確認のキーと、指定があれば参照先 |
-| `REVEIL_MEMORY_PATH` | 引き継ぎがある場合に、起動時点の `task memory show` の内容を JSON で保存したファイル。[実行内容の変更前](continuity.md#次の実行に判断を残す)に書かれた引き継ぎは渡さない |
-| `REVEIL_PREFLIGHT_KEY` | チェックが比較用のキーを書き込むファイルのパス |
-| `REVEIL_CANDIDATES` | チェックが個別に調べる候補の JSON 配列を書き込むファイルのパス |
+| `REVEIL_RUN_ID` / `REVEIL_TASK_ID` | The current run ID and task key |
+| `REVEIL_TRIGGER` | One of `regular`, `manual`, `rescheduled`, `pulled_forward`, or `follow_up` |
+| `REVEIL_FOLLOW_UP_KEY` / `REVEIL_FOLLOW_UP_REF` | The follow-up key and, if specified, its reference |
+| `REVEIL_MEMORY_PATH` | If the task has memory, the path to a JSON file with the contents of `task memory show` at startup. reveil does not pass memory written [before the task's execution settings changed](continuity.md#leave-a-decision-for-the-next-run) |
+| `REVEIL_PREFLIGHT_KEY` | The path where the check writes a key for comparison |
+| `REVEIL_CANDIDATES` | The path where the check writes a JSON array of candidates to investigate individually |
 
-## 候補ごとに調査結果を記録する
+## Record findings for each candidate
 
-一覧から毎回一部だけ調べる場合は、一覧全体を 1 つのキーにせず、候補ごとに識別子 `key` と、再調査が必要な変化を表す `fingerprint` を渡します。次の例では、チェックが `$REVEIL_CANDIDATES` に 2 件を書き、`0` で終了します。
+If you only investigate part of a list each time, give each candidate its own `key` and a `fingerprint` that changes whenever the candidate needs another look. Do not use one key for the entire list. In this example, the check writes two entries to `$REVEIL_CANDIDATES` and exits with `0`:
 
 ```json
 [
@@ -65,70 +65,70 @@ preflight = ["$HOME/.config/reveil/bin/check-browser"]
 ]
 ```
 
-配列は UTF-8 で 64 KiB、512 件まで。`key` は一覧内で一意にします。両方の文字列は各 1〜256 バイトで、前後の空白と制御文字は使えません。たとえばファイルの内容と CI の結果に基づいて判断するなら、両方を `fingerprint` に含めてください。
+The UTF-8 array can contain up to 64 KiB and 512 entries. Each `key` must be unique within the list. Both strings must be 1 to 256 bytes long, with no leading or trailing whitespace or control characters. For example, if the decision depends on both the contents of a file and its CI results, include both in the `fingerprint`.
 
-reveil は未調査の候補だけを元の順序で `pending-candidates.json` に書き、ファイルの場所を omp に伝えます。チェックのログには調査済みの候補も含まれます。omp は `success` または `no_changes` の `result.json` に、判断が済んだ分だけを報告します。
+reveil writes only uninvestigated candidates to `pending-candidates.json`, in their original order, and tells omp where to find the file. The check log includes candidates you have already investigated. In `result.json` with an outcome of `success` or `no_changes`, omp reports only the candidates it reached a decision on.
 
 ```json
 {
   "outcome": "no_changes",
-  "summary": "a.ts は修正不要。b.ts は未調査。",
+  "summary": "a.ts does not need changes. b.ts has not been investigated.",
   "artifacts": [],
   "candidates": [
-    {"key":"src/a.ts","decision":"入力の上限は呼び出し側で検証済み","recheck_after":"7d"}
+    {"key":"src/a.ts","decision":"The caller already validates the input limit","recheck_after":"7d"}
   ]
 }
 ```
 
-この例では次回も `b.ts` が残ります。`a.ts` は内容が変わるか 7 日経つと再び対象になります。`decision` は理由を含む 1 行（1〜1,024 バイト）、`recheck_after` は `1s`〜`30d` です。重複や今回の一覧にないキーなどの誤りがあると、`candidates` 全体を採用せず、実行結果は保存します。
+In this example, `b.ts` remains on the list for the next run. `a.ts` becomes eligible again when its contents change or 7 days pass. `decision` is a single line of 1 to 1,024 bytes that includes the reason. `recheck_after` ranges from `1s` to `30d`. An error such as a duplicate key or a key absent from the current list makes reveil discard the entire `candidates` array, but it still saves the run result.
 
-- `[]` または全件が調査済みなら、omp を起動せず `no_changes` になります。`probe` だけを設定し `sources` を使わない場合、リソース確保前に比較できます。後続のチェックがあれば、それらが通った後に比較します。
-- 一覧を書かなければ従来のキーや `sources` で比較します。一覧があれば全体のキーより優先します。読めない一覧や不正な形式は「対象なし」ではなく判定不能です。
-- 実行内容や `inputs` が変わると再評価します。`sources` も指定した場合は、作業の起点のコミットも比較に使います。手動実行と次回変更による実行では調査済みの候補も渡し、追加確認では一覧による絞り込みをしません。
-- `reveil --json show RUN_ID --events-only` の `preflight candidates selected` という記録で、今回渡す候補 `data.pending_candidates` と再利用した件数 `data.reused` を確認できます。
+- If the list is `[]` or every candidate has already been investigated, reveil records `no_changes` without starting omp. If you configure only `probe` and do not use `sources`, reveil can compare candidates before acquiring resources. If there are later checks, it compares candidates after those checks pass.
+- Without a candidate list, reveil falls back to comparing the key or `sources` as usual. A candidate list takes precedence over the key for the whole list. An unreadable or malformed list is inconclusive; it does not mean there is no work to do.
+- reveil reevaluates candidates when the execution settings or `inputs` change. If you also set `sources`, reveil uses the work's base commit in the comparison. Manual runs and runs scheduled by a change to the next run also receive candidates that have already been investigated. Follow-ups do not use the list to narrow the work.
+- To see which candidates reveil passed to this run and how many decisions it reused, find the `preflight candidates selected` event in `reveil --json show RUN_ID --events-only`. The fields are `data.pending_candidates` and `data.reused`.
 
-## 前回と同じ状態なら omp を起動しない
+## Skip omp when nothing has changed since the last run
 
-たとえば依存関係の更新候補をチェックで列挙し、採用の可否だけを omp に判断させる場合、候補を表すキーを `REVEIL_PREFLIGHT_KEY` が指すファイルに書いて `0` で終了します。
+For example, a check can list available dependency updates and leave it to omp to decide whether to adopt them. Write a key representing the candidates to the file at `REVEIL_PREFLIGHT_KEY`, then exit with `0`.
 
 ```sh
 printf '%s\n' 'pino 10.4.0>10.4.1' > "$REVEIL_PREFLIGHT_KEY"
 ```
 
-すべてのチェックに通った後、同じタスクでキーを記録した直前の実行と比較します。前回が `no_changes` で、**キーと実行内容の両方が同じ**なら、omp を起動せず前回の結論を引き継ぎます。日数で採用条件が変わる場合は、その判定もキーに含めてください。
+After all the checks pass, reveil compares the current run with the most recent run of the same task that recorded a key. If that run ended with `no_changes` and **both the key and the execution settings match**, reveil reuses the previous conclusion without starting omp. If the number of days elapsed affects whether an update should be adopted, account for that in the key too.
 
-実行内容は展開後のプロンプト、モデルと推論レベル、advisor、リポジトリと起点、各段階の起動前チェック、`sources`、制限時間、omp に許可した次回変更の範囲、`follow_up` の設定から判定します。スニペットの内容を変えると再評価します。説明文や実行予定だけを変えても再評価しません。
+reveil compares the expanded prompt, model and reasoning level, advisor, repository and base, checks at each stage, `sources`, time limits, the scope of changes omp can make to the next run, and the `follow_up` settings. Changes to snippet contents trigger reevaluation. Changes only to the description or schedule do not.
 
-最後に書かれた内容を使います。空または空白だけならキーなしです。UTF-8 として読めないキーや、改行を含めて 64 KiB（65,536 バイト）を超えるキーは、`sources` だけで判断せず判定不能として扱います。比較時の判定不能は `history --reason preflight_inconclusive` で確認できます。次の比較でも、それ以前の判断は使いません。
+reveil uses the last value written. An empty or whitespace-only value means there is no key. A key that is not valid UTF-8 or that exceeds 64 KiB (65,536 bytes), including newlines, is inconclusive. reveil does not fall back to `sources` alone in that case. To see when a comparison was inconclusive, use `history --reason preflight_inconclusive`. The next comparison does not use decisions from before that inconclusive result either.
 
-手動の `run`、次回変更による実行、追加確認ではキーが同じでも再確認します。先取りした実行では通常どおり比較します。
+Manual `run` invocations, runs scheduled by a change to the next run, and follow-ups recheck even if the key matches. Runs that were pulled forward use the usual comparison.
 
-## 外部ファイルの変更で再判定する
+## Reevaluate when external files change
 
-チェックがリポジトリ外のスクリプトや設定ファイルを使う場合、`inputs` にそのパスを指定します。
+If your checks use scripts or configuration files outside the repository, list their paths in `inputs`.
 
 ```toml
 preflight = ["$HOME/.config/reveil/bin/check-deps"]
 inputs = ["~/.config/reveil/bin/check-deps", "~/.config/reveil/deps.toml"]
 ```
 
-`inputs` は絶対パスまたは `~/` で始まるパスの配列です。glob は展開しません。パスや内容が変わると、キーや `sources` が前回と同じでも再判定します。ファイルの作成・削除も変更です。読めないファイル、ディレクトリ、チェック中に変わった内容は判定不能として扱います。
+`inputs` is an array of absolute paths or paths starting with `~/`. reveil does not expand globs. A change to a path or its contents triggers reevaluation even if the key or `sources` match the last run. Creating or deleting a file also counts as a change. An unreadable file, a directory, or file contents that change during a check make the result inconclusive.
 
-`inputs` だけでは起動を省きません。候補一覧、キー、`sources` のいずれかと組み合わせてください。`inputs` の変更で引き継ぎ、追加確認、次回指定は失われません。
+`inputs` alone does not let reveil skip starting omp. Combine it with a candidate list, a key, or `sources`. Changing `inputs` does not remove task memory, follow-ups, or an override for the next run.
 
-## 対象ファイルに変更があるときだけ実行する
+## Run only when matching files change
 
-リポジトリの内容だけで判断できるタスクには、`[defaults]` または対象タスクに `sources` を指定します。たとえば、Rust のコード、依存関係の宣言、README のいずれかが変わったときだけ整合性を調べる設定です。
+For tasks that can make decisions based on repository contents alone, set `sources` in `[defaults]` or on the task. This example checks for consistency only when Rust code, dependency declarations, or the README change:
 
 ```toml
 sources = ["src/**/*.rs", "Cargo.toml", "README.md"]
 ```
 
-パスはリポジトリのルートから `/` 区切りで指定します。`*` はディレクトリをまたがず、`**/` は 0 階層以上に一致します。絶対パスや `./`、`../` は使えません。継承した指定を外すには `sources = []` とします。
+Use `/`-separated paths relative to the repository root. `*` does not cross directory boundaries, and `**/` matches zero or more directory levels. Absolute paths, `./`, and `../` are not allowed. To remove an inherited setting, use `sources = []`.
 
-`preflight` の後に fetch し、前回の起点と今回の起点を比較します。直前に準備を開始した実行が `success` または `no_changes` で、実行内容も対象ファイルも変わっていなければ、worktree とタブを作らず `no_changes` にします。追加・削除も変更です。改名では新旧どちらかのパスが一致すれば実行します。
+After `preflight`, reveil fetches and compares the previous base commit with the current one. If the last run that began preparation ended with `success` or `no_changes`, and neither the execution settings nor the matching files changed, reveil records `no_changes` without creating a worktree or a tab. Additions and deletions count as changes. A rename triggers a run if either the old or the new path matches.
 
-- 初回、前回の失敗後、比較元のコミットが消えた場合など、変更なしと確認できなければ通常どおり実行します。今回の fetch 自体に失敗した場合は古い内容で実行しません。
-- キーも使う場合は、前回が `no_changes` でキーも一致する必要があります。`worktree_preflight` を指定すると、最後に書かれたキーを確認するため、worktree を作りチェックを終えてから判定します。起動を省いた場合は worktree を片付けます。
-- 手動の `run`、次回変更による実行、追加確認では、差分がなくても再確認します。チェック自体が終了コード 10 を返した場合は別です。
-- 新版の公開、Issue の追加、時間の経過は Git の差分に現れません。こうしたタスクには、外部の状態を反映した起動前チェックのキーを使ってください。
+- If reveil cannot establish that nothing changed, it runs as usual. This includes the first run, a run after a failure, or a run whose comparison commit is no longer available. If the current fetch itself fails, reveil does not run with stale contents.
+- If you also use a key, the previous run must have ended with `no_changes` and the key must match. If you set `worktree_preflight`, reveil creates a worktree and finishes the checks before comparing, so it can use the last key written. If it skips starting omp, it cleans up the worktree.
+- Manual `run` invocations, runs scheduled by a change to the next run, and follow-ups recheck even when there is no diff. A check that itself returns exit code 10 still stops the run.
+- New releases, new issues, and time passing do not show up in Git diffs. For tasks that depend on those changes, use a preflight key that reflects external state.

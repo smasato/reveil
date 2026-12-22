@@ -1,10 +1,10 @@
-# 同時実行とロック
+# Concurrency and locks
 
-同じタスクは重ねて実行しません。キュー待ち、実行中、人の対応待ち、未解除の失敗などがあると、次の定期実行は `skipped` になり、手動の `run` も受け付けません。別のタスクとの競合には、必要な期間に応じて次のどちらかを使います。
+reveil does not run the same task twice at once. If a task already has a queued or active run, a run waiting for human action, or a failure that hasn't been cleared, reveil marks the next scheduled run `skipped` and rejects manual `run` requests. To prevent conflicts between different tasks, choose one of the following options based on how long you need to prevent overlap.
 
-## 実行全体の上限とリソース
+## Global and resource limits
 
-`config.toml` の既存の `[settings]` を編集します。次の例では全体で 4 件、テストを実行するタスクは 2 件、計測は 1 件までです。
+Edit the existing `[settings]` section in `config.toml`. This example allows up to four runs in total, two runs that execute tests, and one run that takes measurements.
 
 ```toml
 [settings]
@@ -15,22 +15,22 @@ tests = 2
 measurement = 1
 ```
 
-テストだけなら `resources = ["tests"]`、計測も行うタスクなら `resources = ["tests", "measurement"]` を指定します。名前は ASCII 英数字と `._-` で付けます。未定義の名前や配列内の重複は設定エラーです。
+Set `resources = ["tests"]` for tasks that only run tests, or `resources = ["tests", "measurement"]` for tasks that also take measurements. Names can contain ASCII letters, digits, and `._-`. Undefined names and duplicates in the array are configuration errors.
 
-- 全体と必要なリソースの両方に空きがあるタスクから、予定時刻順に起動します。特定のリソースを待つ間も、ほかのタスクは先に進めます。`max_preflight_concurrent` が 1 以上のときは、[`probe` や `resources` なしの `preflight`、`sources` 比較](preflight.md)を全体の枠が埋まっている間も専用の先行枠で先に実行し、不要な実行をキューから消化します。
-- `run` は空きを待ちます。`resume` は空きがなければエラーになるため、後で再開してください。
-- 人の対応待ちは全体とリソースの枠を解放しますが、同じタスクのロックは保持します。人がタブで作業を続けると再び実行数に含め、上限に達している間は新しい自動実行を始めません。
+- reveil starts tasks in scheduled order among those with room under both the global limit and every required resource limit. Other tasks can proceed while a task waits for a particular resource. When `max_preflight_concurrent` is at least 1, reveil uses dedicated slots to run [`probe`, `preflight` without `resources`, and `sources` comparisons](preflight.md) even when all global run slots are full. This lets reveil clear unnecessary runs from the queue.
+- `run` waits for a slot. `resume` returns an error if no slot is available. Try resuming later.
+- A run waiting for human action releases its global and resource slots but keeps the task lock. If someone continues working in the tab, reveil counts the run again and does not start new automatic runs while at the limit.
 
-## 名前付きロック
+## Named locks
 
-共有ブラウザを使う間だけ排他制御したい場合などは、実行中の omp に次の操作を指示します。`RUN_ID` は reveil が指示に含める実行 ID です。ロック名は事前宣言不要で、同じ名前を保持できる実行は 1 件です。
+To give a run exclusive access to a shared browser only while it uses it, for example, instruct the running omp session to acquire a lock. `RUN_ID` is the run ID that reveil includes in its instructions. You don't need to declare lock names in advance, and only one run can hold a given name at a time.
 
 ```sh
 reveil lock acquire ui-verify --run RUN_ID --wait 30m
 ```
 
-取得に成功したときだけ共有資源を使い、作業後に `reveil lock release ui-verify --run RUN_ID` で解放します。保持者は `reveil lock list` で確認できます。
+Use the shared resource only after acquiring the lock, then release it with `reveil lock release ui-verify --run RUN_ID`. Use `reveil lock list` to see who holds the lock.
 
-`acquire` は `starting` / `working` の実行だけが使えます。取得済みの同じ実行が再度取得しても成功します。`--wait` を省くと 1 回だけ試し、指定すると 5 秒ごとに再試行します。成功は終了コード 0、ほかの実行が保持したまま待ち時間が切れると 3 です。取得順は保証しません。
+Only runs in `starting` or `working` can use `acquire`. If the run already holds the lock, acquiring it again succeeds. Without `--wait`, reveil tries once. With `--wait`, it retries every five seconds. The exit code is 0 on success or 3 if the wait expires while another run still holds the lock. Acquisition order is not guaranteed.
 
-終了、対応待ち、中断などで実行枠を手放すとロックも自動で解放します。再起動時も実行中でない保持者のロックを解除します。保持者以外が強制解除する場合は、共有資源を使用中でないことを確認して `reveil lock release NAME --force` を使ってください。これはタスク自体のブロックを解除する `clear` とは別の操作です。
+reveil releases named locks automatically when a run gives up its slot, for example when it finishes, pauses for human action, or is interrupted. On restart, reveil also releases locks held by runs that are no longer active. To release a lock on behalf of another run, first make sure it isn't using the shared resource, then use `reveil lock release NAME --force`. This is separate from `clear`, which unblocks the task itself.
