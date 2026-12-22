@@ -2894,4 +2894,56 @@ rrule = "FREQ=DAILY"
         app.move_by(0);
         assert_eq!(app.selected(), "");
     }
+
+    #[test]
+    fn dashboard_views_surface_preflight_slots_and_per_run_screening_state() {
+        let status = json!({
+            "occupied_slots": 1, "max_concurrent": 1,
+            "occupied_preflight_slots": 1, "max_preflight_concurrent": 2,
+            "resources": [],
+            "runs": [
+                {"id": "r-work", "task_id": "busy", "status": "working", "holds_slot": true},
+                {"id": "r-screen", "task_id": "scan", "status": "queued", "holds_slot": false,
+                 "preflight": "running",
+                 "waiting": [{"kind": "preflight", "reason": "running preflight screening checks"}]},
+                {"id": "r-pass", "task_id": "ready", "status": "queued", "holds_slot": false,
+                 "preflight": "passed",
+                 "waiting": [{"kind": "global", "reason": "all 1 execution slots are in use",
+                              "blockers": ["r-work"]}]},
+            ],
+        });
+        let mut app = Dashboard {
+            tab: Tab::Overview,
+            status: status.clone(),
+            ..Default::default()
+        };
+        app.move_by(0);
+        let overview = app.view(200).plain(200);
+        assert!(overview.contains("Slots 1 / 1"), "{overview}");
+        assert!(overview.contains("Preflight 1 / 2"), "{overview}");
+        assert!(overview.contains("Queued · Preflight"), "{overview}");
+        assert!(overview.contains("Queued · Screened"), "{overview}");
+        assert!(overview.contains("Preflight running"), "{overview}");
+
+        // Select the screening run and check the inspector badge.
+        app.tab = Tab::Runs;
+        app.filter_mut().selected = "r-screen".into();
+        let runs_screen = app.view(200).plain(200);
+        assert!(runs_screen.contains("Preflight slots"), "{runs_screen}");
+        assert!(runs_screen.contains("Queued · Preflight"), "{runs_screen}");
+        assert!(runs_screen.contains("[Preflight running]"), "{runs_screen}");
+
+        // Open run detail (with DB record lacking `preflight`; falls back to daemon status).
+        app.run = Some(json!({
+            "run": {"id": "r-pass", "task_id": "ready", "status": "queued"},
+            "events": [],
+        }));
+        let detail = app.view(200).plain(200);
+        assert!(detail.contains("[Preflight passed]"), "{detail}");
+        assert!(
+            detail.contains("Preflight screening")
+                && detail.contains("all 1 execution slots are in use"),
+            "{detail}"
+        );
+    }
 }

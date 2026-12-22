@@ -71,6 +71,8 @@ impl Engine {
             "worktree_preflight_checks": task.worktree_preflight.len(),
             "resources": task.resources, "occupied_slots": self.slots()?,
             "max_concurrent": config.settings.max_concurrent,
+            "occupied_preflight_slots": self.running_screenings(),
+            "max_preflight_concurrent": config.settings.max_preflight_concurrent,
             "backend_uncertain": self.backend_uncertain(),
             "guard": task.manual_guard(&config.settings),
         }))

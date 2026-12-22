@@ -5,6 +5,7 @@ use super::super::forecast::{BucketUse, Delay, PoolUse};
 use super::super::{EMPTY, Filters, Upcoming, layout, span};
 use super::{Limitation, Projection, Scenario, Source, share};
 use crate::model::{RunRecord, RunStatus};
+use crate::store::timeline::ProbeProgress;
 use chrono::{DateTime, Local, Utc};
 use tern_sdk::ui::{
     self, ChartKind, ChartMark, Column, Icon, Point, SelectOption, StatItem, TableRow, TextAlign,
@@ -108,6 +109,8 @@ impl Forecast {
     fn pool_name(&self, pool: usize) -> &str {
         if pool == 0 {
             "Execution slots"
+        } else if pool == self.projection.pools.len() {
+            "Preflight slots"
         } else {
             &self.resources[pool - 1]
         }
@@ -135,6 +138,11 @@ impl Forecast {
         activity.scheduled > 0
             || activity.has_check
             || self.projection.pools[0].buckets[index].busy > 0.0
+            || self
+                .projection
+                .preflight
+                .as_ref()
+                .is_some_and(|pool| pool.buckets[index].busy > 0.0)
             || self.projection.waiting[index] > 0.0
     }
 
@@ -227,11 +235,16 @@ impl Forecast {
     fn pool_table(&self, bucket: Option<usize>) -> ui::Table<()> {
         let (from, to) = self.bounds(bucket);
         let elapsed = (to - from).as_seconds_f64();
-        let rows = self
-            .projection
-            .pools
-            .iter()
-            .enumerate()
+        let preflight_index = self.projection.pools.len();
+        let ordered = std::iter::once((0, &self.projection.pools[0]))
+            .chain(
+                self.projection
+                    .preflight
+                    .as_ref()
+                    .map(|pool| (preflight_index, pool)),
+            )
+            .chain(self.projection.pools.iter().enumerate().skip(1));
+        let rows = ordered
             .map(|(index, pool)| {
                 let used = pool_use(pool, bucket);
                 let mut wait = TextCell::new(duration(used.waiting));
@@ -403,9 +416,17 @@ impl Forecast {
     fn waits_by_resource(&self, selected: Option<usize>, f: &Filters) -> ui::Card<()> {
         let card = layout::card("Waits by resource", Icon::Gauge).key("wait-resources");
         let pools = &self.projection.pools;
-        let rows: Vec<_> = pools
-            .iter()
-            .enumerate()
+        let preflight_index = pools.len();
+        let total_pools = pools.len() + usize::from(self.projection.preflight.is_some());
+        let ordered = std::iter::once((0, &pools[0]))
+            .chain(
+                self.projection
+                    .preflight
+                    .as_ref()
+                    .map(|pool| (preflight_index, pool)),
+            )
+            .chain(pools.iter().enumerate().skip(1));
+        let rows: Vec<_> = ordered
             .filter_map(|(index, pool)| {
                 let used = pool_use(pool, selected);
                 let status = if used.waiting > 0.0 {
@@ -433,7 +454,7 @@ impl Forecast {
                 "All execution slots and resource pools stay within their limits in this range.",
             ));
         }
-        let others = pools.len() - rows.len();
+        let others = total_pools - rows.len();
         let (from, to) = self.bounds(selected);
         let card = card
             .child(note(format!("{} – {} · Local time", clock(from), clock(to))))
@@ -567,17 +588,17 @@ impl Forecast {
         }
         for &(index, known) in &self.queued {
             let run = &tracked[index];
+            let (state, tone) = match upcoming.estimates.probes.get(&run.id) {
+                Some(ProbeProgress::Running) => ("Queued · Preflight", Tone::Info),
+                Some(ProbeProgress::Passed) => ("Queued · Screened", Tone::Success),
+                None => ("Queued", crate::cli::tern::status_tone(RunStatus::Queued)),
+            };
             let timing = if known {
                 format!("due {}", clock(run.scheduled_at))
             } else {
                 format!("due {} · not estimated", clock(run.scheduled_at))
             };
-            rows.push(tracked_run_row(
-                run,
-                "Queued",
-                crate::cli::tern::status_tone(RunStatus::Queued),
-                timing,
-            ));
+            rows.push(tracked_run_row(run, state, tone, timing));
         }
         for &index in &self.locked {
             rows.push(tracked_run_row(
@@ -886,7 +907,7 @@ rrule = "FREQ=DAILY;COUNT=1"
         assert_eq!(rows[1]["cells"]["status"]["text"], "At limit");
         assert!(card.child_nodes().iter().any(|node| {
             node.props().get("text").and_then(serde_json::Value::as_str)
-                == Some("2 other pools have no projected waits.")
+                == Some("3 other pools have no projected waits.")
         }));
 
         upcoming
@@ -930,6 +951,108 @@ rrule = "FREQ=DAILY;COUNT=1"
         assert_eq!(
             row["cells"]["id"],
             json!({"text": "…12345678", "title": "queued-12345678"}),
+        );
+    }
+
+    #[test]
+    fn preflight_pool_appears_in_capacity_waits_and_longest_without_panicking() {
+        let (now, until) = window();
+        let config = crate::config::parse(
+            r#"
+[settings]
+max_concurrent = 2
+max_preflight_concurrent = 1
+
+[defaults]
+repo = "/tmp"
+base_branch = "main"
+timezone = "UTC"
+
+[tasks.first]
+enabled = true
+prompt = "Check"
+dtstart = "2026-01-01T00:05:00"
+rrule = "FREQ=DAILY;COUNT=1"
+probe = ["true"]
+
+[tasks.second]
+enabled = true
+prompt = "Check"
+dtstart = "2026-01-01T00:05:00"
+rrule = "FREQ=DAILY;COUNT=1"
+probe = ["true"]
+"#,
+        )
+        .unwrap();
+        let overrides = Default::default();
+        let mut upcoming = Upcoming::default();
+        assert!(
+            upcoming
+                .list(
+                    &config,
+                    &overrides,
+                    now,
+                    Some((until, Buckets::hourly(now, until, &Local))),
+                )
+                .is_empty()
+        );
+        let probe_only = Estimate {
+            occurrences: 1,
+            launched: 0,
+            rate: 0.0,
+            run_secs: 0.0,
+            probe: crate::cli::tern::upcoming::estimate::Phase {
+                weight: 1.0,
+                secs: 60.0,
+            },
+            stopped: Default::default(),
+            preparation_secs: 60.0,
+            worktree_secs: 0.0,
+        };
+        for row in &mut upcoming.rows {
+            row.estimate = Some(probe_only);
+        }
+        let mut active_screen = run(
+            "screen-1",
+            "first",
+            now - TimeDelta::minutes(1),
+            RunStatus::Queued,
+        );
+        active_screen.released = false;
+        upcoming.estimates.tracked.push(active_screen);
+        upcoming
+            .estimates
+            .probes
+            .insert("screen-1".into(), ProbeProgress::Running);
+
+        let forecast = Scenario::new(&upcoming, &config, &overrides, now, until).dashboard();
+        let cap_page = Node::from(forecast.capacity(&upcoming, ui::col(), &Filters::default()));
+        let pool_rows = child(child(&cap_page, "resources"), "resource-use").props()["rows"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(pool_rows[0]["cells"]["pool"], "Execution slots");
+        assert_eq!(pool_rows[1]["cells"]["pool"], "Preflight slots");
+        assert_eq!(pool_rows[1]["cells"]["capacity"], "1");
+
+        let waits_page = Node::from(forecast.waits(&upcoming, ui::col(), &Filters::default()));
+        let wait_rows =
+            child(child(&waits_page, "wait-resources"), "resource-waits").props()["rows"]
+                .as_array()
+                .unwrap()
+                .clone();
+        assert!(
+            wait_rows
+                .iter()
+                .any(|row| row["cells"]["pool"] == "Preflight slots"
+                    && row["cells"]["status"]["text"] == "Delayed"),
+            "{wait_rows:?}"
+        );
+        let longest_text = tern_sdk::View::new().main(waits_page).plain(200);
+        assert!(longest_text.contains("Preflight slots"), "{longest_text}");
+        assert!(
+            longest_text.contains("Queued · Preflight"),
+            "{longest_text}"
         );
     }
 }

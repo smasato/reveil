@@ -182,7 +182,9 @@ fn build_run_table<'a>(
                 .cell("task", field(run, "task_id"))
                 .cell(
                     "status",
-                    TextCell::new(status_label(status)).dot(run_tone(status)),
+                    resources::preflight_state_cell(run).unwrap_or_else(|| {
+                        TextCell::new(status_label(status)).dot(run_tone(status))
+                    }),
                 )
                 .cell("action", action_cell(run))
                 .cell("pr", pr_cell(run))
@@ -491,21 +493,30 @@ pub(super) fn runs(
         StatItem::new("Blocked tasks", blocked.len().to_string()).sub("Includes active and queued")
     };
     if standalone {
-        page = page
-            .child(ui::stats([
-                StatItem::new(
-                    "Occupied slots",
-                    format!("{} / {}", value["occupied_slots"], value["max_concurrent"]),
+        let mut stats = vec![StatItem::new(
+            "Occupied slots",
+            format!("{} / {}", value["occupied_slots"], value["max_concurrent"]),
+        )];
+        if let Some(max_preflight) = value["max_preflight_concurrent"]
+            .as_u64()
+            .filter(|&limit| limit > 0)
+        {
+            stats.push(StatItem::new(
+                "Preflight slots",
+                format!(
+                    "{} / {max_preflight}",
+                    value["occupied_preflight_slots"].as_u64().unwrap_or(0)
                 ),
-                StatItem::new("Working", working.to_string()),
-                StatItem::new("Queued", queued.to_string()),
-                blocked(),
-            ]))
-            .child(
-                layout::toolbar()
-                    .child(ui::badge(format!("Daemon · PID {}", value["pid"])).tone(Tone::Success))
-                    .child(ui::badge(format!("Dispatch: {dispatch}")).tone(dispatch_tone.clone())),
-            );
+            ));
+        }
+        stats.push(StatItem::new("Working", working.to_string()));
+        stats.push(StatItem::new("Queued", queued.to_string()));
+        stats.push(blocked());
+        page = page.child(ui::stats(stats)).child(
+            layout::toolbar()
+                .child(ui::badge(format!("Daemon · PID {}", value["pid"])).tone(Tone::Success))
+                .child(ui::badge(format!("Dispatch: {dispatch}")).tone(dispatch_tone.clone())),
+        );
     }
     if value["backend_uncertain"] == true {
         page = page.child(ui::badge("Backend uncertain").tone(Tone::Warning));

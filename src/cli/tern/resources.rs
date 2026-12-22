@@ -24,11 +24,12 @@ pub(super) enum Constraint {
     Deferred,
     UsageLow,
     Stopping,
+    PreflightRunning,
     QueueBlocked,
 }
 
 impl Constraint {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::BudgetReached,
         Self::Run(Category::NeedsRecovery),
         Self::Run(Category::NeedsApproval),
@@ -42,6 +43,7 @@ impl Constraint {
         Self::Deferred,
         Self::UsageLow,
         Self::Stopping,
+        Self::PreflightRunning,
         Self::QueueBlocked,
     ];
 
@@ -54,6 +56,7 @@ impl Constraint {
             Self::UsageLow => Category::ALL.len() + 3,
             Self::Stopping => Category::ALL.len() + 4,
             Self::QueueBlocked => Category::ALL.len() + 5,
+            Self::PreflightRunning => Category::ALL.len() + 6,
         }
     }
 
@@ -64,6 +67,7 @@ impl Constraint {
             Self::Deferred => "Usage deferred",
             Self::UsageLow => "Usage low",
             Self::Stopping => "Waiting for stop",
+            Self::PreflightRunning => "Preflight running",
             Self::QueueBlocked => "Queued with blockers",
             Self::Run(category) => category.label(),
         }
@@ -73,6 +77,7 @@ impl Constraint {
         match self {
             Self::BudgetReached | Self::BudgetChecking | Self::UsageLow => Icon::Gauge,
             Self::Deferred | Self::Stopping => Icon::Clock,
+            Self::PreflightRunning => Icon::Activity,
             Self::Run(Category::NeedsReply) => Icon::Message,
             Self::Run(Category::WaitingForMerge) => Icon::Merge,
             Self::Run(Category::NeedsApproval) | Self::QueueBlocked => Icon::Lock,
@@ -84,11 +89,33 @@ impl Constraint {
     fn tone(self) -> Tone {
         match self {
             Self::BudgetReached | Self::UsageLow => Tone::Warning,
+            Self::PreflightRunning => Tone::Info,
             Self::BudgetChecking | Self::Deferred | Self::Stopping | Self::QueueBlocked => {
                 Tone::Pending
             }
             Self::Run(category) => category.tone(),
         }
+    }
+}
+
+/// Status cell override for a queued run that is screening or already screened.
+pub(super) fn preflight_state_cell(run: &Value) -> Option<TextCell> {
+    if run["status"] != "queued" {
+        return None;
+    }
+    match run["preflight"].as_str()? {
+        "running" => Some(TextCell::new("Queued · Preflight").dot(Tone::Info)),
+        "passed" => Some(TextCell::new("Queued · Screened").dot(Tone::Success)),
+        _ => None,
+    }
+}
+
+/// Badge for a queued run's preflight screening progress.
+pub(super) fn preflight_badge(state: Option<&str>) -> Option<ui::Badge<()>> {
+    match state? {
+        "running" => Some(ui::badge("Preflight running").tone(Tone::Info)),
+        "passed" => Some(ui::badge("Preflight passed").tone(Tone::Success)),
+        _ => None,
     }
 }
 
@@ -212,8 +239,15 @@ pub(super) fn run_constraints(status: &Value, run: &Value) -> Constraints {
     if let Some(category) = Category::of(run).filter(|c| *c != Category::Released) {
         constraints.insert(Constraint::Run(category));
     }
+    let screening_running = run["preflight"] == "running";
+    if screening_running && run["released"] != true {
+        constraints.insert(Constraint::PreflightRunning);
+    }
     if run["released"] != true {
         for wait in items(&run["waiting"]) {
+            if screening_running && text(wait, "kind") == "preflight" {
+                continue;
+            }
             constraints.insert(wait_constraint(status, text(run, "task_id"), wait));
         }
     }
@@ -445,12 +479,13 @@ pub(super) fn start_deadline_cell(at: DateTime<Utc>, now: DateTime<Utc>) -> Text
 }
 
 /// What a wait is called in the queue, and how serious it is.
-fn wait_label(wait: &Value) -> (String, Tone) {
+fn wait_label(wait: &Value, preflight_running: bool) -> (String, Tone) {
     let (label, tone) = match text(wait, "kind") {
         "config" => ("Config error", Tone::Error),
         "paused" => ("Dispatch paused", Tone::Warning),
         "tern" => ("Tern unreachable", Tone::Warning),
-        "preflight" => ("Preflight", Tone::Pending),
+        "preflight" if preflight_running => ("Running preflight", Tone::Info),
+        "preflight" => ("Preflight slot", Tone::Pending),
         "global" => ("Execution slot", Tone::Pending),
         "resource" => {
             return (
@@ -477,12 +512,13 @@ fn queue_row(
     now: DateTime<Utc>,
 ) -> TableRow {
     let waits = items(&run["waiting"]);
+    let preflight_running = run["preflight"] == "running";
     let mut labels = Vec::with_capacity(waits.len());
     let mut reasons = Vec::with_capacity(waits.len());
     // The waits come in the order dispatch meets them.
     let mut tone = None;
     for wait in waits {
-        let (label, wait_tone) = wait_label(wait);
+        let (label, wait_tone) = wait_label(wait, preflight_running);
         labels.push(label);
         tone.get_or_insert(wait_tone);
         reasons.push(text(wait, "reason"));
@@ -511,7 +547,12 @@ fn queue_row(
         )
     };
     let id = text(run, "id");
-    let row = TableRow::new(id)
+    let preflight_cell = match run["preflight"].as_str() {
+        Some("running") => Some(TextCell::new("Running").dot(Tone::Info)),
+        Some("passed") => Some(TextCell::new("Passed").dot(Tone::Success)),
+        _ => None,
+    };
+    let mut row = TableRow::new(id)
         .cell("task", text(run, "task_id"))
         .cell("waiting", waiting)
         .cell(
@@ -525,6 +566,9 @@ fn queue_row(
         )
         .cell("details", details)
         .cell("id", short_id(id));
+    if let Some(cell) = preflight_cell {
+        row = row.cell("preflight", cell);
+    }
     match start_by {
         Some(at) => row.cell("start_deadline", start_deadline_cell(at, now)),
         None => row,
@@ -543,6 +587,7 @@ fn queue(page: ui::Col<()>, runs: &[Value], queue: &[&Value], now: DateTime<Utc>
     let tasks: HashMap<&str, &str> = runs.iter().map(run_ref).collect();
     let mut by_blocker: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
     let mut has_start_deadline = false;
+    let mut has_preflight = false;
     let rows = queue
         .iter()
         .map(|run| {
@@ -559,6 +604,7 @@ fn queue(page: ui::Col<()>, runs: &[Value], queue: &[&Value], now: DateTime<Utc>
             }
             let start_by = start_deadline(run);
             has_start_deadline |= start_by.is_some();
+            has_preflight |= run["preflight"].as_str().is_some();
             queue_row(run, &tasks, &blockers, start_by, now)
         })
         .collect::<Vec<_>>();
@@ -567,6 +613,9 @@ fn queue(page: ui::Col<()>, runs: &[Value], queue: &[&Value], now: DateTime<Utc>
         .selectable(true)
         .col(Column::new("task", "Task").priority(6.).grow(1.))
         .col(Column::new("waiting", "Waiting for").priority(5.));
+    if has_preflight {
+        table = table.col(Column::new("preflight", "Preflight").priority(4.5));
+    }
     if has_start_deadline {
         table = table.col(Column::new("start_deadline", "Start deadline").priority(4.));
     }
@@ -938,7 +987,8 @@ pub(super) fn panel(page: ui::Col<()>, status: &Value, now: DateTime<Utc>) -> ui
         .collect();
     let mut page = page;
     let resources = items(&status["resources"]);
-    let show_preflight = status["occupied_preflight_slots"].as_u64().unwrap_or(0) > 0;
+    let show_preflight = status["occupied_preflight_slots"].as_u64().unwrap_or(0) > 0
+        || (!queued.is_empty() && status["max_preflight_concurrent"].as_u64().unwrap_or(0) > 0);
     if !resources.is_empty() || show_preflight {
         page = page.child(capacity(status, resources, runs, &queued));
     }
@@ -1287,5 +1337,51 @@ mod tests {
             text.find("next").unwrap() < text.find("behind").unwrap(),
             "dispatch order is kept: {text}"
         );
+    }
+
+    #[test]
+    fn preflight_slots_and_queue_screening_states_are_visible_and_distinguished() {
+        let status = json!({
+            "occupied_slots": 1, "max_concurrent": 1,
+            "occupied_preflight_slots": 1, "max_preflight_concurrent": 1,
+            "resources": [],
+            "runs": [
+                {"id": "r-work", "task_id": "busy", "status": "working", "holds_slot": true},
+                {"id": "r-run", "task_id": "screening", "status": "queued", "holds_slot": false,
+                 "preflight": "running",
+                 "waiting": [{"kind": "preflight", "reason": "running preflight screening checks"}]},
+                {"id": "r-wait", "task_id": "waiting-pre", "status": "queued", "holds_slot": false,
+                 "waiting": [{"kind": "preflight", "reason": "all 1 preflight slots are in use",
+                              "blockers": ["r-run"]}]},
+                {"id": "r-pass", "task_id": "screened", "status": "queued", "holds_slot": false,
+                 "preflight": "passed",
+                 "waiting": [{"kind": "global", "reason": "all 1 execution slots are in use",
+                              "blockers": ["r-work"]}]},
+            ],
+        });
+        let text = plain(&status);
+        let preflight_row = line(&text, "Preflight slots");
+        assert!(preflight_row.contains("1 / 1"), "{text}");
+        assert!(preflight_row.contains("screening"), "{text}");
+        assert!(preflight_row.contains("waiting-pre"), "{text}");
+
+        let running = line(&text, "screening");
+        assert!(running.contains("Running preflight"), "{text}");
+        assert!(running.contains("Running"), "{text}");
+        let waiting = line(&text, "waiting-pre");
+        assert!(waiting.contains("Preflight slot"), "{text}");
+        let passed = line(&text, "screened");
+        assert!(
+            passed.contains("Execution slot") && passed.contains("Passed"),
+            "{text}"
+        );
+
+        // Running preflight is reported as its own constraint, not QueueBlocked.
+        let running_constraints = run_constraints(&status, &status["runs"][1]);
+        assert!(running_constraints.matches("Preflight running"));
+        assert!(!running_constraints.matches("Queued with blockers"));
+        let waiting_constraints = run_constraints(&status, &status["runs"][2]);
+        assert!(waiting_constraints.matches("Queued with blockers"));
+        assert!(!waiting_constraints.matches("Preflight running"));
     }
 }

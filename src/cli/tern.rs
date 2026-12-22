@@ -97,7 +97,7 @@ fn worker_snapshot_at(status: &Value, now: DateTime<Utc>) -> Result<Value> {
     // The daemon's clock may run ahead of this one; a wait is never negative.
     let oldest_action_secs =
         oldest.map(|since| u64::try_from((now - since).num_seconds()).unwrap_or(0));
-    Ok(serde_json::json!({
+    let mut snapshot = serde_json::json!({
         "online": true,
         "worker_id": status["worker_id"],
         "worker_name": status["worker_name"],
@@ -116,7 +116,15 @@ fn worker_snapshot_at(status: &Value, now: DateTime<Utc>) -> Result<Value> {
         "partial": !items(&status["dispatch_suspensions"]).is_empty(),
         "backend_uncertain": status["backend_uncertain"] == true,
         "retrying": status["outbox"]["retrying"].as_u64().unwrap_or(0) > 0,
-    }))
+    });
+    if let (Some(occupied), Some(max)) = (
+        status["occupied_preflight_slots"].as_u64(),
+        status["max_preflight_concurrent"].as_u64(),
+    ) {
+        snapshot["occupied_preflight_slots"] = occupied.into();
+        snapshot["max_preflight_concurrent"] = max.into();
+    }
+    Ok(snapshot)
 }
 
 /// Since when the run has waited for a human: its report or failure, the
@@ -187,6 +195,17 @@ fn worker_counts_exclude_released_and_stopping_runs_and_omit_private_data() {
     assert_eq!(snapshot["suspended"], false);
     assert_eq!(snapshot["config_error"], true);
     assert!(!snapshot.to_string().contains("private"));
+    assert!(snapshot.get("occupied_preflight_slots").is_none());
+
+    let with_preflight = worker_snapshot(&serde_json::json!({
+        "worker_id": "studio",
+        "occupied_slots": 1, "max_concurrent": 2,
+        "occupied_preflight_slots": 1, "max_preflight_concurrent": 3,
+        "runs": []
+    }))
+    .unwrap();
+    assert_eq!(with_preflight["occupied_preflight_slots"], 1);
+    assert_eq!(with_preflight["max_preflight_concurrent"], 3);
 }
 
 #[test]

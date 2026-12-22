@@ -172,6 +172,11 @@ local function accept(worker, line)
 	for _, key in COUNTS do
 		if not count(s[key]) then return unavailable(worker, "Invalid counts") end
 	end
+	if s.occupied_preflight_slots ~= nil or s.max_preflight_concurrent ~= nil then
+		if not count(s.occupied_preflight_slots) or not count(s.max_preflight_concurrent) then
+			return unavailable(worker, "Invalid counts")
+		end
+	end
 	if not actionable(s) then return unavailable(worker, "Invalid counts") end
 	-- A worker's own daemon announces its runs on its machine. Only the runs of
 	-- remote workers are unheard of here.

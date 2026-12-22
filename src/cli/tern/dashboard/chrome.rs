@@ -116,17 +116,32 @@ impl Dashboard {
             } else {
                 daemon
             };
+            bar = bar.child(daemon).child(
+                ui::seg(format!(
+                    "Slots {} / {}",
+                    field(status, "occupied_slots"),
+                    field(status, "max_concurrent")
+                ))
+                .icon(Icon::Gauge)
+                .priority(5.),
+            );
+            if let Some(max_preflight) = status["max_preflight_concurrent"]
+                .as_u64()
+                .filter(|&limit| limit > 0)
+            {
+                let occupied_preflight = status["occupied_preflight_slots"].as_u64().unwrap_or(0);
+                bar = bar.child(
+                    ui::seg(format!("Preflight {occupied_preflight} / {max_preflight}"))
+                        .icon(Icon::ListChecks)
+                        .priority(4.5)
+                        .tone(if occupied_preflight > 0 {
+                            Tone::Info
+                        } else {
+                            Tone::Neutral
+                        }),
+                );
+            }
             bar = bar
-                .child(daemon)
-                .child(
-                    ui::seg(format!(
-                        "Slots {} / {}",
-                        field(status, "occupied_slots"),
-                        field(status, "max_concurrent")
-                    ))
-                    .icon(Icon::Gauge)
-                    .priority(5.),
-                )
                 .child(
                     count(
                         format!("Working {working}"),
@@ -934,6 +949,18 @@ fn preview_details(preview: &Value) -> ui::Col<()> {
                 field(preview, "max_concurrent")
             ),
         );
+    if let Some(max_preflight) = preview["max_preflight_concurrent"]
+        .as_u64()
+        .filter(|&limit| limit > 0)
+    {
+        info = info.item(
+            "Preflight slots",
+            format!(
+                "{} / {max_preflight}",
+                preview["occupied_preflight_slots"].as_u64().unwrap_or(0)
+            ),
+        );
+    }
     if let Some(resources) = preview["resources"]
         .as_array()
         .filter(|list| !list.is_empty())

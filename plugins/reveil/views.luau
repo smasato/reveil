@@ -70,6 +70,9 @@ end
 
 local function summary(s)
 	local text = `{s.occupied_slots}/{s.max_concurrent}`
+	if (s.occupied_preflight_slots or 0) > 0 and (s.max_preflight_concurrent or 0) > 0 then
+		text ..= ` · preflight {s.occupied_preflight_slots}/{s.max_preflight_concurrent}`
+	end
 	local problem, tone = issue(s)
 	if problem then text ..= ` · {problem}` end
 	if s.needs_action > 0 then
@@ -78,7 +81,7 @@ local function summary(s)
 	if problem then return text, tone end
 	if s.merging > 0 then return `{text} · {s.merging} waiting for merge`, "muted" end
 	if s.queued > 0 then return `{text} · {s.queued} queued`, "accent" end
-	return text, if s.occupied_slots > 0 then "accent" else "muted"
+	return text, if s.occupied_slots > 0 or (s.occupied_preflight_slots or 0) > 0 then "accent" else "muted"
 end
 
 -- Why a worker shows no counts, how old its last good sample is and how often
@@ -91,7 +94,7 @@ local function offline(worker, now)
 end
 
 function views.fleet(workers, now)
-	local online, used, capacity, queued = 0, 0, 0, 0
+	local online, used, capacity, preflight_used, preflight_capacity, queued = 0, 0, 0, 0, 0, 0
 	local all = {}
 	local entries = {}
 	local tone = "muted"
@@ -104,6 +107,8 @@ function views.fleet(workers, now)
 			online += 1
 			used += s.occupied_slots
 			capacity += s.max_concurrent
+			preflight_used += s.occupied_preflight_slots or 0
+			preflight_capacity += s.max_preflight_concurrent or 0
 			queued += s.queued
 			for _, key in SUMS do all[key] = (all[key] or 0) + (s[key] or 0) end
 			if s.oldest_action_secs then
@@ -141,6 +146,9 @@ function views.fleet(workers, now)
 		attention(rows, all)
 		table.insert(rows, { label = "Online workers", text = count })
 		table.insert(rows, { label = "Slots", text = `{slots} · {queued} queued` })
+		if preflight_capacity > 0 then
+			table.insert(rows, { label = "Preflight slots", text = `{preflight_used}/{preflight_capacity}` })
+		end
 	else
 		text ..= " · —"
 		table.insert(rows, { label = "Online workers", text = count })

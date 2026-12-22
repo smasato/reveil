@@ -89,6 +89,10 @@ fn status_row(v: &Value) -> Option<Value> {
         }
         row["oldest_action_secs"] = v["oldest_action_secs"].as_u64().into();
     }
+    if v.get("occupied_preflight_slots").is_some() || v.get("max_preflight_concurrent").is_some() {
+        row["occupied_preflight_slots"] = count(v, "occupied_preflight_slots")?.into();
+        row["max_preflight_concurrent"] = count(v, "max_preflight_concurrent")?.into();
+    }
     for (key, _) in HEALTH {
         row[key] = v[key].as_bool()?.into();
     }
@@ -197,7 +201,11 @@ fn diagnose(row: &mut Value, remote: bool) {
 fn summary(rows: &[Value]) -> Value {
     let online = rows.iter().filter(|r| r["online"] == true);
     let mut totals = json!({"workers":rows.len(),"online":online.clone().count()});
-    for key in COUNTS.into_iter().chain(["needs_action"]) {
+    for key in COUNTS.into_iter().chain([
+        "needs_action",
+        "occupied_preflight_slots",
+        "max_preflight_concurrent",
+    ]) {
         totals[key] = online
             .clone()
             .filter_map(|r| r[key].as_u64())
@@ -258,7 +266,16 @@ fn render(rows: &[Value], totals: &Value, command: &FleetSub) {
                     })
                     .unwrap_or("Online");
                 let slots = if row["online"] == true {
-                    format!("{}/{}", row["occupied_slots"], row["max_concurrent"])
+                    match (
+                        row["occupied_preflight_slots"].as_u64(),
+                        row["max_preflight_concurrent"].as_u64(),
+                    ) {
+                        (Some(pre_used), Some(pre_max)) if pre_max > 0 => format!(
+                            "{}/{} (pre {pre_used}/{pre_max})",
+                            row["occupied_slots"], row["max_concurrent"]
+                        ),
+                        _ => format!("{}/{}", row["occupied_slots"], row["max_concurrent"]),
+                    }
                 } else {
                     "-".into()
                 };
@@ -278,12 +295,23 @@ fn render(rows: &[Value], totals: &Value, command: &FleetSub) {
             })
             .collect::<Vec<_>>();
         if available {
-            outln!(
-                "\nSlots {}/{} · {} queued",
-                totals["occupied_slots"],
-                totals["max_concurrent"],
-                totals["queued"]
-            );
+            if totals["max_preflight_concurrent"].as_u64().unwrap_or(0) > 0 {
+                outln!(
+                    "\nSlots {}/{} · Preflight {}/{} · {} queued",
+                    totals["occupied_slots"],
+                    totals["max_concurrent"],
+                    totals["occupied_preflight_slots"],
+                    totals["max_preflight_concurrent"],
+                    totals["queued"]
+                );
+            } else {
+                outln!(
+                    "\nSlots {}/{} · {} queued",
+                    totals["occupied_slots"],
+                    totals["max_concurrent"],
+                    totals["queued"]
+                );
+            }
         } else {
             outln!("\nNo worker data available");
         }
@@ -438,12 +466,22 @@ mod tests {
         history.record(&mut row, now + chrono::TimeDelta::seconds(10));
         history.record(&mut row, now + chrono::TimeDelta::seconds(15));
         assert_eq!(row["reconnects"], 1);
-        let mut bad = legacy;
+        let mut bad = legacy.clone();
         bad["merging"] = 5.into();
         assert_eq!(
             checked("mini", Ok(bad), false)["problem"],
             "Invalid response"
         );
+
+        let mut modern = legacy;
+        modern["occupied_preflight_slots"] = 1.into();
+        modern["max_preflight_concurrent"] = 2.into();
+        let modern_row = checked("mini", Ok(modern), false);
+        assert_eq!(modern_row["occupied_preflight_slots"], 1);
+        assert_eq!(modern_row["max_preflight_concurrent"], 2);
+        let totals = summary(&[modern_row]);
+        assert_eq!(totals["occupied_preflight_slots"], 1);
+        assert_eq!(totals["max_preflight_concurrent"], 2);
     }
 
     #[test]

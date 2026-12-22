@@ -250,9 +250,17 @@ pub(super) fn run_matches(status: &Value, run: &Value, f: &Filters) -> bool {
     let state = run["status"].as_str().unwrap_or_default();
     constraints.matches(&f.status)
         && (f.matches(
-            ["task_id", "id", "branch", "repo", "summary", "status"]
-                .into_iter()
-                .filter_map(|key| run[key].as_str()),
+            [
+                "task_id",
+                "id",
+                "branch",
+                "repo",
+                "summary",
+                "status",
+                "preflight",
+            ]
+            .into_iter()
+            .filter_map(|key| run[key].as_str()),
         ) || (state.contains('_') && f.matches([status_label(state).as_str()]))
             || f.matches(
                 std::iter::once(attention::label(run)).chain(run["pr_check"]["reason"].as_str()),
@@ -501,6 +509,8 @@ impl Overview {
             TextCell::new("Stopping")
                 .icon(Icon::Clock)
                 .tone(Tone::Warning)
+        } else if let Some(cell) = resources::preflight_state_cell(run) {
+            cell
         } else {
             TextCell::new(status_label(state)).dot(run_tone(state))
         };

@@ -291,7 +291,8 @@ impl Dashboard {
         pane = pane
             .child(
                 title(Icon::Activity, &field(run, "task_id"))
-                    .child(ui::badge(status_label(status)).tone(run_tone(status))),
+                    .child(ui::badge(status_label(status)).tone(run_tone(status)))
+                    .children(resources::preflight_badge(run["preflight"].as_str())),
             )
             .child(actions)
             .child(ui::text(run_id).tone(Tone::Muted));

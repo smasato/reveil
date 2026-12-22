@@ -253,7 +253,21 @@ fn notice(run: &Value, interactive: bool) -> Option<ui::TextNode<()>> {
     Some(ui::text(format!("{}: {}{next}", category.label(), category.hint())).tone(category.tone()))
 }
 
+fn live_preflight<'a>(run: &'a Value, status: &'a Value) -> Option<&'a str> {
+    nonblank(&run["preflight"]).or_else(|| {
+        let id = nonblank(&run["id"])?;
+        items(&status["runs"])
+            .iter()
+            .find(|queued| queued["id"] == id && queued["status"] == "queued")
+            .and_then(|queued| nonblank(&queued["preflight"]))
+    })
+}
+
 fn identity(run: &Value, interactive: bool) -> ui::Card<()> {
+    identity_with_status(run, &Value::Null, interactive)
+}
+
+fn identity_with_status(run: &Value, daemon_status: &Value, interactive: bool) -> ui::Card<()> {
     let status = nonblank(&run["status"]).unwrap_or(EMPTY);
     let task = field(run, "task_id");
     let card = if interactive {
@@ -266,6 +280,7 @@ fn identity(run: &Value, interactive: bool) -> ui::Card<()> {
         ui::card().head(task)
     };
     let status_badge = ui::badge(status_label(status)).tone(run_tone(status));
+    let preflight = resources::preflight_badge(live_preflight(run, daemon_status));
     let released = (run["released"] == true).then(|| ui::badge("Released").tone(Tone::Neutral));
     let open_tab = (interactive && has_tab(run))
         .then(|| button("Open Tern tab", OPEN_TAB, Icon::Tern).keys(["o"]));
@@ -277,7 +292,7 @@ fn identity(run: &Value, interactive: bool) -> ui::Card<()> {
                 .icon(Icon::ListChecks)
                 .on_click(())
         });
-    if released.is_none() && open_tab.is_none() && open_task.is_none() {
+    if preflight.is_none() && released.is_none() && open_tab.is_none() && open_task.is_none() {
         return card.end(status_badge);
     }
     let controls = if interactive {
@@ -288,6 +303,7 @@ fn identity(run: &Value, interactive: bool) -> ui::Card<()> {
     card.end(
         controls
             .child(status_badge)
+            .children(preflight)
             .children(released)
             .children(open_tab)
             .children(open_task),
@@ -361,6 +377,14 @@ fn queue_card(
     } else {
         ui::card().head("Waiting to start")
     };
+    if let Some(state) = live_preflight(run, status) {
+        let label = match state {
+            "running" => "Running in preflight slot",
+            "passed" => "Preflight passed",
+            other => other,
+        };
+        card = card.child(ui::kv().item("Preflight screening", label));
+    }
     let deadline = resources::start_deadline(run);
     if let Some(at) = deadline {
         let reached = now >= at;
@@ -989,7 +1013,7 @@ impl Timeline {
         let now = Utc::now();
         let page = ui::col()
             .gap("md")
-            .child(identity(run, true))
+            .child(identity_with_status(run, status, true))
             .child(layout::modes(
                 SECTION,
                 "Run sections",
