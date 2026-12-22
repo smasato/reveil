@@ -11,7 +11,7 @@ use std::path::Path;
 
 const MAX_REPORT_BYTES: u64 = 1024 * 1024;
 const MAX_MEMORY_BYTES: usize = 4096;
-const MAX_KEY_BYTES: usize = 128;
+pub(super) const MAX_KEY_BYTES: usize = 128;
 const MAX_REASON_CHARS: usize = 240;
 const MAX_REF_BYTES: usize = 2048;
 const MIN_DELAY: TimeDelta = TimeDelta::minutes(15);
@@ -176,18 +176,19 @@ fn validate_memory(memory: Memory) -> Result<Memory, String> {
     Ok(memory)
 }
 
-fn validate_follow_up(request: FollowUpRequest) -> Result<FollowUpRequest, String> {
-    if request.key.len() > MAX_KEY_BYTES
-        || !request
-            .key
+pub(super) fn simple_id(key: &str) -> bool {
+    key.len() <= MAX_KEY_BYTES
+        && key
             .as_bytes()
             .first()
             .is_some_and(u8::is_ascii_alphanumeric)
-        || !request
-            .key
+        && key
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'))
-    {
+}
+
+fn validate_follow_up(request: FollowUpRequest) -> Result<FollowUpRequest, String> {
+    if !simple_id(&request.key) {
         return Err(format!(
             "follow_up.key must be a simple ID of 1–{MAX_KEY_BYTES} ASCII bytes"
         ));

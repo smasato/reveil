@@ -1811,11 +1811,22 @@ pub fn set_value(
     field: &str,
     value: &str,
 ) -> Result<()> {
-    let (file, mutate) = planned_set(path, scope, task_id, field, value)?;
+    set_values(path, scope, task_id, &[(field, value)])
+}
+
+/// Like [`set_value`] for several fields of one table. They are validated
+/// together and written in one edit, or not at all.
+pub(crate) fn set_values(
+    path: &Path,
+    scope: &str,
+    task_id: Option<&str>,
+    changes: &[(&str, &str)],
+) -> Result<()> {
+    let (file, mutate) = planned_set(path, scope, task_id, changes)?;
     edit(path, &file, mutate)
 }
 
-/// What a `set_value` call would do.
+/// What a `set_values` call would do.
 pub(crate) struct SetPreview {
     /// The file it would rewrite.
     pub(crate) file: PathBuf,
@@ -1825,17 +1836,16 @@ pub(crate) struct SetPreview {
     pub(crate) config: Config,
 }
 
-/// Run the checks and the edit of `set_value` in memory only: no lock is
-/// taken and nothing is written. Fails whenever `set_value` would refuse
+/// Run the checks and the edit of `set_values` in memory only: no lock is
+/// taken and nothing is written. Fails whenever `set_values` would refuse
 /// the change.
-pub(crate) fn preview_set_value(
+pub(crate) fn preview_set_values(
     path: &Path,
     scope: &str,
     task_id: Option<&str>,
-    field: &str,
-    value: &str,
+    changes: &[(&str, &str)],
 ) -> Result<SetPreview> {
-    let (file, mutate) = planned_set(path, scope, task_id, field, value)?;
+    let (file, mutate) = planned_set(path, scope, task_id, changes)?;
     let (before, after, config) = edited(path, &resolve(&file)?, mutate)?;
     Ok(SetPreview {
         file,
@@ -1844,44 +1854,32 @@ pub(crate) fn preview_set_value(
     })
 }
 
-/// Check a `set_value` request; returns the file it edits and the edit to
+/// Check a `set_values` request; returns the file it edits and the edit to
 /// make there.
 fn planned_set(
     path: &Path,
     scope: &str,
     task_id: Option<&str>,
-    field: &str,
-    value: &str,
+    changes: &[(&str, &str)],
 ) -> Result<(
     PathBuf,
     impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>,
 )> {
-    match scope {
+    let allowed = match scope {
         "task" | "tasks" => {
             if task_id.is_none() {
                 return Err(eyre!("task scope requires a task id"));
             }
-            if !TASK_FIELDS.contains(&field) {
-                return Err(eyre!(
-                    "unknown task field '{field}'; allowed: {}",
-                    TASK_FIELDS.join(", ")
-                ));
-            }
+            TASK_FIELDS
         }
         "settings" | "defaults" => {
             if task_id.is_some() {
                 return Err(eyre!("scope '{scope}' does not take a task id"));
             }
-            let allowed = if scope == "settings" {
+            if scope == "settings" {
                 SETTINGS_FIELDS
             } else {
                 COMMON_FIELDS
-            };
-            if !allowed.contains(&field) {
-                return Err(eyre!(
-                    "unknown {scope} field '{field}'; allowed: {}",
-                    allowed.join(", ")
-                ));
             }
         }
         other => {
@@ -1889,10 +1887,26 @@ fn planned_set(
                 "unknown scope '{other}'; expected settings, defaults or task"
             ));
         }
-    }
+    };
 
     let label = scope_label(scope, task_id);
-    let item = scalar_item(&label, field, value)?;
+    let mut items = Vec::with_capacity(changes.len());
+    for &(field, value) in changes {
+        if !allowed.contains(&field) {
+            return Err(eyre!(
+                "unknown {scope} field '{field}'; allowed: {}",
+                allowed.join(", ")
+            ));
+        }
+        if items.iter().any(|(seen, _)| *seen == field) {
+            return Err(CommandError::new(
+                ErrorCode::InvalidArguments,
+                format!("field '{field}' is given more than once"),
+            )
+            .into());
+        }
+        items.push((field, scalar_item(&label, field, value)?));
+    }
 
     let file = match (scope, task_id) {
         ("task" | "tasks", Some(id)) => task_file(path, id)?,
@@ -1902,7 +1916,9 @@ fn planned_set(
         match scope {
             "settings" | "defaults" => {
                 let table = table_for_write(doc, scope)?;
-                put_value(table, field, item);
+                for (field, item) in items {
+                    put_value(table, field, item);
+                }
             }
             _ => {
                 let id = task_id.expect("task scope checked above");
@@ -1914,7 +1930,9 @@ fn planned_set(
                     .get_mut(id)
                     .and_then(|i| i.as_table_mut())
                     .ok_or_else(|| CommandError::task_not_found(id))?;
-                put_value(task_table, field, item);
+                for (field, item) in items {
+                    put_value(task_table, field, item);
+                }
             }
         }
         Ok(())

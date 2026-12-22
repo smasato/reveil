@@ -18,6 +18,7 @@ pub(crate) mod insights;
 pub(crate) mod outbox;
 pub(crate) mod periodic;
 pub(crate) mod pr_watch;
+mod requests;
 pub(crate) mod timeline;
 
 use std::collections::HashMap;
@@ -411,6 +412,7 @@ impl Store {
         dispatch::initialize(&conn)?;
         pr_watch::initialize(&conn)?;
         follow_timeline::initialize(&conn)?;
+        requests::initialize(&conn)?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_runs_queued ON runs(manual, scheduled_at)
                 WHERE status='queued' AND released=0;

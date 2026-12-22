@@ -17,7 +17,7 @@ mod tern;
 
 use crate::model::{
     Command as Rpc, CommandError, ErrorCode, ManualGuard, MemoryGuard, ModelSettings, RunGuard,
-    RunStatus, Task,
+    RunStatus, ScheduleGuard, Task,
 };
 use crate::paths::Paths;
 use crate::{config, daemon, ipc, schedule, service, store::Store};
@@ -126,7 +126,7 @@ enum Commands {
     /// 1 for other outcomes or errors, and 124 if the wait expires.
     Wait(WaitCmd),
     /// Resume an interrupted or timed-out run in a new time budget.
-    Resume(RunRef),
+    Resume(ResumeRunCmd),
     /// Interrupt a running agent, keeping its conversation and work.
     Interrupt(RunRef),
     /// Clear a run that is blocking its task after failure or interruption.
@@ -248,10 +248,13 @@ enum TaskSub {
     Show(TaskShow),
     /// Add a disabled task; enable it separately with `task enable`.
     Add(Box<TaskAdd>),
-    /// Set one field on a task: description, prompt, enabled, repo,
+    /// Set fields on a task: description, prompt, enabled, repo,
     /// base_remote, base_branch, timezone, timeout, max_start_delay,
     /// max_unchecked, model, thinking, reschedule, reschedule_min,
     /// reschedule_max, follow_up, rrule or dtstart.
+    ///
+    /// Several FIELD VALUE pairs are validated together and saved at once,
+    /// or not at all.
     Set(TaskSet),
     /// Remove a task from the config; its history is kept.
     Remove(TaskRemove),
@@ -361,6 +364,14 @@ struct TaskReschedule {
     /// Short note shown with the replaced next run.
     #[usage(long)]
     reason: Option<String>,
+    /// Show the current and proposed next run and the occurrences to be skipped, without
+    /// changing the schedule.
+    #[usage(long)]
+    dry_run: bool,
+    /// Only apply the change reviewed with --dry-run. Pass its guard, with --clear or with its
+    /// proposed_at as --at.
+    #[usage(long, value_name = "GUARD")]
+    if_guard: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -421,6 +432,9 @@ struct TaskSet {
     /// New value; "" removes model, thinking, max_start_delay or max_unchecked.
     #[usage(complete = completion::values)]
     value: String,
+    /// Further FIELD VALUE pairs to change in the same edit.
+    #[usage(complete = completion::more)]
+    more: Vec<String>,
     /// Validate and show effective changes without saving or reloading.
     #[usage(long)]
     dry_run: bool,
@@ -505,6 +519,57 @@ struct RunCmd {
     /// Only queue the reviewed settings. Pass the guard object from --json run --dry-run.
     #[usage(long, value_name = "JSON")]
     if_guard: Option<String>,
+    /// Queue at most one run for this key. Repeating the request returns the run it created,
+    /// even after that run finished.
+    #[usage(long, value_name = "KEY")]
+    idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct ResumeRunCmd {
+    #[usage(flatten)]
+    run: RunRef,
+    /// Instruction for the agent to follow in the resumed conversation.
+    #[usage(long, value_name = "TEXT")]
+    message: Option<String>,
+    /// Read the instruction from a file, or from standard input with "-".
+    #[usage(long, value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath)]
+    message_file: Option<PathBuf>,
+}
+
+impl ResumeRunCmd {
+    fn request(self) -> Result<Rpc> {
+        let message = match (self.message, self.message_file) {
+            (Some(_), Some(_)) => {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidArguments,
+                    "choose either --message or --message-file, not both",
+                )
+                .into());
+            }
+            (None, Some(path)) => Some(
+                if path.as_os_str() == "-" {
+                    std::io::read_to_string(std::io::stdin())
+                } else {
+                    std::fs::read_to_string(&path)
+                }
+                .wrap_err_with(|| format!("read --message-file {}", path.display()))?,
+            ),
+            (message, None) => message,
+        };
+        let (run_id, expected) = self.run.target()?;
+        Ok(match message {
+            Some(message) => {
+                crate::model::check_resume_message(&message)?;
+                Rpc::ResumeWithMessage {
+                    run_id,
+                    expected,
+                    message,
+                }
+            }
+            None => Rpc::Resume { run_id, expected },
+        })
+    }
 }
 
 #[derive(Debug, Args)]
@@ -943,10 +1008,7 @@ async fn execute(cli: Cli) -> Result<()> {
         Some(Commands::Config(command)) => config_command(command, &paths, json).await,
         Some(Commands::Task(command)) => task_command(command, &paths, json).await,
         Some(Commands::Run(command)) => run_command(command, &paths, json).await,
-        Some(Commands::Resume(command)) => {
-            let (run_id, expected) = command.target()?;
-            dispatch(&paths, Rpc::Resume { run_id, expected }, json).await
-        }
+        Some(Commands::Resume(command)) => dispatch(&paths, command.request()?, json).await,
         Some(Commands::Interrupt(command)) => {
             let (run_id, expected) = command.target()?;
             dispatch(&paths, Rpc::Interrupt { run_id, expected }, json).await
@@ -1198,11 +1260,12 @@ async fn run_command(command: RunCmd, paths: &Paths, json: bool) -> Result<()> {
         thinking,
         dry_run,
         if_guard,
+        idempotency_key,
     } = command;
-    if dry_run && if_guard.is_some() {
+    if dry_run && (if_guard.is_some() || idempotency_key.is_some()) {
         return Err(CommandError::new(
             ErrorCode::InvalidArguments,
-            "--dry-run and --if-guard cannot be combined",
+            "--dry-run cannot be combined with --if-guard or --idempotency-key",
         )
         .into());
     }
@@ -1213,6 +1276,23 @@ async fn run_command(command: RunCmd, paths: &Paths, json: bool) -> Result<()> {
             })
         })
         .transpose()?;
+    if let Some(key) = idempotency_key {
+        // The daemon resolves an omitted flag itself: a preview would fail
+        // while the run of an earlier attempt still locks the task.
+        let request = Rpc::RunOnce {
+            key,
+            task_id,
+            choice: ModelSettings { model, thinking },
+            guard: expected,
+        };
+        let run = ipc::call(paths, request).await?;
+        return emit(json, &run, || {
+            print_value(&run);
+            if run["replayed"] == true {
+                outln!("replayed: true (this key already created the run)");
+            }
+        });
+    }
     if !dry_run && model.is_none() && thinking.is_none() {
         let request = match expected {
             Some(guard) => Rpc::RunIfCurrent { task_id, guard },
@@ -1524,23 +1604,37 @@ async fn task_command(command: TaskCmd, paths: &Paths, json: bool) -> Result<()>
                 task,
                 field,
                 value,
+                more,
                 dry_run,
             } = set;
+            let (pairs, rest) = more.as_chunks::<2>();
+            if let [field] = rest {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidArguments,
+                    format!("field '{field}' has no value; pass FIELD VALUE pairs"),
+                )
+                .into());
+            }
+            let changes: Vec<_> = std::iter::once((field.as_str(), value.as_str()))
+                .chain(
+                    pairs
+                        .iter()
+                        .map(|[field, value]| (field.as_str(), value.as_str())),
+                )
+                .collect();
             if dry_run {
                 return report_preview(
                     json,
-                    preview::set(paths, &task, &field, &value).map_err(config_error)?,
+                    preview::set(paths, &task, &changes).map_err(config_error)?,
                 );
             }
-            config::set_value(&paths.config, "task", Some(&task), &field, &value)
-                .wrap_err_with(|| format!("cannot set {field} on task {task}"))
+            let fields = preview::field_names(&changes);
+            config::set_values(&paths.config, "task", Some(&task), &changes)
+                .wrap_err_with(|| format!("cannot set {fields} on task {task}"))
                 .map_err(config_error)?;
-            saved(
-                paths,
-                json,
-                json!({"task": &task, "field": &field, "value": &value}),
-                || outln!("set {field} on task {task}"),
-            )
+            saved(paths, json, preview::set_detail(&task, &changes), || {
+                outln!("set {fields} on task {task}")
+            })
             .await
         }
         Some(TaskSub::Remove(remove)) => {
@@ -1759,17 +1853,30 @@ async fn task_reschedule(command: TaskReschedule, paths: &Paths, json: bool) -> 
         at,
         clear,
         reason,
+        dry_run,
+        if_guard,
     } = command;
+    let invalid = |message| Err(CommandError::new(ErrorCode::InvalidArguments, message).into());
+    if dry_run && if_guard.is_some() {
+        return invalid("--dry-run and --if-guard cannot be combined");
+    }
+    if after.is_some() && if_guard.is_some() {
+        return invalid(
+            "--if-guard needs the reviewed time; pass the proposed_at of --dry-run as --at",
+        );
+    }
     let due_at = match (after, at, clear) {
         (Some(after), None, false) => {
             let delay = humantime::parse_duration(after.trim())
                 .wrap_err("--after must be a duration like 30m or 2d")?;
             let delay = chrono::TimeDelta::from_std(delay).wrap_err("--after is out of range")?;
-            Some(
-                chrono::Utc::now()
-                    .checked_add_signed(delay)
-                    .ok_or_else(|| eyre!("--after is out of range"))?,
-            )
+            // Whole seconds, rounded up, so that a reviewed time can be
+            // passed back as --at exactly as it is shown.
+            let due = chrono::Utc::now()
+                .checked_add_signed(delay)
+                .and_then(|due| due.checked_add_signed(chrono::TimeDelta::nanoseconds(999_999_999)))
+                .ok_or_else(|| eyre!("--after is out of range"))?;
+            Some(chrono::SubsecRound::trunc_subsecs(due, 0))
         }
         (None, Some(at), false) => Some(
             chrono::DateTime::parse_from_rfc3339(at.trim())
@@ -1784,10 +1891,28 @@ async fn task_reschedule(command: TaskReschedule, paths: &Paths, json: bool) -> 
         }
         _ => bail!("pass exactly one of --after, --at or --clear"),
     };
-    let request = crate::model::Command::Reschedule {
-        task_id: task.clone(),
-        due_at,
-        reason,
+    if dry_run {
+        let request = Rpc::PreviewReschedule {
+            task_id: task.clone(),
+            due_at,
+        };
+        let mut preview = ipc::call(paths, request).await?;
+        preview["task"] = json!(task);
+        preview["dry_run"] = json!(true);
+        return emit(json, &preview, || print_reschedule_preview(&preview));
+    }
+    let request = match if_guard {
+        Some(guard) => Rpc::RescheduleIfCurrent {
+            task_id: task.clone(),
+            due_at,
+            reason,
+            expected: serde_json::from_value::<ScheduleGuard>(Value::String(guard))?,
+        },
+        None => Rpc::Reschedule {
+            task_id: task.clone(),
+            due_at,
+            reason,
+        },
     };
     let result = ipc::call(paths, request).await?;
     emit(json, &result, || {
@@ -1802,6 +1927,25 @@ async fn task_reschedule(command: TaskReschedule, paths: &Paths, json: bool) -> 
             },
         }
     })
+}
+
+fn print_reschedule_preview(preview: &Value) {
+    let time = |value: &Value| value.as_str().map_or_else(|| "none".into(), local_time);
+    outln!("task: {}", field(preview, "task"));
+    outln!("current next run: {}", time(&preview["current_at"]));
+    outln!("proposed next run: {}", time(&preview["proposed_at"]));
+    let skipped = preview["skipped"].as_array().map_or(&[][..], Vec::as_slice);
+    if !skipped.is_empty() {
+        outln!("skipped regular runs:");
+        for at in skipped {
+            outln!("  {}", time(at));
+        }
+        if preview["more_skipped"] == true {
+            outln!("  and more");
+        }
+    }
+    outln!("guard: {}", field(preview, "guard"));
+    outln!("dry run; the schedule was not changed");
 }
 
 /// An RFC 3339 instant from the daemon shown in the local timezone.

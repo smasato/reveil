@@ -93,6 +93,7 @@ struct Input<'a> {
     value_pending: bool,
     scope: &'a str,
     field: &'a str,
+    more_value: bool,
     task: &'a str,
     follow_up_key: &'a str,
     lock: &'a str,
@@ -134,6 +135,12 @@ impl<'a> Input<'a> {
                         input.scope = value;
                     } else if arg.name.eq_ignore_ascii_case("field") {
                         input.field = value;
+                    } else if arg.name.eq_ignore_ascii_case("more") {
+                        // Further FIELD VALUE pairs of `task set`.
+                        input.more_value = !input.more_value;
+                        if input.more_value {
+                            input.field = value;
+                        }
                     } else if arg.name.eq_ignore_ascii_case("task") {
                         input.task = value;
                     } else if arg.name.eq_ignore_ascii_case("key") {
@@ -150,9 +157,10 @@ impl<'a> Input<'a> {
                 _ => {}
             }
         }
-        input.value_pending = parser
-            .pending_arg()
-            .is_some_and(|a| a.name.eq_ignore_ascii_case("value"));
+        input.value_pending = parser.pending_arg().is_some_and(|a| {
+            a.name.eq_ignore_ascii_case("value")
+                || (a.name.eq_ignore_ascii_case("more") && input.more_value)
+        });
         input
     }
 
@@ -402,6 +410,14 @@ pub(super) fn thinking<P>(_: &P, _: &CompleteCtx<'_>) -> Candidates {
         .iter()
         .map(|&v| Candidate::described(v, "omp thinking level"))
         .collect()
+}
+
+pub(super) fn more<P>(partial: &P, ctx: &CompleteCtx<'_>) -> Candidates {
+    if Input::at(ctx).more_value {
+        values(partial, ctx)
+    } else {
+        fields(partial, ctx)
+    }
 }
 
 pub(super) fn values<P>(partial: &P, ctx: &CompleteCtx<'_>) -> Candidates {

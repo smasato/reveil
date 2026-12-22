@@ -358,6 +358,188 @@ async fn guarded_manual_runs_reject_changed_work_and_allow_a_fresh_review() {
 }
 
 #[tokio::test]
+async fn a_repeated_run_request_returns_its_first_run_instead_of_starting_another() {
+    let fixture = Fixture::new();
+    let once = |key: &str, extra: &[&str], exit| {
+        let args = [&["run", "review", "--idempotency-key", key], extra].concat();
+        fixture.json(&args, exit)
+    };
+    let daemon = fixture.start().await;
+    for key in ["", "two words", &"x".repeat(129)] {
+        assert_eq!(once(key, &[], 1)["error"]["code"], "invalid_arguments");
+    }
+    assert_eq!(
+        once("k1", &["--dry-run"], 1)["error"]["code"],
+        "invalid_arguments"
+    );
+    // A rejected request must not use up its key.
+    assert_eq!(
+        once("k1", &["--if-guard", "{}"], 1)["error"]["code"],
+        "state_changed"
+    );
+
+    let model = ["--model", "provider/once"];
+    let first = once("k1", &model, 0);
+    let id = first["id"].as_str().unwrap();
+    assert_eq!(first["replayed"], false);
+    // The first run still locks its task.
+    let repeated = once("k1", &model, 0);
+    assert_eq!(repeated["id"], id);
+    assert_eq!(repeated["replayed"], true);
+    let other = once("k2", &[], 1);
+    assert_eq!(other["error"]["code"], "task_locked");
+    assert_eq!(other["error"]["blocking_run_id"], id);
+    for extra in [&[][..], &["--model", "provider/other"]] {
+        assert_eq!(once("k1", extra, 1)["error"]["code"], "invalid_arguments");
+    }
+    let events = fixture.json(&["show", id, "--events-only"], 0);
+    assert_eq!(events[0]["settings"]["model"], "provider/once");
+
+    // Neither the end of the run, a restart nor a broken config forgets it.
+    fixture.json(&["interrupt", id], 0);
+    drop(daemon);
+    let _daemon = fixture.start().await;
+    let config = std::fs::read_to_string(&fixture.paths.config).unwrap();
+    std::fs::write(&fixture.paths.config, "[invalid").unwrap();
+    let finished = once("k1", &model, 0);
+    assert_eq!(finished["id"], id);
+    assert_eq!(finished["status"], "cancelled");
+    std::fs::write(&fixture.paths.config, config).unwrap();
+    assert_eq!(fixture.json(&["history"], 0).as_array().unwrap().len(), 1);
+    let next = once("k2", &[], 0);
+    assert_ne!(next["id"], id);
+    assert_eq!(next["replayed"], false);
+}
+
+#[tokio::test]
+async fn a_reviewed_reschedule_applies_only_while_the_schedule_is_unchanged() {
+    let fixture = Fixture::new();
+    fixture.json(&["task", "enable", "review"], 0);
+    let _daemon = fixture.start().await;
+    let reschedule = |args: &[&str], exit| {
+        fixture.json(&[&["task", "reschedule", "review"], args].concat(), exit)
+    };
+    let preview = reschedule(&["--after", "49h", "--dry-run"], 0);
+    assert_eq!(preview["dry_run"], true);
+    assert!(preview["skipped"].as_array().unwrap().len() >= 2);
+    let unchanged = || fixture.json(&["status"], 0)["overrides"] == json!([]);
+    assert!(unchanged());
+
+    let at = preview["proposed_at"].as_str().unwrap();
+    let guard = preview["guard"].as_str().unwrap();
+    for args in [
+        &["--after", "49h", "--if-guard", guard][..],
+        &["--at", at, "--dry-run", "--if-guard", guard],
+    ] {
+        assert_eq!(reschedule(args, 1)["error"]["code"], "invalid_arguments");
+    }
+    let stale = reschedule(&["--at", at, "--if-guard", "stale"], 1);
+    assert_eq!(stale["error"]["code"], "state_changed");
+    assert!(unchanged());
+
+    let applied = reschedule(&["--at", at, "--if-guard", guard, "--reason", "freeze"], 0);
+    assert_eq!(applied["override"]["due_at"], at);
+    assert_eq!(applied["override"]["reason"], "freeze");
+    let repeated = reschedule(&["--at", at, "--if-guard", guard], 1);
+    assert_eq!(repeated["error"]["code"], "state_changed");
+
+    let restore = reschedule(&["--clear", "--dry-run"], 0);
+    assert_eq!(restore["current_at"], at);
+    let guard = restore["guard"].as_str().unwrap();
+    assert_eq!(
+        reschedule(&["--clear", "--if-guard", guard], 0)["cleared"],
+        true
+    );
+    assert!(unchanged());
+}
+
+#[tokio::test]
+async fn a_resume_message_is_checked_before_and_together_with_the_run_guard() {
+    let fixture = Fixture::new();
+    fixture.save("r", "failed", false);
+    let _daemon = fixture.start().await;
+    let file = fixture._root.path().join("message.md");
+    std::fs::write(&file, "Use plan B").unwrap();
+    let file = file.to_str().unwrap();
+    for args in [
+        &["--message", " \n"][..],
+        &["--message", &"x".repeat(64 * 1024 + 1)],
+        &["--message", "a", "--message-file", file],
+        // Standard input is empty here.
+        &["--message-file", "-"],
+    ] {
+        let error = fixture.json(&[&["resume", "r"], args].concat(), 1);
+        assert_eq!(error["error"]["code"], "invalid_arguments");
+    }
+    for message in [["--message", "Use plan B"], ["--message-file", file]] {
+        let args = [&["resume", "r", "--if-segment", "0"], &message[..]].concat();
+        assert_eq!(fixture.json(&args, 1)["error"]["code"], "state_changed");
+    }
+}
+
+#[test]
+fn several_task_fields_are_saved_together_or_not_at_all() {
+    let fixture = Fixture::new();
+    let original = std::fs::read_to_string(&fixture.paths.config).unwrap();
+    let set =
+        |args: &[&str], exit| fixture.json(&[&["task", "set", "review"], args].concat(), exit);
+    for (args, code) in [
+        (
+            &["timeout", "5m", "rrule", "FREQ=NOPE"][..],
+            "config_invalid",
+        ),
+        (&["timeout", "5m", "nope", "1"], "config_invalid"),
+        (&["timeout", "5m", "rrule"], "invalid_arguments"),
+        (&["timeout", "5m", "timeout", "6m"], "invalid_arguments"),
+    ] {
+        assert_eq!(set(args, 1)["error"]["code"], code, "{args:?}");
+    }
+    // Each bound is invalid without the other one.
+    let bounds = [
+        "reschedule",
+        "true",
+        "reschedule_min",
+        "8d",
+        "reschedule_max",
+        "9d",
+    ];
+    assert_eq!(set(&bounds[..4], 1)["error"]["code"], "config_invalid");
+    let preview = set(&[&bounds[..], &["--dry-run"]].concat(), 0);
+    assert_eq!(preview["file_changed"], true);
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.config).unwrap(),
+        original
+    );
+
+    let saved = set(&bounds, 0);
+    assert_eq!(
+        saved["changes"],
+        json!([
+            {"field": "reschedule", "value": "true"},
+            {"field": "reschedule_min", "value": "8d"},
+            {"field": "reschedule_max", "value": "9d"},
+        ])
+    );
+    let text = std::fs::read_to_string(&fixture.paths.config).unwrap();
+    assert!(text.contains("reschedule_min = \"8d\"") && text.contains("reschedule_max = \"9d\""));
+
+    // Flags come first when a value starts with a dash.
+    let dashed = [
+        "task",
+        "set",
+        "--",
+        "review",
+        "timeout",
+        "5m",
+        "prompt",
+        "- Check CI",
+    ];
+    fixture.json(&dashed, 0);
+    let shown = fixture.json(&["task", "list", "--fields", "prompt"], 0);
+    assert_eq!(shown["review"]["prompt"], "- Check CI");
+}
+
+#[tokio::test]
 async fn one_off_model_flags_keep_the_omitted_value_and_never_change_the_task() {
     let fixture = Fixture::new();
     let config = std::fs::read_to_string(&fixture.paths.config)

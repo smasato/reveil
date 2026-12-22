@@ -156,7 +156,7 @@ reveil task list
 | `reveil history [TASK] [--limit N]` | 新しい順に履歴を見る。既定は 20 件 |
 | `reveil show RUN_ID` | 結果、作業場所、成果物、時系列のイベントを見る |
 | `reveil interrupt RUN_ID` | 未開始なら取り消し、開始後なら中断する |
-| `reveil resume RUN_ID` | 同じ worktree と会話で作業を再開する |
+| `reveil resume RUN_ID` | 同じ worktree と会話で作業を再開する。`--message TEXT` で[追加の指示](#続けるか次の実行を許可するか)を渡せる |
 | `reveil clear RUN_ID` | 作業を再開せず、同じタスクの次の実行を許可する |
 | `reveil ui` | [Tern のダッシュボード](#tern-のダッシュボード)を開く |
 | `reveil fleet dashboard` | [複数の Worker の状況](#cli-で-fleet-を監視する)をターミナルで監視する |
@@ -373,6 +373,19 @@ guard=$(printf '%s\n' "$preview" | jq -ce '.guard') &&
 - 受付後は `--if-guard` を省いた手動実行も起動前に照合します。待機中に設定が変われば `cancelled` にしてロックを解放し、通知します。`show RUN_ID` の `summary` で変更項目を確認してから実行し直してください。
 
 照合するのは展開後のプロンプト、起動前チェック、起点のブランチ、`timeout`、リソース、Tern セッションなどの実効値です。説明文や実行枠の空き状況は含みません。ブランチの先端のコミットや `inputs` に指定したファイルの内容を固定する機能ではありません。
+
+応答を受け取れなかった `run` を安全に再試行するには、最初の要求から `--idempotency-key` を付けます。
+
+```sh
+reveil --json run readme-check --idempotency-key deploy-20261222-1
+```
+
+- 同じキーの要求は、最初に作った実行を返します。実行が終わった後や、デーモンの再起動後、設定の変更後も新しい実行は作りません。`replayed` は、既存の実行を返したときに `true` です。`status` で現在の状態を確認してください。
+- 同じキーでタスク、`--model`、`--thinking` を変えると `invalid_arguments` です。もう一度実行したいときは新しいキーを使います。キーに期限はありません。
+- キーは全タスクで共通です。先頭は ASCII 英数字、以降は ASCII 英数字と `-`、`_`、`.`、`:` で、最大 128 バイトです。
+- `--if-guard` と併用できます。要求が拒否されて実行を作らなかった場合、キーは使用済みになりません。`--dry-run` とは併用できません。
+
+次の操作でも、待機と状態の確認を組み合わせられます。
 
 ```sh
 reveil --json wait RUN_ID --timeout 30m
@@ -694,6 +707,7 @@ reveil config show
 reveil --json config show
 reveil config set settings max_concurrent 4
 reveil task set readme-check timeout 15m
+reveil task set readme-check rrule "FREQ=WEEKLY;BYDAY=MO" dtstart "2026-01-05T10:00:00"
 ```
 
 `config show` はメイン設定、タスクファイル、スニペットの原文を表示します。`--json config show` と `task show TASK` では、既定値とスニペットを反映した内容を確認できます。
@@ -705,6 +719,8 @@ reveil --json task set docs-review timeout 15m --dry-run
 reveil --json config diff --against ./candidate/config.toml
 reveil --json config affected --snippet read-only
 ```
+
+`task set` には `FIELD VALUE` の組を続けて指定できます。全項目をまとめて検証し、1 回で保存します。1 つでも誤りがあれば何も変更しません。`--json` の結果は、1 項目なら `field` と `value`、複数なら `changes` に並びます。`-` で始まる値を渡すときは、`--dry-run` などのフラグを先に書き、タスクキーの前に `--` を置いてください。
 
 `task set --dry-run` は実際の編集と同じ検証を行います。`file_changed` はファイルの内容が変わるか、`changed` は実効値が変わるかを示します。`config diff` は現在の設定を `before`、比較先を `after` として、それぞれの設定ファイルの隣にある `tasks/` と `snippets/` も読みます。
 
@@ -812,6 +828,20 @@ reveil --json task list --fields id,freshness
 | 今から 2 日後に変更 | `reveil task reschedule TASK --after 2d --reason "リリース待ち"` |
 | 未来の日時を RFC 3339 で指定 | `reveil task reschedule TASK --at 2027-01-15T09:00:00+09:00` |
 | 変更を取り消す | `reveil task reschedule TASK --clear` |
+
+適用前に影響を確認するには `--dry-run` を付けます。予定は変わりません。確認した内容だけを適用するには、結果の `guard` を `--if-guard` に渡します。
+
+```sh
+preview=$(reveil --json task reschedule TASK --after 2d --dry-run) && printf '%s\n' "$preview"
+reveil --json task reschedule TASK \
+  --at "$(printf '%s\n' "$preview" | jq -r '.proposed_at')" \
+  --if-guard "$(printf '%s\n' "$preview" | jq -r '.guard')"
+```
+
+- `current_at` は現在の次回、`proposed_at` は変更後の次回、`skipped` は飛ばす通常予定の先頭 3 件です。続きがあれば `more_skipped` が `true` になります。
+- `--after` は実行のたびに時刻が変わるため、`--if-guard` とは併用できません。`proposed_at` を `--at` に渡してください。取り消しを確認した場合は `--clear` に `guard` を付けます。
+- 確認後に予定や次回の指定が変わっていれば、操作せず `state_changed` を返します。`--dry-run` からやり直してください。
+- 取り消す指定がなければ、`--clear --dry-run` は `invalid_arguments` です。
 
 `--after` と `--at` には任意で `--reason` を付けられます。人が指定する場合は `reschedule` の許可も時間の上下限も不要です。`task list` に変更理由が表示されます。
 
@@ -1236,6 +1266,7 @@ advisor の残量だけでは先送りしません。手動の `run` と `usage_
 
 - **承認や質問に答える**：対象の Tern タブで内容を確認して回答します。`resume` は回答を代行しません。実行中の `interrupt` は omp に `Esc` を送るため、承認画面では拒否になります。
 - **同じ作業を続ける**：`reveil resume RUN_ID` を使います。元の omp が待機していればそのタブを使い、終了していれば保存した会話を新しいタブで開きます。再開指示は拡張経由で新しいメッセージとして渡し、入力欄の下書きには触れません。会話や worktree がなければ作り直さず、再開を拒否します。
+  方針を伝えて再開するには `--message "方針 B で続けてください"` を付けます。長い指示は `--message-file PATH`、標準入力なら `--message-file -` で渡せます。最大 64 KiB で、再開指示の末尾に加わり、元のタスクの指示と矛盾する場合は優先されます。作業場所や報告方法の規則は変わりません。内容は会話に残るため、認証情報を含めないでください。ツールの承認待ちには使えません。
 - **次の実行を許可する**：作業を続ける必要がなければ `reveil clear RUN_ID` でタスクのロックを解除します。タブ、会話、worktree、履歴は削除しません。キュー待ち、実行中、停止処理中は解除できません。中断後は `awaiting_stop` が `false` になってから操作してください。
 
 `clear` 自体は再実行しません。新しい worktree で今すぐやり直す場合だけ、解除後に `reveil run TASK` を実行してください。
@@ -1379,7 +1410,7 @@ reveil doctor --test-notification
 
 | 相対パス | 内容 |
 | --- | --- |
-| `state.sqlite3` | 実行状態、承認待ちの詳細、履歴、イベント、会話参照、引き継ぎ、PR の保留と監視状態、追加確認の予約、通知の送信待ちと診断記録、予算の通知記録、スケジュールの進捗、起動失敗と停止範囲、次回の変更、名前付きロック |
+| `state.sqlite3` | 実行状態、承認待ちの詳細、履歴、イベント、会話参照、引き継ぎ、PR の保留と監視状態、追加確認の予約、通知の送信待ちと診断記録、予算の通知記録、スケジュールの進捗、起動失敗と停止範囲、次回の変更、名前付きロック、手動実行の再試行用キー |
 | `daemon.sock` | CLI とデーモン間の Unix ソケット |
 | `daemon.log` | LaunchAgent の標準出力と標準エラー |
 | `runs/RUN_ID/initial-prompt.txt` | 作業場所や報告方法を含む初回の指示全文 |

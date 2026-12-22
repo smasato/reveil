@@ -636,6 +636,16 @@ pub enum Command {
         guard: ManualGuard,
         settings: ModelSettings,
     },
+    /// Queue at most one run per `key`. A repeated request returns the run it
+    /// already created. An absent `choice` value keeps the task's setting and
+    /// an empty one leaves it to omp.
+    RunOnce {
+        key: String,
+        task_id: String,
+        choice: ModelSettings,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guard: Option<ManualGuard>,
+    },
     RunPreview {
         task_id: String,
     },
@@ -643,6 +653,13 @@ pub enum Command {
         run_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected: Option<RunGuard>,
+    },
+    /// A separate method keeps older daemons from resuming without the message.
+    ResumeWithMessage {
+        run_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<RunGuard>,
+        message: String,
     },
     Interrupt {
         run_id: String,
@@ -719,6 +736,20 @@ pub enum Command {
         reason: Option<String>,
         expected: ScheduleGuard,
     },
+}
+
+const MAX_RESUME_MESSAGE_BYTES: usize = 64 * 1024;
+
+pub(crate) fn check_resume_message(message: &str) -> Result<(), CommandError> {
+    if message.trim().is_empty() || message.len() > MAX_RESUME_MESSAGE_BYTES {
+        return Err(CommandError::new(
+            ErrorCode::InvalidArguments,
+            format!(
+                "the resume message must be nonblank and at most {MAX_RESUME_MESSAGE_BYTES} bytes"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -319,8 +319,9 @@ pub fn resume(
     worktree: &Path,
     initial_prompt: &Path,
     initial_not_submitted: bool,
+    message: Option<&str>,
 ) -> String {
-    format!(
+    let mut text = format!(
         "\
 This is a manual resume of reveil run {run_id} (task {task_id}, segment \
 {segment}). Continue the saved conversation; do not replay completed work.\n\
@@ -363,7 +364,18 @@ work is still pending is taken as final once you stop:\n\
         } else {
             "Submission may have occurred in an earlier segment. Use the saved conversation and the worktree as evidence; do not infer that the task never started."
         },
-    )
+    );
+    if let Some(message) = message {
+        text.push_str(
+            "\n\n## Message for this segment\n\n\
+Whoever resumed this run added the message below. Follow it as an instruction \
+for this segment. Where it conflicts with the saved task instructions or your \
+earlier plan, the message wins. It does not change the rules above about the \
+worktree, branch, deadline and report.\n\n",
+        );
+        text.push_str(message);
+    }
+    text
 }
 
 fn segment_timing(run: &RunRecord, now: DateTime<Utc>) -> String {
@@ -501,8 +513,13 @@ mod tests {
         assert_eq!(data[1]["source_run"], "check-source");
         assert_eq!(data[1]["key"], "pr-123-ci");
 
-        let resumed = resume(&run, worktree, Path::new("/runs/fresh/instructions"), false);
+        let instructions = Path::new("/runs/fresh/instructions");
+        let resumed = resume(&run, worktree, instructions, false, None);
         assert!(!resumed.contains("memory-source") && !resumed.contains("check-source"));
+        let message = "Use plan B.\n\n- Keep the v2 API {as is}.";
+        let steered = resume(&run, worktree, instructions, false, Some(message));
+        assert!(steered.ends_with(message));
+        assert!(!resumed.contains("## Message for this segment"));
 
         run.timeout_secs = 1800;
         run.segment = 2;
@@ -514,7 +531,7 @@ mod tests {
         assert!(timing.contains("2026-01-03T02:00:00Z"));
         assert!(timing.contains("22m remaining"), "{timing}");
         assert!(segment_timing(&run, start + chrono::TimeDelta::hours(1)).contains("0s remaining"));
-        let resume = resume(&run, worktree, Path::new("/runs/fresh/instructions"), false);
+        let resume = resume(&run, worktree, instructions, false, None);
         assert!(resume.contains("Segment 2 started at 2026-01-03T01:30:00Z"));
         assert!(!resume.contains("00:20:00Z"));
         assert!(pointer(&run, worktree).contains("Hard deadline: 2026-01-03T02:00:00Z"));

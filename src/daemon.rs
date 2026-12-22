@@ -2545,7 +2545,11 @@ impl Engine {
         Ok(())
     }
 
-    async fn launch_resume(&mut self, mut run: RunRecord) -> Result<RunRecord> {
+    async fn launch_resume(
+        &mut self,
+        mut run: RunRecord,
+        message: Option<String>,
+    ) -> Result<RunRecord> {
         if run.native_session.is_none() {
             bail!("run has no saved native omp conversation; cannot resume it as a new session");
         }
@@ -2641,6 +2645,7 @@ impl Engine {
                         &worktree,
                         &instructions,
                         initial_not_submitted,
+                        message.as_deref(),
                     );
                     tern.prompt(&target, &worker_run, &text).await
                 }
@@ -3761,11 +3766,30 @@ impl Engine {
                 guard,
                 settings,
             } => self.request_manual(&task_id, Some(&guard), Some(settings)),
+            Command::RunOnce {
+                key,
+                task_id,
+                choice,
+                guard,
+            } => self.request_once(&key, &task_id, choice, guard.as_ref()),
             Command::Resume { run_id, expected } => {
                 let run = self
                     .checked_run(&run_id, RunAction::Resume, expected)
                     .await?;
-                Ok(serde_json::to_value(self.launch_resume(run).await?)?)
+                Ok(serde_json::to_value(self.launch_resume(run, None).await?)?)
+            }
+            Command::ResumeWithMessage {
+                run_id,
+                expected,
+                message,
+            } => {
+                crate::model::check_resume_message(&message)?;
+                let run = self
+                    .checked_run(&run_id, RunAction::Resume, expected)
+                    .await?;
+                Ok(serde_json::to_value(
+                    self.launch_resume(run, Some(message)).await?,
+                )?)
             }
             Command::Interrupt { run_id, expected } => {
                 let run = self

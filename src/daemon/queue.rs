@@ -63,6 +63,75 @@ impl Engine {
         settings: Option<ModelSettings>,
     ) -> Result<Value> {
         self.reload_checked()?;
+        Ok(serde_json::to_value(
+            self.queue_manual(id, expected, settings)?,
+        )?)
+    }
+
+    /// Queue a manual run unless `key` already created one. The lookup comes
+    /// first: a repeated request must find its run even while that run locks
+    /// the task, or after the configuration changed.
+    pub(super) fn request_once(
+        &mut self,
+        key: &str,
+        id: &str,
+        choice: ModelSettings,
+        expected: Option<&ManualGuard>,
+    ) -> Result<Value> {
+        if !report::simple_id(key) {
+            return Err(CommandError::new(
+                ErrorCode::InvalidArguments,
+                format!(
+                    "the idempotency key must be 1–{} ASCII letters, digits or _-.: and start with a letter or digit",
+                    report::MAX_KEY_BYTES
+                ),
+            )
+            .into());
+        }
+        let request = serde_json::to_string(&(id, &choice))?;
+        let (run, replayed) = match self.store.requested_run(key)? {
+            Some((run_id, saved)) => {
+                if saved != request {
+                    return Err(CommandError::new(
+                        ErrorCode::InvalidArguments,
+                        format!(
+                            "idempotency key {key} belongs to run {run_id}, which was requested with another task, model or thinking level; use a new key"
+                        ),
+                    )
+                    .into());
+                }
+                (self.record(&run_id)?, true)
+            }
+            None => {
+                self.reload_checked()?;
+                // The task's own values make an ordinary manual run.
+                let settings = self.config.tasks.get(id).and_then(|task| {
+                    let saved = ModelSettings {
+                        model: task.model.clone(),
+                        thinking: task.thinking.clone(),
+                    };
+                    let settings = saved.for_one_run(choice.model, choice.thinking);
+                    (settings != saved).then_some(settings)
+                });
+                let run = self.atomically(|engine| {
+                    let run = engine.queue_manual(id, expected, settings)?;
+                    engine.store.remember_request(key, &request, &run.id)?;
+                    Ok(run)
+                })?;
+                (run, false)
+            }
+        };
+        let mut value = serde_json::to_value(run)?;
+        value["replayed"] = json!(replayed);
+        Ok(value)
+    }
+
+    fn queue_manual(
+        &mut self,
+        id: &str,
+        expected: Option<&ManualGuard>,
+        settings: Option<ModelSettings>,
+    ) -> Result<RunRecord> {
         let config = Arc::clone(&self.config);
         let task = self.manual_task(&config, &self.task_config_errors, id)?;
         let guard = task.manual_guard(&config.settings);
@@ -72,11 +141,7 @@ impl Engine {
         if let Some(settings) = &settings {
             settings.validate(task.model.as_deref())?;
         }
-        Ok(serde_json::to_value(self.queue(
-            task,
-            Utc::now(),
-            Source::Manual { guard, settings },
-        )?)?)
+        self.queue(task, Utc::now(), Source::Manual { guard, settings })
     }
 
     pub(super) fn queue(

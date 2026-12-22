@@ -142,12 +142,13 @@ fn method(command: &Command) -> &'static str {
         Command::CleanupList => "cleanup list",
         Command::CleanupInspect { .. } => "cleanup inspect",
         Command::CleanupRetry { .. } => "cleanup retry",
-        Command::Run { .. } | Command::RunIfCurrent { .. } | Command::RunWithSettings { .. } => {
-            "run"
-        }
+        Command::Run { .. }
+        | Command::RunIfCurrent { .. }
+        | Command::RunWithSettings { .. }
+        | Command::RunOnce { .. } => "run",
         Command::RunPreview { .. } => "run --dry-run",
         Command::RunState { .. } => "wait",
-        Command::Resume { .. } => "resume",
+        Command::Resume { .. } | Command::ResumeWithMessage { .. } => "resume",
         Command::Interrupt { .. } => "interrupt",
         Command::Clear { .. } => "clear",
         Command::History { .. } | Command::HistoryPage(_) => "history",

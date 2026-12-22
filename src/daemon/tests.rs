@@ -1496,12 +1496,72 @@ async fn resume_of_an_unowned_tern_writer_does_not_reserve_a_segment() {
     let stopped = engine.record(&run.id).unwrap();
     assert_eq!(stopped.status, RunStatus::Interrupted);
 
-    let error = engine.launch_resume(stopped).await.unwrap_err();
+    let error = engine.launch_resume(stopped, None).await.unwrap_err();
     assert!(error.to_string().contains("open in Tern pane 101"));
     let saved = engine.record(&run.id).unwrap();
     assert_eq!(saved.status, RunStatus::Interrupted);
     assert_eq!(saved.segment, run.segment);
     assert!(engine.workers.is_empty());
+}
+
+#[tokio::test]
+async fn a_resume_message_reaches_the_saved_conversation() {
+    let (root, mut engine, task) = fixture();
+    let mut run = active_run(&mut engine, &task);
+    let target = tern_tab(&engine, root.path(), &run, 1, &[]);
+    let dir = target.launch_dir.clone();
+    let mut state: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+    state["resume_key"] = json!("k1");
+    std::fs::write(dir.join("state.json"), state.to_string()).unwrap();
+    run.target = Some(target);
+    run.worktree = Some(task.repo.clone());
+    run.status = RunStatus::Interrupted;
+    run.deadline = None;
+    engine.persist(&mut run, "test interrupted").unwrap();
+    let (tx, mut rx) = mpsc::channel(8);
+    engine.worker_tx = tx;
+
+    engine
+        .command(Command::ResumeWithMessage {
+            run_id: run.id.clone(),
+            expected: Some(RunGuard(Some(RunStatus::Interrupted), Some(run.segment))),
+            message: "Use plan B.".into(),
+        })
+        .await
+        .unwrap();
+    // Take the request as the launch's extension would.
+    let take = async {
+        loop {
+            let request = std::fs::read_dir(&dir).unwrap().flatten().find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("resume-k1-")
+            });
+            if let Some(request) = request {
+                let text = std::fs::read_to_string(request.path()).unwrap();
+                state["resume_key"] = json!("k2");
+                let partial = dir.join("state.tmp");
+                std::fs::write(&partial, state.to_string()).unwrap();
+                std::fs::rename(partial, dir.join("state.json")).unwrap();
+                return text;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let finish = async {
+        while !engine.workers.is_empty() {
+            engine.worker_event(rx.recv().await.unwrap()).await.unwrap();
+        }
+    };
+    let (text, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(take, finish)
+    })
+    .await
+    .unwrap();
+    assert!(text.contains("Continue the saved conversation"));
+    assert!(text.ends_with("Use plan B."), "{text}");
 }
 
 #[tokio::test]
@@ -1513,7 +1573,7 @@ async fn resume_refuses_to_recreate_a_missing_worktree() {
     run.branch = "omp/1791000000-review".into();
     run.worktree = Some(engine.paths.state_dir.join("removed-worktree"));
     engine.persist(&mut run, "test interrupted").unwrap();
-    let error = engine.launch_resume(run.clone()).await.unwrap_err();
+    let error = engine.launch_resume(run.clone(), None).await.unwrap_err();
     assert!(format!("{error:#}").contains("is missing"), "{error:#}");
     let refused = engine.record(&run.id).unwrap();
     assert_eq!(refused.status, RunStatus::Failed);
@@ -3326,7 +3386,7 @@ async fn resume_waits_for_room_in_the_resources_of_its_task() {
     engine.persist(&mut run, "test interrupted").unwrap();
     let holder = active_run(&mut engine, &second);
 
-    let error = engine.launch_resume(run.clone()).await.unwrap_err();
+    let error = engine.launch_resume(run.clone(), None).await.unwrap_err();
     assert!(
         format!("{error:#}").contains("resource 'browser' is at its limit of 1"),
         "{error:#}"
@@ -3340,7 +3400,7 @@ async fn resume_waits_for_room_in_the_resources_of_its_task() {
 
     // With room the resume goes on to its next check.
     finish(&mut engine, &holder, RunStatus::Success, "done");
-    let error = engine.launch_resume(run.clone()).await.unwrap_err();
+    let error = engine.launch_resume(run.clone(), None).await.unwrap_err();
     assert!(
         format!("{error:#}").contains("no daemon-created worktree"),
         "{error:#}"

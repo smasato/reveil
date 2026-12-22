@@ -471,6 +471,27 @@ fn set_suggests_editable_fields_and_only_values_of_the_selected_field() {
     assert_choices(path, "reveil task set x max_start_delay ", &[]);
     assert_choices(path, "reveil config set settings enabled ", &[]);
     assert_choices(path, "reveil task set x prompt ", &[]);
+    assert_choices(
+        path,
+        "reveil task set x timeout 2h r",
+        &[
+            "repo",
+            "reschedule",
+            "reschedule_max",
+            "reschedule_min",
+            "rrule",
+        ],
+    );
+    assert_choices(
+        path,
+        "reveil task set x timeout 2h enabled ",
+        &["false", "true"],
+    );
+    assert_choices(
+        path,
+        "reveil task set x enabled true timeout 2h model x thinking m",
+        &["max", "medium", "minimal"],
+    );
     for command in [
         "task add x --thinking",
         "task set x thinking",

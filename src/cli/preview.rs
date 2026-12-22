@@ -17,35 +17,46 @@ use crate::paths::Paths;
 
 use super::{saved_overrides, source_label, task_next, task_store};
 
-/// `task set TASK FIELD VALUE --dry-run`: the checks and the edit of the real
-/// command, applied in memory and compared with the current config. Fails
-/// whenever the real command would refuse the change.
+/// `task set TASK FIELD VALUE... --dry-run`: the checks and the edit of the
+/// real command, applied in memory and compared with the current config.
+/// Fails whenever the real command would refuse the change.
 ///
 /// `file` is the file the command would rewrite and `file_changed` whether
 /// its text would differ, which can be true without an effective change. The
 /// other keys are those of [`compare`].
-pub(super) fn set(paths: &Paths, task: &str, field: &str, value: &str) -> Result<Value> {
-    let preview = config::preview_set_value(&paths.config, "task", Some(task), field, value)
-        .wrap_err_with(|| format!("cannot set {field} on task {task}"))?;
+pub(super) fn set(paths: &Paths, task: &str, changes: &[(&str, &str)]) -> Result<Value> {
+    let fields = field_names(changes);
+    let preview = config::preview_set_values(&paths.config, "task", Some(task), changes)
+        .wrap_err_with(|| format!("cannot set {fields} on task {task}"))?;
     let current = config::load(&paths.config).wrap_err_with(|| {
         format!(
-            "setting {field} on task {task} would be accepted, but the current config is \
+            "setting {fields} on task {task} would be accepted, but the current config is \
              invalid, so there is nothing to compare the result with"
         )
     })?;
-    compare(
-        paths,
-        &current,
-        &preview.config,
-        json!({
-            "dry_run": true,
-            "task": task,
-            "field": field,
-            "value": value,
-            "file": source_label(paths, &preview.file),
-            "file_changed": preview.file_changed,
-        }),
-    )
+    let mut report = set_detail(task, changes);
+    report["dry_run"] = json!(true);
+    report["file"] = json!(source_label(paths, &preview.file));
+    report["file_changed"] = json!(preview.file_changed);
+    compare(paths, &current, &preview.config, report)
+}
+
+pub(super) fn field_names(changes: &[(&str, &str)]) -> String {
+    let names: Vec<_> = changes.iter().map(|(field, _)| *field).collect();
+    names.join(", ")
+}
+
+/// What a `task set` was asked to do: `field` and `value` for a single
+/// change, `changes` for several.
+pub(super) fn set_detail(task: &str, changes: &[(&str, &str)]) -> Value {
+    if let [(field, value)] = changes {
+        return json!({"task": task, "field": field, "value": value});
+    }
+    let changes: Vec<_> = changes
+        .iter()
+        .map(|(field, value)| json!({"field": field, "value": value}))
+        .collect();
+    json!({"task": task, "changes": changes})
 }
 
 /// `config diff --against PATH`: what replacing the current config with the
@@ -293,7 +304,7 @@ mod tests {
         let config_dir = paths.config.parent().unwrap();
         let files = snapshot(config_dir);
 
-        let report = set(&paths, "b", "prompt", "New b.").unwrap();
+        let report = set(&paths, "b", &[("prompt", "New b.")]).unwrap();
         assert_eq!(report["dry_run"], true);
         assert_eq!(report["file"], "tasks/deps.toml");
         assert_eq!(report["file_changed"], true);
@@ -309,19 +320,19 @@ mod tests {
         assert_eq!(report["next_runs"], json!([]), "the schedule stays");
 
         // The anchor's seconds move every occurrence, whatever the time is.
-        let report = set(&paths, "a", "dtstart", "2025-01-01T08:00:30").unwrap();
+        let report = set(&paths, "a", &[("dtstart", "2025-01-01T08:00:30")]).unwrap();
         let next = &report["next_runs"][0];
         assert_eq!(next["task"], "a");
         let at = |side: &str| next[side]["at"].as_str().unwrap().to_owned();
         assert!(at("before").ends_with("T08:00:00Z"), "{next}");
         assert!(at("after").ends_with("T08:00:30Z"), "{next}");
 
-        let error = set(&paths, "a", "rrule", "FREQ=NOPE").unwrap_err();
+        let error = set(&paths, "a", &[("rrule", "FREQ=NOPE")]).unwrap_err();
         assert!(
             format!("{error:#}").contains("resulting config is invalid"),
             "{error:#}"
         );
-        let error = set(&paths, "missing", "rrule", "FREQ=DAILY").unwrap_err();
+        let error = set(&paths, "missing", &[("rrule", "FREQ=DAILY")]).unwrap_err();
         assert!(
             matches!(code(&error), Some(ErrorCode::TaskNotFound)),
             "{error:#}"
@@ -338,12 +349,12 @@ mod tests {
         let paths = root(home.path(), &main, &[]);
 
         // Pinning the inherited value on the task changes the file only.
-        let pinned = set(&paths, "a", "timezone", "UTC").unwrap();
+        let pinned = set(&paths, "a", &[("timezone", "UTC")]).unwrap();
         assert_eq!(pinned["changed"], false);
         assert_eq!(pinned["tasks"], json!([]));
         assert_eq!(pinned["file_changed"], true);
 
-        let same = set(&paths, "a", "enabled", "true").unwrap();
+        let same = set(&paths, "a", &[("enabled", "true")]).unwrap();
         assert_eq!(same["changed"], false);
         assert_eq!(same["file_changed"], false);
     }
@@ -367,12 +378,12 @@ mod tests {
         };
         store.put_override(&saved).unwrap();
 
-        let kept = set(&paths, "a", "description", "nightly").unwrap();
+        let kept = set(&paths, "a", &[("description", "nightly")]).unwrap();
         assert_eq!(kept["changed"], true);
         assert_eq!(kept["next_runs"], json!([]));
         assert_eq!(kept["lost_overrides"], json!([]));
 
-        let moved = set(&paths, "a", "rrule", "FREQ=WEEKLY").unwrap();
+        let moved = set(&paths, "a", &[("rrule", "FREQ=WEEKLY")]).unwrap();
         assert_eq!(
             moved["lost_overrides"],
             json!([{
@@ -387,7 +398,7 @@ mod tests {
         assert_eq!(next["before"]["rescheduled"], true);
         assert_eq!(next["after"]["rescheduled"], false);
 
-        let disabled = set(&paths, "a", "enabled", "false").unwrap();
+        let disabled = set(&paths, "a", &[("enabled", "false")]).unwrap();
         assert_eq!(disabled["lost_overrides"][0]["because"], "task disabled");
         assert_eq!(disabled["next_runs"][0]["after"]["label"], "disabled");
 
@@ -395,7 +406,7 @@ mod tests {
         saved.due_at = now - TimeDelta::days(1);
         saved.created_at = saved.due_at;
         store.put_override(&saved).unwrap();
-        let disabled = set(&paths, "a", "enabled", "false").unwrap();
+        let disabled = set(&paths, "a", &[("enabled", "false")]).unwrap();
         let before = &disabled["next_runs"][0]["before"];
         let at: DateTime<Utc> = before["at"].as_str().unwrap().parse().unwrap();
         assert!(at > now, "{before}");
@@ -513,7 +524,7 @@ mod tests {
             }
         }
 
-        let preview = set(&paths, "disabled", "enabled", "false").unwrap();
+        let preview = set(&paths, "disabled", &[("enabled", "false")]).unwrap();
         assert_eq!(
             preview["lost_context"],
             json!([{
@@ -521,7 +532,7 @@ mod tests {
                 "held_pr": null,
             }])
         );
-        let preview = set(&paths, "kept", "max_start_delay", "30m").unwrap();
+        let preview = set(&paths, "kept", &[("max_start_delay", "30m")]).unwrap();
         assert_eq!(preview["lost_context"], json!([]));
         assert_eq!(preview["next_runs"], json!([]));
         assert_eq!(
