@@ -96,8 +96,23 @@ fn status_row(v: &Value) -> Option<Value> {
     for (key, _) in HEALTH {
         row[key] = v[key].as_bool()?.into();
     }
+    if let Some(workers) = v["workers"].as_array().filter(|w| !w.is_empty()) {
+        row["lends_to"] = workers.iter().map(|w| w["id"].clone()).collect();
+    }
+    if v.get("borrowed").is_some() {
+        for key in BORROWED {
+            let n = count(&v["borrowed"], key)?;
+            if n > row[key].as_u64()? {
+                return None;
+            }
+            row["borrowed"][key] = n.into();
+        }
+    }
     Some(row)
 }
+
+/// Totals that both the origin of a run and the worker executing it report.
+const BORROWED: [&str; 4] = ["blocked", "recovery", "merging", "needs_action"];
 
 #[derive(Default)]
 struct Observation {
@@ -200,6 +215,14 @@ fn diagnose(row: &mut Value, remote: bool) {
 
 fn summary(rows: &[Value]) -> Value {
     let online = rows.iter().filter(|r| r["online"] == true);
+    // A borrowed run counts at its origin when the fleet includes both.
+    let counted_at_origin = |worker: &Value| {
+        online.clone().any(|origin| {
+            origin["lends_to"]
+                .as_array()
+                .is_some_and(|ids| ids.contains(&worker["worker_id"]))
+        })
+    };
     let mut totals = json!({"workers":rows.len(),"online":online.clone().count()});
     for key in COUNTS.into_iter().chain([
         "needs_action",
@@ -208,7 +231,10 @@ fn summary(rows: &[Value]) -> Value {
     ]) {
         totals[key] = online
             .clone()
-            .filter_map(|r| r[key].as_u64())
+            .filter_map(|r| {
+                let borrowed = r["borrowed"][key].as_u64().filter(|_| counted_at_origin(r));
+                Some(r[key].as_u64()? - borrowed.unwrap_or(0))
+            })
             .sum::<u64>()
             .into();
     }
@@ -482,6 +508,37 @@ mod tests {
         let totals = summary(&[modern_row]);
         assert_eq!(totals["occupied_preflight_slots"], 1);
         assert_eq!(totals["max_preflight_concurrent"], 2);
+    }
+
+    #[test]
+    fn a_borrowed_run_counts_once_while_its_origin_answers() {
+        let worker = |id: &str, extra: Value| {
+            let mut value = json!({
+                "worker_id":id, "online":true, "occupied_slots":1, "max_concurrent":2,
+                "blocked":3, "merging":1, "recovery":1, "queued":0, "config_error":false,
+                "suspended":false, "partial":false, "retrying":false, "backend_uncertain":false
+            });
+            for (key, field) in extra.as_object().unwrap() {
+                value[key] = field.clone();
+            }
+            checked(id, Ok(value), false)
+        };
+        let origin = worker("mini", json!({"workers":[{"id":"studio"}]}));
+        let borrowed = json!({"blocked":2, "merging":1, "recovery":0, "needs_action":1});
+        let studio = worker("studio", json!({"workers":[], "borrowed":borrowed}));
+        let both = summary(&[origin, studio.clone()]);
+        assert_eq!(both["needs_action"], 3);
+        assert_eq!(both["merging"], 1);
+        assert_eq!(both["blocked"], 4);
+        assert_eq!(both["occupied_slots"], 2);
+
+        let gone = checked("mini", Err("SSH connection failed"), false);
+        assert_eq!(summary(&[gone, studio])["needs_action"], 2);
+        let impossible = worker(
+            "studio",
+            json!({"borrowed":{"blocked":4, "merging":1, "recovery":0, "needs_action":3}}),
+        );
+        assert_eq!(impossible["problem"], "Invalid response");
     }
 
     #[test]

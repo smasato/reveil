@@ -7,7 +7,8 @@
 
 use super::*;
 use crate::model::delegation::{
-    Assignment, Link, Order, PROTOCOL, Progress, Reply, Request, SharedFile,
+    Assignment, INVALID_CONFIG, Link, NO_TERN, NOT_ON_AC, Order, PROTOCOL, Progress, Reply,
+    Request, SharedFile,
 };
 use crate::ssh;
 use crate::store::delegation::Lease;
@@ -247,7 +248,7 @@ impl Engine {
         tokio::spawn(async move {
             if link.require_ac && request.capacity > 0 && !on_ac_power().await {
                 request.capacity = 0;
-                request.unavailable = Some("not on AC power".into());
+                request.unavailable = Some(NOT_ON_AC.into());
             }
             for run in &mut request.runs {
                 if let Some((repo, remote)) = remotes.get(&run.id) {
@@ -323,11 +324,11 @@ impl Engine {
             .max_concurrent
             .saturating_sub(self.slots()? + self.store.queued(false)?.len());
         let unavailable = if self.config_error.is_some() {
-            Some("its configuration is invalid".to_owned())
+            Some(INVALID_CONFIG.to_owned())
         } else if let Some(stop) = self.global_stop() {
             Some(stop.message())
         } else if self.backend_uncertain() {
-            Some("its Tern does not answer".to_owned())
+            Some(NO_TERN.to_owned())
         } else {
             None
         };

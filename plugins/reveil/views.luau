@@ -43,9 +43,10 @@ local function oldest(s)
 end
 
 -- "2 needs action · oldest 1h 5m"; when every one is a recovery, "2 recovery".
-local function waiting(s)
+-- `brief` leaves the age to the card.
+local function waiting(s, brief)
 	local what = if s.needs_action == s.recovery then "recovery" else "needs action"
-	return `{s.needs_action} {what}{oldest(s)}`
+	return `{s.needs_action} {what}{if brief then "" else oldest(s)}`
 end
 
 -- "1 recovery · 2 reply". An older worker reports its recovery count alone:
@@ -68,7 +69,7 @@ local function attention(rows, s)
 	table.insert(rows, { label = "Waiting for merge", text = tostring(s.merging), tone = "muted" })
 end
 
-local function summary(s)
+local function summary(s, brief)
 	local text = `{s.occupied_slots}/{s.max_concurrent}`
 	if (s.occupied_preflight_slots or 0) > 0 and (s.max_preflight_concurrent or 0) > 0 then
 		text ..= ` · preflight {s.occupied_preflight_slots}/{s.max_preflight_concurrent}`
@@ -76,12 +77,46 @@ local function summary(s)
 	local problem, tone = issue(s)
 	if problem then text ..= ` · {problem}` end
 	if s.needs_action > 0 then
-		return `{text} · {waiting(s)}`, if tone == "error" then tone else urgency(s)
+		return `{text} · {waiting(s, brief)}`, if tone == "error" then tone else urgency(s)
 	end
 	if problem then return text, tone end
 	if s.merging > 0 then return `{text} · {s.merging} waiting for merge`, "muted" end
 	if s.queued > 0 then return `{text} · {s.queued} queued`, "accent" end
 	return text, if s.occupied_slots > 0 or (s.occupied_preflight_slots or 0) > 0 then "accent" else "muted"
+end
+
+-- What a machine that lends its runs to `id` says about it, with that machine.
+-- Only an online machine's own report counts: it decides where a run goes.
+local function lender(workers, id)
+	if not id then return nil, nil end
+	for _, worker in workers do
+		for _, lent in (if worker.snapshot then worker.snapshot.workers or {} else {}) do
+			if lent.id == id then return worker, lent end
+		end
+	end
+	return nil, nil
+end
+
+-- "takes 1 more", or why the machine takes no runs.
+local function room(lent)
+	if not lent.online then return "offline" end
+	if lent.unavailable then return `takes no runs: {lent.unavailable}` end
+	if lent.capacity == 0 then return "takes no more runs" end
+	return `takes {lent.capacity} more`
+end
+
+-- "1 run · takes 1 more". Tasks whose model provider is low on usage there
+-- stay with the lender, however much room there is.
+local function delegation(rows, label, lent)
+	table.insert(rows, {
+		label = label, text = `{lent.runs} {if lent.runs == 1 then "run" else "runs"} · {room(lent)}`,
+		tone = if lent.online and not lent.unavailable then nil else "muted",
+	})
+	if lent.online and lent.low_providers and #lent.low_providers > 0 then
+		table.insert(rows, {
+			label = `Low usage on {lent.id}`, text = table.concat(lent.low_providers, ", "), tone = "warn",
+		})
+	end
 end
 
 -- Why a worker shows no counts, how old its last good sample is and how often
@@ -91,6 +126,41 @@ local function offline(worker, now)
 	if worker.sampled then text ..= ` · last sample {duration((now - worker.sampled) / 1000)} ago` end
 	if worker.reconnects > 0 then text ..= ` · reconnected {worker.reconnects}×` end
 	return text
+end
+
+-- One machine: what waits for a person there, its slots, and the runs it lends
+-- or takes.
+function views.worker(worker, workers, now)
+	local name = worker.name or worker.id
+	local s = worker.snapshot
+	if not s then
+		return {
+			text = `{name} —`, tone = "warn",
+			card = { { label = name, text = offline(worker, now), tone = "warn" } },
+		}
+	end
+	local text, tone = summary(s, true)
+	local rows = {}
+	attention(rows, s)
+	local problem, severity = issue(s)
+	if problem then table.insert(rows, { label = "Status", text = problem, tone = severity }) end
+	local used = if s.max_concurrent > 0 then s.occupied_slots / s.max_concurrent else 0
+	table.insert(rows, {
+		label = "Slots", text = `{s.occupied_slots}/{s.max_concurrent} · {s.queued} queued`, meter = used,
+	})
+	if (s.max_preflight_concurrent or 0) > 0 then
+		table.insert(rows, {
+			label = "Preflight slots", text = `{s.occupied_preflight_slots}/{s.max_preflight_concurrent}`,
+		})
+	end
+	local origin, lent = lender(workers, worker.id)
+	if origin and lent then
+		text ..= ` · {room(lent)}`
+		delegation(rows, `Takes from {origin.name or origin.id}`, lent)
+	end
+	-- Tern keeps the first 32 rows.
+	for _, other in s.workers or {} do delegation(rows, `Lends to {other.id}`, other) end
+	return { text = `{name} {text}`, tone = tone, value = used, card = rows }
 end
 
 function views.fleet(workers, now)
@@ -110,12 +180,16 @@ function views.fleet(workers, now)
 			preflight_used += s.occupied_preflight_slots or 0
 			preflight_capacity += s.max_preflight_concurrent or 0
 			queued += s.queued
-			for _, key in SUMS do all[key] = (all[key] or 0) + (s[key] or 0) end
+			-- A borrowed run also waits at its origin, which counts it.
+			local origin, lent = lender(workers, worker.id)
+			local borrowed = if origin then s.borrowed or {} else {}
+			for _, key in SUMS do all[key] = (all[key] or 0) + (s[key] or 0) - (borrowed[key] or 0) end
 			if s.oldest_action_secs then
 				wait = s.oldest_action_secs
 				all.oldest_action_secs = math.max(all.oldest_action_secs or 0, wait)
 			end
 			text, severity = summary(s)
+			if lent then text ..= ` · {room(lent)}` end
 			rank = if s.recovery > 0 then 1 elseif s.needs_action > 0 then 2 elseif issue(s) then 3 else 4
 		else
 			text = offline(worker, now)
@@ -133,6 +207,7 @@ function views.fleet(workers, now)
 	end)
 	local count = `{online}/{#workers} online`
 	local text = `Fleet {count}`
+	local value = if capacity > 0 then used / capacity else 0
 	-- Unavailable workers stay out of every total until they answer again.
 	local rows = {}
 	if online > 0 then
@@ -154,7 +229,7 @@ function views.fleet(workers, now)
 		table.insert(rows, { label = "Online workers", text = count })
 	end
 	for _, entry in entries do table.insert(rows, entry.row) end
-	return { text = text, tone = tone, card = rows }
+	return { text = text, tone = tone, value = value, card = rows }
 end
 
 return views

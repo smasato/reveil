@@ -50,14 +50,94 @@ pub(super) fn worker_snapshot(status: &Value) -> Result<Value> {
     worker_snapshot_at(status, Utc::now())
 }
 
+/// Runs that block their task, by what they wait for.
+#[derive(Default)]
+struct Blocked {
+    merging: u64,
+    recovery: u64,
+    needs_reply: u64,
+    manual_review: u64,
+    check_unavailable: u64,
+    pr_closed: u64,
+    unclassified: u64,
+}
+
+impl Blocked {
+    /// Count a run. Returns whether it needs action.
+    fn add(&mut self, category: attention::Category) -> bool {
+        use attention::Category;
+        // Every category is named: a new one cannot leave the totals apart.
+        let count = match category {
+            Category::Released => return false,
+            Category::WaitingForMerge => &mut self.merging,
+            // As in the CLI's reply filter, a permission request is a reply.
+            Category::NeedsApproval | Category::NeedsReply => &mut self.needs_reply,
+            Category::ManualReview => &mut self.manual_review,
+            Category::CheckUnavailable => &mut self.check_unavailable,
+            Category::PrClosed => &mut self.pr_closed,
+            Category::Unclassified => &mut self.unclassified,
+            Category::NeedsRecovery => &mut self.recovery,
+        };
+        *count += 1;
+        category != Category::WaitingForMerge
+    }
+
+    // Fleet readers reject a worker whose totals disagree:
+    // needs_action = blocked - merging = recovery + the five kinds below.
+    fn write(&self, into: &mut Value) {
+        let needs_action = self.recovery
+            + self.needs_reply
+            + self.manual_review
+            + self.check_unavailable
+            + self.pr_closed
+            + self.unclassified;
+        for (key, count) in [
+            ("blocked", needs_action + self.merging),
+            ("recovery", self.recovery),
+            ("merging", self.merging),
+            ("needs_action", needs_action),
+            ("needs_reply", self.needs_reply),
+            ("manual_review", self.manual_review),
+            ("check_unavailable", self.check_unavailable),
+            ("pr_closed", self.pr_closed),
+            ("unclassified", self.unclassified),
+        ] {
+            into[key] = count.into();
+        }
+    }
+}
+
+/// The machines this one lends runs to, without the text of a stop.
+fn lent_workers(status: &Value) -> Vec<Value> {
+    use crate::model::delegation::{INVALID_CONFIG, NO_TERN, NOT_ON_AC};
+    items(&status["workers"])
+        .iter()
+        .map(|worker| {
+            let unavailable = worker["unavailable"].as_str().map(|why| match why {
+                NOT_ON_AC => "on battery",
+                INVALID_CONFIG => "config error",
+                NO_TERN => "waiting for Tern",
+                _ => "paused",
+            });
+            serde_json::json!({
+                "id": worker["id"],
+                "online": worker["online"],
+                "runs": items(&worker["runs"]).len(),
+                "capacity": worker["capacity"],
+                "unavailable": unavailable,
+                "low_providers": worker["low_providers"],
+            })
+        })
+        .collect()
+}
+
 fn worker_snapshot_at(status: &Value, now: DateTime<Utc>) -> Result<Value> {
     use attention::Category;
     let runs = status["runs"]
         .as_array()
         .ok_or_else(|| eyre::eyre!("missing runs in daemon status"))?;
-    let (mut queued, mut merging, mut recovery) = (0u64, 0u64, 0u64);
-    let (mut needs_reply, mut manual_review, mut check_unavailable) = (0u64, 0u64, 0u64);
-    let (mut pr_closed, mut unclassified) = (0u64, 0u64);
+    let mut queued = 0u64;
+    let (mut blocked, mut borrowed) = (Blocked::default(), Blocked::default());
     let mut oldest: Option<DateTime<Utc>> = None;
     let mut action_tokens = Vec::new();
     for run in runs {
@@ -67,22 +147,12 @@ fn worker_snapshot_at(status: &Value, now: DateTime<Utc>) -> Result<Value> {
         let Some(category) = Category::of(run) else {
             continue;
         };
-        // Every category is named: a new one cannot leave the totals apart.
-        let count = match category {
-            Category::Released => continue,
-            Category::WaitingForMerge => {
-                merging += 1;
-                continue;
-            }
-            // As in the CLI's reply filter, a permission request is a reply.
-            Category::NeedsApproval | Category::NeedsReply => &mut needs_reply,
-            Category::ManualReview => &mut manual_review,
-            Category::CheckUnavailable => &mut check_unavailable,
-            Category::PrClosed => &mut pr_closed,
-            Category::Unclassified => &mut unclassified,
-            Category::NeedsRecovery => &mut recovery,
-        };
-        *count += 1;
+        if items(&status["origin"]["runs"]).contains(&run["id"]) {
+            borrowed.add(category);
+        }
+        if !blocked.add(category) {
+            continue;
+        }
         action_tokens.push(action_token(run, category));
         if let Some(since) = action_since(run) {
             oldest = Some(oldest.map_or(since, |at| at.min(since)));
@@ -90,10 +160,6 @@ fn worker_snapshot_at(status: &Value, now: DateTime<Utc>) -> Result<Value> {
     }
     // The order of the runs says nothing a reader needs.
     action_tokens.sort_unstable();
-    // Fleet readers reject a worker whose totals disagree:
-    // needs_action = blocked - merging = recovery + the five kinds below.
-    let needs_action =
-        recovery + needs_reply + manual_review + check_unavailable + pr_closed + unclassified;
     // The daemon's clock may run ahead of this one; a wait is never negative.
     let oldest_action_secs =
         oldest.map(|since| u64::try_from((now - since).num_seconds()).unwrap_or(0));
@@ -103,11 +169,7 @@ fn worker_snapshot_at(status: &Value, now: DateTime<Utc>) -> Result<Value> {
         "worker_name": status["worker_name"],
         "occupied_slots": status["occupied_slots"],
         "max_concurrent": status["max_concurrent"],
-        "queued": queued, "blocked": needs_action + merging,
-        "recovery": recovery, "merging": merging,
-        "needs_action": needs_action, "needs_reply": needs_reply,
-        "manual_review": manual_review, "check_unavailable": check_unavailable,
-        "pr_closed": pr_closed, "unclassified": unclassified,
+        "queued": queued,
         "oldest_action_secs": oldest_action_secs,
         "action_tokens": action_tokens,
         "config_error": !status["config_error"].is_null()
@@ -116,7 +178,15 @@ fn worker_snapshot_at(status: &Value, now: DateTime<Utc>) -> Result<Value> {
         "partial": !items(&status["dispatch_suspensions"]).is_empty(),
         "backend_uncertain": status["backend_uncertain"] == true,
         "retrying": status["outbox"]["retrying"].as_u64().unwrap_or(0) > 0,
+        "workers": lent_workers(status),
     });
+    blocked.write(&mut snapshot);
+    // Runs taken from an origin block a task there too. A reader that sees
+    // both machines counts them once.
+    if !status["origin"].is_null() {
+        snapshot["borrowed"] = serde_json::json!({});
+        borrowed.write(&mut snapshot["borrowed"]);
+    }
     if let (Some(occupied), Some(max)) = (
         status["occupied_preflight_slots"].as_u64(),
         status["max_preflight_concurrent"].as_u64(),
@@ -206,6 +276,43 @@ fn worker_counts_exclude_released_and_stopping_runs_and_omit_private_data() {
     .unwrap();
     assert_eq!(with_preflight["occupied_preflight_slots"], 1);
     assert_eq!(with_preflight["max_preflight_concurrent"], 3);
+}
+
+#[test]
+fn worker_snapshot_separates_borrowed_runs_and_hides_why_a_worker_is_paused() {
+    use serde_json::json;
+    let snapshot = worker_snapshot(&json!({
+        "origin": {"origin": "private-host", "runs": ["lent", "lent-merge", "done"]},
+        "workers": [
+            {"id": "mini", "online": true, "capacity": 1, "runs": ["private-run"],
+                "unavailable": null, "low_providers": ["anthropic"], "last_seen_at": "x"},
+            {"id": "studio", "online": true, "capacity": 0, "runs": [],
+                "unavailable": "private reason", "low_providers": []},
+            {"id": "laptop", "online": true, "capacity": 0, "runs": [],
+                "unavailable": crate::model::delegation::NOT_ON_AC, "low_providers": []},
+        ],
+        "runs": [
+            {"id": "own", "status": "failed"},
+            {"id": "lent", "status": "attention"},
+            {"id": "lent-merge", "status": "attention", "auto_clear_candidate": true},
+            {"id": "done", "status": "failed", "released": true},
+        ]
+    }))
+    .unwrap();
+    assert_eq!(snapshot["needs_action"], 2);
+    assert_eq!(snapshot["merging"], 1);
+    assert_eq!(snapshot["borrowed"]["needs_action"], 1);
+    assert_eq!(snapshot["borrowed"]["needs_reply"], 1);
+    assert_eq!(snapshot["borrowed"]["merging"], 1);
+    assert_eq!(snapshot["borrowed"]["recovery"], 0);
+    assert_eq!(
+        snapshot["workers"][0],
+        json!({"id": "mini", "online": true, "runs": 1, "capacity": 1,
+            "unavailable": null, "low_providers": ["anthropic"]})
+    );
+    assert_eq!(snapshot["workers"][1]["unavailable"], "paused");
+    assert_eq!(snapshot["workers"][2]["unavailable"], "on battery");
+    assert!(!snapshot.to_string().contains("private"));
 }
 
 #[test]

@@ -15,6 +15,12 @@ use std::collections::BTreeMap;
 /// Rejected by the other side when it differs; bump on incompatible changes.
 pub const PROTOCOL: u32 = 1;
 
+/// Why a worker takes no runs. A stop set by the user sends its own text
+/// instead, which may be private.
+pub(crate) const NOT_ON_AC: &str = "not on AC power";
+pub(crate) const INVALID_CONFIG: &str = "its configuration is invalid";
+pub(crate) const NO_TERN: &str = "its Tern does not answer";
+
 /// How this machine lends runs to other workers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Policy {

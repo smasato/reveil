@@ -60,14 +60,31 @@ else
 	workers[1] = { name = "Local", problem = "Connecting", reconnects = 0, command = localCommand() }
 end
 
+local STYLES = { "text", "bar", "ring" }
 tern.chrome.widget("fleet", {
 	name = "Reveil Fleet",
-	description = "Runs that need action, online workers and execution slots",
+	description = "All workers: runs that need action, online workers and execution slots",
+	styles = STYLES,
 	render = function() return fleetView end,
 })
+-- Without fleet.json the fleet is this machine alone, so one widget says it all.
+if configured then
+	for _, worker in workers do
+		tern.chrome.widget(worker.id, {
+			name = `Reveil {worker.id}`,
+			description = `Runs that need action, slots and lent runs on {worker.id}`,
+			styles = STYLES,
+			render = function() return worker.view end,
+		})
+	end
+end
 
 local function refresh()
-	fleetView = views.fleet(workers, tern.now())
+	local now = tern.now()
+	fleetView = views.fleet(workers, now)
+	for _, worker in workers do
+		if worker.id then worker.view = views.worker(worker, workers, now) end
+	end
 	tern.chrome.refresh()
 end
 
@@ -109,6 +126,43 @@ local function actionable(s)
 	return true
 end
 
+-- The machines this one lends to, and the counts of the runs it has borrowed.
+-- An older worker sends neither.
+local function delegated(s)
+	if s.workers ~= nil then
+		if type(s.workers) ~= "table" then return false end
+		for _, lent in s.workers do
+			if type(lent) ~= "table" or not validId(lent.id) or type(lent.online) ~= "boolean"
+				or not count(lent.runs) or not count(lent.capacity)
+				or (lent.unavailable ~= nil and type(lent.unavailable) ~= "string") then
+				return false
+			end
+			if lent.low_providers ~= nil then
+				if type(lent.low_providers) ~= "table" then return false end
+				for _, provider in lent.low_providers do
+					if type(provider) ~= "string" then return false end
+				end
+			end
+		end
+	end
+	if s.borrowed ~= nil then
+		if type(s.borrowed) ~= "table" then return false end
+		for key, value in s.borrowed do
+			if not count(value) or not count(s[key]) or value > s[key] then return false end
+		end
+	end
+	return true
+end
+
+-- Whether another machine already showed this wait: a lent run reports it from
+-- its origin and from the machine that executes it.
+local function knownElsewhere(worker, token)
+	for _, other in workers do
+		if other ~= worker and other.known and other.known[token] then return true end
+	end
+	return false
+end
+
 -- A token names one wait of one run, so a run that replaces another at the same
 -- count is new. The first sample only sets what is known, and a stream that
 -- comes back is compared with what it showed before: neither announces a wait
@@ -121,7 +175,7 @@ local function newActions(worker, tokens)
 	local known, seen, new = worker.known, {}, 0
 	for index = 1, #tokens do
 		local token = tokens[index]
-		if known and not known[token] and not seen[token] then new += 1 end
+		if known and not known[token] and not seen[token] and not knownElsewhere(worker, token) then new += 1 end
 		seen[token] = true
 	end
 	worker.known = seen
@@ -177,7 +231,7 @@ local function accept(worker, line)
 			return unavailable(worker, "Invalid counts")
 		end
 	end
-	if not actionable(s) then return unavailable(worker, "Invalid counts") end
+	if not actionable(s) or not delegated(s) then return unavailable(worker, "Invalid counts") end
 	-- A worker's own daemon announces its runs on its machine. Only the runs of
 	-- remote workers are unheard of here.
 	if worker.remote and macos then
