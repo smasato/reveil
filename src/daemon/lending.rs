@@ -30,7 +30,7 @@ pub(super) struct Lending {
     lost: HashSet<String>,
     checked: HashMap<String, DateTime<Utc>>,
     /// Workers could not report before this daemon started.
-    since: Option<DateTime<Utc>>,
+    pub since: Option<DateTime<Utc>>,
 }
 
 struct Peer {
@@ -589,6 +589,7 @@ impl Engine {
         loan.accepted = true;
         loan.published |= progress.published;
         loan.contact = now;
+        let interrupted = loan.stop;
         loan.stop &= progress.paused || progress.status.holds_slot();
         let stop = loan.stop;
         self.put_loan(&run.id, loan)?;
@@ -603,7 +604,14 @@ impl Engine {
             .status
             .needs_recovery(progress.finished_at.is_some())
             || progress.status == RunStatus::Cancelled;
-        if ended && !progress.prompt_submitted && progress.segment == 0 {
+        // A person who stopped the run does not want it to start over. Once
+        // that is recorded here, a repeated report changes nothing.
+        if ended
+            && !interrupted
+            && run.status.holds_slot()
+            && !progress.prompt_submitted
+            && progress.segment == 0
+        {
             let why = progress.summary.as_deref().unwrap_or("no summary");
             self.take_back(
                 run,
@@ -726,6 +734,14 @@ impl Engine {
     /// Close `run` and queue its work again under a new ID. The old ID is
     /// what tells a returning worker that its run is over.
     fn start_over(&mut self, mut run: RunRecord, why: &str, now: DateTime<Utc>) -> Result<()> {
+        if self
+            .lending
+            .loans
+            .get(&run.id)
+            .is_some_and(|loan| loan.stop)
+        {
+            return self.close_stopped(run, now).map(drop);
+        }
         let config = Arc::clone(&self.config);
         let follow_up = self.store.run_follow_up(&run.id)?;
         let guard = self.store.manual_guard(&run.id)?;
@@ -791,16 +807,7 @@ impl Engine {
         let now = Utc::now();
         let mut loan = self.lending.loans[&run.id].clone();
         if now - loan.contact > self.loan_limit() {
-            self.revoke_loan(&run.id)?;
-            run.status = RunStatus::Interrupted;
-            run.finished_at = Some(now);
-            run.deadline = None;
-            run.summary = Some(format!(
-                "interrupted while worker {} is offline; it stops the agent when it returns",
-                loan.worker
-            ));
-            self.persist(&mut run, "lent run interrupted without its worker")?;
-            return Ok(run);
+            return self.close_stopped(run, now);
         }
         loan.stop = true;
         run.summary = Some(format!(
@@ -809,6 +816,21 @@ impl Engine {
         ));
         self.put_loan(&run.id, loan)?;
         self.persist(&mut run, "interruption requested from the run's worker")?;
+        Ok(run)
+    }
+
+    /// End a run that someone interrupted and whose worker cannot confirm it.
+    /// Like any interrupted run it keeps its task locked until it is cleared.
+    fn close_stopped(&mut self, mut run: RunRecord, now: DateTime<Utc>) -> Result<RunRecord> {
+        self.revoke_loan(&run.id)?;
+        run.status = RunStatus::Interrupted;
+        run.finished_at = Some(now);
+        run.deadline = None;
+        run.summary = Some(format!(
+            "interrupted while worker {} is offline; it stops the agent when it returns",
+            run.worker_id.as_deref().unwrap_or_default()
+        ));
+        self.persist(&mut run, "lent run interrupted without its worker")?;
         Ok(run)
     }
 
@@ -843,6 +865,10 @@ impl Engine {
             let lost = self.lending.lost.contains(&id);
             // A run that waits for a person has nothing to repeat.
             if !run.status.holds_slot() && !lost {
+                continue;
+            }
+            if self.lending.loans[&id].stop && run.status.holds_slot() {
+                self.close_stopped(run, now)?;
                 continue;
             }
             self.lending.checked.insert(id.clone(), now);
@@ -907,6 +933,8 @@ impl Engine {
             return Ok(());
         }
         match published {
+            // The interruption may have come while git asked the remote.
+            _ if loan.stop => self.close_stopped(run, now).map(drop),
             _ if loan.published => self.keep_waiting(run, lost, Some(PUBLISHED)),
             Ok(_) => {
                 let why = format!("worker {} did not come back", loan.worker);

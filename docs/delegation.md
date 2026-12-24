@@ -86,7 +86,7 @@ reveil run docs-review --worker studio
 
 Within a lent run, `reveil history`, `show`, `insights`, `report`, `task memory`, `task hold`, `task follow-up`, and `lock` for a name in `shared_locks` go to the origin. They fail while it is unreachable.
 
-If a run needs a reply, answer in its Tern tab on the worker. Use `resume` on the worker as well. `interrupt` and `clear` work on the origin; the worker applies them at its next report.
+If a run needs a reply, answer in its Tern tab on the worker. Use `resume` on the worker as well. `interrupt` and `clear` work on the origin; the worker applies them at its next report. An interrupted run never starts over, even if its worker stays offline.
 
 ## When a worker goes offline
 

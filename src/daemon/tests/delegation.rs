@@ -78,6 +78,7 @@ fn lent(engine: &mut Engine, task: &Task) -> RunRecord {
 fn silence(engine: &mut Engine, run: &RunRecord) {
     let old = Utc::now() - TimeDelta::seconds(GRACE) - TimeDelta::minutes(10);
     engine.lending.loans.get_mut(&run.id).unwrap().contact = old;
+    engine.lending.since = Some(old);
 }
 
 fn runs_of(engine: &Engine, task: &Task) -> Vec<RunRecord> {
@@ -349,6 +350,62 @@ async fn an_interruption_reaches_the_agent_through_its_worker() {
     };
     let error = engine.command(resume).await.unwrap_err();
     assert!(error.to_string().contains("resume it there"), "{error}");
+}
+
+#[tokio::test]
+async fn an_interrupted_run_never_starts_over() {
+    let interrupt = |run: &RunRecord| Command::Interrupt {
+        run_id: run.id.clone(),
+        expected: None,
+    };
+    // The worker is silent, and its work was not published. The interruption
+    // comes before the check for silent workers, or while git is asked.
+    for asking in [false, true] {
+        let (_root, mut engine, task) = origin();
+        let run = lent(&mut engine, &task);
+        engine.command(interrupt(&run)).await.unwrap();
+        silence(&mut engine, &run);
+        if asking {
+            engine.lent_branch(&run.id, Ok(false), Utc::now()).unwrap();
+        } else {
+            engine.check_silent_workers(Utc::now()).unwrap();
+        }
+        let stopped = engine.record(&run.id).unwrap();
+        assert_eq!(stopped.status, RunStatus::Interrupted, "asking: {asking}");
+        assert!(!stopped.released, "cleared by a person, as anywhere");
+        assert_eq!(runs_of(&engine, &task).len(), 1);
+        let reply = sync(&mut engine, 0, vec![working(&run)]);
+        assert_eq!(reply.orders[&run.id], Order::Revoked);
+    }
+
+    // The agent had not started when the worker obeyed.
+    let (_root, mut engine, task) = origin();
+    sync(&mut engine, 1, Vec::new());
+    let run = engine.enqueue(&task, Utc::now(), false).unwrap();
+    sync(&mut engine, 1, Vec::new()).assignment.unwrap();
+    let starting = Progress {
+        status: RunStatus::Starting,
+        prompt_submitted: false,
+        saw_activity: false,
+        ..working(&run)
+    };
+    sync(&mut engine, 0, vec![starting.clone()]);
+    engine.command(interrupt(&run)).await.unwrap();
+    let reply = sync(&mut engine, 0, vec![starting.clone()]);
+    assert_eq!(reply.orders[&run.id], Order::Stop);
+    let stopped = Progress {
+        status: RunStatus::Interrupted,
+        finished_at: Some(Utc::now()),
+        ..starting
+    };
+    for _ in 0..2 {
+        sync(&mut engine, 0, vec![stopped.clone()]);
+    }
+    assert_eq!(
+        engine.record(&run.id).unwrap().status,
+        RunStatus::Interrupted
+    );
+    assert_eq!(runs_of(&engine, &task).len(), 1);
 }
 
 #[tokio::test]
