@@ -242,7 +242,12 @@ impl Engine {
                             });
                         }
                     }
-                    let own = awaited.is_none().then_some(&resources);
+                    let elsewhere = awaited.is_some()
+                        || match config.tasks.get(&run.task_id) {
+                            Some(task) if screening => self.willing_worker(task, now)?.is_some(),
+                            _ => false,
+                        };
+                    let own = (!elsewhere).then_some(&resources);
                     match self.admission(run, config, own, now)? {
                         Admission::Start(_) if awaited.is_some() => {}
                         Admission::Start(task) => {

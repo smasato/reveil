@@ -178,6 +178,13 @@ impl Engine {
         if !self.checks_done(run, task) {
             return Ok(None);
         }
+        self.willing_worker(task, now)
+    }
+
+    /// The preferred worker that would take a run of `task` now, once the
+    /// checks here pass.
+    pub(super) fn willing_worker(&self, task: &Task, now: DateTime<Utc>) -> Result<Option<String>> {
+        let own = self.config.settings.worker_id.as_deref();
         for worker in &task.workers {
             if Some(worker.as_str()) == own {
                 break;

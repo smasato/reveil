@@ -1874,7 +1874,13 @@ impl Engine {
                 Some(task) if !wants_screening => self.awaited_worker(&run, task, now)?,
                 _ => None,
             };
-            let own = awaited.is_none().then_some(&resources);
+            // Usage here must not defer checks for a run that a worker takes.
+            let elsewhere = awaited.is_some()
+                || match config.tasks.get(&run.task_id) {
+                    Some(task) if wants_screening => self.willing_worker(task, now)?.is_some(),
+                    _ => false,
+                };
+            let own = (!elsewhere).then_some(&resources);
             let task = match self.admission(&run, &config, own, now)? {
                 Admission::Start(task) => task,
                 Admission::Expired(deadline) => {

@@ -62,7 +62,7 @@ The origin runs `probe` and `preflight` first. If there is work to do, the first
 
 - It reported to the origin within the last 45 seconds. Workers report every 10 seconds.
 - It has a free slot, its Tern responds, and it meets `require_ac`.
-- Its own [`[usage]`](scheduling/budgets-and-usage.md) settings do not show low usage for the task's model provider. Usage on the origin does not matter for a run that a worker takes.
+- Its own [`[usage]`](scheduling/budgets-and-usage.md) settings do not show low usage for the task's model provider. Usage on the origin does not matter for a run that a worker takes, except that follow-ups wait for it.
 - Every resource in `resources` has room. `resource_limits` on the origin applies to each machine separately.
 
 Follow-ups of a task without `probe` or `preflight` always run on the origin.

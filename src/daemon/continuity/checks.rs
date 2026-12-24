@@ -208,9 +208,12 @@ impl<'a> Capacity<'a> {
             {
                 continue;
             }
-            if let Admission::Start(task) =
-                engine.admission(run, config, Some(&result.resources), now)?
-            {
+            let elsewhere = match config.tasks.get(&run.task_id) {
+                Some(task) if screening => engine.willing_worker(task, now)?.is_some(),
+                _ => false,
+            };
+            let own = (!elsewhere).then_some(&result.resources);
+            if let Admission::Start(task) = engine.admission(run, config, own, now)? {
                 if screening {
                     if !preflight_full {
                         result.preflight_slots.push(Slot::Run(run));

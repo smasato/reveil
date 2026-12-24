@@ -574,6 +574,45 @@ async fn a_requested_worker_is_the_only_one_that_may_execute_the_run() {
 }
 
 #[tokio::test]
+async fn low_usage_here_defers_a_checked_run_only_when_no_worker_takes_it() {
+    for reachable in [true, false] {
+        let (_root, mut engine, task) = origin();
+        let (tx, mut events) = mpsc::channel(8);
+        engine.worker_tx = tx;
+        let mut task = task.clone();
+        task.model = Some("anthropic/claude-opus-5-5".into());
+        task.preflight = vec!["true".into()];
+        with_usage(&mut engine, &[&task], 0.0, Utc::now() + TimeDelta::hours(1));
+        if reachable {
+            sync(&mut engine, 1, Vec::new());
+        }
+        let run = engine.enqueue(&task, Utc::now(), false).unwrap();
+        let status = engine.status().unwrap();
+        let waits = status["runs"][0]["waiting"].as_array().unwrap();
+        assert_eq!(waits.iter().any(|wait| wait["kind"] == "usage"), !reachable);
+
+        engine.dispatch().await.unwrap();
+        if !reachable {
+            assert_eq!(engine.record(&run.id).unwrap().status, RunStatus::Skipped);
+            assert!(engine.overrides[&task.id].usage_deferred);
+            continue;
+        }
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !engine.screen_workers.is_empty() {
+                let event = events.recv().await.unwrap();
+                engine.worker_event(event).await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        engine.dispatch().await.unwrap();
+        assert!(engine.overrides.is_empty());
+        let assignment = sync(&mut engine, 1, Vec::new()).assignment.unwrap();
+        assert_eq!(assignment.run.id, run.id);
+    }
+}
+
+#[tokio::test]
 async fn a_worker_that_cannot_start_a_run_gives_it_back_for_a_while() {
     let (_root, mut engine, task) = origin();
     sync(&mut engine, 1, Vec::new());
