@@ -851,6 +851,15 @@ fn settings(value: &Value) -> ui::Kv<()> {
     if let Some(workers) = task["workers"].as_array().filter(|list| !list.is_empty()) {
         let names: Vec<_> = workers.iter().filter_map(Value::as_str).collect();
         settings = settings.item("Preferred workers", sourced("workers", names.join(", ")));
+        for check in items(&task["reclaim_checks"])
+            .iter()
+            .filter_map(Value::as_str)
+        {
+            settings = settings.item(
+                "Before starting over",
+                sourced("reclaim_checks", check.into()),
+            );
+        }
     }
     for (key, label) in [
         ("enabled", "Schedule enabled"),

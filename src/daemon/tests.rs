@@ -72,6 +72,7 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         resources: Vec::new(),
         auto_clear_merged_pr: false,
         workers: Vec::new(),
+        reclaim_checks: Vec::new(),
     };
     let config = Config {
         settings: Settings {

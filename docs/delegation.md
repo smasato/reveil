@@ -92,18 +92,55 @@ If a run needs a reply, answer in its Tern tab on the worker. Use `resume` on th
 
 A worker that cannot reach the origin keeps working. If the connection returns within `grace`, nothing changes.
 
-After `grace`, the worker stops its agent. Five minutes later, the origin looks for the run's branch on the remote:
+After `grace`, the worker stops its agent. Five minutes later, the origin looks for published work. It looks for the run's branch on the remote and, if the branch is not there, runs the task's [`reclaim_checks`](#check-for-published-work):
 
-| Branch on the remote | What the origin does |
+| Published work | What the origin does |
 | --- | --- |
 | Not found | Closes the run as `interrupted` and starts the work over in a new run. The old run has a note with the new run ID |
 | Found | Keeps the task locked and waits for the worker, because repeating the work could open a second PR. It notifies you once |
-| Cannot tell | Checks again every five minutes |
+| Cannot tell | Checks again every five minutes and keeps the task locked. It notifies you once if two checks in a row cannot tell |
 
-Once a branch has been seen on the remote, or the worker has reported pushing it, the run counts as published for good. Deleting the branch after a merge does not make the origin repeat the work.
+Once the origin has found published work, or the worker has reported pushing its branch, the run counts as published for good. Deleting the branch after a merge does not make the origin repeat the work.
+
+To run the task again without waiting for the worker, use `reveil interrupt RUN` on the origin, check with `reveil show RUN` that the run is `interrupted`, and then use `reveil clear RUN`. The origin then no longer accepts the worker's result or memory for that run.
 
 When the worker returns, it resumes the agent if the run is still its own. Otherwise it stops and leaves the worktree for inspection. The origin does not start over runs requested with `--worker` or runs that wait for a person.
 
 A worker that wakes from sleep after `grace` stops its agent within a second or so. An agent could still push in that moment, so tasks that open PRs should check for an open PR of the same task before they start.
 
 If a worker cannot start a run, for example because the checkout is missing, the origin takes the run back and keeps that task for 30 minutes.
+
+### Check for published work
+
+A worker can lose the origin but still reach other services. It can then push, merge, and delete the branch before the origin looks, so a missing branch does not prove that nothing was published. Set `reclaim_checks` for tasks that leave results elsewhere, such as pull requests, issues, or packages:
+
+```toml
+[defaults]
+workers = ["studio"]
+reclaim_checks = ["~/.config/reveil/bin/run-published.sh"]
+```
+
+The commands run one after another on the origin, in the original checkout, only when the branch is not on the remote. Each can take up to 60 seconds, and the whole search up to four minutes. They must only read: they can run again every five minutes, at the same time as other runs in the repository. The exit codes match those of [preflight checks](scheduling/preflight.md):
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Found nothing. If every command exits with `0`, the work starts over |
+| `10` | Found the work. The run waits for its worker |
+| `11`, any other code, or timeout | Cannot tell. The remaining commands still run, and `10` from one of them wins |
+
+| Environment variable | Contents |
+| --- | --- |
+| `REVEIL_RUN_ID` / `REVEIL_TASK_ID` | The run ID and task key |
+| `REVEIL_BRANCH` | The run's branch. Not set if the worker went away before it reported the branch |
+| `REVEIL_STARTED_AT` | When the run started, in RFC 3339 format |
+
+For example, this script finds a GitHub pull request in any state:
+
+```bash
+#!/usr/bin/env bash
+[ -n "${REVEIL_BRANCH:-}" ] || exit 11
+count=$(gh pr list --head "$REVEIL_BRANCH" --state all --json number --jq length) || exit 11
+[ "$count" = 0 ] || exit 10
+```
+
+The output of the last search is in `reclaim.log` in the run directory. Changing `reclaim_checks` does not invalidate task memory.

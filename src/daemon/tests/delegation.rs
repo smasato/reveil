@@ -255,7 +255,7 @@ async fn published_work_of_a_silent_worker_is_never_repeated() {
     assert_eq!(runs_of(&engine, &task).len(), 1);
     let waiting = engine.record(&run.id).unwrap();
     assert_eq!(waiting.status, RunStatus::Working);
-    assert!(waiting.summary.unwrap().contains("already pushed"));
+    assert!(waiting.summary.unwrap().contains("already published"));
 
     // It returns with its agent paused, then goes on.
     let paused = Progress {
@@ -300,8 +300,99 @@ async fn work_once_published_is_not_repeated_after_its_branch_is_gone() {
         assert_eq!(runs_of(&engine, &task).len(), 1, "reported: {reported}");
         let waiting = engine.record(&run.id).unwrap();
         assert_eq!(waiting.status, RunStatus::Working);
-        assert!(waiting.summary.unwrap().contains("already pushed"));
+        assert!(waiting.summary.unwrap().contains("already published"));
     }
+}
+
+#[tokio::test]
+async fn a_task_can_look_for_work_that_left_no_branch() {
+    use crate::daemon::lending::has_published;
+    let (root, mut engine, task) = origin();
+    let mut run = lent(&mut engine, &task);
+    run.repo = worktree::tests::repo_with_origin(root.path());
+    let git = Path::new("git");
+    let log = root.path().join("reclaim.log");
+    let look = async |run: &RunRecord, checks: &[&str]| {
+        let checks: Vec<String> = checks.iter().map(|check| (*check).to_owned()).collect();
+        has_published(git, run, "origin", &checks, &log).await.ok()
+    };
+    let (nothing, unsure) = ("exit 0", "exit 11");
+    let merged = "test \"$REVEIL_BRANCH\" != omp/1-review || exit 10";
+
+    // The branch is gone after a merge.
+    assert_eq!(look(&run, &[]).await, Some(false), "nobody else was asked");
+    assert_eq!(look(&run, &[merged]).await, Some(true));
+    assert_eq!(look(&run, &[nothing, nothing]).await, Some(false));
+    for broken in [unsure, "exit 1", "no-such-command"] {
+        assert_eq!(look(&run, &[broken, nothing]).await, None, "{broken}");
+        assert_eq!(look(&run, &[broken, merged]).await, Some(true), "{broken}");
+    }
+    assert!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .starts_with("$ no-such-command")
+    );
+
+    let hangs = ["sleep 30".to_owned()];
+    let limit = Duration::from_millis(50);
+    let hung = crate::preflight::left_work(&hangs, &run, &log, limit).await;
+    assert!(hung.unwrap_err().to_string().contains("timed out"));
+
+    // Without a remote to ask, the checks alone prove nothing.
+    let unreachable = has_published(git, &run, "nowhere", &[nothing.into()], &log).await;
+    assert!(unreachable.is_err());
+
+    // The worker went away before it named its branch.
+    run.branch.clear();
+    let named = "test -n \"${REVEIL_BRANCH+set}\" || exit 11";
+    assert_eq!(look(&run, &[named]).await, None);
+    let context = format!(
+        "test \"$REVEIL_RUN_ID/$REVEIL_TASK_ID\" = {}/{} && test -n \"$REVEIL_STARTED_AT\"",
+        run.id, run.task_id
+    );
+    assert_eq!(look(&run, &[&context]).await, Some(false));
+
+    // A branch on the remote settles it.
+    run.branch = "main".into();
+    assert_eq!(
+        look(&run, &[nothing]).await,
+        Some(false),
+        "not the run's own"
+    );
+    let pushed = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&run.repo)
+        .args(["push", "-q", "origin", "main:refs/heads/omp/1-review"])
+        .status()
+        .unwrap();
+    assert!(pushed.success());
+    run.branch = "omp/1-review".into();
+    assert_eq!(look(&run, &[unsure]).await, Some(true));
+}
+
+#[tokio::test]
+async fn doubt_about_published_work_is_reported_once_and_never_repeats_it() {
+    let (_root, mut engine, task) = origin();
+    let run = lent(&mut engine, &task);
+    silence(&mut engine, &run);
+    let events = event_reasons(&engine, &run).len();
+    let doubt = |engine: &mut Engine| {
+        engine
+            .lent_branch(&run.id, Err("gh failed".into()), Utc::now())
+            .unwrap();
+        event_reasons(engine, &run).len() - events
+    };
+    let reported: Vec<_> = (0..4).map(|_| doubt(&mut engine)).collect();
+    assert_eq!(reported, [0, 1, 1, 1]);
+    let waiting = engine.record(&run.id).unwrap();
+    assert_eq!(waiting.status, RunStatus::Working);
+    assert!(waiting.summary.unwrap().contains("cannot tell"));
+    assert_eq!(runs_of(&engine, &task).len(), 1);
+
+    // The next look finds the work.
+    engine.lent_branch(&run.id, Ok(true), Utc::now()).unwrap();
+    let waiting = engine.record(&run.id).unwrap();
+    assert!(waiting.summary.unwrap().contains("already published"));
 }
 
 #[tokio::test]

@@ -268,6 +268,7 @@ enum RawDuration {
 #[serde(deny_unknown_fields)]
 struct RawDefaults {
     workers: Option<Vec<String>>,
+    reclaim_checks: Option<Vec<String>>,
     repo: Option<String>,
     base_remote: Option<String>,
     base_branch: Option<String>,
@@ -310,6 +311,7 @@ impl<'de> Deserialize<'de> for TaskEntry {
 #[serde(deny_unknown_fields)]
 struct RawTask {
     workers: Option<Vec<String>>,
+    reclaim_checks: Option<Vec<String>>,
     description: Option<String>,
     prompt: Option<String>,
     enabled: Option<bool>,
@@ -1236,6 +1238,7 @@ fn build_task(
             )));
         }
     }
+    let reclaim_checks = checks("reclaim_checks", pick!(reclaim_checks))?;
     let probe = checks("probe", pick!(probe))?;
     let preflight = checks("preflight", pick!(preflight))?;
     let worktree_preflight = checks("worktree_preflight", pick!(worktree_preflight))?;
@@ -1324,6 +1327,7 @@ fn build_task(
         budget,
         auto_clear_merged_pr: pick!(auto_clear_merged_pr).copied().unwrap_or(false),
         workers,
+        reclaim_checks,
     };
     if !task.workers.is_empty() {
         task.check_delegable()
@@ -3812,6 +3816,18 @@ dtstart = "2025-01-01T08:00:00"
         ] {
             assert!(load(&refused).is_err(), "{refused}");
         }
+    }
+
+    #[test]
+    fn reclaim_checks_are_inherited_and_never_blank() {
+        let load = |defaults: &str, extra: &str| {
+            let text = format!("{TASK_DEFAULTS}{defaults}{}", task_text("a", extra));
+            parse(&text).map(|config| config.tasks["a"].reclaim_checks.clone())
+        };
+        let shared = "reclaim_checks = ['published']\n";
+        assert_eq!(load(shared, "").unwrap(), ["published"]);
+        assert!(load(shared, "reclaim_checks = []\n").unwrap().is_empty());
+        assert!(load("", "reclaim_checks = [' ']\n").is_err());
     }
 
     #[test]

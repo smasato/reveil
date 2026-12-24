@@ -428,6 +428,7 @@ mod tests {
             resources: Vec::new(),
             auto_clear_merged_pr: false,
             workers: Vec::new(),
+            reclaim_checks: Vec::new(),
         }
     }
 

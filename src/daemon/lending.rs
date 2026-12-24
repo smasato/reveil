@@ -18,7 +18,11 @@ const COOLDOWN: TimeDelta = TimeDelta::minutes(30);
 const RECLAIM_MARGIN: TimeDelta = TimeDelta::minutes(5);
 const RECHECK: TimeDelta = TimeDelta::minutes(5);
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
-const PUBLISHED: &str = "its branch is already pushed";
+/// Limit for all questions about one silent worker, so that rounds started
+/// every [`RECHECK`] never overlap.
+const LOOK_TIMEOUT: Duration = Duration::from_secs(240);
+const PUBLISHED: &str = "its work is already published";
+const UNCERTAIN: &str = "cannot tell whether its work is published";
 /// Most of one check log that travels with an assignment.
 const MAX_LOG_BYTES: usize = 256 * 1024;
 
@@ -29,6 +33,8 @@ pub(super) struct Lending {
     /// Loans whose worker answers but no longer knows the run.
     lost: HashSet<String>,
     checked: HashMap<String, DateTime<Utc>>,
+    /// Loans whose last look for published work was inconclusive.
+    uncertain: HashSet<String>,
     /// Workers could not report before this daemon started.
     pub since: Option<DateTime<Utc>>,
 }
@@ -96,6 +102,28 @@ fn has_branch(heads: &str, branch: &str, task: &str, since: DateTime<Utc>) -> bo
                         })
                 })
         })
+}
+
+/// Whether `run` has published work: its branch is on `remote`, or one of
+/// the task's own checks finds it. An error means nobody can tell.
+pub(super) async fn has_published(
+    git: &Path,
+    run: &RunRecord,
+    remote: &str,
+    checks: &[String],
+    log: &Path,
+) -> Result<bool> {
+    let look = async {
+        let heads = remote_heads(git, &run.repo, remote).await?;
+        let started = run.first_started_at.unwrap_or(run.created_at);
+        if has_branch(&heads, &run.branch, &run.task_id, started) {
+            return Ok(true);
+        }
+        preflight::left_work(checks, run, log, preflight::COMMAND_TIMEOUT).await
+    };
+    tokio::time::timeout(LOOK_TIMEOUT, look)
+        .await
+        .wrap_err("looking for published work timed out")?
 }
 
 async fn remote_heads(git: &Path, repo: &Path, remote: &str) -> Result<String> {
@@ -390,6 +418,7 @@ impl Engine {
         self.lending.loans.remove(id);
         self.lending.lost.remove(id);
         self.lending.checked.remove(id);
+        self.lending.uncertain.remove(id);
         Ok(())
     }
 
@@ -560,6 +589,7 @@ impl Engine {
                 preflight: Vec::new(),
                 inputs: Vec::new(),
                 workers: Vec::new(),
+                reclaim_checks: Vec::new(),
                 budget: None,
                 max_unchecked_secs: None,
                 max_start_delay_secs: None,
@@ -586,6 +616,7 @@ impl Engine {
         }
         self.lending.lost.remove(&run.id);
         self.lending.checked.remove(&run.id);
+        self.lending.uncertain.remove(&run.id);
         loan.accepted = true;
         loan.published |= progress.published;
         loan.contact = now;
@@ -892,17 +923,15 @@ impl Engine {
                 continue;
             }
             let git = self.tools.git.clone();
-            let remote = self
-                .config
-                .tasks
-                .get(&run.task_id)
-                .map_or_else(|| "origin".to_owned(), |task| task.base_remote.clone());
+            let (remote, checks) = self.config.tasks.get(&run.task_id).map_or_else(
+                || ("origin".to_owned(), Vec::new()),
+                |task| (task.base_remote.clone(), task.reclaim_checks.clone()),
+            );
+            let log = self.paths.run_dir(&id).join("reclaim.log");
             let sender = self.worker_tx.clone();
             tokio::spawn(async move {
-                let heads = remote_heads(&git, &run.repo, &remote).await;
-                let started = run.first_started_at.unwrap_or(run.created_at);
-                let published = heads
-                    .map(|heads| has_branch(&heads, &run.branch, &run.task_id, started))
+                let published = has_published(&git, &run, &remote, &checks, &log)
+                    .await
                     .map_err(|error| format!("{error:#}"));
                 let _ = sender
                     .send(WorkerEvent::LentBranch {
@@ -921,7 +950,7 @@ impl Engine {
         published: Result<bool, String>,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        // The worker may have reported while git asked the remote.
+        // The worker may have reported during the search.
         let Some(mut loan) = self
             .lending
             .loans
@@ -944,7 +973,7 @@ impl Engine {
             return Ok(());
         }
         match published {
-            // The interruption may have come while git asked the remote.
+            // The interruption may have come during the search.
             _ if loan.stop => self.close_stopped(run, now).map(drop),
             _ if loan.published => self.keep_waiting(run, lost, Some(PUBLISHED)),
             Ok(_) => {
@@ -953,7 +982,11 @@ impl Engine {
             }
             Err(error) => {
                 tracing::warn!(run = id, %error, "cannot tell whether a silent worker published its work");
-                Ok(())
+                // One failure is often gone at the next look.
+                if self.lending.uncertain.insert(id.to_owned()) {
+                    return Ok(());
+                }
+                self.say_waiting(run, UNCERTAIN)
             }
         }
     }
@@ -975,7 +1008,11 @@ impl Engine {
                 RunEvent::State,
             );
         }
-        let why = why.unwrap_or("the run was requested on that worker");
+        self.say_waiting(run, why.unwrap_or("the run was requested on that worker"))
+    }
+
+    fn say_waiting(&mut self, mut run: RunRecord, why: &str) -> Result<()> {
+        let worker = run.worker_id.as_deref().unwrap_or_default();
         let summary = format!("waiting for worker {worker} to come back: {why}");
         if run.summary.as_deref() == Some(summary.as_str()) {
             return Ok(());

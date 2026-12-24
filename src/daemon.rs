@@ -288,7 +288,7 @@ enum WorkerEvent {
         run_id: String,
         result: Result<String, String>,
     },
-    /// Whether the branch of a run whose worker is silent is on the remote.
+    /// Whether a run whose worker is silent has published work.
     LentBranch {
         run_id: String,
         published: Result<bool, String>,

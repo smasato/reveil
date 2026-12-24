@@ -138,6 +138,10 @@ pub struct Task {
     /// of preference.
     #[serde(default)]
     pub workers: Vec<String>,
+    /// Shell commands that look for work a lent run left behind before this
+    /// machine repeats it.
+    #[serde(default)]
+    pub reclaim_checks: Vec<String>,
 }
 
 /// USD per local calendar day and ISO week, in the task's timezone.

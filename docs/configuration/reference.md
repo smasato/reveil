@@ -57,6 +57,7 @@ You can set these fields in either `[defaults]` or `[tasks.<key>]`. Specify dura
 | `usage_defer` / `pull` | Both `true` | Independently allow `[usage]` to [defer runs or pull them forward](../scheduling/budgets-and-usage.md#defer-or-pull-runs-forward-based-on-usage) |
 | `auto_clear_merged_pr` | `false` | [Unlock the task after its PR merges](../runs/recovery.md#automatically-release-the-lock-after-a-merge) |
 | `workers` | `[]` | `worker_id`s of machines that [take the task's runs](../delegation.md) before this one, in order of preference |
+| `reclaim_checks` | `[]` | Commands that [look for work a lent run left behind](../delegation.md#check-for-published-work) before this machine starts it over |
 
 ## `[usage]`
 

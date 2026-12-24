@@ -21,19 +21,22 @@
 //!
 //! Both stages tell a check which run it decides for through the `REVEIL_*`
 //! variables below.
+//!
+//! `reclaim_checks` use the same exit codes for another question: whether a
+//! run whose worker went away has left work that must not be repeated.
 
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use eyre::{Context, Result};
 use sha2::{Digest, Sha256};
 
-use crate::model::{FollowUp, RunTrigger, Task, TaskMemory};
+use crate::model::{FollowUp, RunRecord, RunTrigger, Task, TaskMemory};
 
 /// Upper bound for one `preflight` command; checks are meant to be quick probes.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
@@ -53,6 +56,11 @@ pub const CANDIDATES_ENV: &str = "REVEIL_CANDIDATES";
 /// Environment variables naming the run a check decides for and its task.
 const RUN_ID_ENV: &str = "REVEIL_RUN_ID";
 const TASK_ID_ENV: &str = "REVEIL_TASK_ID";
+
+/// Environment variables telling a reclaim check what to look for: the run's
+/// branch, unset while its worker has not reported one, and when it started.
+const BRANCH_ENV: &str = "REVEIL_BRANCH";
+const STARTED_AT_ENV: &str = "REVEIL_STARTED_AT";
 
 /// Environment variable telling what queued the run: `regular`, `manual`,
 /// `rescheduled`, `pulled_forward` or `follow_up`.
@@ -245,51 +253,25 @@ impl<'a> Checks<'a> {
             self.before = Some(fingerprint(self.task));
         }
         for command in commands {
-            let mut sink = OpenOptions::new()
-                .append(true)
-                .create(true)
-                .mode(0o600)
-                .open(log)
-                .wrap_err_with(|| format!("open {}", log.display()))?;
-            writeln!(sink, "$ {command}")?;
-            let start = sink.seek(SeekFrom::End(0))?;
-            // Output goes to the log file rather than pipes, so background
-            // processes that inherit it cannot stall the daemon.
-            let mut child = self
-                .shell(command, cwd)
-                .stdin(Stdio::null())
-                .stdout(sink.try_clone()?)
-                .stderr(sink.try_clone()?)
-                .kill_on_drop(true)
-                .spawn()
-                .wrap_err_with(|| format!("execute preflight `{command}`"))?;
-            let failure = match tokio::time::timeout(timeout, child.wait()).await {
-                Ok(status) => {
-                    let status =
-                        status.wrap_err_with(|| format!("wait for preflight `{command}`"))?;
-                    writeln!(sink, "[{status}]")?;
-                    match status.code() {
-                        Some(NOTHING_TO_DO) => {
-                            let tail = output_tail(log, start)?;
-                            return Ok(Some(Stop::NothingToDo(if tail.is_empty() {
-                                format!("preflight `{command}` reported nothing to do")
-                            } else {
-                                tail
-                            })));
-                        }
-                        // A later check may still fail or find nothing to do.
-                        Some(INCONCLUSIVE) => {
-                            self.inconclusive = true;
-                            None
-                        }
-                        _ => (!status.success()).then(|| format!("exited with {status}")),
+            let (status, start) = execute(self.shell(command, cwd), command, log, timeout).await?;
+            let failure = match status {
+                Some(status) => match status.code() {
+                    Some(NOTHING_TO_DO) => {
+                        let tail = output_tail(log, start)?;
+                        return Ok(Some(Stop::NothingToDo(if tail.is_empty() {
+                            format!("preflight `{command}` reported nothing to do")
+                        } else {
+                            tail
+                        })));
                     }
-                }
-                Err(_) => {
-                    let _ = child.kill().await;
-                    writeln!(sink, "[timed out after {}s]", timeout.as_secs())?;
-                    Some(format!("timed out after {}s", timeout.as_secs()))
-                }
+                    // A later check may still fail or find nothing to do.
+                    Some(INCONCLUSIVE) => {
+                        self.inconclusive = true;
+                        None
+                    }
+                    _ => (!status.success()).then(|| format!("exited with {status}")),
+                },
+                None => Some(format!("timed out after {}s", timeout.as_secs())),
             };
             if let Some(reason) = failure {
                 let tail = output_tail(log, start)?;
@@ -306,11 +288,8 @@ impl<'a> Checks<'a> {
 
     /// `command` for `/bin/sh` in `cwd`, told which run it decides for.
     fn shell(&self, command: &str, cwd: &Path) -> tokio::process::Command {
-        let mut shell = tokio::process::Command::new("/bin/sh");
+        let mut shell = shell(command, cwd);
         shell
-            .arg("-c")
-            .arg(command)
-            .current_dir(cwd)
             .env(KEY_ENV, &self.key)
             .env(CANDIDATES_ENV, &self.candidates)
             .env(RUN_ID_ENV, self.run_id)
@@ -509,6 +488,105 @@ fn read_key(path: &Path) -> Result<Key> {
     } else {
         Key::Written(key.to_owned())
     })
+}
+
+fn shell(command: &str, cwd: &Path) -> tokio::process::Command {
+    let mut shell = tokio::process::Command::new("/bin/sh");
+    shell.arg("-c").arg(command).current_dir(cwd);
+    shell
+}
+
+/// Run `shell`, appending the command line, its output and status to `log`.
+/// Returns the status, `None` after `timeout`, and where the output starts.
+async fn execute(
+    mut shell: tokio::process::Command,
+    command: &str,
+    log: &Path,
+    timeout: Duration,
+) -> Result<(Option<ExitStatus>, u64)> {
+    let mut sink = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(log)
+        .wrap_err_with(|| format!("open {}", log.display()))?;
+    writeln!(sink, "$ {command}")?;
+    let start = sink.seek(SeekFrom::End(0))?;
+    // Output goes to the log file rather than pipes, so background
+    // processes that inherit it cannot stall the daemon.
+    let mut child = shell
+        .stdin(Stdio::null())
+        .stdout(sink.try_clone()?)
+        .stderr(sink.try_clone()?)
+        .kill_on_drop(true)
+        .spawn()
+        .wrap_err_with(|| format!("execute check `{command}`"))?;
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(status) => {
+            let status = status.wrap_err_with(|| format!("wait for check `{command}`"))?;
+            writeln!(sink, "[{status}]")?;
+            Some(status)
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            writeln!(sink, "[timed out after {}s]", timeout.as_secs())?;
+            None
+        }
+    };
+    Ok((status, start))
+}
+
+/// Ask `commands` whether `run` has left work that must not be repeated.
+/// [`NOTHING_TO_DO`] from any of them means it has. It has not only if all
+/// of them succeed; everything else is an error, because repeating work is
+/// worse than waiting. `log` keeps the last round.
+pub(crate) async fn left_work(
+    commands: &[String],
+    run: &RunRecord,
+    log: &Path,
+    timeout: Duration,
+) -> Result<bool> {
+    match std::fs::remove_file(log) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error).wrap_err_with(|| format!("remove {}", log.display()));
+        }
+        _ => {}
+    }
+    let started = run.first_started_at.unwrap_or(run.created_at);
+    let mut doubt = None;
+    for command in commands {
+        let mut shell = shell(command, &run.repo);
+        for name in [
+            KEY_ENV,
+            CANDIDATES_ENV,
+            TRIGGER_ENV,
+            FOLLOW_UP_KEY_ENV,
+            FOLLOW_UP_REF_ENV,
+            MEMORY_PATH_ENV,
+            BRANCH_ENV,
+        ] {
+            shell.env_remove(name);
+        }
+        shell
+            .env(RUN_ID_ENV, &run.id)
+            .env(TASK_ID_ENV, &run.task_id)
+            .env(STARTED_AT_ENV, started.to_rfc3339());
+        if !run.branch.is_empty() {
+            shell.env(BRANCH_ENV, &run.branch);
+        }
+        let (status, _) = execute(shell, command, log, timeout).await?;
+        match status {
+            Some(status) if status.code() == Some(NOTHING_TO_DO) => return Ok(true),
+            Some(status) if status.success() => {}
+            // A later check may still find the work.
+            Some(status) => doubt = Some(format!("reclaim check `{command}`: {status}")),
+            None => doubt = Some(format!("reclaim check `{command}` timed out")),
+        }
+    }
+    match doubt {
+        Some(doubt) => Err(eyre::eyre!(doubt)),
+        None => Ok(false),
+    }
 }
 
 /// Last characters of the output a command appended to `log` after `start`,
