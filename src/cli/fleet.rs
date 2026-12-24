@@ -97,25 +97,36 @@ fn status_row(v: &Value) -> Option<Value> {
         row[key] = v[key].as_bool()?.into();
     }
     // Older workers send neither. A run is named by a token on both machines.
-    for run in v["lent"].as_array().into_iter().flatten() {
-        run.as_str()?;
+    if let Some(lent) = v.get("lent") {
+        let tokens: Option<Vec<&str>> = lent.as_array()?.iter().map(Value::as_str).collect();
+        row["lent"] = tokens?.into();
     }
-    for run in v["borrowed"].as_array().into_iter().flatten() {
-        run["run"].as_str()?;
-        let kind = run["kind"].as_str()?;
-        if kind != "merging" && kind != "recovery" && !CATEGORIES.contains(&kind) {
-            return None;
+    if let Some(borrowed) = v.get("borrowed") {
+        let mut runs = Vec::new();
+        for run in borrowed.as_array()? {
+            let kind = run["kind"].as_str()?;
+            if kind != "merging" && kind != "recovery" && !CATEGORIES.contains(&kind) {
+                return None;
+            }
+            runs.push(json!({"run": run["run"].as_str()?, "kind": kind}));
+            // Each one is among the counts above, so a total never drops below 0.
+            let same = runs.iter().filter(|other| other["kind"] == kind).count();
+            if same as u64 > row[kind].as_u64()? {
+                return None;
+            }
         }
-        // Each one is among the counts above, so a total never drops below 0.
-        let runs = v["borrowed"].as_array()?;
-        let same = runs.iter().filter(|other| other["kind"] == kind).count();
-        if same as u64 > row[kind].as_u64()? {
-            return None;
-        }
+        row["borrowed"] = runs.into();
     }
-    row["lent"] = v["lent"].clone();
-    row["borrowed"] = v["borrowed"].clone();
     Some(row)
+}
+
+/// The JSON output. The run tokens only serve the totals.
+fn report(mut rows: Vec<Value>, totals: Value) -> Value {
+    for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+        row.remove("lent");
+        row.remove("borrowed");
+    }
+    json!({"summary":totals,"workers":rows})
 }
 
 #[derive(Default)]
@@ -460,7 +471,7 @@ pub(super) async fn run(paths: &Paths, command: FleetSub, json: bool) -> Result<
         } else {
             let totals = summary(&rows);
             if json {
-                outln!("{}", json!({"summary":totals,"workers":rows}));
+                outln!("{}", report(rows, totals));
             } else {
                 render(&rows, &totals, &command);
             }
@@ -566,6 +577,39 @@ mod tests {
         assert_eq!(summary(&[gone, studio])["needs_action"], 1);
         let impossible = worker("studio", 1, 0, json!({"borrowed":[reply("a"), reply("b")]}));
         assert_eq!(impossible["problem"], "Invalid response");
+    }
+
+    #[test]
+    fn shared_runs_are_checked_and_stay_out_of_the_output() {
+        let probe = |lent: Value, borrowed: Value| {
+            let value = json!({
+                "worker_id":"mini", "online":true, "occupied_slots":0, "max_concurrent":2,
+                "blocked":1, "merging":1, "recovery":0, "queued":0, "needs_action":0,
+                "needs_reply":0, "manual_review":0, "check_unavailable":0, "pr_closed":0,
+                "unclassified":0, "config_error":false, "suspended":false, "partial":false,
+                "retrying":false, "backend_uncertain":false, "lent":lent, "borrowed":borrowed
+            });
+            checked("mini", Ok(value), false)
+        };
+        let shared = json!([{"run":"token", "kind":"merging", "prompt":"private"}]);
+        let row = probe(json!(["token"]), shared);
+        assert!(!row.to_string().contains("private"));
+        let totals = summary(std::slice::from_ref(&row));
+        let output = report(vec![row], totals);
+        assert_eq!(output["workers"][0]["merging"], 1);
+        assert!(!output.to_string().contains("token"), "{output}");
+
+        for (lent, borrowed) in [
+            (json!({"prompt":"private"}), json!([])),
+            (json!([{"prompt":"private"}]), json!([])),
+            (json!([]), json!("private")),
+            (json!([]), json!([{"run":1, "kind":"merging"}])),
+            (json!([]), json!([{"run":"a", "kind":"private"}])),
+        ] {
+            let row = probe(lent, borrowed);
+            assert_eq!(row["problem"], "Invalid response");
+            assert!(!row.to_string().contains("private"));
+        }
     }
 
     #[test]
