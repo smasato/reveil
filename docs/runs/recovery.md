@@ -29,6 +29,8 @@ Use `reveil show RUN_ID` to inspect `status`, `summary`, `released`, and events.
 
 omp going idle does not mean the run succeeded. reveil checks the conversation state against `result.json` at the path it added to the prompt. The report must contain an `outcome` of `success`, `no_changes`, `needs_attention`, or `failed`, a nonempty `summary`, and an `artifacts` array of absolute URLs. If there are no artifacts, use `[]`.
 
+reveil tells omp to begin the `summary` of a `needs_attention` report with what you have to do: the action or decision, where to do it, and the reply that lets the run continue or finish. The findings follow.
+
 Write the report when the work is complete. If you leave an interim report, reveil treats it as the final result once omp stops. Write a fresh report after resuming or after a human reply. A missing report, invalid required fields, invalid JSON, or a report larger than 1 MiB produces `unknown`. If an advisor reply is the only response after a report that requests attention, the run remains in `attention`.
 
 Only `success` and `no_changes` reports may include the optional [`next_run`](../scheduling/index.md#let-omp-set-the-next-run-time), [`memory` and `follow_up`](../scheduling/continuity.md), [`candidates`](../scheduling/preflight.md#record-findings-for-each-candidate), or [`hold`](../scheduling/continuity.md#carry-over-a-held-pull-request). If a value is invalid, reveil ignores only that field and saves the result and the other valid fields. The events in `reveil show RUN_ID` explain why a field was ignored.

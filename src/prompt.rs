@@ -83,6 +83,8 @@ Outcome meaning:\n\
 not resolve, or partial work you want reviewed.\n\
 - failed: the task could not be carried out (errors, abort).\n\
 \n\
+{attention_summary}\n\
+\n\
 Write the report exactly once, when the final outcome is known, and \
 atomically (write a sibling temporary file, then rename it over the result \
 path). Never write a provisional or interim report while work is still \
@@ -116,12 +118,25 @@ focus on the check identified below; do not replay completed work.\n"
         } else {
             ""
         },
+        attention_summary = ATTENTION_SUMMARY,
         memory_note = MEMORY_NOTE,
         hold_note = HOLD_NOTE,
         schedule_notes = schedule_notes(task.reschedule, task.follow_up, trigger),
         timeout_note = timeout_note(run),
     )
 }
+
+/// People read the summary to learn what is expected of them, often cut short
+/// in a notification or a list, so that has to come before the findings.
+const ATTENTION_SUMMARY: &str = "\
+With needs_attention, begin the summary with what the human has to do, on a \
+line of its own and in the Task's language: the concrete action or decision, \
+where to do it (such as the pull request URL), and the reply that lets you \
+continue or finish. For a decision, name the options and the one you \
+recommend. If there are several actions, give each its own line. If the human \
+only has to read something, say so and which reply ends the run. Findings, \
+evidence and any opening the Task prescribes for the summary come after these \
+lines.";
 
 pub(crate) fn append_candidates(text: &mut String, path: &Path) {
     use std::fmt::Write;
@@ -349,7 +364,9 @@ and an interim report while \
 work is still pending is taken as final once you stop:\n\
   {{\"outcome\": \"success\" | \"no_changes\" | \"needs_attention\" | \
 \"failed\", \"summary\": \"...\", \"artifacts\": [\"...\"]}}\n\
-  A missing or malformed file records the run as unknown.",
+  A missing or malformed file records the run as unknown.\n\
+- {attention_summary}",
+        attention_summary = ATTENTION_SUMMARY,
         run_id = run.id,
         task_id = run.task_id,
         segment = run.segment,
