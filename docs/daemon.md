@@ -23,6 +23,12 @@ The daemon starts at login. launchd restarts it only after an abnormal exit, not
 
 **Stopping, restarting, or uninstalling the daemon does not stop running omp processes.** While the daemon is down, it cannot interrupt runs that time out. To stop the work itself, run `reveil interrupt RUN_ID` first and confirm that the run has stopped. Uninstalling the service leaves your configuration, history, conversations, and worktrees intact.
 
+### Restart during a launch
+
+If the daemon goes away while a run is `starting`, before it has sent the prompt to omp, the next daemon closes that run as `cancelled`, closes its tab, cleans up its worktree, and queues the work as a new run. Manual runs keep their `--model`, `--thinking`, and `--worker`. An event in `reveil show RUN_ID` names the new run.
+
+If the tab holds a pane that reveil did not start, or the conversation already has messages, reveil keeps everything and marks the run `interrupted`. Use `reveil resume RUN_ID` to send the prompt. An interrupted `resume` ends the same way. Once reveil may have sent the prompt, it never sends it again on its own.
+
 ## Update the installed service
 
 After replacing the binary at the same path, run `reveil service restart`. In this repository, `mise run deploy` builds the release binary, installs it at `~/.local/bin/reveil`, and runs `service restart`. It cannot register the service for the first time.

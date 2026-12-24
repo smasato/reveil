@@ -17,7 +17,7 @@ reveil calculates each task's next run time from its `rrule`, `dtstart`, and `ti
 
 Even while waiting for Tern to respond, the daemon evaluates run conditions at the scheduled time and saves eligible runs to the queue. Use `status`, `history`, `show`, `lock list`, and `cleanup list` to inspect what's happening. In `status`, `observing_since` is when the query began, and `last_observed_at` is when the last successful observation took place. If Tern hasn't responded for at least five seconds, the dashboard shows **Tern observation pending**.
 
-reveil does not catch up on runs that came due while the daemon was stopped or the Mac was asleep. It records the missed period as `missed`. On restart, the daemon cancels queued runs that haven't started and reconciles existing runs with Tern's state before starting new work.
+reveil does not catch up on runs that came due while the daemon was stopped or the Mac was asleep. It records the missed period as `missed`. On restart, the daemon cancels queued runs that haven't started and reconciles existing runs with Tern's state before starting new work. A run that was [still starting](../daemon.md#restart-during-a-launch) starts over.
 
 ## Queue start deadline
 

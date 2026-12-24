@@ -14,7 +14,7 @@ Use `reveil show RUN_ID` to inspect `status`, `summary`, `released`, and events.
 | `unknown` | Prompt delivery or the result could not be confirmed. Before running again, inspect the conversation, changes, and any PRs already opened. |
 | `skipped` | reveil skipped the scheduled run because of a duplicate, failed preflight check, usage adjustment, suspended automatic dispatch, or a similar reason. See `summary` for the reason. |
 | `missed` | The scheduled time passed while the daemon was stopped or otherwise unavailable. reveil does not rerun it automatically. |
-| `cancelled` | The run was cancelled before it started. |
+| `cancelled` | The run was cancelled before omp received any work. |
 
 ## Resume work or allow the next run
 

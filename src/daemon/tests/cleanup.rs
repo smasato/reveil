@@ -131,6 +131,23 @@ printf '[{"branch_outcome":"retained_unmerged"}]\n'
     }
 }
 
+#[tokio::test]
+async fn a_launch_that_starts_over_leaves_no_worktree() {
+    let mut world = World::new();
+    let mut run = world.completed("orphaned");
+    run.status = RunStatus::Starting;
+    run.released = false;
+    run.artifacts.clear();
+    run.finished_at = None;
+    world.engine.persist(&mut run, "worktree ready").unwrap();
+    let path = run.worktree.clone().unwrap();
+    world.engine.recover().await.unwrap();
+    world.finish_attempt().await;
+    let closed = world.engine.record(&run.id).unwrap();
+    assert_eq!(closed.status, RunStatus::Cancelled);
+    assert!(!path.exists(), "{:?}", closed.cleanup);
+}
+
 fn executable(path: &Path, source: &str) {
     fs::write(path, source).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();

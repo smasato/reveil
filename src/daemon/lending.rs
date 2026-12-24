@@ -784,10 +784,6 @@ impl Engine {
         {
             return self.close_stopped(run, now).map(drop);
         }
-        let config = Arc::clone(&self.config);
-        let follow_up = self.store.run_follow_up(&run.id)?;
-        let guard = self.store.manual_guard(&run.id)?;
-        let settings = self.store.manual_settings(&run.id)?;
         let started = run.prompt_submitted;
         self.atomically(|engine| {
             if let Some(loan) = engine.lending.loans.get(&run.id) {
@@ -809,33 +805,7 @@ impl Engine {
             run.deadline = None;
             run.summary = Some(format!("{why}; the task starts over"));
             engine.persist(&mut run, "lent run withdrawn from its worker")?;
-            let Some(task) = config
-                .tasks
-                .get(&run.task_id)
-                .filter(|task| task.enabled || run.manual)
-            else {
-                return Ok(());
-            };
-            if let Some(check) = &follow_up {
-                engine.store.put_follow_up(task, check, now)?;
-                return Ok(());
-            }
-            let source = match guard {
-                Some(guard) if run.manual => queue::Source::Manual {
-                    guard,
-                    settings,
-                    worker: None,
-                },
-                _ if run.rescheduled => queue::Source::Rescheduled,
-                _ => queue::Source::Scheduled,
-            };
-            let next = engine.queue(task, now, source)?;
-            engine.store.note(
-                &run.id,
-                now,
-                &format!("work continues in run {}", next.id),
-                json!({"replaced_by": next.id}),
-            )
+            engine.queue_again(&run, now)
         })?;
         if let Some(loan) = self.lending.loans.get_mut(&run.id) {
             loan.revoked = true;

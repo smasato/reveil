@@ -17,7 +17,7 @@ use std::{
 pub(crate) const PENDING: &str = "pending";
 pub(crate) const INTERRUPTED: &str = "interrupted: daemon stopped before confirming cleanup";
 pub(crate) const TAB_CLOSED: &str = "only the owned successful run tab was closed";
-const UNSTARTED_CLOSED: &str = "prompt never reached omp; run closed without work";
+pub(crate) const UNSTARTED_CLOSED: &str = "prompt never reached omp; run closed without work";
 const WORKTREE_CREATED: &str = "run worktree created";
 const WORKTREE_IDENTITY: &str = "run worktree ownership recorded";
 
@@ -177,14 +177,16 @@ impl Store {
             CleanupGate::Blocked("The run is resumable; its worktree is retained")
         } else if run.finished_at.is_none() {
             CleanupGate::Blocked("The run's outcome is not confirmed; its worktree is retained")
-        } else if run.status == RunStatus::Failed
+        } else if matches!(run.status, RunStatus::Failed | RunStatus::Cancelled)
             && run.released
             && run.target.is_some()
             && closed()?
         {
             // The startup failure path closed a session proven not to have received work.
             CleanupGate::Ready
-        } else if !run.status.is_success() && run.status != RunStatus::Skipped {
+        } else if !run.status.is_success()
+            && !matches!(run.status, RunStatus::Skipped | RunStatus::Cancelled)
+        {
             CleanupGate::Blocked(
                 "The run's outcome requires manual recovery; its worktree is retained",
             )
@@ -214,7 +216,7 @@ impl Store {
         if !run.tab_closed {
             return Ok(false);
         }
-        let reason = if run.status == RunStatus::Failed {
+        let reason = if matches!(run.status, RunStatus::Failed | RunStatus::Cancelled) {
             UNSTARTED_CLOSED
         } else {
             TAB_CLOSED

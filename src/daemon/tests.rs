@@ -376,25 +376,169 @@ fn restart_discards_queued_work_but_preserves_running_deadline() {
     assert!(engine.store.blocking(&other.id, None).unwrap().is_none());
 }
 
+/// The one run that continues the work of `run` after a restart.
+fn continued(engine: &Engine, run: &RunRecord) -> RunRecord {
+    let old = engine.record(&run.id).unwrap();
+    assert_eq!(old.status, RunStatus::Cancelled, "{:?}", old.summary);
+    assert!(old.released && !old.prompt_submitted);
+    let mut runs = engine.store.history(Some(&run.task_id), 10).unwrap();
+    runs.retain(|other| other.id != run.id);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, RunStatus::Queued);
+    runs.remove(0)
+}
+
 #[tokio::test]
-async fn a_restart_interrupts_a_start_that_had_no_tab_yet() {
+async fn a_restart_starts_over_a_launch_that_had_no_tab_yet() {
     let (_root, mut engine, task) = fixture();
-    let run = starting_run(&mut engine, &task);
+    let settings = ModelSettings {
+        model: Some("provider/other".into()),
+        thinking: Some("low".into()),
+    };
+    let source = queue::Source::Manual {
+        guard: task.manual_guard(&engine.config.settings),
+        settings: Some(settings.clone()),
+        worker: Some("studio".into()),
+    };
+    let mut run = engine.queue(&task, fixed_time(), source).unwrap();
+    begin_segment(&mut run, Utc::now()).unwrap();
+    engine.persist(&mut run, "test setup started").unwrap();
     let mut restarted = engine_for(engine.paths.clone(), (*engine.config).clone());
     restarted.recover().await.unwrap();
-    let recovered = restarted.record(&run.id).unwrap();
-    assert_eq!(recovered.status, RunStatus::Interrupted);
-    assert_eq!(recovered.target, None);
-    assert_eq!(restarted.slots().unwrap(), 0);
-    // A human decides what becomes of it: it still blocks its task.
+    let next = continued(&restarted, &run);
+    assert!(next.manual);
+    assert_eq!(next.requested_worker.as_deref(), Some("studio"));
     assert_eq!(
-        restarted
-            .store
-            .blocking(&task.id, None)
-            .unwrap()
-            .unwrap()
-            .id,
-        run.id
+        restarted.store.manual_settings(&next.id).unwrap(),
+        Some(settings)
+    );
+    assert_eq!(restarted.slots().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_launch_that_omp_never_took_up_starts_over_once() {
+    let (_root, mut engine, task) = fixture();
+    let mut run = starting_run(&mut engine, &task);
+    let launch_dir = engine.paths.run_dir(&run.id).join("launches/l1");
+    std::fs::create_dir_all(&launch_dir).unwrap();
+    std::fs::write(launch_dir.join("consumed.json"), "{}").unwrap();
+    run.target = Some(TernTarget {
+        window: String::new(),
+        session: "reveil".into(),
+        launch_id: "l1".into(),
+        launch_dir: launch_dir.clone(),
+    });
+    engine.persist(&mut run, "target saved").unwrap();
+    let mut restarted = engine_for(engine.paths.clone(), (*engine.config).clone());
+    restarted.recover().await.unwrap();
+    let starting = restarted.record(&run.id).unwrap();
+    assert_eq!(starting.status, RunStatus::Starting, "omp is on its way");
+
+    // A permit that cannot be withdrawn could still start omp.
+    let permit = launch_dir.join("permit.json");
+    std::fs::remove_file(launch_dir.join("consumed.json")).unwrap();
+    std::fs::create_dir(&permit).unwrap();
+    restarted.observe_all().await.unwrap();
+    let held = restarted.record(&run.id).unwrap();
+    assert_eq!(held.status, RunStatus::Starting);
+    assert_eq!(held.target, run.target);
+    let runs = restarted.store.history(Some(&task.id), 10).unwrap();
+    assert_eq!(runs.len(), 1);
+
+    std::fs::remove_dir(&permit).unwrap();
+    std::fs::write(&permit, "{}").unwrap();
+    restarted.observe_all().await.unwrap();
+    restarted.observe_all().await.unwrap();
+    continued(&restarted, &run);
+    // A tab that Tern opens late finds nothing it may start.
+    assert!(!permit.exists());
+}
+
+#[tokio::test]
+async fn a_restart_starts_over_an_idle_omp_that_got_no_prompt() {
+    let (root, mut engine, task) = fixture();
+    let mut run = starting_run(&mut engine, &task);
+    let sessions = engine.paths.run_dir(&run.id).join("sessions");
+    run.native_session = Some(NativeSession {
+        source: "reveil:omp".into(),
+        agent: "omp".into(),
+        kind: "path".into(),
+        value: sessions.join("s.jsonl").display().to_string(),
+    });
+    run.target = Some(tern_tab(&engine, root.path(), &run, 0, &[]));
+    // The daemon went away before it saved what omp reported.
+    run.native_session = None;
+    engine.persist(&mut run, "target saved").unwrap();
+
+    // While its worker is alive the launch belongs to that worker.
+    engine
+        .workers
+        .insert(run.id.clone(), tokio::spawn(async {}));
+    engine
+        .apply_observation(&run.id, native("idle"))
+        .await
+        .unwrap();
+    assert_eq!(engine.record(&run.id).unwrap().status, RunStatus::Starting);
+
+    let mut restarted = engine_for(engine.paths.clone(), (*engine.config).clone());
+    restarted.recover().await.unwrap();
+    continued(&restarted, &run);
+    assert!(tern_state(root.path()).join("closed/101").exists());
+}
+
+#[tokio::test]
+async fn an_unsent_launch_is_kept_when_its_tab_may_be_in_use() {
+    let (root, mut engine, task) = fixture();
+    let mut run = starting_run(&mut engine, &task);
+    let transcript = engine.paths.run_dir(&run.id).join("sessions/s.jsonl");
+    run.native_session = Some(NativeSession {
+        source: "reveil:omp".into(),
+        agent: "omp".into(),
+        kind: "path".into(),
+        value: transcript.display().to_string(),
+    });
+    run.target = Some(tern_tab(&engine, root.path(), &run, 0, &["102"]));
+    engine.persist(&mut run, "target saved").unwrap();
+    let mut restarted = engine_for(engine.paths.clone(), (*engine.config).clone());
+    restarted.recover().await.unwrap();
+    let kept = restarted.record(&run.id).unwrap();
+    assert_eq!(kept.status, RunStatus::Interrupted);
+    assert!(!kept.released && !kept.tab_closed);
+    assert!(kept.summary.unwrap().contains("resume the run"));
+    assert_eq!(
+        restarted.store.history(Some(&task.id), 10).unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_restart_never_repeats_a_prompt_that_may_have_been_sent() {
+    let (root, mut engine, task) = fixture();
+    let mut run = starting_run(&mut engine, &task);
+    run.native_session = Some(NativeSession {
+        source: "reveil:omp".into(),
+        agent: "omp".into(),
+        kind: "path".into(),
+        value: engine
+            .paths
+            .run_dir(&run.id)
+            .join("sessions/s.jsonl")
+            .display()
+            .to_string(),
+    });
+    run.target = Some(tern_tab(&engine, root.path(), &run, 0, &[]));
+    run.prompt_submitted = true;
+    run.started_at = Some(Utc::now() - TimeDelta::minutes(1));
+    engine.persist(&mut run, "intent saved").unwrap();
+    let mut restarted = engine_for(engine.paths.clone(), (*engine.config).clone());
+    restarted.recover().await.unwrap();
+    assert_eq!(
+        restarted.record(&run.id).unwrap().status,
+        RunStatus::Unknown
+    );
+    assert_eq!(
+        restarted.store.history(Some(&task.id), 10).unwrap().len(),
+        1
     );
 }
 

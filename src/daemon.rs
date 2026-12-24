@@ -1162,6 +1162,10 @@ impl Engine {
             {
                 // A target is saved before its tab exists, so a run without
                 // one never had a tab.
+                if self.launch_orphaned(&run) && run.segment == 0 {
+                    self.launch_again(&mut run, "launch cut short before any tab existed")?;
+                    continue;
+                }
                 run.status = RunStatus::Interrupted;
                 run.summary =
                     Some("scheduler restarted during startup; no owned tab was found".into());
@@ -3492,9 +3496,91 @@ impl Engine {
         }
     }
 
+    /// Whether an earlier daemon left `run` before it sent the prompt. The
+    /// intent to send is saved first, so omp has received nothing.
+    fn launch_orphaned(&self, run: &RunRecord) -> bool {
+        run.status == RunStatus::Starting
+            && !run.prompt_submitted
+            && !run.awaiting_stop
+            && !self.workers.contains_key(&run.id)
+    }
+
+    /// Close a first launch that an earlier daemon left without any work done,
+    /// and queue its work again. The origin of a leased run does the latter.
+    fn launch_again(&mut self, run: &mut RunRecord, reason: &str) -> Result<()> {
+        let now = Utc::now();
+        run.status = RunStatus::Cancelled;
+        run.released = true;
+        run.deadline = None;
+        run.finished_at = Some(now);
+        run.summary = Some("the daemon restarted before it sent the prompt to omp".into());
+        self.atomically(|engine| {
+            engine.persist(run, reason)?;
+            if engine.leased(&run.id).is_some() {
+                return Ok(());
+            }
+            engine.queue_again(run, now)
+        })?;
+        self.start_cleanup(run)
+    }
+
+    /// Settle an orphaned launch whose omp waits for its first input.
+    async fn settle_orphaned_launch(&mut self, mut run: RunRecord) -> Result<()> {
+        if run.segment == 0
+            && transcript_has_no_messages(run.native_session.as_ref(), true)
+            && let (Some(target), Some(session)) = (&run.target, &run.native_session)
+        {
+            let tern = self.tern()?;
+            match self
+                .during_tern(tern.close_idle_tab_for_cleanup(target, session))
+                .await?
+            {
+                Ok(()) => {
+                    run.tab_closed = true;
+                    run.native_session = None;
+                    return self.launch_again(&mut run, crate::store::cleanup::UNSTARTED_CLOSED);
+                }
+                Err(error) => {
+                    tracing::warn!(run = %run.id, %error, "unstarted run tab retained");
+                }
+            }
+        }
+        run.status = RunStatus::Interrupted;
+        run.deadline = None;
+        run.finished_at = Some(Utc::now());
+        run.summary = Some(
+            "the daemon restarted before it sent the prompt to omp; resume the run to send it"
+                .into(),
+        );
+        self.persist_alert(
+            &mut run,
+            "launch cut short before prompt submission",
+            RunEvent::State,
+        )
+    }
+
     async fn apply_observation(&mut self, id: &str, observation: Observation) -> Result<()> {
         let mut run = self.record(id)?;
         match observation {
+            Observation::Gone
+                if run.segment == 0
+                    && self.launch_orphaned(&run)
+                    && let Some(target) = &run.target
+                    && !matches!(crate::launch::started(&target.launch_dir), Ok(Some(_))) =>
+            {
+                match crate::launch::never_started(&target.launch_dir) {
+                    Ok(true) => {
+                        run.target = None;
+                        self.launch_again(&mut run, "launch cut short before omp started")?;
+                    }
+                    // A start that has just taken the permit is seen at the
+                    // next observation.
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::debug!(run = id, %error, "cannot rule out a late start; launch kept");
+                    }
+                }
+            }
             Observation::Exited => {
                 let active = matches!(
                     run.status,
@@ -3540,6 +3626,9 @@ impl Engine {
                 if run.native_session.is_none() && observation.native_session.is_some() {
                     run.native_session = observation.native_session;
                     changed = true;
+                }
+                if observation.status == "idle" && self.launch_orphaned(&run) {
+                    return self.settle_orphaned_launch(run).await;
                 }
                 if run.awaiting_stop {
                     if !run.interrupt_sent

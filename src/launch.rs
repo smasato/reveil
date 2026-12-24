@@ -335,6 +335,24 @@ pub fn revoke(dir: &Path) {
     let _ = std::fs::remove_file(dir.join(PERMIT));
 }
 
+/// Withdraw an unused permit and tell whether this launch never started and
+/// never will. `false` when a start took the permit first; an error when the
+/// permit may still be there or the start cannot be ruled out.
+pub fn never_started(dir: &Path) -> Result<bool> {
+    let permit = dir.join(PERMIT);
+    match std::fs::remove_file(&permit) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error).wrap_err_with(|| format!("withdraw {}", permit.display()));
+        }
+        _ => {}
+    }
+    let consumed = dir.join(CONSUMED);
+    let taken = consumed
+        .try_exists()
+        .wrap_err_with(|| format!("inspect {}", consumed.display()))?;
+    Ok(!taken)
+}
+
 /// The process a launch became, or `None` while the permit is unused.
 pub fn started(dir: &Path) -> Result<Option<Started>> {
     read(&dir.join(STARTED))

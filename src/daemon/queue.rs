@@ -227,6 +227,40 @@ impl Engine {
         Ok(run)
     }
 
+    /// Queue the work of `run`, which is closed without having done it, as a
+    /// new run. The old run keeps a note that names it. A schedule that was
+    /// disabled or removed since has nothing to continue.
+    pub(super) fn queue_again(&mut self, run: &RunRecord, now: DateTime<Utc>) -> Result<()> {
+        let config = Arc::clone(&self.config);
+        let Some(task) = config
+            .tasks
+            .get(&run.task_id)
+            .filter(|task| task.enabled || run.manual)
+        else {
+            return Ok(());
+        };
+        if let Some(check) = self.store.run_follow_up(&run.id)? {
+            self.store.put_follow_up(task, &check, now)?;
+            return Ok(());
+        }
+        let source = match self.store.manual_guard(&run.id)? {
+            Some(guard) if run.manual => Source::Manual {
+                guard,
+                settings: self.store.manual_settings(&run.id)?,
+                worker: run.requested_worker.clone(),
+            },
+            _ if run.rescheduled => Source::Rescheduled,
+            _ => Source::Scheduled,
+        };
+        let next = self.queue(task, now, source)?;
+        self.store.note(
+            &run.id,
+            now,
+            &format!("work continues in run {}", next.id),
+            json!({"replaced_by": next.id}),
+        )
+    }
+
     pub(super) fn manual_change(&self, run: &RunRecord, task: &Task) -> Result<Option<String>> {
         let Some(guard) = self.store.manual_guard(&run.id)? else {
             return Ok(Some(
