@@ -50,61 +50,21 @@ pub(super) fn worker_snapshot(status: &Value) -> Result<Value> {
     worker_snapshot_at(status, Utc::now())
 }
 
-/// Runs that block their task, by what they wait for.
-#[derive(Default)]
-struct Blocked {
-    merging: u64,
-    recovery: u64,
-    needs_reply: u64,
-    manual_review: u64,
-    check_unavailable: u64,
-    pr_closed: u64,
-    unclassified: u64,
-}
-
-impl Blocked {
-    /// Count a run. Returns whether it needs action.
-    fn add(&mut self, category: attention::Category) -> bool {
-        use attention::Category;
-        // Every category is named: a new one cannot leave the totals apart.
-        let count = match category {
-            Category::Released => return false,
-            Category::WaitingForMerge => &mut self.merging,
-            // As in the CLI's reply filter, a permission request is a reply.
-            Category::NeedsApproval | Category::NeedsReply => &mut self.needs_reply,
-            Category::ManualReview => &mut self.manual_review,
-            Category::CheckUnavailable => &mut self.check_unavailable,
-            Category::PrClosed => &mut self.pr_closed,
-            Category::Unclassified => &mut self.unclassified,
-            Category::NeedsRecovery => &mut self.recovery,
-        };
-        *count += 1;
-        category != Category::WaitingForMerge
-    }
-
-    // Fleet readers reject a worker whose totals disagree:
-    // needs_action = blocked - merging = recovery + the five kinds below.
-    fn write(&self, into: &mut Value) {
-        let needs_action = self.recovery
-            + self.needs_reply
-            + self.manual_review
-            + self.check_unavailable
-            + self.pr_closed
-            + self.unclassified;
-        for (key, count) in [
-            ("blocked", needs_action + self.merging),
-            ("recovery", self.recovery),
-            ("merging", self.merging),
-            ("needs_action", needs_action),
-            ("needs_reply", self.needs_reply),
-            ("manual_review", self.manual_review),
-            ("check_unavailable", self.check_unavailable),
-            ("pr_closed", self.pr_closed),
-            ("unclassified", self.unclassified),
-        ] {
-            into[key] = count.into();
-        }
-    }
+/// What a run that blocks its task waits for, as named in a snapshot.
+fn blocked_kind(category: attention::Category) -> Option<&'static str> {
+    use attention::Category;
+    // Every category is named: a new one cannot leave the totals apart.
+    Some(match category {
+        Category::Released => return None,
+        Category::WaitingForMerge => "merging",
+        // As in the CLI's reply filter, a permission request is a reply.
+        Category::NeedsApproval | Category::NeedsReply => "needs_reply",
+        Category::ManualReview => "manual_review",
+        Category::CheckUnavailable => "check_unavailable",
+        Category::PrClosed => "pr_closed",
+        Category::Unclassified => "unclassified",
+        Category::NeedsRecovery => "recovery",
+    })
 }
 
 /// The machines this one lends runs to, without the text of a stop.
@@ -137,7 +97,19 @@ fn worker_snapshot_at(status: &Value, now: DateTime<Utc>) -> Result<Value> {
         .as_array()
         .ok_or_else(|| eyre::eyre!("missing runs in daemon status"))?;
     let mut queued = 0u64;
-    let (mut blocked, mut borrowed) = (Blocked::default(), Blocked::default());
+    let mut kinds = std::collections::BTreeMap::from(
+        [
+            "merging",
+            "recovery",
+            "needs_reply",
+            "manual_review",
+            "check_unavailable",
+            "pr_closed",
+            "unclassified",
+        ]
+        .map(|kind| (kind, 0u64)),
+    );
+    let (mut lent, mut borrowed) = (Vec::new(), Vec::new());
     let mut oldest: Option<DateTime<Utc>> = None;
     let mut action_tokens = Vec::new();
     for run in runs {
@@ -147,10 +119,16 @@ fn worker_snapshot_at(status: &Value, now: DateTime<Utc>) -> Result<Value> {
         let Some(category) = Category::of(run) else {
             continue;
         };
+        let Some(kind) = blocked_kind(category) else {
+            continue;
+        };
+        *kinds.get_mut(kind).expect("every kind has a count") += 1;
         if items(&status["origin"]["runs"]).contains(&run["id"]) {
-            borrowed.add(category);
+            borrowed.push(serde_json::json!({"run": run_token(run), "kind": kind}));
+        } else if !run["worker_id"].is_null() && run["worker_id"] != status["worker_id"] {
+            lent.push(run_token(run));
         }
-        if !blocked.add(category) {
+        if category == Category::WaitingForMerge {
             continue;
         }
         action_tokens.push(action_token(run, category));
@@ -160,6 +138,10 @@ fn worker_snapshot_at(status: &Value, now: DateTime<Utc>) -> Result<Value> {
     }
     // The order of the runs says nothing a reader needs.
     action_tokens.sort_unstable();
+    lent.sort_unstable();
+    // Fleet readers reject a worker whose totals disagree:
+    // needs_action = blocked - merging = recovery + the five other kinds.
+    let blocked: u64 = kinds.values().sum();
     // The daemon's clock may run ahead of this one; a wait is never negative.
     let oldest_action_secs =
         oldest.map(|since| u64::try_from((now - since).num_seconds()).unwrap_or(0));
@@ -170,6 +152,8 @@ fn worker_snapshot_at(status: &Value, now: DateTime<Utc>) -> Result<Value> {
         "occupied_slots": status["occupied_slots"],
         "max_concurrent": status["max_concurrent"],
         "queued": queued,
+        "blocked": blocked,
+        "needs_action": blocked - kinds["merging"],
         "oldest_action_secs": oldest_action_secs,
         "action_tokens": action_tokens,
         "config_error": !status["config_error"].is_null()
@@ -179,13 +163,13 @@ fn worker_snapshot_at(status: &Value, now: DateTime<Utc>) -> Result<Value> {
         "backend_uncertain": status["backend_uncertain"] == true,
         "retrying": status["outbox"]["retrying"].as_u64().unwrap_or(0) > 0,
         "workers": lent_workers(status),
+        // A lent run can block its task on both machines. A reader counts it
+        // once when both report it; either may learn of it first.
+        "lent": lent,
+        "borrowed": borrowed,
     });
-    blocked.write(&mut snapshot);
-    // Runs taken from an origin block a task there too. A reader that sees
-    // both machines counts them once.
-    if !status["origin"].is_null() {
-        snapshot["borrowed"] = serde_json::json!({});
-        borrowed.write(&mut snapshot["borrowed"]);
+    for (kind, count) in kinds {
+        snapshot[kind] = count.into();
     }
     if let (Some(occupied), Some(max)) = (
         status["occupied_preflight_slots"].as_u64(),
@@ -211,7 +195,6 @@ fn action_since(run: &Value) -> Option<DateTime<Utc>> {
 /// approval request each start a new wait.
 fn action_token(run: &Value, category: attention::Category) -> String {
     use sha2::{Digest, Sha256};
-    use std::fmt::Write as _;
     let requested_at = attention::approval(run)
         .and_then(|approval| approval["requested_at"].as_str())
         .unwrap_or_default();
@@ -227,6 +210,21 @@ fn action_token(run: &Value, category: attention::Category) -> String {
     }
     hash.update(run["segment"].as_u64().unwrap_or(0).to_le_bytes());
     hash.update([u8::from(!run["finished_at"].is_null())]);
+    token(hash)
+}
+
+/// Name a run without revealing it, the same on its origin and its worker.
+fn run_token(run: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"reveil-fleet-run-v1");
+    hash.update(run["id"].as_str().unwrap_or_default());
+    token(hash)
+}
+
+fn token(hash: sha2::Sha256) -> String {
+    use sha2::Digest;
+    use std::fmt::Write as _;
     // 64 bits tell the few waits of one worker apart; more would only add bytes.
     let mut token = String::with_capacity(16);
     for byte in hash.finalize().into_iter().take(8) {
@@ -282,29 +280,35 @@ fn worker_counts_exclude_released_and_stopping_runs_and_omit_private_data() {
 fn worker_snapshot_separates_borrowed_runs_and_hides_why_a_worker_is_paused() {
     use serde_json::json;
     let snapshot = worker_snapshot(&json!({
+        "worker_id": "studio",
         "origin": {"origin": "private-host", "runs": ["lent", "lent-merge", "done"]},
         "workers": [
             {"id": "mini", "online": true, "capacity": 1, "runs": ["private-run"],
                 "unavailable": null, "low_providers": ["anthropic"], "last_seen_at": "x"},
-            {"id": "studio", "online": true, "capacity": 0, "runs": [],
+            {"id": "desk", "online": true, "capacity": 0, "runs": [],
                 "unavailable": "private reason", "low_providers": []},
             {"id": "laptop", "online": true, "capacity": 0, "runs": [],
                 "unavailable": crate::model::delegation::NOT_ON_AC, "low_providers": []},
         ],
         "runs": [
-            {"id": "own", "status": "failed"},
+            {"id": "own", "status": "failed", "worker_id": "studio"},
+            {"id": "sent", "status": "failed", "worker_id": "mini"},
             {"id": "lent", "status": "attention"},
             {"id": "lent-merge", "status": "attention", "auto_clear_candidate": true},
             {"id": "done", "status": "failed", "released": true},
         ]
     }))
     .unwrap();
-    assert_eq!(snapshot["needs_action"], 2);
+    assert_eq!(snapshot["needs_action"], 3);
     assert_eq!(snapshot["merging"], 1);
-    assert_eq!(snapshot["borrowed"]["needs_action"], 1);
-    assert_eq!(snapshot["borrowed"]["needs_reply"], 1);
-    assert_eq!(snapshot["borrowed"]["merging"], 1);
-    assert_eq!(snapshot["borrowed"]["recovery"], 0);
+    assert_eq!(snapshot["lent"], json!([run_token(&json!({"id": "sent"}))]));
+    assert_eq!(
+        snapshot["borrowed"],
+        json!([
+            {"run": run_token(&json!({"id": "lent"})), "kind": "needs_reply"},
+            {"run": run_token(&json!({"id": "lent-merge"})), "kind": "merging"},
+        ])
+    );
     assert_eq!(
         snapshot["workers"][0],
         json!({"id": "mini", "online": true, "runs": 1, "capacity": 1,

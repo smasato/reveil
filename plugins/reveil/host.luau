@@ -126,8 +126,8 @@ local function actionable(s)
 	return true
 end
 
--- The machines this one lends to, and the counts of the runs it has borrowed.
--- An older worker sends neither.
+-- The machines this one lends to, and the blocked runs it shares with another
+-- machine. An older worker sends none of them.
 local function delegated(s)
 	if s.workers ~= nil then
 		if type(s.workers) ~= "table" then return false end
@@ -145,10 +145,22 @@ local function delegated(s)
 			end
 		end
 	end
+	if s.lent ~= nil then
+		if type(s.lent) ~= "table" then return false end
+		for _, token in s.lent do
+			if type(token) ~= "string" then return false end
+		end
+	end
 	if s.borrowed ~= nil then
 		if type(s.borrowed) ~= "table" then return false end
-		for key, value in s.borrowed do
-			if not count(value) or not count(s[key]) or value > s[key] then return false end
+		local kinds = {}
+		for _, run in s.borrowed do
+			if type(run) ~= "table" or type(run.run) ~= "string" then return false end
+			local kind = run.kind
+			if kind ~= "merging" and kind ~= "recovery" and not table.find(ACTIONS, kind) then return false end
+			kinds[kind] = (kinds[kind] or 0) + 1
+			-- Each one is among the counts, so a total never drops below 0.
+			if not count(s[kind]) or kinds[kind] > s[kind] then return false end
 		end
 	end
 	return true

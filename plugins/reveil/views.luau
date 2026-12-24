@@ -167,6 +167,10 @@ function views.fleet(workers, now)
 	local online, used, capacity, preflight_used, preflight_capacity, queued = 0, 0, 0, 0, 0, 0
 	local all = {}
 	local entries = {}
+	local reported = {}
+	for _, worker in workers do
+		for _, token in (if worker.snapshot then worker.snapshot.lent or {} else {}) do reported[token] = true end
+	end
 	local tone = "muted"
 	for index, worker in workers do
 		local s = worker.snapshot
@@ -180,10 +184,16 @@ function views.fleet(workers, now)
 			preflight_used += s.occupied_preflight_slots or 0
 			preflight_capacity += s.max_preflight_concurrent or 0
 			queued += s.queued
-			-- A borrowed run also waits at its origin, which counts it.
-			local origin, lent = lender(workers, worker.id)
-			local borrowed = if origin then s.borrowed or {} else {}
-			for _, key in SUMS do all[key] = (all[key] or 0) + (s[key] or 0) - (borrowed[key] or 0) end
+			local _, lent = lender(workers, worker.id)
+			for _, key in SUMS do all[key] = (all[key] or 0) + (s[key] or 0) end
+			-- A run that its origin reports too counts there. Until the origin
+			-- has learned of the wait, it counts here.
+			for _, run in s.borrowed or {} do
+				if reported[run.run] then
+					all[run.kind] -= 1
+					if run.kind ~= "merging" then all.needs_action -= 1 end
+				end
+			end
 			if s.oldest_action_secs then
 				wait = s.oldest_action_secs
 				all.oldest_action_secs = math.max(all.oldest_action_secs or 0, wait)

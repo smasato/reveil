@@ -59,7 +59,7 @@ If a Worker [lends runs to another machine](delegation.md), both widgets show wh
 - `takes no runs`: Followed by the reason: `on battery`, `config error`, `waiting for Tern`, or `paused`.
 - **Low usage on studio**: Model providers that are low on usage there. The lender keeps tasks that use them.
 
-A lent run takes a slot only on the machine that executes it. If it needs attention, both machines' widgets show it, because you reply on the machine that executes it. The Fleet total counts it once.
+A lent run takes a slot only on the machine that executes it. If it needs attention, both machines' widgets show it, because you reply on the machine that executes it. The Fleet total counts it once if both report it.
 
 On a macOS monitoring machine, Fleet sends a notification when a new item needs attention on a remote Worker. It does not notify on the first fetch or notify again about the same item after a disconnect. Each machine's daemon still handles its own local notifications. To distinguish new items, `status --worker` returns hashed identifiers in `action_tokens` instead of run IDs. New-item notifications are not available for older Workers.
 
