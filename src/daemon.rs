@@ -4126,7 +4126,7 @@ impl Engine {
                 run_id,
                 note,
                 take_over,
-            } => self.claim(&key, &run_id, note, take_over),
+            } => self.claim(&key, &run_id, note, take_over.as_deref()),
             Command::ClaimRelease { key, run_id, force } => {
                 let Some(claim) = self.store.claim(&key)? else {
                     return Ok(json!({"released": false, "claim": null}));
@@ -4193,7 +4193,7 @@ impl Engine {
         key: &str,
         run_id: &str,
         note: Option<String>,
-        take_over: bool,
+        take_over: Option<&str>,
     ) -> Result<Value> {
         if key.is_empty() || key.len() > MAX_CLAIM_KEY || !key.bytes().all(|b| b.is_ascii_graphic())
         {
@@ -4217,15 +4217,16 @@ impl Engine {
         }
         let previous = self.store.claim(key)?;
         let (acquired, note, taken_from) = match previous {
-            None => (true, note, None),
             // Keep the first note: it may hold the state before any change.
             Some(claim) if claim.run_id == run_id => {
                 return Ok(json!({"acquired": true, "claim": claim, "taken_from": null}));
             }
-            Some(claim) if claim.abandoned && take_over => {
+            Some(claim) if claim.abandoned && take_over == Some(claim.run_id.as_str()) => {
                 (true, note.or(claim.note), Some(claim.run_id))
             }
-            Some(_) => (false, None, None),
+            // Without the claim the caller looked at, there is nothing to undo.
+            None if take_over.is_none() => (true, note, None),
+            _ => (false, None, None),
         };
         if acquired {
             self.store

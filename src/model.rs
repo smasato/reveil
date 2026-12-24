@@ -759,13 +759,13 @@ pub enum Command {
         force: bool,
     },
     LockList,
-    /// Claim a work item for an active run; never waits. `take_over` accepts
-    /// an abandoned claim.
+    /// Claim a work item for an active run; never waits. `take_over` instead
+    /// takes the abandoned claim of that run, and nothing else.
     ClaimAcquire {
         key: String,
         run_id: String,
         note: Option<String>,
-        take_over: bool,
+        take_over: Option<String>,
     },
     /// Give a claim back. Without `force` only its run may do so.
     ClaimRelease {

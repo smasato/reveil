@@ -56,9 +56,9 @@ A later run can find and take over what others left behind:
 
 ```sh
 reveil --json claim list --abandoned
-reveil claim acquire issue:PRC-12 --run RUN_ID --take-over
+reveil claim acquire issue:PRC-12 --run RUN_ID --take-over OLD_RUN_ID
 ```
 
-`--take-over` keeps the note and works only on abandoned claims. Check the current state of the item before you change it, because a person may have continued the work. To drop a claim yourself, use `reveil claim release ITEM --force`.
+`OLD_RUN_ID` is the `run_id` in the list. `--take-over` keeps the note. If that run no longer has the claim, for example because another run dealt with it first, the exit code is 3 and nothing changes. Check the current state of the item before you change it, because a person may have continued the work. To drop a claim yourself, use `reveil claim release ITEM --force`.
 
 [Lent runs](../delegation.md) claim items on the origin, so claims hold across machines. If the origin is unreachable, `acquire` fails and the item stays untouched.

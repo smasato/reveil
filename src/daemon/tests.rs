@@ -1361,21 +1361,23 @@ async fn a_claim_outlives_its_run_until_the_item_is_settled() {
     let mut second_task = task.clone();
     second_task.id = "second".into();
     let mut second = active_run(&mut engine, &second_task);
-    let acquire = |run: &RunRecord, note: Option<&str>, take_over| Command::ClaimAcquire {
-        key: "issue:PRC-12".into(),
-        run_id: run.id.clone(),
-        note: note.map(str::to_owned),
-        take_over,
-    };
+    let mut third_task = task.clone();
+    let acquire =
+        |run: &RunRecord, note: Option<&str>, from: Option<&RunRecord>| Command::ClaimAcquire {
+            key: "issue:PRC-12".into(),
+            run_id: run.id.clone(),
+            note: note.map(str::to_owned),
+            take_over: from.map(|run| run.id.clone()),
+        };
 
     let got = engine
-        .command(acquire(&first, Some("was Todo"), false))
+        .command(acquire(&first, Some("was Todo"), None))
         .await
         .unwrap();
     assert_eq!(got["acquired"], true);
     // A resumed agent asks again. By now the item has changed.
     let again = engine
-        .command(acquire(&first, Some("was In Progress"), false))
+        .command(acquire(&first, Some("was In Progress"), None))
         .await
         .unwrap();
     assert_eq!(again["acquired"], true);
@@ -1385,7 +1387,10 @@ async fn a_claim_outlives_its_run_until_the_item_is_settled() {
     for status in [RunStatus::Attention, RunStatus::Failed] {
         first.status = status;
         engine.persist(&mut first, "stopped").unwrap();
-        let busy = engine.command(acquire(&second, None, true)).await.unwrap();
+        let busy = engine
+            .command(acquire(&second, None, Some(&first)))
+            .await
+            .unwrap();
         assert_eq!(busy["acquired"], false, "{status:?}");
         assert_eq!(busy["claim"]["abandoned"], false);
     }
@@ -1393,10 +1398,13 @@ async fn a_claim_outlives_its_run_until_the_item_is_settled() {
     // Once the run is cleared, taking over is a decision of its own.
     first.released = true;
     engine.persist(&mut first, "cleared").unwrap();
-    let left = engine.command(acquire(&second, None, false)).await.unwrap();
+    let left = engine.command(acquire(&second, None, None)).await.unwrap();
     assert_eq!(left["acquired"], false);
     assert_eq!(left["claim"]["abandoned"], true);
-    let taken = engine.command(acquire(&second, None, true)).await.unwrap();
+    let taken = engine
+        .command(acquire(&second, None, Some(&first)))
+        .await
+        .unwrap();
     assert_eq!(taken["acquired"], true);
     assert_eq!(taken["taken_from"], first.id.as_str());
     assert_eq!(taken["claim"]["note"], "was Todo");
@@ -1407,12 +1415,23 @@ async fn a_claim_outlives_its_run_until_the_item_is_settled() {
     };
     assert!(engine.command(release(&first)).await.is_err());
 
+    // The claim that a third run saw earlier is gone, or belongs to another run.
+    third_task.id = "third".into();
+    let third = active_run(&mut engine, &third_task);
+    let late = |from| acquire(&third, Some("stale"), Some(from));
+    let moved = engine.command(late(&first)).await.unwrap();
+    assert_eq!(moved["acquired"], false);
+    assert_eq!(moved["claim"]["run_id"], second.id.as_str());
+
     second.status = RunStatus::Success;
     engine.persist(&mut second, "finished").unwrap();
     let listed = engine.command(Command::ClaimList).await.unwrap();
     assert_eq!(listed["claims"], json!([]));
+    let gone = engine.command(late(&second)).await.unwrap();
+    assert_eq!(gone["acquired"], false);
+    assert_eq!(gone["claim"], Value::Null);
     assert!(
-        engine.command(acquire(&second, None, false)).await.is_err(),
+        engine.command(acquire(&second, None, None)).await.is_err(),
         "a finished run cannot claim work"
     );
 }
@@ -1426,7 +1445,7 @@ async fn a_run_without_changes_does_not_settle_its_claim() {
             key: key.into(),
             run_id: run.id.clone(),
             note: None,
-            take_over: false,
+            take_over: None,
         };
         assert!(engine.command(bad).await.is_err(), "{key:?}");
     }
@@ -1434,7 +1453,7 @@ async fn a_run_without_changes_does_not_settle_its_claim() {
         key: "issue:PRC-12".into(),
         run_id: run.id.clone(),
         note: None,
-        take_over: false,
+        take_over: None,
     };
     engine.command(acquire).await.unwrap();
     run.status = RunStatus::NoChanges;

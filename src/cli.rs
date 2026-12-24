@@ -904,7 +904,7 @@ enum ClaimSub {
     /// Claim an item for a running run before changing it. Never waits.
     ///
     /// Exits 0 once the run has the claim (also when it already did) and 3
-    /// when another run has it.
+    /// when another run has it or there is nothing to take over.
     Acquire(ClaimAcquire),
     /// Give an item back after undoing the changes to it. Success does this
     /// by itself.
@@ -925,10 +925,10 @@ struct ClaimAcquire {
     /// state before any change. The first note of a claim stays.
     #[usage(long, value_name = "TEXT")]
     note: Option<String>,
-    /// Also accept an item that a run left behind. Keeps its note unless
-    /// --note is given.
-    #[usage(long)]
-    take_over: bool,
+    /// Take the item over from this run, which left it behind. Fails if the
+    /// run no longer has the claim. Keeps its note unless --note is given.
+    #[usage(long, value_name = "OLD_RUN", complete = completion::claim_holders)]
+    take_over: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1309,7 +1309,7 @@ async fn execute(cli: Cli) -> Result<()> {
 }
 
 /// Exit status of `lock acquire` when the wait ends without the lock, and of
-/// `claim acquire` when another run holds the claim.
+/// `claim acquire` when the run does not get the claim.
 const LOCK_BUSY_EXIT: i32 = 3;
 
 /// Delay between attempts while waiting for a lock.
@@ -1425,13 +1425,20 @@ async fn claim_command(command: ClaimCmd, paths: &Paths, json: bool) -> Result<(
             }
             emit(json, &result, || {
                 let claim = &result["claim"];
+                if claim.is_null() {
+                    eprintln!(
+                        "reveil: {} is not claimed; nothing to take over",
+                        acquire.key
+                    );
+                    return;
+                }
                 eprintln!(
                     "reveil: {} is claimed by run {} ({}){}",
                     acquire.key,
                     field(claim, "run_id"),
                     field(claim, "task_id"),
                     if claim["abandoned"] == true {
-                        ", which is over; check the item, then pass --take-over"
+                        ", which is over; check the item, then pass --take-over with that run"
                     } else {
                         ""
                     }

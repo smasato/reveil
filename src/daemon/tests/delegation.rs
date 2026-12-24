@@ -251,7 +251,7 @@ async fn a_silent_worker_that_claimed_work_is_waited_for() {
             key: "issue:PRC-12".into(),
             run_id: run.id.clone(),
             note: None,
-            take_over: false,
+            take_over: None,
         };
         silence(&mut engine, &run);
         if during_search {
