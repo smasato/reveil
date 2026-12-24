@@ -26,6 +26,70 @@ pub(in crate::cli::tern) const MODEL_INPUT: &str = "layer.confirm-sheet.model";
 const EFFORT_PREFIX: &str = "layer.confirm-sheet.effort.";
 const CUSTOMIZE: &str = "layer.confirm-sheet.customize";
 const DEFAULT: &str = "default";
+const WORKER_PREFIX: &str = "layer.confirm-sheet.workers.";
+/// Not a valid worker_id, so it cannot hide one.
+const ANY_WORKER: &str = "_any";
+
+/// The machines the daemon offers for a manual run, when there is a choice.
+fn workers(preview: &Value) -> &[Value] {
+    preview["workers"]
+        .as_array()
+        .map(Vec::as_slice)
+        .filter(|workers| workers.len() > 1)
+        .unwrap_or_default()
+}
+
+pub(super) fn offers_worker(preview: &Value, id: &str) -> bool {
+    workers(preview).iter().any(|worker| worker["id"] == id)
+}
+
+fn worker_controls(
+    sheet: ui::Overlay<()>,
+    preview: &Value,
+    chosen: Option<&str>,
+) -> ui::Overlay<()> {
+    let choices = workers(preview);
+    if choices.is_empty() {
+        return sheet;
+    }
+    let option = |key: &str, label: String| {
+        ui::button(label)
+            .key(key)
+            .size("sm")
+            .on(key == chosen.unwrap_or(ANY_WORKER))
+            .on_click(())
+    };
+    let bar = layout::toolbar()
+        .key("workers")
+        .gap("xs")
+        .aria("Worker")
+        .child(ui::text("Run on"))
+        .child(option(ANY_WORKER, "Automatic".into()))
+        .children(choices.iter().filter_map(|worker| {
+            let id = worker["id"].as_str()?;
+            let label = match (worker["local"] == true, worker["online"] == true) {
+                (true, _) => format!("{id} (this machine)"),
+                (false, true) => id.to_owned(),
+                (false, false) => format!("{id} (offline)"),
+            };
+            Some(option(id, label))
+        }));
+    let waits = choices.iter().find(|worker| {
+        chosen.is_some_and(|id| worker["id"] == id)
+            && (worker["online"] != true || worker["unavailable"].is_string())
+    });
+    let sheet = sheet.child(bar);
+    match waits {
+        Some(worker) => sheet.child(
+            ui::text(format!(
+                "{} takes no runs now. The run waits for it and starts nowhere else.",
+                worker["id"].as_str().unwrap_or_default()
+            ))
+            .tone(Tone::Warning),
+        ),
+        None => sheet,
+    }
+}
 
 pub(super) struct TaskEdit {
     pub source: String,
@@ -478,9 +542,23 @@ impl Action {
                 edit.update_impact();
             }
         } else if let Some(Review::Run {
-            details, editor, ..
+            details,
+            editor,
+            worker,
+            ..
         }) = self.review_mut()
         {
+            if let Input::Event(Event::Action(a)) = input
+                && a.act == "click"
+                && let Some(id) = a.id.strip_prefix(WORKER_PREFIX)
+            {
+                if id == ANY_WORKER {
+                    *worker = None;
+                } else if offers_worker(details, id) {
+                    *worker = Some(id.to_owned());
+                }
+                return Ok(());
+            }
             let toggle = matches!(input, Input::Event(Event::Action(a)) if a.act == "click" && a.id == CUSTOMIZE);
             match editor {
                 Some(form) if form.choices.open() => {
@@ -550,12 +628,19 @@ impl Action {
                         .on_click(()),
                 );
             }
-        } else if let Some(Review::Run { editor, .. }) = self.review() {
+        } else if let Some(Review::Run {
+            editor,
+            details,
+            worker,
+            ..
+        }) = self.review()
+        {
             if let Some(form) = editor
                 && form.choices.open()
             {
                 return form.choices_view(None);
             }
+            sheet = worker_controls(sheet, details, worker.as_deref());
             let button = ui::button(if self.editing_model() {
                 "Use task settings"
             } else {
@@ -612,6 +697,53 @@ mod tests {
         let edited = editor.rebase_run(&before, &after).for_run(&after).unwrap();
         assert_eq!(edited.model, None);
         assert_eq!(edited.thinking.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn a_manual_run_can_name_one_of_the_offered_workers() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::new(
+            Some(root.path().join("config.toml")),
+            Some(root.path().into()),
+        )
+        .unwrap();
+        let preview = |workers: Value| serde_json::json!({"would_enqueue":true, "guard":{}, "model":null, "workers":workers});
+        let click = |id: &str| {
+            Input::Event(Event::Action(wire::Action {
+                id: format!("{WORKER_PREFIX}{id}"),
+                act: "click".into(),
+                ..Default::default()
+            }))
+        };
+        let text = |action: &Action| {
+            View::new()
+                .layer([action.model_controls(ui::overlay(), true)])
+                .plain(180)
+        };
+        let chosen = |action: &Action| match action.review() {
+            Some(Review::Run { worker, .. }) => worker.clone(),
+            _ => panic!("a manual run is under review"),
+        };
+        let mini = serde_json::json!({"id":"mini", "local":true, "online":true});
+        let studio = serde_json::json!({"id":"studio", "local":false, "online":false});
+
+        let alone = Action::manual_run("nightly".into())
+            .reviewed(preview(serde_json::json!([mini])))
+            .unwrap();
+        assert!(!text(&alone).contains("Run on"));
+
+        let mut action = Action::manual_run("nightly".into())
+            .reviewed(preview(serde_json::json!([mini, studio])))
+            .unwrap();
+        let shown = text(&action);
+        assert!(shown.contains("Automatic") && shown.contains("studio (offline)"));
+        action.model_input(&paths, &click("unknown")).unwrap();
+        assert_eq!(chosen(&action), None);
+        action.model_input(&paths, &click("studio")).unwrap();
+        assert_eq!(chosen(&action).as_deref(), Some("studio"));
+        assert!(text(&action).contains("starts nowhere else"));
+        action.model_input(&paths, &click(ANY_WORKER)).unwrap();
+        assert_eq!(chosen(&action), None);
     }
 
     #[test]

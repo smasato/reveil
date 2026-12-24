@@ -7,6 +7,8 @@ pub(super) enum Source {
     Manual {
         guard: ManualGuard,
         settings: Option<ModelSettings>,
+        /// The only worker that may execute the run.
+        worker: Option<String>,
     },
 }
 
@@ -36,7 +38,7 @@ impl Engine {
         let mut queue = Vec::new();
         let mut holders = Vec::new();
         for run in self.store.tracked()? {
-            if occupies_slot(&run) {
+            if self.occupies_slot(&run) {
                 holders.push(run);
             } else if run.status == RunStatus::Queued && !run.released {
                 if let Some(deadline) = self.start_deadline(&run).filter(|at| *at <= now) {
@@ -64,8 +66,43 @@ impl Engine {
     ) -> Result<Value> {
         self.reload_checked()?;
         Ok(serde_json::to_value(
-            self.queue_manual(id, expected, settings)?,
+            self.queue_manual(id, expected, settings, None)?,
         )?)
+    }
+
+    /// Queue a manual run that only `worker` may execute.
+    pub(super) fn request_on(
+        &mut self,
+        worker: &str,
+        id: &str,
+        choice: ModelSettings,
+        expected: Option<&ManualGuard>,
+        key: Option<&str>,
+    ) -> Result<Value> {
+        if let Some(key) = key {
+            return self.request_once(key, id, choice, expected, Some(worker));
+        }
+        self.reload_checked()?;
+        let settings = self.one_run_settings(id, choice);
+        Ok(serde_json::to_value(self.queue_manual(
+            id,
+            expected,
+            settings,
+            Some(worker),
+        )?)?)
+    }
+
+    /// The settings `choice` leaves for one run of task `id`; `None` for the
+    /// task's own values, which make an ordinary manual run.
+    fn one_run_settings(&self, id: &str, choice: ModelSettings) -> Option<ModelSettings> {
+        self.config.tasks.get(id).and_then(|task| {
+            let saved = ModelSettings {
+                model: task.model.clone(),
+                thinking: task.thinking.clone(),
+            };
+            let settings = saved.for_one_run(choice.model, choice.thinking);
+            (settings != saved).then_some(settings)
+        })
     }
 
     /// Queue a manual run unless `key` already created one. The lookup comes
@@ -77,6 +114,7 @@ impl Engine {
         id: &str,
         choice: ModelSettings,
         expected: Option<&ManualGuard>,
+        worker: Option<&str>,
     ) -> Result<Value> {
         if !report::simple_id(key) {
             return Err(CommandError::new(
@@ -88,14 +126,17 @@ impl Engine {
             )
             .into());
         }
-        let request = serde_json::to_string(&(id, &choice))?;
+        let request = match worker {
+            Some(worker) => serde_json::to_string(&(id, &choice, worker))?,
+            None => serde_json::to_string(&(id, &choice))?,
+        };
         let (run, replayed) = match self.store.requested_run(key)? {
             Some((run_id, saved)) => {
                 if saved != request {
                     return Err(CommandError::new(
                         ErrorCode::InvalidArguments,
                         format!(
-                            "idempotency key {key} belongs to run {run_id}, which was requested with another task, model or thinking level; use a new key"
+                            "idempotency key {key} belongs to run {run_id}, which was requested with another task, model, thinking level or worker; use a new key"
                         ),
                     )
                     .into());
@@ -104,17 +145,9 @@ impl Engine {
             }
             None => {
                 self.reload_checked()?;
-                // The task's own values make an ordinary manual run.
-                let settings = self.config.tasks.get(id).and_then(|task| {
-                    let saved = ModelSettings {
-                        model: task.model.clone(),
-                        thinking: task.thinking.clone(),
-                    };
-                    let settings = saved.for_one_run(choice.model, choice.thinking);
-                    (settings != saved).then_some(settings)
-                });
+                let settings = self.one_run_settings(id, choice);
                 let run = self.atomically(|engine| {
-                    let run = engine.queue_manual(id, expected, settings)?;
+                    let run = engine.queue_manual(id, expected, settings, worker)?;
                     engine.store.remember_request(key, &request, &run.id)?;
                     Ok(run)
                 })?;
@@ -131,6 +164,7 @@ impl Engine {
         id: &str,
         expected: Option<&ManualGuard>,
         settings: Option<ModelSettings>,
+        worker: Option<&str>,
     ) -> Result<RunRecord> {
         let config = Arc::clone(&self.config);
         let task = self.manual_task(&config, &self.task_config_errors, id)?;
@@ -141,7 +175,18 @@ impl Engine {
         if let Some(settings) = &settings {
             settings.validate(task.model.as_deref())?;
         }
-        self.queue(task, Utc::now(), Source::Manual { guard, settings })
+        if let Some(worker) = worker {
+            self.check_requested_worker(task, worker)?;
+        }
+        self.queue(
+            task,
+            Utc::now(),
+            Source::Manual {
+                guard,
+                settings,
+                worker: worker.map(str::to_owned),
+            },
+        )
     }
 
     pub(super) fn queue(
@@ -158,13 +203,20 @@ impl Engine {
             matches!(source, Source::Manual { .. }),
         );
         let (reason, event) = match &source {
-            Source::Manual { guard, settings } => (
-                "manual run queued",
-                RunEvent::ManualQueued {
-                    guard,
-                    settings: settings.as_ref(),
-                },
-            ),
+            Source::Manual {
+                guard,
+                settings,
+                worker,
+            } => {
+                run.requested_worker.clone_from(worker);
+                (
+                    "manual run queued",
+                    RunEvent::ManualQueued {
+                        guard,
+                        settings: settings.as_ref(),
+                    },
+                )
+            }
             Source::Rescheduled => {
                 run.rescheduled = true;
                 ("rescheduled run queued", RunEvent::State)

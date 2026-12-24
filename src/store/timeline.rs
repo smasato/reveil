@@ -517,6 +517,8 @@ pub(crate) mod testing {
             rescheduled: false,
             approval: None,
             preflight_key: None,
+            worker_id: None,
+            requested_worker: None,
         }
     }
 

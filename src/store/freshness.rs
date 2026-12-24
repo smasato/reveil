@@ -525,6 +525,8 @@ mod tests {
             manual: false,
             rescheduled: false,
             preflight_key: None,
+            worker_id: None,
+            requested_worker: None,
         }
     }
 

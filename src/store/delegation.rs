@@ -1,0 +1,191 @@
+//! Runs lent to a worker, and runs taken from an origin.
+use super::*;
+use crate::model::delegation::Assignment;
+
+/// The origin's record of a run it lent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Loan {
+    pub worker: String,
+    /// The worker reported the run at least once.
+    pub accepted: bool,
+    /// Interrupt the agent at the next exchange.
+    pub stop: bool,
+    /// The work went to another run; the worker must stop.
+    pub revoked: bool,
+    /// The run's branch was seen on the remote. Never withdrawn: a merge can
+    /// delete the branch, and the work must still not be repeated.
+    pub published: bool,
+    /// Last exchange that covered this run.
+    pub contact: DateTime<Utc>,
+}
+
+/// The worker's record of a run it took.
+#[derive(Clone, Debug)]
+pub(crate) struct Lease {
+    pub assignment: Assignment,
+    pub grace_secs: u64,
+    /// When the last exchange the origin answered was sent.
+    pub contact: DateTime<Utc>,
+    /// Stopped for lack of contact; resume once the origin confirms the run.
+    pub paused: bool,
+    /// The segment whose conversation files the origin has.
+    pub uploaded: Option<u32>,
+    /// The origin settled the run; only the upload is left.
+    pub settled: bool,
+}
+
+pub(super) fn initialize(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS loans (
+            run_id TEXT PRIMARY KEY REFERENCES runs (id),
+            worker TEXT NOT NULL,
+            accepted INTEGER NOT NULL,
+            stop INTEGER NOT NULL,
+            revoked INTEGER NOT NULL,
+            published INTEGER NOT NULL,
+            contact INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS leases (
+            run_id TEXT PRIMARY KEY REFERENCES runs (id),
+            assignment TEXT NOT NULL,
+            grace_secs INTEGER NOT NULL,
+            contact INTEGER NOT NULL,
+            paused INTEGER NOT NULL,
+            uploaded INTEGER,
+            settled INTEGER NOT NULL
+        );",
+    )
+    .wrap_err("initialize delegation")
+}
+
+impl Store {
+    pub(crate) fn loans(&self) -> Result<HashMap<String, Loan>> {
+        self.conn
+            .prepare(
+                "SELECT run_id, worker, accepted, stop, revoked, published, contact FROM loans",
+            )?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get::<_, i64>(6)?,
+                ))
+            })?
+            .map(|row| {
+                let (id, worker, accepted, stop, revoked, published, contact) = row?;
+                Ok((
+                    id,
+                    Loan {
+                        worker,
+                        accepted,
+                        stop,
+                        revoked,
+                        published,
+                        contact: decode_time(contact)?,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    pub(crate) fn put_loan(&self, run_id: &str, loan: &Loan) -> Result<()> {
+        self.conn
+            .prepare_cached(
+                "INSERT OR REPLACE INTO loans \
+                 (run_id, worker, accepted, stop, revoked, published, contact) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?
+            .execute(params![
+                run_id,
+                loan.worker,
+                loan.accepted,
+                loan.stop,
+                loan.revoked,
+                loan.published,
+                encode_time(loan.contact)
+            ])
+            .wrap_err("save loan")?;
+        Ok(())
+    }
+
+    pub(crate) fn delete_loan(&self, run_id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM loans WHERE run_id = ?1", [run_id])
+            .wrap_err("delete loan")?;
+        Ok(())
+    }
+
+    pub(crate) fn leases(&self) -> Result<HashMap<String, Lease>> {
+        self.conn
+            .prepare(
+                "SELECT run_id, assignment, grace_secs, contact, paused, uploaded, settled \
+                 FROM leases",
+            )?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get(6)?,
+                ))
+            })?
+            .map(|row| {
+                let (id, assignment, grace, contact, paused, uploaded, settled) = row?;
+                Ok((
+                    id,
+                    Lease {
+                        assignment: decode_json(&assignment, "lease assignment")?,
+                        grace_secs: grace as u64,
+                        contact: decode_time(contact)?,
+                        paused,
+                        uploaded: uploaded.map(|segment| segment as u32),
+                        settled,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    pub(crate) fn put_lease(&self, run_id: &str, lease: &Lease) -> Result<()> {
+        self.conn
+            .prepare_cached(
+                "INSERT OR REPLACE INTO leases \
+                 (run_id, assignment, grace_secs, contact, paused, uploaded, settled) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?
+            .execute(params![
+                run_id,
+                json_string(&lease.assignment, "lease assignment")?,
+                i64::try_from(lease.grace_secs)?,
+                encode_time(lease.contact),
+                lease.paused,
+                lease.uploaded.map(i64::from),
+                lease.settled
+            ])
+            .wrap_err("save lease")?;
+        Ok(())
+    }
+
+    /// Record an answered exchange without rewriting the assignments.
+    pub(crate) fn touch_leases(&self, contact: DateTime<Utc>) -> Result<()> {
+        self.conn
+            .prepare_cached("UPDATE leases SET contact = ?1")?
+            .execute([encode_time(contact)])
+            .wrap_err("renew leases")?;
+        Ok(())
+    }
+
+    pub(crate) fn delete_lease(&self, run_id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM leases WHERE run_id = ?1", [run_id])
+            .wrap_err("delete lease")?;
+        Ok(())
+    }
+}

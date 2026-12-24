@@ -941,7 +941,7 @@ fn find_tern() -> PathBuf {
 }
 
 /// `word` as one word of a POSIX shell command.
-fn quote(word: &str) -> String {
+pub(crate) fn quote(word: &str) -> String {
     let plain = !word.is_empty()
         && word
             .bytes()

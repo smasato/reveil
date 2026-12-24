@@ -848,6 +848,10 @@ fn settings(value: &Value) -> ui::Kv<()> {
     ] {
         settings = settings.item(label, sourced(key, field(task, key)));
     }
+    if let Some(workers) = task["workers"].as_array().filter(|list| !list.is_empty()) {
+        let names: Vec<_> = workers.iter().filter_map(Value::as_str).collect();
+        settings = settings.item("Preferred workers", sourced("workers", names.join(", ")));
+    }
     for (key, label) in [
         ("enabled", "Schedule enabled"),
         ("usage_defer", "Usage defer"),

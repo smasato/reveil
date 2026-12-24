@@ -42,6 +42,8 @@ const LOG_PREVIEW_BYTES: u64 = 32 * 1024;
 const LOG_PREVIEW_LINES: usize = 200;
 
 const RUN_DETAILS: &[(&str, &str)] = &[
+    ("worker_id", "Worker"),
+    ("requested_worker", "Requested worker"),
     ("scheduled_at", "Scheduled"),
     ("started_at", "Started"),
     ("finished_at", "Finished"),
@@ -241,6 +243,18 @@ fn notice(run: &Value, interactive: bool) -> Option<ui::TextNode<()>> {
         );
     }
     let category = Category::of(run)?;
+    // Only a run on another machine waits for a reply without a tab here.
+    let elsewhere = nonblank(&run["worker_id"]).filter(|_| run["target"].is_null());
+    if let (Category::NeedsReply, Some(worker)) = (category, elsewhere) {
+        return Some(
+            ui::text(format!(
+                "{}: {} Respond in the run's Tern tab on {worker}.",
+                category.label(),
+                category.hint()
+            ))
+            .tone(category.tone()),
+        );
+    }
     let next = match category {
         // The badge already says it.
         Category::Released => return None,
@@ -1309,6 +1323,18 @@ mod tests {
         run["task_id"] = json!("");
         let card: tern_sdk::Node<()> = identity(&run, true).into();
         assert!(!card.to_json().to_string().contains("jump-task-"));
+    }
+
+    #[test]
+    fn details_name_the_worker_and_where_to_reply() {
+        let waiting = render(json!({
+            "id":"run", "task_id":"nightly", "status":"attention", "worker_id":"studio",
+            "requested_worker":"studio", "target":null, "finished_at":"2026-01-01T00:00:00Z",
+        }));
+        assert!(waiting.contains("Worker") && waiting.contains("Requested worker"));
+        assert!(waiting.contains("Tern tab on studio"), "{waiting}");
+        let plain = render(json!({"id":"run", "task_id":"nightly", "status":"success"}));
+        assert!(!plain.contains("Worker"));
     }
 
     #[test]

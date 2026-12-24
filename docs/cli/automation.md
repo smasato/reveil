@@ -92,7 +92,7 @@ reveil --json run readme-check --idempotency-key deploy-20261222-1
 ```
 
 - Requests with the same key return the original run. They do not create a new run after completion, after the daemon restarts, or after a configuration change. `replayed` is `true` when the request returns an existing run. Check `status` for its current state.
-- Reusing a key with a different task, `--model`, or `--thinking` returns `invalid_arguments`. Use a new key to run the task again. Keys do not expire.
+- Reusing a key with a different task, `--model`, `--thinking`, or `--worker` returns `invalid_arguments`. Use a new key to run the task again. Keys do not expire.
 - Keys are shared across all tasks. Start with an ASCII letter or digit, followed by ASCII letters, digits, or the characters `-`, `_`, `.`, and `:`. The maximum length is 128 bytes.
 - You can combine `--idempotency-key` with `--if-guard`. If the daemon rejects the request without creating a run, the key remains unused. You cannot use it with `--dry-run`.
 

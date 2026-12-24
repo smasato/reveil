@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fmt::Write, path::PathBuf};
 
+pub mod delegation;
 mod error;
 mod manual;
 pub(crate) use error::CommandError;
@@ -54,6 +55,12 @@ pub struct Settings {
     /// resources their runs hold in `resources`.
     #[serde(default)]
     pub resource_limits: BTreeMap<String, usize>,
+    /// How this machine lends its runs to other workers.
+    #[serde(default)]
+    pub delegation: delegation::Policy,
+    /// The daemon this machine takes runs from; `None` without `[worker]`.
+    #[serde(default)]
+    pub worker: Option<delegation::Link>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -127,6 +134,10 @@ pub struct Task {
     /// verifies that the pull request was merged.
     #[serde(default)]
     pub auto_clear_merged_pr: bool,
+    /// Workers that take this task's runs before this machine does, in order
+    /// of preference.
+    #[serde(default)]
+    pub workers: Vec<String>,
 }
 
 /// USD per local calendar day and ISO week, in the task's timezone.
@@ -464,6 +475,13 @@ pub struct RunRecord {
     /// identifies the task definition, local inputs and checked Git revision.
     #[serde(default)]
     pub preflight_key: Option<String>,
+    /// `worker_id` of the machine that executed the run. `None` until it
+    /// starts, and where the machine has no `worker_id`.
+    #[serde(default)]
+    pub worker_id: Option<String>,
+    /// The only worker allowed to execute this run, when its request named one.
+    #[serde(default)]
+    pub requested_worker: Option<String>,
 }
 
 /// The business fields of `result.json`. `next_run` is parsed separately so
@@ -645,6 +663,27 @@ pub enum Command {
         choice: ModelSettings,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         guard: Option<ManualGuard>,
+    },
+    /// Queue a manual run that only `worker` may execute. A separate method
+    /// keeps older daemons from running it on the wrong machine. `choice` is
+    /// read as in `RunOnce`.
+    RunOn {
+        worker: String,
+        task_id: String,
+        choice: ModelSettings,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guard: Option<ManualGuard>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+    },
+    /// One exchange with a worker: its state for the runs it holds, and the
+    /// next run for it.
+    WorkerSync(Box<delegation::Request>),
+    /// A worker's conversation files for `run_id` are in the run directory;
+    /// `transcript` is relative to it.
+    WorkerSessions {
+        run_id: String,
+        transcript: PathBuf,
     },
     RunPreview {
         task_id: String,

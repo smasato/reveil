@@ -8,6 +8,7 @@ mod candidates;
 pub(crate) mod cleanup;
 pub(crate) mod compare;
 mod continuity;
+pub(crate) mod delegation;
 pub(crate) mod dispatch;
 mod events;
 pub(crate) mod follow_timeline;
@@ -94,7 +95,9 @@ CREATE TABLE IF NOT EXISTS runs (
     interrupt_sent INTEGER NOT NULL DEFAULT 0,
     preflight_key TEXT,
     rescheduled INTEGER NOT NULL DEFAULT 0,
-    approval TEXT
+    approval TEXT,
+    worker_id TEXT,
+    requested_worker TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_runs_task_created ON runs (task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_task_blocked ON runs (task_id, blocked, released);
@@ -160,11 +163,24 @@ const RUN_COLUMNS: &[&str] = &[
     "preflight_key",
     "rescheduled",
     "approval",
+    "worker_id",
+    "requested_worker",
 ];
 
-fn run_column(name: &'static str, has_approval: bool) -> &'static str {
-    if name == "approval" && !has_approval {
-        "NULL AS approval"
+/// Columns added to v8 databases after their creation, and how a reader of a
+/// database without one selects it.
+const ADDED_COLUMNS: &[(&str, &str)] = &[
+    ("approval", "NULL AS approval"),
+    ("worker_id", "NULL AS worker_id"),
+    ("requested_worker", "NULL AS requested_worker"),
+];
+
+fn run_column(name: &'static str, missing: &[&'static str]) -> &'static str {
+    if missing.contains(&name) {
+        ADDED_COLUMNS
+            .iter()
+            .find_map(|&(added, null)| (added == name).then_some(null))
+            .expect("only added columns may be missing")
     } else {
         name
     }
@@ -242,8 +258,8 @@ fn check_version(path: &Path, version: u32) -> Result<()> {
     Ok(())
 }
 
-/// Check required v8 objects and report whether the optional approval column exists.
-fn check_required_schema(conn: &Connection) -> Result<bool> {
+/// Check required v8 objects and report which added columns do not exist yet.
+fn check_required_schema(conn: &Connection) -> Result<Vec<&'static str>> {
     for table in ["runs", "events", "cursors", "locks", "overrides"] {
         let count: i64 = conn
             .query_row(
@@ -277,13 +293,13 @@ fn check_required_schema(conn: &Connection) -> Result<bool> {
         .wrap_err("read runs columns")?
         .collect::<rusqlite::Result<Vec<String>>>()
         .wrap_err("collect runs columns")?;
-    let missing: Vec<&str> = RUN_COLUMNS
+    let (added, missing): (Vec<&str>, Vec<&str>) = RUN_COLUMNS
         .iter()
         .copied()
-        .filter(|name| *name != "approval" && !declared.iter().any(|d| d == name))
-        .collect();
+        .filter(|name| !declared.iter().any(|d| d == name))
+        .partition(|name| ADDED_COLUMNS.iter().any(|(added, _)| added == name));
     if missing.is_empty() {
-        Ok(declared.iter().any(|name| name == "approval"))
+        Ok(added)
     } else {
         Err(eyre!("runs table is missing required columns {missing:?}"))
     }
@@ -338,6 +354,8 @@ fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         interrupt_sent: row.get("interrupt_sent")?,
         preflight_key: row.get("preflight_key")?,
         rescheduled: row.get("rescheduled")?,
+        worker_id: row.get("worker_id")?,
+        requested_worker: row.get("requested_worker")?,
     })
 }
 
@@ -347,21 +365,22 @@ pub struct Store {
     conn: Connection,
     /// A reader may open an older v8 database before the first new daemon start.
     has_continuity: bool,
-    has_approval: bool,
+    /// Added columns this database does not have; always empty for a writer.
+    missing_columns: Vec<&'static str>,
+    projection: String,
+}
+
+fn projection(missing: &[&'static str]) -> String {
+    RUN_COLUMNS
+        .iter()
+        .map(|name| run_column(name, missing))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 impl Store {
-    fn run_projection(&self) -> &'static str {
-        static CURRENT: std::sync::LazyLock<String> =
-            std::sync::LazyLock::new(|| RUN_COLUMNS.join(", "));
-        static LEGACY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-            RUN_COLUMNS
-                .iter()
-                .map(|name| run_column(name, false))
-                .collect::<Vec<_>>()
-                .join(", ")
-        });
-        if self.has_approval { &CURRENT } else { &LEGACY }
+    fn run_projection(&self) -> &str {
+        &self.projection
     }
 
     /// Open a writable store, initializing only an empty database.
@@ -396,7 +415,7 @@ impl Store {
         } else {
             check_version(path, version)?;
         }
-        let has_approval = check_required_schema(&conn)?;
+        let missing = check_required_schema(&conn)?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .wrap_err("enable WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")
@@ -404,9 +423,10 @@ impl Store {
         conn.pragma_update(None, "synchronous", "FULL")
             .wrap_err("set synchronous")?;
         continuity::initialize(&conn)?;
-        if !has_approval {
-            conn.execute_batch("ALTER TABLE runs ADD COLUMN approval TEXT")?;
+        for column in missing {
+            conn.execute_batch(&format!("ALTER TABLE runs ADD COLUMN {column} TEXT"))?;
         }
+        delegation::initialize(&conn)?;
         outbox::initialize(&conn)?;
         freshness::initialize(&conn)?;
         dispatch::initialize(&conn)?;
@@ -426,7 +446,8 @@ impl Store {
         Ok(Store {
             conn,
             has_continuity: true,
-            has_approval: true,
+            missing_columns: Vec::new(),
+            projection: projection(&[]),
         })
     }
 
@@ -466,12 +487,13 @@ impl Store {
         conn.busy_timeout(BUSY_TIMEOUT)
             .wrap_err("set busy timeout")?;
         check_version(path, user_version(&conn)?)?;
-        let has_approval = check_required_schema(&conn)?;
+        let missing_columns = check_required_schema(&conn)?;
         let has_continuity = continuity::available(&conn)?;
         Ok(Store {
             conn,
             has_continuity,
-            has_approval,
+            projection: projection(&missing_columns),
+            missing_columns,
         })
     }
 
@@ -512,8 +534,8 @@ impl Store {
              worktree, cleanup, \
              result_path, target, native_session, deadline, summary, artifacts, released, \
              prompt_submitted, saw_activity, tab_closed, segment, report_stamp, awaiting_stop, manual, interrupt_sent, \
-             first_started_at, preflight_key, rescheduled, approval) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32) \
+             first_started_at, preflight_key, rescheduled, approval, worker_id, requested_worker) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34) \
              ON CONFLICT (id) DO UPDATE SET \
              task_id=excluded.task_id, scheduled_at=excluded.scheduled_at, \
              created_at=excluded.created_at, updated_at=excluded.updated_at, \
@@ -529,7 +551,8 @@ impl Store {
              segment=excluded.segment, report_stamp=excluded.report_stamp, \
              awaiting_stop=excluded.awaiting_stop, manual=excluded.manual, interrupt_sent=excluded.interrupt_sent, \
              first_started_at=excluded.first_started_at, preflight_key=excluded.preflight_key, \
-             rescheduled=excluded.rescheduled, approval=excluded.approval",
+             rescheduled=excluded.rescheduled, approval=excluded.approval, \
+             worker_id=excluded.worker_id, requested_worker=excluded.requested_worker",
             params![
                 run.id,
                 run.task_id,
@@ -563,6 +586,8 @@ impl Store {
                 run.preflight_key,
                 run.rescheduled,
                 approval,
+                run.worker_id,
+                run.requested_worker,
             ],
         )
         .wrap_err("insert run row")?;
@@ -1038,9 +1063,7 @@ mod tests {
             repo: PathBuf::from("/Users/test/dev/repo"),
             timeout_secs: 7200,
             branch: "omp/1791000004-nightly".into(),
-            worktree: Some(PathBuf::from(
-                "/Users/test/dev/repo.omp-1791000004-nightly",
-            )),
+            worktree: Some(PathBuf::from("/Users/test/dev/repo.omp-1791000004-nightly")),
             cleanup: None,
             result_path: PathBuf::from("/Users/test/.local/state/reveil/runs/run-1/result.json"),
             target: Some(TernTarget {
@@ -1072,6 +1095,8 @@ mod tests {
             rescheduled: false,
             approval: None,
             preflight_key: Some("pino 10.4.0>10.4.1~".into()),
+            worker_id: Some("studio".into()),
+            requested_worker: Some("studio".into()),
         }
     }
 

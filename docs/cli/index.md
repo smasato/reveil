@@ -13,6 +13,8 @@ See [Scripting and conditional operations](automation.md) for conditional operat
 | `reveil run TASK --dry-run` | Check whether a run can be queued without launching it, and get the information you need to [run with the configuration you reviewed](automation.md#preview-runs-and-apply-conditions). |
 | `reveil run TASK` | Run a task once, whether or not scheduled runs are enabled. |
 | `reveil run TASK --model MODEL --thinking LEVEL` | [Override the model and thinking level for one run](automation.md#override-the-model-and-thinking-level-for-one-run). You can specify either option on its own. |
+| `reveil run TASK --worker WORKER` | [Run only on the machine with this `worker_id`](../delegation.md#choose-the-machine-for-a-manual-run). |
+| `reveil worker status` | Show the [workers that take runs](../delegation.md) from this machine, and the machine this one takes runs from. |
 | `reveil status` | Check run slots, the queue, tracked runs, and configuration errors. |
 | `reveil attention` | Find runs that need human attention and see what actions you can take. |
 | `reveil history [TASK] [--limit N]` | Show run history, newest first. The default is 20 entries. |

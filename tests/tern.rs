@@ -227,6 +227,7 @@ fn task() -> Task {
         pull: true,
         resources: Vec::new(),
         auto_clear_merged_pr: false,
+        workers: Vec::new(),
     }
 }
 
@@ -272,6 +273,8 @@ fn run(id: &str) -> RunRecord {
         manual: false,
         rescheduled: false,
         preflight_key: None,
+        worker_id: None,
+        requested_worker: None,
     }
 }
 

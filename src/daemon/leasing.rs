@@ -1,0 +1,764 @@
+//! The worker's side of delegation: take runs from the origin, execute them
+//! as runs of this daemon under their own IDs, and report until the origin
+//! settles them.
+//!
+//! Without contact the worker stops its agents after the origin's grace
+//! period. The origin waits longer than that before it repeats the work.
+
+use super::*;
+use crate::model::delegation::{
+    Assignment, Link, Order, PROTOCOL, Progress, Reply, Request, SharedFile,
+};
+use crate::ssh;
+use crate::store::delegation::Lease;
+use std::os::unix::fs::PermissionsExt;
+use std::process::Stdio;
+use tokio::io::AsyncReadExt;
+
+pub(super) const SYNC_SECS: i64 = 10;
+const SYNC_TIMEOUT: Duration = Duration::from_secs(60);
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+/// An upload the origin keeps refusing must not hold a settled run forever.
+const UPLOAD_ATTEMPTS: u32 = 5;
+const MAX_REPLY_BYTES: u64 = 32 << 20;
+/// A larger report travels as its summary and status alone.
+const MAX_REPORT_BYTES: u64 = 512 * 1024;
+
+pub(super) const PENDING: &str = "pending-candidates.json";
+
+#[derive(Default)]
+pub(super) struct Leasing {
+    pub leases: HashMap<String, Lease>,
+    refused: BTreeMap<String, String>,
+    syncing: bool,
+    attempted: Option<DateTime<Utc>>,
+    contact: Option<DateTime<Utc>>,
+    error: Option<String>,
+    uploads: HashMap<String, Upload>,
+}
+
+#[derive(Default)]
+struct Upload {
+    running: bool,
+    failures: u32,
+}
+
+/// Whether this Mac draws from the wall. A desktop always does.
+async fn on_ac_power() -> bool {
+    let output = tokio::process::Command::new("/usr/bin/pmset")
+        .args(["-g", "batt"])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), output).await,
+        Ok(Ok(output)) if draws_from_ac(&output.stdout)
+    )
+}
+
+/// Whether `branch` was pushed from this checkout: a push leaves the
+/// remote-tracking ref behind. Reads only local refs.
+async fn was_pushed(git: &Path, repo: &Path, remote: &str, branch: &str) -> bool {
+    if branch.is_empty() {
+        return false;
+    }
+    let status = tokio::process::Command::new(git)
+        .arg("-C")
+        .arg(repo)
+        .args(["show-ref", "--verify", "--quiet"])
+        .arg(format!("refs/remotes/{remote}/{branch}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), status).await,
+        Ok(Ok(status)) if status.success()
+    )
+}
+
+fn draws_from_ac(report: &[u8]) -> bool {
+    String::from_utf8_lossy(report)
+        .lines()
+        .next()
+        .is_some_and(|line| line.contains("'AC Power'"))
+}
+
+fn remote(link: &Link, words: &[&str]) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(ssh::program());
+    command
+        .args(ssh::OPTIONS)
+        .args(["--", &link.origin, "exec"])
+        .arg(link.binary.as_deref().unwrap_or(ssh::DEFAULT_BINARY))
+        .args(["--json", "worker"])
+        .args(words)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    command
+}
+
+/// Run `command`, whose standard input is already attached or written by
+/// `input`, and parse what it prints.
+async fn answer(
+    mut command: tokio::process::Command,
+    input: Option<Vec<u8>>,
+    limit: Duration,
+) -> Result<Value> {
+    let exchange = async {
+        let mut child = command.spawn().wrap_err("start ssh")?;
+        if let Some(input) = input {
+            let mut stdin = child.stdin.take().expect("piped standard input");
+            stdin
+                .write_all(&input)
+                .await
+                .wrap_err("send to the origin")?;
+        }
+        let mut stdout = child
+            .stdout
+            .take()
+            .expect("piped output")
+            .take(MAX_REPLY_BYTES);
+        let mut stderr = child.stderr.take().expect("piped errors").take(8192);
+        let (mut reply, mut said) = (Vec::new(), Vec::new());
+        let (read, _) = tokio::join!(
+            stdout.read_to_end(&mut reply),
+            stderr.read_to_end(&mut said)
+        );
+        read.wrap_err("read the origin's reply")?;
+        let status = child.wait().await?;
+        if !status.success() {
+            let refused = serde_json::from_slice::<Value>(&reply)
+                .ok()
+                .and_then(|value| value["error"]["message"].as_str().map(str::to_owned));
+            bail!(
+                "{}",
+                refused.unwrap_or_else(|| {
+                    let said = String::from_utf8_lossy(&said);
+                    let line = said.trim().lines().last().unwrap_or("no reason given");
+                    format!("ssh ended with {status}: {line}")
+                })
+            );
+        }
+        serde_json::from_slice(&reply).wrap_err("the origin's reply is not valid JSON")
+    };
+    tokio::time::timeout(limit, exchange)
+        .await
+        .map_err(|_| eyre!("no answer from the origin within {limit:?}"))?
+}
+
+/// Replace the files of `bin/` that differ, each atomically: a script may be
+/// running. Files the origin does not have stay.
+fn write_shared(config: &Path, files: &[SharedFile]) -> Result<()> {
+    let root = config.parent().unwrap_or(Path::new("."));
+    for file in files {
+        let name = file
+            .path
+            .strip_prefix("bin/")
+            .filter(|name| !name.is_empty() && !name.starts_with('.') && !name.contains('/'))
+            .ok_or_else(|| eyre!("the origin sent an unexpected file {:?}", file.path))?;
+        let path = root.join("bin").join(name);
+        let mode = if file.executable { 0o755 } else { 0o644 };
+        let same = std::fs::read(&path).is_ok_and(|bytes| bytes == file.text.as_bytes())
+            && std::fs::metadata(&path)
+                .is_ok_and(|meta| (meta.permissions().mode() & 0o100 != 0) == file.executable);
+        if same {
+            continue;
+        }
+        std::fs::create_dir_all(root.join("bin"))?;
+        let partial = root.join("bin").join(format!(".{name}.reveil"));
+        std::fs::write(&partial, &file.text)?;
+        std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(mode))?;
+        std::fs::rename(&partial, &path).wrap_err_with(|| format!("replace {}", path.display()))?;
+    }
+    Ok(())
+}
+
+impl Engine {
+    pub(super) fn recover_leases(&mut self) -> Result<()> {
+        self.leasing.leases = self.store.leases()?;
+        let config = Arc::make_mut(&mut self.config);
+        add_leased(config, &self.leasing.leases);
+        Ok(())
+    }
+
+    /// The assignment of a run taken from the origin, while it is not settled.
+    pub(super) fn leased(&self, id: &str) -> Option<&Assignment> {
+        self.leasing.leases.get(id).map(|lease| &lease.assignment)
+    }
+
+    pub(super) fn link_status(&self) -> Option<Value> {
+        let link = self.config.settings.worker.as_ref()?;
+        let mut runs: Vec<_> = self.leasing.leases.keys().collect();
+        runs.sort_unstable();
+        Some(json!({
+            "origin": link.origin,
+            "last_contact_at": self.leasing.contact,
+            "error": self.leasing.error,
+            "runs": runs,
+        }))
+    }
+
+    fn put_lease(&mut self, id: &str, lease: Lease) -> Result<()> {
+        self.store.put_lease(id, &lease)?;
+        self.leasing.leases.insert(id.to_owned(), lease);
+        Ok(())
+    }
+
+    fn drop_lease(&mut self, id: &str) -> Result<()> {
+        self.store.delete_lease(id)?;
+        self.leasing.uploads.remove(id);
+        if let Some(lease) = self.leasing.leases.remove(id) {
+            Arc::make_mut(&mut self.config)
+                .tasks
+                .remove(&lease.assignment.task.id);
+        }
+        Ok(())
+    }
+
+    /// Stop agents that lost their origin, then start the next exchange.
+    pub(super) async fn link_tick(&mut self, now: DateTime<Utc>) -> Result<()> {
+        self.pause_unreachable(now).await?;
+        let Some(link) = self.config.settings.worker.clone() else {
+            return Ok(());
+        };
+        let due = self
+            .leasing
+            .attempted
+            .is_none_or(|at| now - at >= TimeDelta::seconds(SYNC_SECS) || at > now);
+        if self.leasing.syncing || !due {
+            return Ok(());
+        }
+        let mut request = self.sync_request(&link, now)?;
+        let git = self.tools.git.clone();
+        let remotes: HashMap<String, (PathBuf, String)> = self
+            .leasing
+            .leases
+            .iter()
+            .map(|(id, lease)| {
+                let task = &lease.assignment.task;
+                (id.clone(), (task.repo.clone(), task.base_remote.clone()))
+            })
+            .collect();
+        self.leasing.syncing = true;
+        self.leasing.attempted = Some(now);
+        let sender = self.worker_tx.clone();
+        tokio::spawn(async move {
+            if link.require_ac && request.capacity > 0 && !on_ac_power().await {
+                request.capacity = 0;
+                request.unavailable = Some("not on AC power".into());
+            }
+            for run in &mut request.runs {
+                if let Some((repo, remote)) = remotes.get(&run.id) {
+                    run.published = was_pushed(&git, repo, remote, &run.branch).await;
+                }
+            }
+            // The origin counts from when it received this, which is later.
+            let sent_at = Utc::now();
+            let result = async {
+                let mut command = remote(&link, &["sync"]);
+                command.stdin(Stdio::piped());
+                let input = serde_json::to_vec(&request)?;
+                let value = answer(command, Some(input), SYNC_TIMEOUT).await?;
+                serde_json::from_value::<Reply>(value).wrap_err("unexpected reply")
+            }
+            .await;
+            let _ = sender
+                .send(WorkerEvent::Synced {
+                    sent_at,
+                    result: result.map(Box::new).map_err(|error| format!("{error:#}")),
+                })
+                .await;
+        });
+        Ok(())
+    }
+
+    async fn pause_unreachable(&mut self, now: DateTime<Utc>) -> Result<()> {
+        let overdue: Vec<String> = self
+            .leasing
+            .leases
+            .iter()
+            .filter(|(_, lease)| {
+                let grace = i64::try_from(lease.grace_secs)
+                    .ok()
+                    .and_then(TimeDelta::try_seconds)
+                    .unwrap_or(TimeDelta::MAX);
+                !lease.settled && !lease.paused && now - lease.contact > grace
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in overdue {
+            let run = self.record(&id)?;
+            // A run that waits for a person has no agent to stop.
+            if !run.status.holds_slot() {
+                continue;
+            }
+            let mut lease = self.leasing.leases[&id].clone();
+            lease.paused = true;
+            self.put_lease(&id, lease)?;
+            self.stop_run(run, false, false).await?;
+            let mut run = self.record(&id)?;
+            run.summary =
+                Some("stopped without contact to the origin; resumes when it answers".into());
+            self.persist(&mut run, "agent stopped for lack of contact to the origin")?;
+        }
+        Ok(())
+    }
+
+    fn sync_request(&self, link: &Link, now: DateTime<Utc>) -> Result<Request> {
+        let mut runs = Vec::new();
+        let mut taken = 0;
+        for (id, lease) in &self.leasing.leases {
+            if lease.settled {
+                continue;
+            }
+            let run = self.record(id)?;
+            taken += usize::from(run.status.holds_slot() || run.awaiting_stop || lease.paused);
+            runs.push(progress(&run, lease)?);
+        }
+        let free = self
+            .config
+            .settings
+            .max_concurrent
+            .saturating_sub(self.slots()? + self.store.queued(false)?.len());
+        let unavailable = if self.config_error.is_some() {
+            Some("its configuration is invalid".to_owned())
+        } else if let Some(stop) = self.global_stop() {
+            Some(stop.message())
+        } else if self.backend_uncertain() {
+            Some("its Tern does not answer".to_owned())
+        } else {
+            None
+        };
+        let capacity = if unavailable.is_some() {
+            0
+        } else {
+            free.min(link.max_runs.saturating_sub(taken))
+        };
+        let low_providers = self
+            .usage_view(now)
+            .map(|(config, snapshot)| {
+                let policy = config.settings.usage.as_ref();
+                snapshot
+                    .providers
+                    .keys()
+                    .filter(|provider| {
+                        policy.is_some_and(|p| p.block(&snapshot, provider, now).is_some())
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Request {
+            protocol: PROTOCOL,
+            worker: self
+                .config
+                .settings
+                .worker_id
+                .clone()
+                .expect("a validated [worker] has a worker_id"),
+            capacity,
+            unavailable,
+            low_providers,
+            runs,
+            refused: self.leasing.refused.clone(),
+        })
+    }
+
+    pub(super) async fn synced(
+        &mut self,
+        sent_at: DateTime<Utc>,
+        result: Result<Box<Reply>, String>,
+    ) -> Result<()> {
+        self.leasing.syncing = false;
+        let reply = match result {
+            Ok(reply) if reply.protocol == PROTOCOL => reply,
+            Ok(_) => {
+                self.leasing.error = Some("the origin runs another version of reveil".into());
+                return Ok(());
+            }
+            Err(error) => {
+                if self.leasing.error.as_deref() != Some(error.as_str()) {
+                    tracing::warn!(%error, "no exchange with the origin");
+                }
+                self.leasing.error = Some(error);
+                return Ok(());
+            }
+        };
+        self.leasing.error = None;
+        self.leasing.contact = Some(sent_at);
+        self.leasing.refused.clear();
+        self.store.touch_leases(sent_at)?;
+        for lease in self.leasing.leases.values_mut() {
+            lease.contact = sent_at;
+            lease.grace_secs = reply.grace_secs;
+        }
+        for (id, order) in &reply.orders {
+            if self.leasing.leases.contains_key(id) {
+                self.obey(id, *order).await?;
+            }
+        }
+        if let Some(assignment) = reply.assignment {
+            let id = assignment.run.id.clone();
+            if !self.leasing.leases.contains_key(&id) {
+                let accepted = self.accept(*assignment, &reply.files, reply.grace_secs, sent_at);
+                if let Err(error) = accepted.await {
+                    tracing::warn!(run = %id, %error, "cannot accept a run from the origin");
+                    self.leasing.refused.insert(id, format!("{error:#}"));
+                }
+            }
+            // More may be waiting, and the origin should hear of this one.
+            self.leasing.attempted = None;
+        }
+        self.upload_finished()
+    }
+
+    async fn obey(&mut self, id: &str, order: Order) -> Result<()> {
+        let mut lease = self.leasing.leases[id].clone();
+        match order {
+            Order::Keep if lease.paused => self.continue_paused(id, lease).await,
+            Order::Keep => Ok(()),
+            Order::Stop => {
+                if lease.paused {
+                    // It is stopped already; report that from now on.
+                    lease.paused = false;
+                    self.put_lease(id, lease)?;
+                }
+                let run = self.record(id)?;
+                if run.status.holds_slot() {
+                    self.interrupt_run(run, false).await?;
+                }
+                Ok(())
+            }
+            Order::Settled => {
+                self.release_leased(id, "the origin settled the run")?;
+                lease.settled = true;
+                lease.paused = false;
+                self.put_lease(id, lease)
+            }
+            Order::Revoked => {
+                let run = self.record(id)?;
+                if run.status.holds_slot() {
+                    self.stop_run(run, false, false).await?;
+                }
+                self.release_leased(id, "the origin gave the work to another run")?;
+                self.drop_lease(id)
+            }
+        }
+    }
+
+    fn release_leased(&mut self, id: &str, why: &str) -> Result<()> {
+        let mut run = self.record(id)?;
+        if !run.released && run.status.needs_recovery(run.finished_at.is_some()) {
+            run.released = true;
+            self.persist(&mut run, why)?;
+        }
+        Ok(())
+    }
+
+    async fn continue_paused(&mut self, id: &str, mut lease: Lease) -> Result<()> {
+        let run = self.record(id)?;
+        if run.awaiting_stop {
+            return Ok(());
+        }
+        if run.status == RunStatus::Interrupted {
+            let message = "reveil stopped you because this machine could not reach the scheduler. \
+                It can again, and the run is still yours. Re-check the state of the branch, pull \
+                request, CI and base branch before you continue the Task from where you stopped.";
+            match self.launch_resume(run, Some(message.into())).await {
+                Ok(_) => {}
+                // Every slot is in use: try again at the next exchange.
+                Err(error)
+                    if error
+                        .downcast_ref::<CommandError>()
+                        .is_some_and(|e| matches!(e.code, ErrorCode::ResourceExhausted)) =>
+                {
+                    return Ok(());
+                }
+                Err(error) => {
+                    tracing::warn!(run = id, %error, "cannot resume a paused run");
+                }
+            }
+        }
+        lease.paused = false;
+        self.put_lease(id, lease)
+    }
+
+    async fn accept(
+        &mut self,
+        assignment: Assignment,
+        files: &[SharedFile],
+        grace_secs: u64,
+        contact: DateTime<Utc>,
+    ) -> Result<()> {
+        let Assignment { run: origin, .. } = &assignment;
+        let id = origin.id.clone();
+        if ulid::Ulid::from_string(&id).is_err() {
+            bail!("invalid run ID");
+        }
+        if self.store.get(&id)?.is_some() {
+            bail!("this machine already executed the run");
+        }
+        let mut task = assignment.task.clone();
+        task.repo = crate::paths::absolute(&task.repo)?;
+        if !task.repo.join(".git").exists() {
+            bail!("no checkout at {}", task.repo.display());
+        }
+        if self.config.tasks.contains_key(&task.id) {
+            bail!("task {} is configured on this machine too", task.id);
+        }
+        self.check_unlocked(&task.id, None)?;
+        write_shared(&self.paths.config, files)?;
+        let directory = self.paths.run_dir(&id);
+        private_dir(&directory)?;
+        for (name, text) in &assignment.logs {
+            if name.contains('/') || !name.ends_with(".log") {
+                bail!("unexpected log name {name:?}");
+            }
+            std::fs::write(directory.join(name), text)?;
+        }
+        if let Some(candidates) = &assignment.candidates {
+            std::fs::write(directory.join(PENDING), candidates)?;
+        }
+        if let Some(link) = &self.config.settings.worker {
+            ssh::Origin {
+                destination: link.origin.clone(),
+                binary: link.binary.clone(),
+                shared_locks: assignment.shared_locks.clone(),
+            }
+            .write(&directory)?;
+        }
+        let mut run = new_record(&task, &self.paths, origin.scheduled_at, origin.manual);
+        run.result_path = directory.join("result.json");
+        run.id = id.clone();
+        run.rescheduled = origin.rescheduled;
+        run.requested_worker.clone_from(&origin.requested_worker);
+        let lease = Lease {
+            assignment: Assignment {
+                task: task.clone(),
+                ..assignment
+            },
+            grace_secs,
+            contact,
+            paused: false,
+            uploaded: None,
+            settled: false,
+        };
+        self.atomically(|engine| {
+            engine.persist(&mut run, "run taken from the origin")?;
+            engine.store.put_lease(&id, &lease)?;
+            engine.reserve_slot(&mut run, &task, None, Utc::now())
+        })?;
+        self.leasing.leases.insert(id, lease);
+        add_leased(Arc::make_mut(&mut self.config), &self.leasing.leases);
+        self.start_reserved(run, None, None).await
+    }
+
+    /// Send the conversations of finished runs, then forget settled ones.
+    fn upload_finished(&mut self) -> Result<()> {
+        let Some(link) = self.config.settings.worker.clone() else {
+            return Ok(());
+        };
+        for id in self.leasing.leases.keys().cloned().collect::<Vec<_>>() {
+            let lease = &self.leasing.leases[&id];
+            let (settled, uploaded) = (lease.settled, lease.uploaded);
+            let run = self.record(&id)?;
+            let directory = self.paths.run_dir(&id);
+            let transcript = run
+                .native_session
+                .as_ref()
+                .filter(|session| session.kind == "path")
+                .and_then(|session| Path::new(&session.value).strip_prefix(&directory).ok())
+                .and_then(Path::to_str)
+                .map(str::to_owned);
+            let upload = self.leasing.uploads.entry(id.clone()).or_default();
+            if upload.running {
+                continue;
+            }
+            let finished = run.finished_at.is_some() && !lease.paused && !run.awaiting_stop;
+            let pending = finished && uploaded != Some(run.segment);
+            let Some(transcript) =
+                transcript.filter(|_| pending && upload.failures < UPLOAD_ATTEMPTS)
+            else {
+                if settled && (finished || run.released) {
+                    self.drop_lease(&id)?;
+                }
+                continue;
+            };
+            upload.running = true;
+            let (link, sender, segment) = (link.clone(), self.worker_tx.clone(), run.segment);
+            tokio::spawn(async move {
+                let result = async {
+                    let mut tar = tokio::process::Command::new("/usr/bin/tar")
+                        .arg("-czf")
+                        .arg("-")
+                        .arg("-C")
+                        .arg(&directory)
+                        .arg("sessions")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .kill_on_drop(true)
+                        .spawn()?;
+                    let archive: Stdio = tar.stdout.take().expect("piped archive").try_into()?;
+                    let mut command = remote(
+                        &link,
+                        &[
+                            "sessions",
+                            &id,
+                            "--transcript",
+                            &crate::tern::quote(&transcript),
+                        ],
+                    );
+                    command.stdin(archive);
+                    answer(command, None, UPLOAD_TIMEOUT).await?;
+                    if !tar.wait().await?.success() {
+                        bail!("tar could not read the conversation");
+                    }
+                    Ok::<_, eyre::Report>(())
+                }
+                .await;
+                let _ = sender
+                    .send(WorkerEvent::Uploaded {
+                        run_id: id,
+                        segment,
+                        result: result.map_err(|error| format!("{error:#}")),
+                    })
+                    .await;
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn uploaded(
+        &mut self,
+        id: &str,
+        segment: u32,
+        result: Result<(), String>,
+    ) -> Result<()> {
+        let upload = self.leasing.uploads.entry(id.to_owned()).or_default();
+        upload.running = false;
+        match result {
+            Ok(()) => {
+                upload.failures = 0;
+                if let Some(mut lease) = self.leasing.leases.get(id).cloned() {
+                    lease.uploaded = Some(segment);
+                    self.put_lease(id, lease)?;
+                }
+            }
+            Err(error) => {
+                upload.failures += 1;
+                tracing::warn!(run = id, %error, "cannot send a conversation to the origin");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Runs look their task up in the configuration. A leased task is there while
+/// its run is, disabled, so that nothing here schedules it.
+pub(super) fn add_leased(config: &mut Config, leases: &HashMap<String, Lease>) {
+    for lease in leases.values() {
+        let task = &lease.assignment.task;
+        config
+            .tasks
+            .entry(task.id.clone())
+            .or_insert_with(|| task.clone());
+    }
+}
+
+fn progress(run: &RunRecord, lease: &Lease) -> Result<Progress> {
+    let reported = run.finished_at.is_some()
+        && run.report_stamp.is_some()
+        && matches!(
+            run.status,
+            RunStatus::Success | RunStatus::NoChanges | RunStatus::Attention | RunStatus::Failed
+        );
+    let report = if reported
+        && std::fs::metadata(&run.result_path).is_ok_and(|meta| meta.len() <= MAX_REPORT_BYTES)
+    {
+        Some(std::fs::read_to_string(&run.result_path)?)
+    } else {
+        None
+    };
+    Ok(Progress {
+        id: run.id.clone(),
+        paused: lease.paused,
+        status: run.status,
+        branch: run.branch.clone(),
+        started_at: run.started_at,
+        deadline: run.deadline,
+        finished_at: run.finished_at,
+        summary: run.summary.clone(),
+        approval: run.approval.clone(),
+        segment: run.segment,
+        prompt_submitted: run.prompt_submitted,
+        saw_activity: run.saw_activity,
+        released: run.released,
+        published: false,
+        report,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_push_is_remembered_by_the_checkout_that_made_it() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = worktree::tests::repo_with_origin(root.path());
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        let branch = "omp/1-docs-review";
+        let git_path = Path::new("git");
+        git(&["branch", branch]);
+        assert!(!was_pushed(git_path, &repo, "origin", branch).await);
+        git(&["push", "-q", "origin", branch]);
+        assert!(was_pushed(git_path, &repo, "origin", branch).await);
+        assert!(!was_pushed(git_path, &repo, "origin", "").await);
+    }
+
+    #[test]
+    fn only_the_power_source_line_decides() {
+        assert!(draws_from_ac(b"Now drawing from 'AC Power'\n"));
+        assert!(!draws_from_ac(
+            b"Now drawing from 'Battery Power'\n -InternalBattery-0 80%; not 'AC Power'\n"
+        ));
+        assert!(!draws_from_ac(b""));
+    }
+
+    #[test]
+    fn shared_files_stay_inside_bin_and_replace_only_what_differs() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config.toml");
+        let file = |path: &str, text: &str| SharedFile {
+            path: path.into(),
+            executable: true,
+            text: text.into(),
+        };
+        std::fs::create_dir(root.path().join("bin")).unwrap();
+        std::fs::write(root.path().join("bin/own.sh"), "own").unwrap();
+        write_shared(&config, &[file("bin/check.sh", "one")]).unwrap();
+        write_shared(&config, &[file("bin/check.sh", "two")]).unwrap();
+        let check = root.path().join("bin/check.sh");
+        assert_eq!(std::fs::read_to_string(&check).unwrap(), "two");
+        assert_ne!(
+            std::fs::metadata(&check).unwrap().permissions().mode() & 0o100,
+            0
+        );
+        assert!(root.path().join("bin/own.sh").exists());
+        for path in ["config.toml", "bin/../config.toml", "bin/.hidden", "bin/"] {
+            assert!(write_shared(&config, &[file(path, "x")]).is_err(), "{path}");
+        }
+        assert!(!config.exists());
+    }
+}

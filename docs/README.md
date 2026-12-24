@@ -23,6 +23,7 @@ The guides under `docs/` are organized by topic.
 - [Task memory and follow-ups](scheduling/continuity.md): How to use `memory`, `hold`, and `follow_up`.
 - [Concurrency and locks](scheduling/concurrency.md): Overall concurrency limits, `resource_limits`, and named locks.
 - [Cost budgets and usage adjustments](scheduling/budgets-and-usage.md): Daily and weekly budgets per task and how `[usage]` defers runs or pulls them forward.
+- [Run tasks on another machine](delegation.md): Lend runs to a worker with `workers` and `[worker]`, choose the machine for a manual run, and what happens when a worker goes offline.
 
 ### Runs and recovery
 

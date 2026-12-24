@@ -156,7 +156,7 @@ impl<'a> Capacity<'a> {
         let config = &*engine.config;
         let slots: Vec<_> = tracked
             .iter()
-            .filter(|run| occupies_slot(run))
+            .filter(|run| engine.occupies_slot(run))
             .map(Slot::Run)
             .collect();
         let occupied = slots.len();
@@ -166,8 +166,10 @@ impl<'a> Capacity<'a> {
             .map(Slot::Run)
             .collect();
         let preflight_occupied = preflight_slots.len();
-        let resources =
-            engine.resource_use(config, tracked.iter().filter(|run| occupies_slot(run)));
+        let resources = engine.resource_use(
+            config,
+            tracked.iter().filter(|run| engine.occupies_slot(run)),
+        );
         let mut result = Self {
             resources,
             slots,
@@ -200,7 +202,15 @@ impl<'a> Capacity<'a> {
             if exec_full && !screening {
                 continue;
             }
-            if let Admission::Start(task) = engine.admission(run, config, &result.resources, now)? {
+            if let Some(task) = config.tasks.get(&run.task_id)
+                && !screening
+                && engine.awaited_worker(run, task, now)?.is_some()
+            {
+                continue;
+            }
+            if let Admission::Start(task) =
+                engine.admission(run, config, Some(&result.resources), now)?
+            {
                 if screening {
                     if !preflight_full {
                         result.preflight_slots.push(Slot::Run(run));

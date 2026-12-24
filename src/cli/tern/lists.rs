@@ -123,6 +123,19 @@ pub(in crate::cli::tern) fn run_filter_event(f: &mut Filters, event: &Event) -> 
     f.statuses.event(StatusScope::Runs, event)
 }
 
+/// The machine that executed the run, or the one it was requested on.
+fn worker_cell(run: &Value) -> Option<TextCell> {
+    let name = |key: &str| run[key].as_str().filter(|name| !name.is_empty());
+    match (name("worker_id"), name("requested_worker")) {
+        (Some(worker), _) => Some(TextCell::new(worker)),
+        (None, Some(worker)) => Some(
+            TextCell::new(format!("{worker} (requested)"))
+                .title("Not started. Only this worker may execute the run."),
+        ),
+        (None, None) => None,
+    }
+}
+
 pub(super) fn run_table<'a>(
     runs: impl Iterator<Item = &'a Value> + Clone,
     empty: &str,
@@ -141,6 +154,7 @@ fn build_run_table<'a>(
 ) -> ui::Table<()> {
     let ids = RunIds::new(runs.clone().map(|r| text(r, "id")));
     let mut has_start_deadline = false;
+    let mut has_worker = false;
     let rows = runs
         .map(|run| {
             let status = text(run, "status");
@@ -194,6 +208,10 @@ fn build_run_table<'a>(
                 .cell("branch", field(run, "branch"))
                 .cell("scheduled", date(scheduled))
                 .cell("deadline", date(timestamp(&run["deadline"])));
+            if let Some(worker) = worker_cell(run) {
+                has_worker = true;
+                row = row.cell("worker", worker);
+            }
             if let Some(at) = resources::start_deadline(run) {
                 has_start_deadline = true;
                 row = row.cell("start_deadline", resources::start_deadline_cell(at, now));
@@ -237,6 +255,12 @@ fn build_run_table<'a>(
             .col(Column::new("branch", "Branch").priority(3.))
             .col(Column::new("scheduled", "Scheduled").priority(2.))
             .col(Column::new("deadline", "Execution deadline").priority(1.));
+    // Without a worker_id there is only one machine to speak of.
+    let table = if has_worker {
+        table.col(Column::new("worker", "Worker").priority(6.7))
+    } else {
+        table
+    };
     let table = if has_start_deadline {
         table.col(Column::new("start_deadline", "Start deadline").priority(6.9))
     } else {
@@ -1027,6 +1051,26 @@ mod tests {
                 format!("{source}: {} (not started)", local_time(at))
             );
         }
+    }
+
+    #[test]
+    fn rows_name_the_worker_that_executed_or_must_execute_the_run() {
+        let now = Utc::now();
+        let row = |fields: Value| {
+            let mut run = json!({"id":"run", "task_id":"nightly", "status":"queued"});
+            for (key, value) in fields.as_object().unwrap() {
+                run[key] = value.clone();
+            }
+            View::new()
+                .main(run_table([run].iter(), "none", false, now))
+                .plain(240)
+        };
+        let executed = row(json!({"worker_id":"studio", "requested_worker":"studio"}));
+        assert!(executed.contains("Worker") && executed.contains("studio"));
+        assert!(!executed.contains("requested"));
+        let waiting = row(json!({"worker_id":null, "requested_worker":"studio"}));
+        assert!(waiting.contains("studio (requested)"));
+        assert!(!row(json!({"worker_id":null})).contains("Worker"));
     }
 
     #[test]

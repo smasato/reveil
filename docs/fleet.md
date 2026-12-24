@@ -1,6 +1,6 @@
 # Tern workers and Fleet
 
-A **Worker** is a machine that runs tasks. Use an individual widget to monitor one Worker, or **Reveil Fleet** to see run slots and recovery waits across multiple Workers. Fleet is read-only. Each Worker manages its own schedules and locks.
+A **Worker** is a machine that runs tasks. Use an individual widget to monitor one Worker, or **Reveil Fleet** to see run slots and recovery waits across multiple Workers. Fleet is read-only. Each Worker manages its own schedules and locks. To let one Worker execute another's runs, see [Run tasks on another machine](delegation.md).
 
 ## Display an individual Worker
 
@@ -78,4 +78,4 @@ In `attention`, `REPLY` means awaiting a reply, `RECOVERY` means awaiting recove
 
 `reveil fleet schedule --next 12h` calculates the same forecast as [`schedule --group-by hour --estimate-load`](cli/analytics.md#analyze-run-history-and-schedules) for each Worker and orders the results using the monitoring machine's time zone. `--next` defaults to `24h` and accepts durations from 1 second to 366 days, in whole seconds. Update the CLI and daemon on each Worker before using it.
 
-`Use` is the estimated slot utilization, `Queue` is the average number of runs waiting during that time window, and `Wait` is their cumulative wait time. `At limit` identifies time windows when slots or resources reach their limits. `No estimate` marks scheduled occurrences that could not be estimated. Spare capacity on another Worker does not reduce wait times. Fleet does not move tasks.
+`Use` is the estimated slot utilization, `Queue` is the average number of runs waiting during that time window, and `Wait` is their cumulative wait time. `At limit` identifies time windows when slots or resources reach their limits. `No estimate` marks scheduled occurrences that could not be estimated. Spare capacity on another Worker does not reduce wait times. Fleet does not move tasks, and the forecast assumes that every run executes on the Worker that schedules it, even if the task names [other workers](delegation.md).

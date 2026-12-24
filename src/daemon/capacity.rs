@@ -9,7 +9,7 @@ use serde::Serialize;
 #[derive(Clone, Serialize)]
 struct Wait<'a> {
     /// `config`, `paused`, `tern`, `global`, `resource`, `task_lock`,
-    /// `task`, `budget` or `usage`.
+    /// `task`, `budget`, `usage` or `worker`.
     kind: &'static str,
     reason: String,
     /// The resource without room, for `resource`.
@@ -162,7 +162,7 @@ impl Engine {
         // The runs that hold an execution slot, then the queued runs that take
         // the free ones. Screening slots are tracked separately.
         let mut slots = Vec::new();
-        for run in tracked.iter().filter(|run| occupies_slot(run)) {
+        for run in tracked.iter().filter(|run| self.occupies_slot(run)) {
             slots.push(run.id.as_str());
             if !self.claims_resources(run) {
                 continue;
@@ -184,7 +184,7 @@ impl Engine {
             .collect();
         let occupied_preflight = preflight_slots.len();
         let mut resources =
-            self.resource_use(config, tracked.iter().filter(|run| occupies_slot(run)));
+            self.resource_use(config, tracked.iter().filter(|run| self.occupies_slot(run)));
         let gates = self.gates();
         let mut runs = Vec::with_capacity(tracked.len());
         for run in &tracked {
@@ -201,7 +201,16 @@ impl Engine {
                         .tasks
                         .get(&run.task_id)
                         .is_some_and(|task| self.needs_screening(run, task));
-                    let room = if screening {
+                    let awaited = match config.tasks.get(&run.task_id) {
+                        Some(task) if !screening => self.awaited_worker(run, task, now)?,
+                        _ => None,
+                    };
+                    if let Some(worker) = &awaited {
+                        waits.push(Wait::new("worker", self.worker_wait(worker, now)));
+                    }
+                    let room = if awaited.is_some() {
+                        true
+                    } else if screening {
                         preflight_slots.len() < max_preflight
                     } else {
                         slots.len() < max
@@ -233,7 +242,9 @@ impl Engine {
                             });
                         }
                     }
-                    match self.admission(run, config, &resources, now)? {
+                    let own = awaited.is_none().then_some(&resources);
+                    match self.admission(run, config, own, now)? {
+                        Admission::Start(_) if awaited.is_some() => {}
                         Admission::Start(task) => {
                             if screening {
                                 if room {
@@ -342,7 +353,7 @@ impl Engine {
             };
             runs.push(StatusRun {
                 run: self.flagged(run)?,
-                holds_slot: occupies_slot(run),
+                holds_slot: self.occupies_slot(run),
                 preflight: self.screening_status(run),
                 waiting,
             });
@@ -371,6 +382,8 @@ impl Engine {
             "occupied_preflight_slots": occupied_preflight,
             "worker_id": config.settings.worker_id,
             "worker_name": config.settings.worker_name,
+            "workers": self.worker_status(now),
+            "origin": self.link_status(),
             "backend_uncertain": self.backend_uncertain(),
             "dispatch_suspended": self.global_stop().map(|stop| &stop.reason),
             "dispatch_suspensions": self.suspension_status(),

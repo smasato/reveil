@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 mod budgets;
 mod cleanup;
 mod continuity;
+mod delegation;
 mod dispatch;
 mod outbox;
 mod pr_watch;
@@ -21,6 +22,7 @@ impl Engine {
             queue::Source::Manual {
                 guard: task.manual_guard(&self.config.settings),
                 settings: None,
+                worker: None,
             }
         } else {
             queue::Source::Scheduled
@@ -69,6 +71,7 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         pull: true,
         resources: Vec::new(),
         auto_clear_merged_pr: false,
+        workers: Vec::new(),
     };
     let config = Config {
         settings: Settings {
@@ -79,6 +82,8 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
             worker_name: None,
             usage: None,
             resource_limits: BTreeMap::new(),
+            delegation: Default::default(),
+            worker: None,
         },
         tasks: BTreeMap::from([(task.id.clone(), task.clone())]),
         sources: BTreeMap::new(),
@@ -131,6 +136,8 @@ fn engine_for(paths: Paths, config: Config) -> Engine {
         usage_attempted: None,
         usage_tx,
         pulled: HashSet::new(),
+        lending: lending::Lending::default(),
+        leasing: leasing::Leasing::default(),
     };
     stand_in_tern(&mut engine, &root, &tern_state(&root));
     engine

@@ -442,6 +442,8 @@ mod tests {
             rescheduled: false,
             approval: None,
             preflight_key: None,
+            worker_id: None,
+            requested_worker: None,
         }
     }
 

@@ -86,6 +86,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use crate::model::delegation::{Link, Policy};
 use crate::model::{Budget, CommandError, ErrorCode, ModelSettings, Reschedule, Settings, Task};
 use crate::usage::{Pull, UsagePolicy, WindowPolicy};
 use explain::{IncludedSnippet, PromptPartKind, Scope, Trace};
@@ -179,7 +180,28 @@ struct RawFile {
     defaults: RawDefaults,
     usage: Option<RawUsage>,
     #[serde(default)]
+    delegation: RawDelegation,
+    worker: Option<RawWorker>,
+    #[serde(default)]
     tasks: BTreeMap<String, TaskEntry>,
+}
+
+/// How this machine lends runs to the workers its tasks name.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDelegation {
+    grace: Option<RawDuration>,
+    shared_locks: Option<Vec<String>>,
+}
+
+/// Where this machine takes runs from.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWorker {
+    origin: String,
+    binary: Option<String>,
+    require_ac: Option<bool>,
+    max_runs: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -245,6 +267,7 @@ enum RawDuration {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDefaults {
+    workers: Option<Vec<String>>,
     repo: Option<String>,
     base_remote: Option<String>,
     base_branch: Option<String>,
@@ -286,6 +309,7 @@ impl<'de> Deserialize<'de> for TaskEntry {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawTask {
+    workers: Option<Vec<String>>,
     description: Option<String>,
     prompt: Option<String>,
     enabled: Option<bool>,
@@ -611,7 +635,13 @@ fn build_config(
     mut trace: Option<&mut Trace<'_>>,
     mut errors: Option<&mut BTreeMap<String, String>>,
 ) -> Result<Config> {
-    let settings = build_settings(&raw.settings, raw.usage.as_ref())?;
+    let mut settings = build_settings(&raw.settings, raw.usage.as_ref())?;
+    settings.delegation = build_delegation(&raw.delegation)?;
+    settings.worker = raw
+        .worker
+        .as_ref()
+        .map(|worker| build_worker(worker, &settings))
+        .transpose()?;
     let limits = &settings.resource_limits;
     check_defaults(&raw.defaults, limits)?;
     let mut tasks = BTreeMap::new();
@@ -862,12 +892,7 @@ fn build_settings(raw: &RawSettings, usage: Option<&RawUsage>) -> Result<Setting
     let usage = usage.map(build_usage).transpose()?;
     // Tern widget ids are ASCII, at most 32 bytes. Keep the default and fleet slots distinct.
     if let Some(id) = &raw.worker_id
-        && (id.len() > 32
-            || !id.starts_with(|c: char| c.is_ascii_lowercase())
-            || !id
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-            || matches!(id.as_str(), "status" | "fleet"))
+        && !valid_worker_id(id)
     {
         return Err(eyre!(
             "settings.worker_id must match [a-z][a-z0-9-]{{0,31}} and cannot be status or fleet"
@@ -891,7 +916,48 @@ fn build_settings(raw: &RawSettings, usage: Option<&RawUsage>) -> Result<Setting
         },
         usage,
         resource_limits,
+        delegation: Policy::default(),
+        worker: None,
     })
+}
+
+pub(crate) fn valid_worker_id(id: &str) -> bool {
+    id.len() <= 32
+        && id.starts_with(|c: char| c.is_ascii_lowercase())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        && !matches!(id, "status" | "fleet")
+}
+
+fn build_delegation(raw: &RawDelegation) -> Result<Policy> {
+    let mut policy = Policy::default();
+    if let Some(grace) = &raw.grace {
+        policy.grace_secs = duration_secs("delegation.grace", grace)?;
+        // A worker reports every ten seconds; leave room for a few misses.
+        if !(60..=7 * 24 * 60 * 60).contains(&policy.grace_secs) {
+            return Err(eyre!("delegation.grace must be between 1m and 7d"));
+        }
+    }
+    for name in raw.shared_locks.iter().flatten() {
+        check_resource_name(name).wrap_err("delegation.shared_locks")?;
+        policy.shared_locks.push(name.clone());
+    }
+    Ok(policy)
+}
+
+fn build_worker(raw: &RawWorker, settings: &Settings) -> Result<Link> {
+    if settings.worker_id.is_none() {
+        return Err(eyre!("[worker] needs settings.worker_id"));
+    }
+    let link = Link {
+        origin: raw.origin.clone(),
+        binary: raw.binary.clone(),
+        require_ac: raw.require_ac.unwrap_or(true),
+        max_runs: raw.max_runs.unwrap_or(settings.max_concurrent),
+    };
+    link.check()?;
+    Ok(link)
 }
 
 /// Resource names share the task key alphabet.
@@ -1162,6 +1228,14 @@ fn build_task(
         }
         Ok(commands.cloned().unwrap_or_default())
     };
+    let workers = pick!(workers).cloned().unwrap_or_default();
+    for (index, worker) in workers.iter().enumerate() {
+        if !valid_worker_id(worker) || workers[..index].contains(worker) {
+            return Err(fail(&format!(
+                "workers: '{worker}' is not a worker_id or is listed twice"
+            )));
+        }
+    }
     let probe = checks("probe", pick!(probe))?;
     let preflight = checks("preflight", pick!(preflight))?;
     let worktree_preflight = checks("worktree_preflight", pick!(worktree_preflight))?;
@@ -1219,7 +1293,7 @@ fn build_task(
     crate::schedule::validate_task_schedule(&timezone, &dtstart, &rrule)
         .map_err(|e| fail(&e.to_string()))?;
 
-    Ok(Task {
+    let task = Task {
         id: id.to_string(),
         description,
         enabled,
@@ -1249,7 +1323,13 @@ fn build_task(
         inputs,
         budget,
         auto_clear_merged_pr: pick!(auto_clear_merged_pr).copied().unwrap_or(false),
-    })
+        workers,
+    };
+    if !task.workers.is_empty() {
+        task.check_delegable()
+            .map_err(|why| fail(&format!("workers: {why}")))?;
+    }
+    Ok(task)
 }
 
 // ---------------------------------------------------------------------------
@@ -3709,6 +3789,60 @@ dtstart = "2025-01-01T08:00:00"
         assert_eq!(config.settings.max_concurrent, 4);
         assert_eq!(config.settings.resource_limits["db"], 2);
         assert_eq!(config.tasks["a"].resources, ["browser"]);
+    }
+
+    #[test]
+    fn a_task_names_workers_only_when_its_checks_can_finish_here() {
+        let limits = "[settings.resource_limits]\ndb = 1\n";
+        let load = |extra: &str| {
+            let text = format!("{limits}{TASK_DEFAULTS}{}", task_text("a", extra));
+            parse(&text).map(|config| config.tasks["a"].workers.clone())
+        };
+        let named = "workers = ['studio', 'mini']\n";
+        assert_eq!(load(named).unwrap(), ["studio", "mini"]);
+        assert!(load("").unwrap().is_empty());
+        assert!(load(&format!("{named}probe = ['true']\nresources = ['db']\n")).is_ok());
+        assert!(load(&format!("{named}preflight = ['true']\n")).is_ok());
+        for refused in [
+            "workers = ['Studio']\n".to_owned(),
+            "workers = ['studio', 'studio']\n".to_owned(),
+            format!("{named}sources = ['src/**']\n"),
+            format!("{named}worktree_preflight = ['true']\n"),
+            format!("{named}preflight = ['true']\nresources = ['db']\n"),
+        ] {
+            assert!(load(&refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_worker_needs_an_id_and_a_destination_that_is_one_word() {
+        let load = |text: &str| parse(text).map(|config| config.settings);
+        let settings =
+            load("[settings]\nworker_id = 'studio'\n[worker]\norigin = 'me@mini.example'\n")
+                .unwrap();
+        let link = settings.worker.unwrap();
+        assert!(link.require_ac);
+        assert_eq!(link.max_runs, settings.max_concurrent);
+        assert!(load("[worker]\norigin = 'mini.example'\n").is_err());
+        for bad in [
+            "origin = '-oProxyCommand=x'",
+            "origin = 'mini example'",
+            "origin = 'mini.example'\nbinary = 'bin/reveil'",
+            "origin = 'mini.example'\nbinary = '/bin/x; y'",
+            "origin = 'mini.example'\nmax_runs = 0",
+        ] {
+            let text = format!("[settings]\nworker_id = 'studio'\n[worker]\n{bad}\n");
+            assert!(load(&text).is_err(), "{bad}");
+        }
+        assert_eq!(load("").unwrap().delegation.grace_secs, 3600);
+        assert_eq!(
+            load("[delegation]\ngrace = '90m'\nshared_locks = ['merge']\n")
+                .unwrap()
+                .delegation
+                .grace_secs,
+            5400
+        );
+        assert!(load("[delegation]\ngrace = '10s'\n").is_err());
     }
 
     #[test]

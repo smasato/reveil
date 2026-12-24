@@ -4,6 +4,7 @@
 //! ssh or the local daemon printed can reach the caller through an error.
 
 use crate::paths::Paths;
+use crate::ssh::{DEFAULT_BINARY, OPTIONS as SSH_OPTIONS};
 use eyre::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
@@ -20,24 +21,6 @@ const MAX_RESPONSE_BYTES: usize = 4 << 20;
 const MAX_DIAGNOSTIC_BYTES: usize = 8192;
 
 const SSH: &str = "/usr/bin/ssh";
-/// No interactive prompts, implicit host trust or forwarding, as in the plugin.
-/// A probe also opens its own connection, so these hold for every probe and no
-/// multiplexing master outlives it. The log level keeps ssh's own failure
-/// reason readable whatever the user's configuration says.
-const SSH_OPTIONS: [&str; 10] = [
-    "-T",
-    "-oBatchMode=yes",
-    "-oStrictHostKeyChecking=yes",
-    "-oClearAllForwardings=yes",
-    "-oForwardAgent=no",
-    "-oControlPath=none",
-    "-oLogLevel=ERROR",
-    "-oConnectTimeout=5",
-    "-oServerAliveInterval=5",
-    "-oServerAliveCountMax=2",
-];
-/// Expanded by the remote shell.
-const DEFAULT_BINARY: &str = r#""$HOME/.local/bin/reveil""#;
 
 // Labels starting with "SSH" mean ssh itself failed; the remote CLI never ran.
 const SSH_CLIENT_UNAVAILABLE: &str = "SSH client unavailable";

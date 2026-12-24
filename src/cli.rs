@@ -55,6 +55,7 @@ macro_rules! outln {
 }
 
 mod fleet;
+mod worker;
 
 static STDOUT_CLOSED: AtomicBool = AtomicBool::new(false);
 static STDOUT_FAILED: AtomicBool = AtomicBool::new(false);
@@ -138,6 +139,8 @@ enum Commands {
     Status(StatusCmd),
     /// Monitor workers listed in fleet.json beside the configuration file.
     Fleet(FleetCmd),
+    /// Inspect delegation: runs lent to other machines or taken from one.
+    Worker(WorkerCmd),
     /// List tracked runs that need a reply or recovery, with possible actions.
     Attention(AttentionCmd),
     /// Report outcomes and cost by task and model over recent days.
@@ -523,6 +526,10 @@ struct RunCmd {
     /// even after that run finished.
     #[usage(long, value_name = "KEY")]
     idempotency_key: Option<String>,
+    /// Run only on the machine with this worker_id, waiting while it is unavailable. Omit to
+    /// follow the task's `workers`.
+    #[usage(long, value_name = "WORKER")]
+    worker: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -681,6 +688,34 @@ struct SimulateCmd {
 struct FleetCmd {
     #[usage(subcommand)]
     command: Option<FleetSub>,
+}
+
+#[derive(Debug, Args)]
+#[usage(arg_required_else_help)]
+struct WorkerCmd {
+    #[usage(subcommand)]
+    command: Option<WorkerSub>,
+}
+
+#[derive(Debug, Subcommands)]
+enum WorkerSub {
+    /// Show the workers that take runs from this machine, and this machine's own origin.
+    Status,
+    /// Exchange run states with a worker over standard input and output. Workers call this
+    /// over SSH.
+    Sync,
+    /// Receive a run's conversation on standard input. Workers call this over SSH.
+    Sessions(WorkerSessions),
+}
+
+#[derive(Debug, Args)]
+struct WorkerSessions {
+    /// Run the conversation belongs to.
+    #[usage(value_name = "RUN")]
+    run: String,
+    /// Main conversation file, relative to the run directory.
+    #[usage(long, value_name = "PATH")]
+    transcript: PathBuf,
 }
 
 #[derive(Debug, Subcommands)]
@@ -991,8 +1026,37 @@ fn config_error(e: eyre::Report) -> CommandError {
     CommandError::from_report(e, ErrorCode::ConfigInvalid)
 }
 
+impl Commands {
+    /// Whether the origin of a lent run answers this command, not the daemon
+    /// of the machine that executes the run.
+    fn belongs_to(&self, origin: &crate::ssh::Origin) -> bool {
+        let shared = |name: &String| origin.shared_locks.contains(name);
+        match self {
+            Self::History(_) | Self::Show(_) | Self::Insights(_) | Self::Report(_) => true,
+            Self::Task(TaskCmd {
+                command: Some(TaskSub::Memory(_) | TaskSub::Hold(_) | TaskSub::FollowUp(_)),
+            }) => true,
+            Self::Lock(LockCmd { command: Some(sub) }) => match sub {
+                LockSub::Acquire(lock) => shared(&lock.name),
+                LockSub::Release(lock) => shared(&lock.name),
+                LockSub::List => false,
+            },
+            _ => false,
+        }
+    }
+}
+
 async fn execute(cli: Cli) -> Result<()> {
     let json = cli.json;
+    // The agent of a lent run asks about its task where the task lives.
+    if cli.config.is_none()
+        && cli.state_dir.is_none()
+        && let Some(command) = &cli.command
+        && let Some(origin) = crate::ssh::Origin::current()?
+        && command.belongs_to(&origin)
+    {
+        return origin.forward(std::env::args().skip(1)).await;
+    }
     let paths = Paths::new(cli.config, cli.state_dir).wrap_err("resolve configuration paths")?;
     match cli.command {
         // arg_required_else_help already printed help.
@@ -1008,6 +1072,14 @@ async fn execute(cli: Cli) -> Result<()> {
         Some(Commands::Config(command)) => config_command(command, &paths, json).await,
         Some(Commands::Task(command)) => task_command(command, &paths, json).await,
         Some(Commands::Run(command)) => run_command(command, &paths, json).await,
+        Some(Commands::Worker(command)) => match command.command {
+            None => Ok(()),
+            Some(WorkerSub::Status) => worker::status(&paths, json).await,
+            Some(WorkerSub::Sync) => worker::sync(&paths).await,
+            Some(WorkerSub::Sessions(cmd)) => {
+                worker::sessions(&paths, &cmd.run, cmd.transcript).await
+            }
+        },
         Some(Commands::Resume(command)) => dispatch(&paths, command.request()?, json).await,
         Some(Commands::Interrupt(command)) => {
             let (run_id, expected) = command.target()?;
@@ -1261,6 +1333,7 @@ async fn run_command(command: RunCmd, paths: &Paths, json: bool) -> Result<()> {
         dry_run,
         if_guard,
         idempotency_key,
+        worker,
     } = command;
     if dry_run && (if_guard.is_some() || idempotency_key.is_some()) {
         return Err(CommandError::new(
@@ -1276,14 +1349,25 @@ async fn run_command(command: RunCmd, paths: &Paths, json: bool) -> Result<()> {
             })
         })
         .transpose()?;
-    if let Some(key) = idempotency_key {
+    if idempotency_key.is_some() || (worker.is_some() && !dry_run) {
         // The daemon resolves an omitted flag itself: a preview would fail
         // while the run of an earlier attempt still locks the task.
-        let request = Rpc::RunOnce {
-            key,
-            task_id,
-            choice: ModelSettings { model, thinking },
-            guard: expected,
+        let choice = ModelSettings { model, thinking };
+        let request = match (worker, idempotency_key) {
+            (Some(worker), key) => Rpc::RunOn {
+                worker,
+                task_id,
+                choice,
+                guard: expected,
+                key,
+            },
+            (None, Some(key)) => Rpc::RunOnce {
+                key,
+                task_id,
+                choice,
+                guard: expected,
+            },
+            (None, None) => unreachable!("one of them is given"),
         };
         let run = ipc::call(paths, request).await?;
         return emit(json, &run, || {
@@ -1316,6 +1400,19 @@ async fn run_command(command: RunCmd, paths: &Paths, json: bool) -> Result<()> {
     if dry_run {
         preview["model"] = json!(settings.model);
         preview["thinking"] = json!(settings.thinking);
+        if let Some(worker) = worker {
+            let known = preview["workers"].as_array().is_some_and(|workers| {
+                workers.iter().any(|choice| choice["id"] == worker.as_str())
+            });
+            if !known {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidArguments,
+                    format!("this task cannot run on worker {worker}"),
+                )
+                .into());
+            }
+            preview["requested_worker"] = json!(worker);
+        }
         return emit(json, &preview, || {
             print_value(&preview);
             // Generic output drops nulls, which here mean omp decides.
@@ -2553,7 +2650,7 @@ fn print_run_array(items: &[Value]) {
     }
     if items.iter().all(looks_like_run) {
         let show_start_deadline = items.iter().any(|run| !run["start_deadline"].is_null());
-        let mut columns = vec!["ID", "TASK", "STATUS", "BRANCH", "SCHEDULED"];
+        let mut columns = vec!["ID", "TASK", "STATUS", "WORKER", "BRANCH", "SCHEDULED"];
         if show_start_deadline {
             columns.push("START DEADLINE");
         }
@@ -2571,7 +2668,7 @@ fn print_run_array(items: &[Value]) {
 }
 
 fn run_row(run: &Value, show_start_deadline: bool) -> Vec<String> {
-    let mut row = ["id", "task_id", "status"]
+    let mut row = ["id", "task_id", "status", "worker_id"]
         .iter()
         .map(|key| truncate(&field(run, key), 30))
         .collect::<Vec<_>>();
@@ -2614,6 +2711,8 @@ fn print_run_detail(run: &Value) {
         "id",
         "task_id",
         "status",
+        "worker_id",
+        "requested_worker",
         "manual",
         "scheduled_at",
         "start_deadline",

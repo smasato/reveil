@@ -309,6 +309,10 @@ fn admit(dir: &Path, argv: &[String]) -> Result<std::process::Command> {
         .args(&argv[4..])
         .env("REVEIL_LAUNCH_DIR", dir)
         .env("REVEIL_LAUNCH_ID", started.launch_id);
+    match crate::ssh::Origin::beside_launch(dir) {
+        Some(origin) => command.env(crate::ssh::ORIGIN_ENV, origin),
+        None => command.env_remove(crate::ssh::ORIGIN_ENV),
+    };
     Ok(command)
 }
 

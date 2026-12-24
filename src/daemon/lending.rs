@@ -1,0 +1,998 @@
+//! The origin's side of delegation: which queued runs wait for a worker, what
+//! a worker's report changes here, and what becomes of a run whose worker
+//! went away.
+//!
+//! A lent run keeps its row, task lock and history here but holds no
+//! execution slot. Only its worker talks to the agent.
+
+use super::*;
+use crate::model::delegation::{Assignment, Order, PROTOCOL, Progress, Reply, Request};
+use crate::store::delegation::Loan;
+use std::process::Stdio;
+
+/// A worker reports every [`leasing::SYNC_SECS`]; allow a few misses.
+const PRESENCE: TimeDelta = TimeDelta::seconds(45);
+/// How long a task stays here after a worker could not start it.
+const COOLDOWN: TimeDelta = TimeDelta::minutes(30);
+/// Extra time after the grace period in which a worker stops its agent.
+const RECLAIM_MARGIN: TimeDelta = TimeDelta::minutes(5);
+const RECHECK: TimeDelta = TimeDelta::minutes(5);
+const REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
+const PUBLISHED: &str = "its branch is already pushed";
+/// Most of one check log that travels with an assignment.
+const MAX_LOG_BYTES: usize = 256 * 1024;
+
+#[derive(Default)]
+pub(super) struct Lending {
+    pub loans: HashMap<String, Loan>,
+    peers: BTreeMap<String, Peer>,
+    /// Loans whose worker answers but no longer knows the run.
+    lost: HashSet<String>,
+    checked: HashMap<String, DateTime<Utc>>,
+    /// Workers could not report before this daemon started.
+    since: Option<DateTime<Utc>>,
+}
+
+struct Peer {
+    seen: DateTime<Utc>,
+    capacity: usize,
+    unavailable: Option<String>,
+    low_providers: Vec<String>,
+    /// Tasks the worker could not start, until when they stay here.
+    cooldown: HashMap<String, DateTime<Utc>>,
+}
+
+impl Peer {
+    fn online(&self, now: DateTime<Utc>) -> bool {
+        now - self.seen <= PRESENCE
+    }
+}
+
+fn seconds(value: u64) -> TimeDelta {
+    i64::try_from(value)
+        .ok()
+        .and_then(TimeDelta::try_seconds)
+        .unwrap_or(TimeDelta::MAX)
+}
+
+/// `~/...` for a path in the home directory, which differs between machines.
+fn portable(path: &Path) -> PathBuf {
+    std::env::var_os("HOME")
+        .and_then(|home| {
+            path.strip_prefix(home)
+                .ok()
+                .map(|rest| Path::new("~").join(rest))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+fn invalid(message: impl Into<String>) -> eyre::Report {
+    CommandError::new(ErrorCode::InvalidArguments, message).into()
+}
+
+/// Whether `heads`, the output of `git ls-remote`, has the branch of a run of
+/// `task` that started at `since`. The branch is empty while the worker has
+/// not reported its name.
+fn has_branch(heads: &str, branch: &str, task: &str, since: DateTime<Utc>) -> bool {
+    let slug = worktree::branch_slug(task);
+    // The worker names the branch after its own clock.
+    let earliest = (since - TimeDelta::minutes(2)).timestamp();
+    heads
+        .lines()
+        .filter_map(|line| line.split_once("refs/heads/"))
+        .any(|(_, name)| {
+            if !branch.is_empty() {
+                return name == branch;
+            }
+            name.strip_prefix("omp/")
+                .and_then(|rest| rest.split_once('-'))
+                .is_some_and(|(at, rest)| {
+                    at.parse::<i64>().is_ok_and(|at| at >= earliest)
+                        && rest.strip_prefix(slug.as_str()).is_some_and(|tail| {
+                            tail.is_empty()
+                                || tail.strip_prefix('-').is_some_and(|n| {
+                                    !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                                })
+                        })
+                })
+        })
+}
+
+async fn remote_heads(git: &Path, repo: &Path, remote: &str) -> Result<String> {
+    let output = tokio::process::Command::new(git)
+        .arg("-C")
+        .arg(repo)
+        .args(["ls-remote", "--heads", remote, "refs/heads/omp/*"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(REMOTE_TIMEOUT, output)
+        .await
+        .wrap_err("git ls-remote timed out")??;
+    if !output.status.success() {
+        bail!(
+            "git ls-remote failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+impl Engine {
+    pub(super) fn recover_loans(&mut self) -> Result<()> {
+        self.lending.loans = self.store.loans()?;
+        self.lending.since = Some(Utc::now());
+        Ok(())
+    }
+
+    pub(super) fn is_lent(&self, run: &RunRecord) -> bool {
+        self.lending.loans.contains_key(&run.id)
+    }
+
+    /// Whether `run` occupies an execution slot of this machine: it is
+    /// starting or working here, or its interruption has not settled.
+    pub(super) fn occupies_slot(&self, run: &RunRecord) -> bool {
+        (run.status.holds_slot() || run.awaiting_stop) && !self.is_lent(run)
+    }
+
+    /// The worker the queued `run` waits for, or `None` when it runs here.
+    pub(super) fn awaited_worker(
+        &self,
+        run: &RunRecord,
+        task: &Task,
+        now: DateTime<Utc>,
+    ) -> Result<Option<String>> {
+        let own = self.config.settings.worker_id.as_deref();
+        if let Some(worker) = run.requested_worker.as_deref() {
+            return Ok((Some(worker) != own).then(|| worker.to_owned()));
+        }
+        if !self.checks_done(run, task) {
+            return Ok(None);
+        }
+        for worker in &task.workers {
+            if Some(worker.as_str()) == own {
+                break;
+            }
+            let Some(peer) = self.lending.peers.get(worker) else {
+                continue;
+            };
+            let provider = task.model.as_deref().and_then(usage::provider_of);
+            let willing = peer.online(now)
+                && peer.capacity > 0
+                && peer
+                    .cooldown
+                    .get(&task.id)
+                    .is_none_or(|until| *until <= now)
+                && !provider.is_some_and(|p| peer.low_providers.iter().any(|low| low == p));
+            if willing && self.lent_resources(worker)?.full(task).is_none() {
+                return Ok(Some(worker.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Every check that decides whether the run starts has run here.
+    fn checks_done(&self, run: &RunRecord, task: &Task) -> bool {
+        (task.probe.is_empty() && task.preflight.is_empty())
+            || matches!(self.screenings.get(&run.id), Some(Screening::Passed(_)))
+    }
+
+    /// The limits of `[settings.resource_limits]` apply to each machine alone.
+    fn lent_resources(&self, worker: &str) -> Result<ResourceUse<'_>> {
+        let tracked = self.store.tracked()?;
+        Ok(ResourceUse::new(
+            &self.config,
+            tracked.iter().filter(|run| {
+                run.status.holds_slot()
+                    && self
+                        .lending
+                        .loans
+                        .get(&run.id)
+                        .is_some_and(|loan| loan.worker == worker)
+            }),
+        ))
+    }
+
+    /// Why `run` still waits for `worker`, for `status`.
+    pub(super) fn worker_wait(&self, worker: &str, now: DateTime<Utc>) -> String {
+        match self.lending.peers.get(worker) {
+            Some(peer) if peer.online(now) => match &peer.unavailable {
+                Some(why) => format!("worker {worker} takes no runs now: {why}"),
+                None if peer.capacity == 0 => format!("worker {worker} has no free slot"),
+                None => format!("worker {worker} takes the run at its next report"),
+            },
+            Some(peer) => format!(
+                "worker {worker} is offline since {}",
+                peer.seen.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ),
+            None => format!("worker {worker} has not reported yet"),
+        }
+    }
+
+    /// The machines a manual run of `task` can name, this one first.
+    pub(super) fn worker_choices(&self, task: &Task, now: DateTime<Utc>) -> Vec<Value> {
+        let Some(own) = &self.config.settings.worker_id else {
+            return Vec::new();
+        };
+        let mut choices = vec![json!({"id": own, "local": true, "online": true})];
+        if task.check_delegable().is_err() || self.checks_need_slot(task) {
+            return choices;
+        }
+        let named = self.config.tasks.values().flat_map(|task| &task.workers);
+        let ids: std::collections::BTreeSet<&String> =
+            named.chain(self.lending.peers.keys()).collect();
+        for id in ids.into_iter().filter(|id| *id != own) {
+            let peer = self.lending.peers.get(id);
+            choices.push(json!({
+                "id": id,
+                "local": false,
+                "online": peer.is_some_and(|peer| peer.online(now)),
+                "unavailable": peer.and_then(|peer| peer.unavailable.as_ref()),
+            }));
+        }
+        choices
+    }
+
+    /// Without screening slots a check runs only in an execution slot here.
+    fn checks_need_slot(&self, task: &Task) -> bool {
+        self.config.settings.max_preflight_concurrent == 0
+            && !(task.probe.is_empty() && task.preflight.is_empty())
+    }
+
+    pub(super) fn check_requested_worker(&self, task: &Task, worker: &str) -> Result<()> {
+        let choices = self.worker_choices(task, Utc::now());
+        if choices.is_empty() {
+            return Err(invalid("set settings.worker_id before naming a worker"));
+        }
+        if choices.iter().any(|choice| choice["id"] == worker) {
+            return Ok(());
+        }
+        if let Err(why) = task.check_delegable() {
+            return Err(invalid(format!(
+                "task {} cannot run on {worker}: {why}",
+                task.id
+            )));
+        }
+        if self.checks_need_slot(task) {
+            return Err(invalid(format!(
+                "task {} cannot run on {worker}: its checks need max_preflight_concurrent >= 1",
+                task.id
+            )));
+        }
+        let known: Vec<_> = choices.iter().filter_map(|c| c["id"].as_str()).collect();
+        Err(invalid(format!(
+            "unknown worker {worker}; known workers: {}",
+            known.join(", ")
+        )))
+    }
+
+    pub(super) fn worker_status(&self, now: DateTime<Utc>) -> Vec<Value> {
+        self.lending
+            .peers
+            .iter()
+            .map(|(id, peer)| {
+                let mut runs: Vec<&str> = self
+                    .lending
+                    .loans
+                    .iter()
+                    .filter(|(_, loan)| loan.worker == *id && !loan.revoked)
+                    .map(|(run, _)| run.as_str())
+                    .collect();
+                runs.sort_unstable();
+                json!({
+                    "id": id,
+                    "online": peer.online(now),
+                    "last_seen_at": peer.seen,
+                    "capacity": peer.capacity,
+                    "unavailable": peer.unavailable,
+                    "low_providers": peer.low_providers,
+                    "runs": runs,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn worker_sync(&mut self, request: Request, now: DateTime<Utc>) -> Result<Reply> {
+        let Some(origin) = self.config.settings.worker_id.clone() else {
+            return Err(invalid("the origin has no settings.worker_id"));
+        };
+        if request.protocol != PROTOCOL {
+            return Err(invalid(format!(
+                "delegation protocol {} does not match the origin's {PROTOCOL}; update reveil on both machines",
+                request.protocol
+            )));
+        }
+        let worker = request.worker;
+        if !config::valid_worker_id(&worker) || worker == origin {
+            return Err(invalid(format!(
+                "'{worker}' cannot be a worker of {origin}"
+            )));
+        }
+        let cooldown = self
+            .lending
+            .peers
+            .remove(&worker)
+            .map(|peer| peer.cooldown)
+            .unwrap_or_default();
+        self.lending.peers.insert(
+            worker.clone(),
+            Peer {
+                seen: now,
+                capacity: request.capacity,
+                unavailable: request.unavailable,
+                low_providers: request.low_providers,
+                cooldown,
+            },
+        );
+        let mut orders = BTreeMap::new();
+        for progress in &request.runs {
+            let order = self.absorb(&worker, progress, now)?;
+            orders.insert(progress.id.clone(), order);
+        }
+        let mut redeliver = None;
+        for (id, mut loan) in self.lending.loans.clone() {
+            if loan.worker != worker || orders.contains_key(&id) {
+                continue;
+            }
+            let run = self.record(&id)?;
+            if loan.revoked || run.released || run.status.is_success() {
+                // The worker has forgotten a run that is over here.
+                self.end_loan(&id)?;
+            } else if let Some(reason) = request.refused.get(&id) {
+                self.take_back(
+                    run,
+                    &format!("worker {worker} could not start it: {reason}"),
+                    now,
+                )?;
+            } else if loan.accepted {
+                self.lending.lost.insert(id);
+            } else if loan.stop {
+                self.end_loan(&id)?;
+                self.finish_queued(
+                    run,
+                    RunStatus::Cancelled,
+                    now,
+                    format!("cancelled before worker {worker} started it"),
+                    "lent run cancelled before its worker accepted it",
+                    RunEvent::State,
+                )?;
+            } else {
+                // The reply that carried it was lost, or is still on its way.
+                loan.contact = now;
+                self.put_loan(&id, loan)?;
+                redeliver.get_or_insert(run);
+            }
+        }
+        let assignment = match redeliver {
+            Some(run) => Some(self.assignment(&run)?),
+            None if request.capacity > 0 => self.lend_next(&worker, now)?,
+            None => None,
+        };
+        Ok(Reply {
+            protocol: PROTOCOL,
+            origin,
+            grace_secs: self.config.settings.delegation.grace_secs,
+            orders,
+            assignment: assignment.map(Box::new),
+            files: Vec::new(),
+        })
+    }
+
+    fn put_loan(&mut self, id: &str, loan: Loan) -> Result<()> {
+        self.store.put_loan(id, &loan)?;
+        self.lending.loans.insert(id.to_owned(), loan);
+        Ok(())
+    }
+
+    fn end_loan(&mut self, id: &str) -> Result<()> {
+        self.store.delete_loan(id)?;
+        self.lending.loans.remove(id);
+        self.lending.lost.remove(id);
+        self.lending.checked.remove(id);
+        Ok(())
+    }
+
+    /// Lend the first queued run that waits for `worker` and may start.
+    fn lend_next(&mut self, worker: &str, now: DateTime<Utc>) -> Result<Option<Assignment>> {
+        if self.config_error.is_some() || self.global_stop().is_some() {
+            return Ok(None);
+        }
+        let config = Arc::clone(&self.config);
+        for run in self.dispatch_batch(now)?.queue {
+            let Some(task) = config.tasks.get(&run.task_id) else {
+                continue;
+            };
+            if self.is_screening_running(&run)
+                || self.needs_screening(&run, task)
+                || !self.checks_done(&run, task)
+                || self.awaited_worker(&run, task, now)?.as_deref() != Some(worker)
+                || self.lent_resources(worker)?.full(task).is_some()
+            {
+                continue;
+            }
+            // Dispatch settles a run that may not start at all.
+            let start = matches!(
+                self.admission(&run, &config, None, now)?,
+                Admission::Start(_)
+            );
+            if start && let Some(run) = self.lend(run, task, worker, now)? {
+                return self.assignment(&run).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Reserve `run` for `worker`. `None` when its finished checks turn out
+    /// to need no agent.
+    fn lend(
+        &mut self,
+        mut run: RunRecord,
+        task: &Task,
+        worker: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<RunRecord>> {
+        let screened = self.take_screened(&run.id);
+        run.repo = task.repo.clone();
+        run.timeout_secs = task.timeout_secs;
+        run.summary = None;
+        run.worker_id = Some(worker.to_owned());
+        let loan = Loan {
+            worker: worker.to_owned(),
+            accepted: false,
+            stop: false,
+            revoked: false,
+            published: false,
+            contact: now,
+        };
+        self.atomically(|engine| {
+            engine.reserve_slot(&mut run, task, screened.as_deref(), now)?;
+            engine.store.put_loan(&run.id, &loan)
+        })?;
+        self.lending.loans.insert(run.id.clone(), loan);
+        if let Some(stop) = self.settle_checks(&run, task, screened)? {
+            self.end_loan(&run.id)?;
+            let mut run = self.record(&run.id)?;
+            run.worker_id = self.config.settings.worker_id.clone();
+            self.apply_preflight_stop(&mut run, stop, now)?;
+            return Ok(None);
+        }
+        let mut run = self.record(&run.id)?;
+        self.persist(&mut run, &format!("run lent to worker {worker}"))?;
+        if let Some(peer) = self.lending.peers.get_mut(worker) {
+            peer.capacity = peer.capacity.saturating_sub(1);
+        }
+        Ok(Some(run))
+    }
+
+    /// Commit what the screening saw, as a launch here does before it creates
+    /// a worktree.
+    fn settle_checks(
+        &mut self,
+        run: &RunRecord,
+        task: &Task,
+        screened: Option<Box<Screened>>,
+    ) -> Result<Option<preflight::Stop>> {
+        let Some(screened) = screened else {
+            return Ok(None);
+        };
+        let follow_up = screened.follow_up;
+        let pulled = self.store.was_pulled(&run.id)?;
+        let directory = self.paths.run_dir(&run.id);
+        let seen = preflight::Checks::resume(
+            task,
+            &run.id,
+            RunTrigger::from_launch(run, pulled, follow_up.is_some()),
+            follow_up.as_ref(),
+            &directory,
+            screened.checks,
+        )
+        .seen(false)?;
+        Ok(match seen {
+            preflight::Seen::Nothing => None,
+            preflight::Seen::Inconclusive(reason) => {
+                self.record_inconclusive(&run.id, &reason)?;
+                None
+            }
+            preflight::Seen::Candidates { items, fingerprint } => {
+                let total = items.len();
+                let pending = self.record_candidates(&run.id, &fingerprint, items)?;
+                if pending.is_empty() {
+                    Some(preflight::Stop::NothingToDo(format!(
+                        "No pending candidates ({total} already reviewed)"
+                    )))
+                } else {
+                    std::fs::write(
+                        directory.join(leasing::PENDING),
+                        serde_json::to_vec(&pending)?,
+                    )?;
+                    None
+                }
+            }
+            preflight::Seen::Inputs { key, fingerprint } => self
+                .record_inputs(&run.id, key, &fingerprint, None)?
+                .map(|previous| preflight::Stop::Unchanged(unchanged_summary(previous))),
+        })
+    }
+
+    /// Everything the worker needs, read from durable state so that a lost
+    /// reply can be repeated.
+    fn assignment(&self, run: &RunRecord) -> Result<Assignment> {
+        let task = self
+            .config
+            .tasks
+            .get(&run.task_id)
+            .ok_or_else(|| CommandError::task_not_found(&run.task_id))?;
+        let directory = self.paths.run_dir(&run.id);
+        let read = |name: &str| -> Result<Option<String>> {
+            match std::fs::read(directory.join(name)) {
+                Ok(bytes) => Ok(Some(
+                    String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_LOG_BYTES)]).into_owned(),
+                )),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        };
+        let mut logs = BTreeMap::new();
+        for name in ["probe.log", "preflight.log"] {
+            if let Some(text) = read(name)? {
+                logs.insert(name.to_owned(), text);
+            }
+        }
+        Ok(Assignment {
+            run: run.clone(),
+            memory: self.store.task_memory(task)?,
+            hold: self.store.task_hold(task)?,
+            follow_up: self.store.run_follow_up(&run.id)?,
+            pulled: self.store.was_pulled(&run.id)?,
+            settings: if run.manual {
+                self.store.manual_settings(&run.id)?
+            } else {
+                None
+            },
+            candidates: read(leasing::PENDING)?,
+            logs,
+            shared_locks: self.config.settings.delegation.shared_locks.clone(),
+            task: Task {
+                repo: portable(&task.repo),
+                enabled: false,
+                probe: Vec::new(),
+                preflight: Vec::new(),
+                inputs: Vec::new(),
+                workers: Vec::new(),
+                budget: None,
+                max_unchecked_secs: None,
+                max_start_delay_secs: None,
+                ..task.clone()
+            },
+        })
+    }
+
+    /// Record what the worker says about one run.
+    fn absorb(&mut self, worker: &str, progress: &Progress, now: DateTime<Utc>) -> Result<Order> {
+        let Some(mut run) = self.store.get(&progress.id)? else {
+            return Ok(Order::Revoked);
+        };
+        let Some(mut loan) = self.lending.loans.get(&run.id).cloned() else {
+            // Settled already; the reply that said so was lost.
+            return Ok(if run.worker_id.as_deref() == Some(worker) {
+                Order::Settled
+            } else {
+                Order::Revoked
+            });
+        };
+        if loan.worker != worker || loan.revoked {
+            return Ok(Order::Revoked);
+        }
+        self.lending.lost.remove(&run.id);
+        self.lending.checked.remove(&run.id);
+        loan.accepted = true;
+        loan.published |= progress.published;
+        loan.contact = now;
+        loan.stop &= progress.paused || progress.status.holds_slot();
+        let stop = loan.stop;
+        self.put_loan(&run.id, loan)?;
+        if run.released {
+            self.end_loan(&run.id)?;
+            return Ok(Order::Settled);
+        }
+        if progress.paused {
+            return Ok(if stop { Order::Stop } else { Order::Keep });
+        }
+        let ended = progress
+            .status
+            .needs_recovery(progress.finished_at.is_some())
+            || progress.status == RunStatus::Cancelled;
+        if ended && !progress.prompt_submitted && progress.segment == 0 {
+            let why = progress.summary.as_deref().unwrap_or("no summary");
+            self.take_back(
+                run,
+                &format!("worker {worker} could not start it: {why}"),
+                now,
+            )?;
+            return Ok(Order::Revoked);
+        }
+        self.mirror(&mut run, progress)?;
+        if progress.released && !run.released {
+            run.released = true;
+            self.persist(&mut run, &format!("task lock released on worker {worker}"))?;
+        }
+        if run.released || run.status.is_success() {
+            self.end_loan(&run.id)?;
+            return Ok(Order::Settled);
+        }
+        Ok(if stop { Order::Stop } else { Order::Keep })
+    }
+
+    /// Copy the worker's state into the run here. A repeated report changes
+    /// nothing and leaves no event.
+    fn mirror(&mut self, run: &mut RunRecord, progress: &Progress) -> Result<()> {
+        let outcome_known = run.status == progress.status
+            && run.segment == progress.segment
+            && run.finished_at == progress.finished_at;
+        if progress.finished_at.is_some() && outcome_known {
+            return Ok(());
+        }
+        let submitted = progress.prompt_submitted && !run.prompt_submitted;
+        let before = run.clone();
+        run.branch.clone_from(&progress.branch);
+        run.started_at = progress.started_at;
+        run.deadline = progress.deadline;
+        run.segment = progress.segment;
+        run.prompt_submitted = progress.prompt_submitted;
+        run.saw_activity = progress.saw_activity;
+        if submitted {
+            // Statistics recognize a started agent by this event.
+            self.persist_event(
+                run,
+                "prompt submission intent committed",
+                RunEvent::PromptSubmissionIntent,
+            )?;
+        }
+        if let (Some(finished_at), Some(text)) = (progress.finished_at, &progress.report) {
+            if let Some(parent) = run.result_path.parent() {
+                private_dir(parent)?;
+            }
+            std::fs::write(&run.result_path, text)?;
+            match read_result(&run.result_path) {
+                Ok(report) => {
+                    let stamp = file_stamp(&run.result_path)?;
+                    return self.commit_report(run, report, stamp, finished_at, Reporter::Worker);
+                }
+                Err(error) => {
+                    tracing::warn!(run = %run.id, %error, "a worker's report cannot be read here");
+                }
+            }
+        }
+        run.status = progress.status;
+        run.finished_at = progress.finished_at;
+        run.summary.clone_from(&progress.summary);
+        run.approval.clone_from(&progress.approval);
+        if progress.finished_at.is_none() {
+            run.artifacts.clear();
+            run.report_stamp = None;
+        }
+        let unchanged = !submitted
+            && before.status == run.status
+            && before.segment == run.segment
+            && before.branch == run.branch
+            && before.deadline == run.deadline
+            && before.saw_activity == run.saw_activity
+            && before.summary == run.summary
+            && before.approval == run.approval
+            && before.finished_at == run.finished_at;
+        if unchanged {
+            return Ok(());
+        }
+        let event = if run.status == RunStatus::Attention && before.status != run.status {
+            RunEvent::HumanWait
+        } else {
+            RunEvent::State
+        };
+        self.persist_event(run, "state reported by the run's worker", event)
+    }
+
+    /// The worker will not do this run. A run that named its worker fails;
+    /// any other starts over on this machine.
+    fn take_back(&mut self, mut run: RunRecord, why: &str, now: DateTime<Utc>) -> Result<()> {
+        let worker = run.worker_id.clone().unwrap_or_default();
+        if let Some(peer) = self.lending.peers.get_mut(&worker) {
+            peer.cooldown.insert(run.task_id.clone(), now + COOLDOWN);
+        }
+        if run.requested_worker.is_none() {
+            return self.start_over(run, why, now);
+        }
+        self.revoke_loan(&run.id)?;
+        run.status = RunStatus::Failed;
+        run.released = true;
+        run.finished_at = Some(now);
+        run.deadline = None;
+        run.summary = Some(why.to_owned());
+        self.persist_alert(
+            &mut run,
+            "the requested worker could not start the run",
+            RunEvent::State,
+        )
+    }
+
+    fn revoke_loan(&mut self, id: &str) -> Result<()> {
+        if let Some(mut loan) = self.lending.loans.get(id).cloned() {
+            loan.revoked = true;
+            self.put_loan(id, loan)?;
+        }
+        Ok(())
+    }
+
+    /// Close `run` and queue its work again under a new ID. The old ID is
+    /// what tells a returning worker that its run is over.
+    fn start_over(&mut self, mut run: RunRecord, why: &str, now: DateTime<Utc>) -> Result<()> {
+        let config = Arc::clone(&self.config);
+        let follow_up = self.store.run_follow_up(&run.id)?;
+        let guard = self.store.manual_guard(&run.id)?;
+        let settings = self.store.manual_settings(&run.id)?;
+        let started = run.prompt_submitted;
+        self.atomically(|engine| {
+            if let Some(loan) = engine.lending.loans.get(&run.id) {
+                engine.store.put_loan(
+                    &run.id,
+                    &Loan {
+                        revoked: true,
+                        ..loan.clone()
+                    },
+                )?;
+            }
+            run.status = if started {
+                RunStatus::Interrupted
+            } else {
+                RunStatus::Cancelled
+            };
+            run.released = true;
+            run.finished_at = Some(now);
+            run.deadline = None;
+            run.summary = Some(format!("{why}; the task starts over"));
+            engine.persist(&mut run, "lent run withdrawn from its worker")?;
+            let Some(task) = config
+                .tasks
+                .get(&run.task_id)
+                .filter(|task| task.enabled || run.manual)
+            else {
+                return Ok(());
+            };
+            if let Some(check) = &follow_up {
+                engine.store.put_follow_up(task, check, now)?;
+                return Ok(());
+            }
+            let source = match guard {
+                Some(guard) if run.manual => queue::Source::Manual {
+                    guard,
+                    settings,
+                    worker: None,
+                },
+                _ if run.rescheduled => queue::Source::Rescheduled,
+                _ => queue::Source::Scheduled,
+            };
+            let next = engine.queue(task, now, source)?;
+            engine.store.note(
+                &run.id,
+                now,
+                &format!("work continues in run {}", next.id),
+                json!({"replaced_by": next.id}),
+            )
+        })?;
+        if let Some(loan) = self.lending.loans.get_mut(&run.id) {
+            loan.revoked = true;
+        }
+        Ok(())
+    }
+
+    /// Interrupt a lent run: its worker does it at the next exchange. When
+    /// the worker is long gone, close the run here instead.
+    pub(super) fn stop_lent(&mut self, mut run: RunRecord) -> Result<RunRecord> {
+        let now = Utc::now();
+        let mut loan = self.lending.loans[&run.id].clone();
+        if now - loan.contact > self.loan_limit() {
+            self.revoke_loan(&run.id)?;
+            run.status = RunStatus::Interrupted;
+            run.finished_at = Some(now);
+            run.deadline = None;
+            run.summary = Some(format!(
+                "interrupted while worker {} is offline; it stops the agent when it returns",
+                loan.worker
+            ));
+            self.persist(&mut run, "lent run interrupted without its worker")?;
+            return Ok(run);
+        }
+        loan.stop = true;
+        run.summary = Some(format!(
+            "waiting for worker {} to stop the agent",
+            loan.worker
+        ));
+        self.put_loan(&run.id, loan)?;
+        self.persist(&mut run, "interruption requested from the run's worker")?;
+        Ok(run)
+    }
+
+    fn loan_limit(&self) -> TimeDelta {
+        seconds(self.config.settings.delegation.grace_secs)
+            .checked_add(&RECLAIM_MARGIN)
+            .unwrap_or(TimeDelta::MAX)
+    }
+
+    /// Find lent runs whose worker has been silent for so long that it must
+    /// have stopped the agent, and look for work it already published.
+    pub(super) fn check_silent_workers(&mut self, now: DateTime<Utc>) -> Result<()> {
+        let limit = self.loan_limit();
+        let since = self.lending.since.unwrap_or(now);
+        let silent: Vec<String> = self
+            .lending
+            .loans
+            .iter()
+            .filter(|(id, loan)| {
+                !loan.revoked
+                    && (self.lending.lost.contains(*id) || now - loan.contact.max(since) > limit)
+                    && self
+                        .lending
+                        .checked
+                        .get(*id)
+                        .is_none_or(|at| now - *at >= RECHECK)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in silent {
+            let run = self.record(&id)?;
+            let lost = self.lending.lost.contains(&id);
+            // A run that waits for a person has nothing to repeat.
+            if !run.status.holds_slot() && !lost {
+                continue;
+            }
+            self.lending.checked.insert(id.clone(), now);
+            if self.lending.loans[&id].published && run.status.holds_slot() {
+                self.keep_waiting(run, lost, Some(PUBLISHED))?;
+                continue;
+            }
+            if run.requested_worker.is_some() || !run.status.holds_slot() {
+                self.keep_waiting(run, lost, None)?;
+                continue;
+            }
+            let git = self.tools.git.clone();
+            let remote = self
+                .config
+                .tasks
+                .get(&run.task_id)
+                .map_or_else(|| "origin".to_owned(), |task| task.base_remote.clone());
+            let sender = self.worker_tx.clone();
+            tokio::spawn(async move {
+                let heads = remote_heads(&git, &run.repo, &remote).await;
+                let started = run.first_started_at.unwrap_or(run.created_at);
+                let published = heads
+                    .map(|heads| has_branch(&heads, &run.branch, &run.task_id, started))
+                    .map_err(|error| format!("{error:#}"));
+                let _ = sender
+                    .send(WorkerEvent::LentBranch {
+                        run_id: run.id,
+                        published,
+                    })
+                    .await;
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn lent_branch(
+        &mut self,
+        id: &str,
+        published: Result<bool, String>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        // The worker may have reported while git asked the remote.
+        let Some(mut loan) = self
+            .lending
+            .loans
+            .get(id)
+            .filter(|loan| !loan.revoked)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        if published == Ok(true) && !loan.published {
+            loan.published = true;
+            self.put_loan(id, loan.clone())?;
+        }
+        let lost = self.lending.lost.contains(id);
+        if !lost && now - loan.contact <= self.loan_limit() {
+            return Ok(());
+        }
+        let run = self.record(id)?;
+        if !run.status.holds_slot() {
+            return Ok(());
+        }
+        match published {
+            _ if loan.published => self.keep_waiting(run, lost, Some(PUBLISHED)),
+            Ok(_) => {
+                let why = format!("worker {} did not come back", loan.worker);
+                self.start_over(run, &why, now)
+            }
+            Err(error) => {
+                tracing::warn!(run = id, %error, "cannot tell whether a silent worker published its work");
+                Ok(())
+            }
+        }
+    }
+
+    /// Repeating the work here could duplicate it. Say so once.
+    fn keep_waiting(&mut self, mut run: RunRecord, lost: bool, why: Option<&str>) -> Result<()> {
+        let worker = run.worker_id.clone().unwrap_or_default();
+        if lost {
+            self.end_loan(&run.id)?;
+            run.status = RunStatus::Interrupted;
+            run.finished_at = Some(Utc::now());
+            run.deadline = None;
+            run.summary = Some(format!(
+                "worker {worker} no longer knows this run; review its branch, then clear the run"
+            ));
+            return self.persist_alert(
+                &mut run,
+                "the run's worker lost its state",
+                RunEvent::State,
+            );
+        }
+        let why = why.unwrap_or("the run was requested on that worker");
+        let summary = format!("waiting for worker {worker} to come back: {why}");
+        if run.summary.as_deref() == Some(summary.as_str()) {
+            return Ok(());
+        }
+        run.summary = Some(summary);
+        self.persist_alert(
+            &mut run,
+            "the run's worker is offline; its work is not repeated",
+            RunEvent::State,
+        )
+    }
+
+    /// The conversation of a lent run arrived in its run directory.
+    pub(super) fn adopt_sessions(&mut self, id: &str, transcript: &Path) -> Result<Value> {
+        let mut run = self.record(id)?;
+        if run.worker_id.is_none() || run.worker_id == self.config.settings.worker_id {
+            return Err(invalid(format!("run {id} was not lent to a worker")));
+        }
+        let safe = transcript
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)));
+        let path = self.paths.run_dir(id).join(transcript);
+        if !safe || !path.is_file() {
+            return Err(invalid(format!(
+                "run {id} has no conversation {}",
+                transcript.display()
+            )));
+        }
+        run.native_session = Some(NativeSession {
+            source: "reveil:omp".into(),
+            agent: "omp".into(),
+            kind: "path".into(),
+            value: path.to_string_lossy().into_owned(),
+        });
+        // Not a state transition: keep the revision other checks compare.
+        self.store
+            .save(&run, "conversation received from the run's worker")?;
+        self.budgets.invalidate(&run.task_id);
+        Ok(json!({"id": id, "received": true}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_published_branch_is_found_by_name_or_by_task_and_time() {
+        let since = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let heads = "aaaa\trefs/heads/omp/1800000030-docs-review-2\n\
+                     bbbb\trefs/heads/omp/1799990000-link-check\n";
+        let found = |branch: &str, task: &str| has_branch(heads, branch, task, since);
+        assert!(found("", "docs-review"));
+        assert!(!found("", "link-check"), "an older run of the task");
+        assert!(!found("", "docs"), "another task with the same prefix");
+        assert!(found("omp/1799990000-link-check", "link-check"));
+        assert!(!found("omp/1800000031-docs-review", "docs-review"));
+    }
+}

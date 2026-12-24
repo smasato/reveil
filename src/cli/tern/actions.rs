@@ -729,17 +729,32 @@ impl Action {
                     guard,
                     details,
                     editor,
+                    worker,
                 }) = review
                 else {
                     eyre::bail!("Review the task before running it.");
                 };
-                match editor.as_ref().and_then(|form| form.for_run(details)) {
-                    Some(settings) => Command::RunWithSettings {
+                let settings = editor.as_ref().and_then(|form| form.for_run(details));
+                match (worker, settings) {
+                    (Some(worker), settings) => Command::RunOn {
+                        worker: worker.clone(),
+                        task_id: id.clone(),
+                        // Here an empty value leaves the choice to omp.
+                        choice: settings
+                            .map(|settings| crate::model::ModelSettings {
+                                model: Some(settings.model.unwrap_or_default()),
+                                thinking: Some(settings.thinking.unwrap_or_default()),
+                            })
+                            .unwrap_or_default(),
+                        guard: Some(guard.clone()),
+                        key: None,
+                    },
+                    (None, Some(settings)) => Command::RunWithSettings {
                         task_id: id.clone(),
                         guard: guard.clone(),
                         settings,
                     },
-                    None => Command::RunIfCurrent {
+                    (None, None) => Command::RunIfCurrent {
                         task_id: id.clone(),
                         guard: guard.clone(),
                     },

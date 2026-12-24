@@ -19,6 +19,8 @@ pub(super) enum Review {
         guard: ManualGuard,
         details: Value,
         editor: Option<models::Editor>,
+        /// The only worker that may execute the run; `None` follows the task.
+        worker: Option<String>,
     },
     Schedule(ReschedulePreview),
 }
@@ -95,6 +97,7 @@ impl Action {
                     guard,
                     details: value,
                     editor: None,
+                    worker: None,
                 }
             }
             Kind::Delay(_) | Kind::At(_) | Kind::Restore => {
@@ -224,14 +227,17 @@ impl Action {
                             guard: old,
                             details: a,
                             editor,
+                            worker,
                         },
                         Review::Run {
                             guard: new,
                             details: b,
                             editor: updated,
+                            worker: kept,
                         },
                     ) => {
                         *updated = editor.map(|form| form.rebase_run(&a, b));
+                        *kept = worker.filter(|worker| models::offers_worker(b, worker));
                         for (name, first, last) in old.changes(new) {
                             let key = if name == "timeout" {
                                 "timeout_secs"

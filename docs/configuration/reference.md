@@ -56,10 +56,15 @@ You can set these fields in either `[defaults]` or `[tasks.<key>]`. Specify dura
 | `follow_up` | `false` | Allow omp to [schedule a follow-up](../scheduling/continuity.md#schedule-a-follow-up) without changing the regular schedule |
 | `usage_defer` / `pull` | Both `true` | Independently allow `[usage]` to [defer runs or pull them forward](../scheduling/budgets-and-usage.md#defer-or-pull-runs-forward-based-on-usage) |
 | `auto_clear_merged_pr` | `false` | [Unlock the task after its PR merges](../runs/recovery.md#automatically-release-the-lock-after-a-merge) |
+| `workers` | `[]` | `worker_id`s of machines that [take the task's runs](../delegation.md) before this one, in order of preference |
 
 ## `[usage]`
 
 To defer or pull forward runs based on `omp usage --json`, set `[usage]` and `[usage.windows."<provider>/<windowId>"]` in `config.toml`. See [Deferring and pulling forward runs based on usage](../scheduling/budgets-and-usage.md#defer-or-pull-runs-forward-based-on-usage) for all fields.
+
+## `[worker]` and `[delegation]`
+
+To execute runs that another machine schedules, set `[worker]` in this machine's `config.toml`. `[delegation]` on the scheduling machine controls how it lends runs. See [Run tasks on another machine](../delegation.md) for all fields.
 
 ## Unsupported options and precautions
 

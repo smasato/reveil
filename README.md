@@ -130,7 +130,7 @@ See the [CLI reference](docs/cli/index.md) for common commands, daemon requireme
 | --- | --- |
 | Getting started | [Installation](docs/installing.md) · [Quickstart](docs/getting-started.md) · [Shell completion](docs/shell-setup.md) |
 | Configuration | [Configuration](docs/configuration.md) · [Configuration reference](docs/configuration/reference.md) · [Task files and snippets](docs/configuration/tasks-and-snippets.md) |
-| Scheduling and run controls | [Scheduling](docs/scheduling/index.md) · [Preflight checks and change detection](docs/scheduling/preflight.md) · [Task memory and follow-ups](docs/scheduling/continuity.md) · [Concurrency and locks](docs/scheduling/concurrency.md) · [Cost budgets and usage adjustments](docs/scheduling/budgets-and-usage.md) |
+| Scheduling and run controls | [Scheduling](docs/scheduling/index.md) · [Preflight checks and change detection](docs/scheduling/preflight.md) · [Task memory and follow-ups](docs/scheduling/continuity.md) · [Concurrency and locks](docs/scheduling/concurrency.md) · [Cost budgets and usage adjustments](docs/scheduling/budgets-and-usage.md) · [Run tasks on another machine](docs/delegation.md) |
 | Runs and recovery | [Running tasks in Tern](docs/runs/index.md) · [Results, recovery, and cleanup](docs/runs/recovery.md) |
 | Dashboard and Fleet | [Tern dashboard](docs/dashboard.md) · [Tern workers and Fleet](docs/fleet.md) |
 | CLI and automation | [CLI reference](docs/cli/index.md) · [Scripting and conditional operations](docs/cli/automation.md) · [Run analytics, forecasts, and reports](docs/cli/analytics.md) |

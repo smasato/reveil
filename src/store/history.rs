@@ -353,7 +353,7 @@ impl Store {
                 .iter()
                 .copied()
                 .filter(|name| *name != FIRST_RESULT_AT)
-                .map(|name| super::run_column(name, self.has_approval))
+                .map(|name| super::run_column(name, &self.missing_columns))
                 .collect(),
             None => vec![self.run_projection()],
         };

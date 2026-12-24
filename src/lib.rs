@@ -12,6 +12,7 @@ pub mod preflight;
 pub mod prompt;
 pub mod schedule;
 pub mod service;
+mod ssh;
 pub mod store;
 pub mod tern;
 pub mod usage;

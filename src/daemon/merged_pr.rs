@@ -143,6 +143,11 @@ async fn observe_pr(
     let Some(change) = change else {
         return Checked::Health(Reading::Confirmed);
     };
+    // The tab of a lent run is on its worker, which may be offline. The
+    // merge ends the wait here either way.
+    if run.target.is_none() {
+        return Checked::Change(change);
+    }
     let (Some(tern), Some((target, session))) = (tern, session_of(run)) else {
         return Checked::Health(Reading::Failed(SESSION_UNAVAILABLE));
     };
@@ -259,6 +264,7 @@ impl Engine {
         }
         let (reading, change) = match check.result {
             Checked::Health(reading) => (reading, None),
+            Checked::Change(change) if self.is_lent(&run) => (Reading::Confirmed, Some(change)),
             Checked::Change(change) => {
                 // The worker checked the pane. Also re-read the local session
                 // in case the agent resumed while its result awaited the loop.

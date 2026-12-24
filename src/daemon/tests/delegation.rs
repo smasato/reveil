@@ -1,0 +1,529 @@
+use super::*;
+use crate::model::delegation::{Link, Order, PROTOCOL, Progress, Reply, Request};
+
+const GRACE: i64 = 3600;
+
+/// The origin `mini`, whose task prefers the worker `studio`.
+fn origin() -> (tempfile::TempDir, Engine, Task) {
+    let (root, mut engine, task) = fixture();
+    let config = Arc::make_mut(&mut engine.config);
+    config.settings.worker_id = Some("mini".into());
+    config.settings.delegation.grace_secs = GRACE as u64;
+    let task = config.tasks.get_mut(&task.id).unwrap();
+    task.workers = vec!["studio".into()];
+    let task = task.clone();
+    (root, engine, task)
+}
+
+fn request(capacity: usize, runs: Vec<Progress>) -> Request {
+    Request {
+        protocol: PROTOCOL,
+        worker: "studio".into(),
+        capacity,
+        unavailable: None,
+        low_providers: Vec::new(),
+        runs,
+        refused: BTreeMap::new(),
+    }
+}
+
+fn sync(engine: &mut Engine, capacity: usize, runs: Vec<Progress>) -> Reply {
+    engine
+        .worker_sync(request(capacity, runs), Utc::now())
+        .unwrap()
+}
+
+/// What the worker says about `run` once its agent works.
+fn working(run: &RunRecord) -> Progress {
+    Progress {
+        id: run.id.clone(),
+        paused: false,
+        status: RunStatus::Working,
+        branch: "omp/1-review".into(),
+        started_at: Some(fixed_time()),
+        deadline: None,
+        finished_at: None,
+        summary: None,
+        approval: None,
+        segment: 0,
+        prompt_submitted: true,
+        saw_activity: true,
+        released: false,
+        published: false,
+        report: None,
+    }
+}
+
+fn reported(run: &RunRecord, status: RunStatus, report: &str) -> Progress {
+    Progress {
+        status,
+        finished_at: Some(fixed_time() + TimeDelta::minutes(5)),
+        summary: Some("as the worker read it".into()),
+        report: Some(report.into()),
+        ..working(run)
+    }
+}
+
+/// A scheduled run that `studio` accepted and works on.
+fn lent(engine: &mut Engine, task: &Task) -> RunRecord {
+    sync(engine, 1, Vec::new());
+    let run = engine.enqueue(task, Utc::now(), false).unwrap();
+    let reply = sync(engine, 1, Vec::new());
+    assert_eq!(reply.assignment.unwrap().run.id, run.id);
+    sync(engine, 0, vec![working(&run)]);
+    engine.record(&run.id).unwrap()
+}
+
+/// Make the last exchange with `studio` older than any grace period.
+fn silence(engine: &mut Engine, run: &RunRecord) {
+    let old = Utc::now() - TimeDelta::seconds(GRACE) - TimeDelta::minutes(10);
+    engine.lending.loans.get_mut(&run.id).unwrap().contact = old;
+}
+
+fn runs_of(engine: &Engine, task: &Task) -> Vec<RunRecord> {
+    engine.store.history(Some(&task.id), 10).unwrap()
+}
+
+#[tokio::test]
+async fn a_run_waits_only_for_a_worker_that_can_take_it() {
+    let (_root, mut engine, task) = origin();
+    let run = engine.enqueue(&task, Utc::now(), false).unwrap();
+    let awaited = |engine: &Engine| engine.awaited_worker(&run, &task, Utc::now()).unwrap();
+    assert_eq!(awaited(&engine), None, "it has never reported");
+
+    engine
+        .worker_sync(request(0, Vec::new()), Utc::now())
+        .unwrap();
+    assert_eq!(awaited(&engine), None, "it has no room");
+
+    let past = Utc::now() - TimeDelta::minutes(5);
+    engine.dispatch().await.unwrap();
+    assert_eq!(
+        engine.record(&run.id).unwrap().worker_id.as_deref(),
+        Some("mini")
+    );
+
+    let (_root, mut engine, task) = origin();
+    engine.worker_sync(request(1, Vec::new()), past).unwrap();
+    let run = engine.enqueue(&task, Utc::now(), false).unwrap();
+    let awaited = |engine: &Engine| engine.awaited_worker(&run, &task, Utc::now()).unwrap();
+    assert_eq!(awaited(&engine), None, "it stopped reporting");
+}
+
+#[tokio::test]
+async fn an_available_worker_gets_the_run_and_a_lost_reply_is_repeated() {
+    let (_root, mut engine, task) = origin();
+    sync(&mut engine, 1, Vec::new());
+    let run = engine.enqueue(&task, Utc::now(), false).unwrap();
+    engine.dispatch().await.unwrap();
+    let waiting = engine.record(&run.id).unwrap();
+    assert_eq!(
+        (waiting.status, waiting.worker_id),
+        (RunStatus::Queued, None)
+    );
+    let status = engine.status().unwrap();
+    assert_eq!(status["runs"][0]["waiting"][0]["kind"], "worker");
+
+    let first = sync(&mut engine, 1, Vec::new()).assignment.unwrap();
+    let again = sync(&mut engine, 1, Vec::new()).assignment.unwrap();
+    assert_eq!((&first.run.id, &again.run.id), (&run.id, &run.id));
+    assert!(!first.task.enabled && first.task.workers.is_empty());
+    let taken = engine.record(&run.id).unwrap();
+    assert_eq!(taken.worker_id.as_deref(), Some("studio"));
+    assert_eq!(taken.status, RunStatus::Starting);
+    assert_eq!(engine.slots().unwrap(), 0, "it holds no slot here");
+    assert_eq!(runs_of(&engine, &task).len(), 1);
+    let launches = event_reasons(&engine, &run)
+        .iter()
+        .filter(|reason| reason.contains("lent to worker"))
+        .count();
+    assert_eq!(launches, 1);
+}
+
+#[tokio::test]
+async fn a_report_is_committed_once_with_its_context() {
+    let (_root, mut engine, task) = origin();
+    let run = lent(&mut engine, &task);
+    assert_eq!(run.status, RunStatus::Working);
+    let done = reported(
+        &run,
+        RunStatus::Success,
+        r#"{"outcome":"success","summary":"done","artifacts":[],
+            "memory":{"decision":"kept v2"}}"#,
+    );
+    let reply = sync(&mut engine, 0, vec![done.clone()]);
+    assert_eq!(reply.orders[&run.id], Order::Settled);
+    let saved = engine.record(&run.id).unwrap();
+    assert_eq!(saved.status, RunStatus::Success);
+    assert_eq!(saved.summary.as_deref(), Some("done"));
+    assert_eq!(saved.finished_at, done.finished_at);
+    assert_eq!(saved.worker_id.as_deref(), Some("studio"));
+    let memory = engine.store.task_memory(&task).unwrap().unwrap();
+    assert_eq!(memory.memory.decision, "kept v2");
+
+    // The reply was lost: the worker reports again.
+    let events = event_reasons(&engine, &run).len();
+    let reply = sync(&mut engine, 0, vec![done]);
+    assert_eq!(reply.orders[&run.id], Order::Settled);
+    assert_eq!(event_reasons(&engine, &run).len(), events);
+}
+
+#[tokio::test]
+async fn a_wait_for_a_person_keeps_the_task_locked_until_it_is_cleared() {
+    let (_root, mut engine, task) = origin();
+    let run = lent(&mut engine, &task);
+    let asks = reported(
+        &run,
+        RunStatus::Attention,
+        r#"{"outcome":"needs_attention","summary":"which one?","artifacts":[]}"#,
+    );
+    for _ in 0..2 {
+        let reply = sync(&mut engine, 0, vec![asks.clone()]);
+        assert_eq!(reply.orders[&run.id], Order::Keep);
+    }
+    assert!(engine.store.blocking(&task.id, None).unwrap().is_some());
+
+    // The worker is offline for days; nothing is repeated here.
+    silence(&mut engine, &run);
+    engine.check_silent_workers(Utc::now()).unwrap();
+    assert!(engine.lending.loans.contains_key(&run.id));
+
+    let cleared = Command::Clear {
+        run_id: run.id.clone(),
+        expected: None,
+    };
+    engine.command(cleared).await.unwrap();
+    let reply = sync(&mut engine, 0, vec![asks]);
+    assert_eq!(reply.orders[&run.id], Order::Settled);
+}
+
+#[tokio::test]
+async fn unpublished_work_of_a_silent_worker_starts_over() {
+    let (_root, mut engine, task) = origin();
+    let run = lent(&mut engine, &task);
+
+    // Within the grace period nothing happens, whatever git says.
+    engine.lent_branch(&run.id, Ok(false), Utc::now()).unwrap();
+    assert_eq!(engine.record(&run.id).unwrap().status, RunStatus::Working);
+
+    silence(&mut engine, &run);
+    engine
+        .lent_branch(&run.id, Err("offline".into()), Utc::now())
+        .unwrap();
+    assert_eq!(
+        runs_of(&engine, &task).len(),
+        1,
+        "unknown is not unpublished"
+    );
+
+    engine.lent_branch(&run.id, Ok(false), Utc::now()).unwrap();
+    let old = engine.record(&run.id).unwrap();
+    assert!(old.released && old.status == RunStatus::Interrupted);
+    let runs = runs_of(&engine, &task);
+    let next = runs.iter().find(|next| next.id != run.id).unwrap();
+    assert_eq!((next.status, &next.worker_id), (RunStatus::Queued, &None));
+
+    // The worker comes back with a finished run: too late.
+    let late = reported(
+        &run,
+        RunStatus::Success,
+        r#"{"outcome":"success","summary":"late","artifacts":[]}"#,
+    );
+    for _ in 0..2 {
+        let reply = sync(&mut engine, 0, vec![late.clone()]);
+        assert_eq!(reply.orders[&run.id], Order::Revoked);
+    }
+    assert_eq!(
+        engine.record(&run.id).unwrap().status,
+        RunStatus::Interrupted
+    );
+    sync(&mut engine, 0, Vec::new());
+    assert!(engine.lending.loans.is_empty(), "the worker forgot the run");
+}
+
+#[tokio::test]
+async fn published_work_of_a_silent_worker_is_never_repeated() {
+    let (_root, mut engine, task) = origin();
+    let run = lent(&mut engine, &task);
+    silence(&mut engine, &run);
+    let events = event_reasons(&engine, &run).len();
+    for _ in 0..2 {
+        engine.lent_branch(&run.id, Ok(true), Utc::now()).unwrap();
+    }
+    assert_eq!(event_reasons(&engine, &run).len(), events + 1, "said once");
+    assert_eq!(runs_of(&engine, &task).len(), 1);
+    let waiting = engine.record(&run.id).unwrap();
+    assert_eq!(waiting.status, RunStatus::Working);
+    assert!(waiting.summary.unwrap().contains("already pushed"));
+
+    // It returns with its agent paused, then goes on.
+    let paused = Progress {
+        paused: true,
+        status: RunStatus::Interrupted,
+        finished_at: Some(Utc::now()),
+        ..working(&run)
+    };
+    assert_eq!(
+        sync(&mut engine, 0, vec![paused]).orders[&run.id],
+        Order::Keep
+    );
+    assert_eq!(engine.record(&run.id).unwrap().status, RunStatus::Working);
+    sync(&mut engine, 0, vec![working(&run)]);
+    assert_eq!(engine.record(&run.id).unwrap().summary, None);
+}
+
+#[tokio::test]
+async fn work_once_published_is_not_repeated_after_its_branch_is_gone() {
+    // Seen on the remote by the origin, or reported by the worker before it
+    // went away.
+    for reported in [false, true] {
+        let (_root, mut engine, task) = origin();
+        let run = lent(&mut engine, &task);
+        if reported {
+            let pushed = Progress {
+                published: true,
+                ..working(&run)
+            };
+            sync(&mut engine, 0, vec![pushed]);
+        }
+        silence(&mut engine, &run);
+        if !reported {
+            engine.lent_branch(&run.id, Ok(true), Utc::now()).unwrap();
+        }
+        // A merge deleted the branch, and the origin restarted since.
+        engine.lent_branch(&run.id, Ok(false), Utc::now()).unwrap();
+        engine.recover().await.unwrap();
+        silence(&mut engine, &run);
+        engine.lent_branch(&run.id, Ok(false), Utc::now()).unwrap();
+        assert!(engine.lending.loans[&run.id].published);
+        assert_eq!(runs_of(&engine, &task).len(), 1, "reported: {reported}");
+        let waiting = engine.record(&run.id).unwrap();
+        assert_eq!(waiting.status, RunStatus::Working);
+        assert!(waiting.summary.unwrap().contains("already pushed"));
+    }
+}
+
+#[tokio::test]
+async fn a_restarted_origin_waits_for_its_workers_again() {
+    let (_root, mut engine, task) = origin();
+    let run = lent(&mut engine, &task);
+    let mut loan = engine.lending.loans[&run.id].clone();
+    loan.contact = Utc::now() - TimeDelta::days(1);
+    engine.store.put_loan(&run.id, &loan).unwrap();
+    engine.recover().await.unwrap();
+    assert_eq!(engine.record(&run.id).unwrap().status, RunStatus::Working);
+    engine.check_silent_workers(Utc::now()).unwrap();
+    assert!(engine.lending.loans.contains_key(&run.id));
+    assert_eq!(runs_of(&engine, &task).len(), 1);
+    let reply = sync(&mut engine, 0, vec![working(&run)]);
+    assert_eq!(reply.orders[&run.id], Order::Keep);
+}
+
+#[tokio::test]
+async fn an_interruption_reaches_the_agent_through_its_worker() {
+    let (_root, mut engine, task) = origin();
+    let run = lent(&mut engine, &task);
+    let interrupt = Command::Interrupt {
+        run_id: run.id.clone(),
+        expected: None,
+    };
+    engine.command(interrupt.clone()).await.unwrap();
+    assert_eq!(engine.record(&run.id).unwrap().status, RunStatus::Working);
+    let reply = sync(&mut engine, 0, vec![working(&run)]);
+    assert_eq!(reply.orders[&run.id], Order::Stop);
+    let stopped = Progress {
+        status: RunStatus::Interrupted,
+        finished_at: Some(Utc::now()),
+        summary: Some("interrupted explicitly".into()),
+        ..working(&run)
+    };
+    let reply = sync(&mut engine, 0, vec![stopped]);
+    assert_eq!(reply.orders[&run.id], Order::Keep);
+    assert_eq!(
+        engine.record(&run.id).unwrap().status,
+        RunStatus::Interrupted
+    );
+    let resume = Command::Resume {
+        run_id: run.id.clone(),
+        expected: None,
+    };
+    let error = engine.command(resume).await.unwrap_err();
+    assert!(error.to_string().contains("resume it there"), "{error}");
+}
+
+#[tokio::test]
+async fn a_requested_worker_is_the_only_one_that_may_execute_the_run() {
+    let (_root, mut engine, task) = origin();
+    // The commands re-read the file, so it must say the same.
+    std::fs::write(
+        &engine.paths.config,
+        format!(
+            "[settings]\nworker_id = \"mini\"\n[tasks.review]\nprompt = \"p\"\nrepo = {:?}\n\
+             base_branch = \"main\"\nrrule = \"FREQ=DAILY\"\ndtstart = \"2026-10-01T08:00:04\"\n\
+             timezone = \"UTC\"\nworkers = [\"studio\"]\n",
+            task.repo
+        ),
+    )
+    .unwrap();
+    let on = |worker: &str| Command::RunOn {
+        worker: worker.into(),
+        task_id: task.id.clone(),
+        choice: ModelSettings::default(),
+        guard: None,
+        key: None,
+    };
+    let error = engine.command(on("attic")).await.unwrap_err();
+    assert!(error.to_string().contains("mini, studio"), "{error}");
+
+    let queued = engine.command(on("studio")).await.unwrap();
+    let id = queued["id"].as_str().unwrap().to_owned();
+    assert_eq!(queued["requested_worker"], "studio");
+    engine.dispatch().await.unwrap();
+    let run = engine.record(&id).unwrap();
+    assert_eq!((run.status, run.worker_id), (RunStatus::Queued, None));
+
+    let reply = sync(&mut engine, 1, Vec::new());
+    assert_eq!(reply.assignment.unwrap().run.id, id);
+    let run = engine.record(&id).unwrap();
+    sync(&mut engine, 0, vec![working(&run)]);
+    silence(&mut engine, &run);
+    engine.check_silent_workers(Utc::now()).unwrap();
+    assert_eq!(runs_of(&engine, &task).len(), 1, "it starts nowhere else");
+
+    let failed = Progress {
+        status: RunStatus::Failed,
+        finished_at: Some(Utc::now()),
+        prompt_submitted: false,
+        summary: Some("no checkout".into()),
+        ..working(&run)
+    };
+    sync(&mut engine, 0, vec![failed]);
+    let run = engine.record(&id).unwrap();
+    assert!(run.released && run.status == RunStatus::Failed);
+    assert_eq!(runs_of(&engine, &task).len(), 1);
+
+    let own = engine.command(on("mini")).await.unwrap();
+    let run = engine.record(own["id"].as_str().unwrap()).unwrap();
+    let task = engine.config.tasks[&task.id].clone();
+    sync(&mut engine, 1, Vec::new());
+    assert_eq!(
+        engine.awaited_worker(&run, &task, Utc::now()).unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_worker_that_cannot_start_a_run_gives_it_back_for_a_while() {
+    let (_root, mut engine, task) = origin();
+    sync(&mut engine, 1, Vec::new());
+    let run = engine.enqueue(&task, Utc::now(), false).unwrap();
+    sync(&mut engine, 1, Vec::new()).assignment.unwrap();
+    let mut refusal = request(1, Vec::new());
+    refusal
+        .refused
+        .insert(run.id.clone(), "no checkout".to_owned());
+    let reply = engine.worker_sync(refusal, Utc::now()).unwrap();
+    assert!(reply.assignment.is_none(), "not to the same worker again");
+    let old = engine.record(&run.id).unwrap();
+    assert!(old.released && old.status == RunStatus::Cancelled);
+    let runs = runs_of(&engine, &task);
+    let next = runs.iter().find(|next| next.id != run.id).unwrap();
+    assert_eq!(
+        engine.awaited_worker(next, &task, Utc::now()).unwrap(),
+        None
+    );
+}
+
+/// `studio` as a daemon of its own, with the checkout the task names.
+fn worker() -> (tempfile::TempDir, Engine, Task) {
+    let (root, mut engine, task) = fixture();
+    std::fs::create_dir(task.repo.join(".git")).unwrap();
+    let config = Arc::make_mut(&mut engine.config);
+    config.settings.worker_id = Some("studio".into());
+    config.settings.worker = Some(Link {
+        origin: "mini.example".into(),
+        binary: None,
+        require_ac: false,
+        max_runs: 1,
+    });
+    config.tasks.clear();
+    (root, engine, task)
+}
+
+/// The reply that hands a run of `task` to [`worker`].
+fn handover(task: &Task) -> Box<Reply> {
+    let (_root, mut origin, own) = origin();
+    sync(&mut origin, 1, Vec::new());
+    origin.enqueue(&own, Utc::now(), false).unwrap();
+    let mut reply = sync(&mut origin, 1, Vec::new());
+    reply.assignment.as_mut().unwrap().task.repo = task.repo.clone();
+    Box::new(reply)
+}
+
+fn answer(id: &str, order: Order) -> Box<Reply> {
+    Box::new(Reply {
+        protocol: PROTOCOL,
+        origin: "mini".into(),
+        grace_secs: GRACE as u64,
+        orders: BTreeMap::from([(id.to_owned(), order)]),
+        assignment: None,
+        files: Vec::new(),
+    })
+}
+
+#[tokio::test]
+async fn a_worker_stops_without_contact_and_forgets_a_revoked_run() {
+    let (_root, mut engine, task) = worker();
+    let reply = handover(&task);
+    let id = reply.assignment.as_ref().unwrap().run.id.clone();
+    let now = Utc::now();
+    engine.synced(now, Ok(reply.clone())).await.unwrap();
+    // The same reply again must not start the run twice.
+    engine.synced(now, Ok(reply)).await.unwrap();
+    let run = engine.record(&id).unwrap();
+    assert_eq!(run.worker_id.as_deref(), Some("studio"));
+    assert_eq!(engine.store.history(None, 10).unwrap().len(), 1);
+    assert!(!engine.config.tasks[&task.id].enabled);
+    // A reload reads a file that does not name the leased task.
+    std::fs::write(&engine.paths.config, "[settings]\nworker_id = \"studio\"\n").unwrap();
+    engine.reload(true).unwrap();
+    assert_eq!(engine.config_error, None);
+    assert!(engine.config.tasks.contains_key(&task.id));
+
+    engine.leasing.leases.get_mut(&id).unwrap().contact = now - TimeDelta::seconds(GRACE + 1);
+    // No ssh in this test: only the first half of the tick.
+    Arc::make_mut(&mut engine.config).settings.worker = None;
+    engine.link_tick(now).await.unwrap();
+    assert!(engine.leasing.leases[&id].paused);
+    assert!(!engine.record(&id).unwrap().status.holds_slot());
+
+    engine
+        .synced(now, Ok(answer(&id, Order::Revoked)))
+        .await
+        .unwrap();
+    assert!(engine.leasing.leases.is_empty());
+    assert!(engine.record(&id).unwrap().released);
+    assert!(!engine.config.tasks.contains_key(&task.id));
+    assert!(engine.store.leases().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_worker_refuses_a_task_it_has_itself_or_cannot_check_out() {
+    let (_root, mut engine, task) = worker();
+    let reply = handover(&task);
+    let id = reply.assignment.as_ref().unwrap().run.id.clone();
+    Arc::make_mut(&mut engine.config)
+        .tasks
+        .insert(task.id.clone(), task.clone());
+    engine.synced(Utc::now(), Ok(reply)).await.unwrap();
+    assert!(engine.leasing.leases.is_empty());
+    assert!(engine.store.get(&id).unwrap().is_none());
+
+    let (_root, mut engine, task) = worker();
+    std::fs::remove_dir(task.repo.join(".git")).unwrap();
+    engine
+        .synced(Utc::now(), Ok(handover(&task)))
+        .await
+        .unwrap();
+    assert!(engine.store.history(None, 10).unwrap().is_empty());
+}

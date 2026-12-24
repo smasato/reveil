@@ -8,7 +8,7 @@ The default state directory is `~/.local/state/reveil/`.
 
 | Relative path | Contents |
 | --- | --- |
-| `state.sqlite3` | Run state, details of pending approvals, history, events, conversation references, task memory, held PRs and their watch state, scheduled follow-ups, queued notifications and notification diagnostics, budget notification records, schedule progress, startup failures and the scope of suspensions, next-run overrides, named locks, and retry keys for manual runs |
+| `state.sqlite3` | Run state, details of pending approvals, history, events, conversation references, task memory, held PRs and their watch state, scheduled follow-ups, queued notifications and notification diagnostics, budget notification records, schedule progress, startup failures and the scope of suspensions, next-run overrides, named locks, retry keys for manual runs, and runs lent to or taken from [other machines](delegation.md) |
 | `daemon.sock` | Unix socket between the CLI and daemon |
 | `daemon.log` | LaunchAgent standard output and standard error |
 | `runs/RUN_ID/initial-prompt.txt` | Full initial instructions, including where to work and how to report results |
@@ -18,6 +18,7 @@ The default state directory is `~/.local/state/reveil/`.
 | `runs/RUN_ID/*.log` | `probe.log`, `preflight.log`, `setup.log`, `worktree-preflight.log`, and `cleanup.log` |
 | `runs/RUN_ID/result.json` | Report for the initial run. After `resume`, the report is in `segment-N/result.json` |
 | `runs/RUN_ID/sessions/` | Run conversation files saved by omp. SQLite stores references to them |
+| `runs/RUN_ID/origin.json` | How the agent of a run taken from another machine reaches that machine |
 | `runs/RUN_ID/launches/` | Per-launch records, `state.json` reported by the extension, and `refusals.jsonl` for rejected restarts |
 
 ## Database compatibility

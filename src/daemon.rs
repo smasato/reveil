@@ -36,6 +36,8 @@ mod capacity;
 mod cleanup;
 mod continuity;
 mod freshness;
+mod leasing;
+mod lending;
 mod merged_pr;
 mod outbox;
 mod queries;
@@ -45,7 +47,8 @@ mod schedule_review;
 mod suspension;
 use report::{Report, read_result};
 
-const MAX_FRAME: u64 = 1024 * 1024;
+// A worker's exchange carries the reports of all its finished runs.
+const MAX_FRAME: u64 = 8 * 1024 * 1024;
 /// What a stopping daemon answers to requests it accepted but will not handle.
 const STOPPING: &str = "daemon is stopping";
 /// How long a stopping daemon waits for those answers to be written.
@@ -285,6 +288,30 @@ enum WorkerEvent {
         run_id: String,
         result: Result<String, String>,
     },
+    /// Whether the branch of a run whose worker is silent is on the remote.
+    LentBranch {
+        run_id: String,
+        published: Result<bool, String>,
+    },
+    /// An exchange with the origin ended.
+    Synced {
+        sent_at: DateTime<Utc>,
+        result: Result<Box<crate::model::delegation::Reply>, String>,
+    },
+    /// Sending a conversation to the origin ended.
+    Uploaded {
+        run_id: String,
+        segment: u32,
+        result: Result<(), String>,
+    },
+}
+
+/// Who read a run's report.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reporter {
+    Here,
+    /// The run's worker, which already alerted the person beside it.
+    Worker,
 }
 
 struct SocketGuard {
@@ -399,6 +426,8 @@ pub async fn run(paths: Paths) -> Result<()> {
         usage_attempted: None,
         usage_tx,
         pulled: HashSet::new(),
+        lending: lending::Lending::default(),
+        leasing: leasing::Leasing::default(),
     };
     let result = async {
         engine.recover().await?;
@@ -450,6 +479,7 @@ pub async fn run(paths: Paths) -> Result<()> {
                             | WorkerEvent::ScreenFailed { .. }
                             | WorkerEvent::Preflight { .. }
                             | WorkerEvent::Failed { .. }
+                            | WorkerEvent::LentBranch { .. }
                     );
                     engine.worker_event(event).await?;
                     if wake {
@@ -482,6 +512,8 @@ pub async fn run(paths: Paths) -> Result<()> {
                     }
                     engine.observe_all().await?;
                     engine.tick()?;
+                    engine.check_silent_workers(Utc::now())?;
+                    engine.link_tick(Utc::now()).await?;
                     engine.refresh_usage();
                     engine.refresh_budgets(Utc::now()).await?;
                     engine.pull_forward(Utc::now())?;
@@ -658,6 +690,8 @@ struct Engine {
     /// Early runs already queued: (task, window, reset of that window).
     pulled: HashSet<(String, String, DateTime<Utc>)>,
     budgets: budget::Tracker,
+    lending: lending::Lending,
+    leasing: leasing::Leasing,
 }
 
 impl Engine {
@@ -1007,6 +1041,19 @@ impl Engine {
             }
             self.record(id)?
         };
+        if action == RunAction::Resume
+            && run.worker_id.is_some()
+            && run.worker_id != self.config.settings.worker_id
+        {
+            return Err(CommandError::new(
+                ErrorCode::DaemonRejected,
+                format!(
+                    "worker {} executed run {id}; resume it there",
+                    run.worker_id.as_deref().unwrap_or_default()
+                ),
+            )
+            .into());
+        }
         if !run.controls().allows(action)
             || expected.is_some_and(|guard| !guard.matches(run.status, run.segment))
         {
@@ -1037,7 +1084,8 @@ impl Engine {
         }
         self.config_stamp = stamp;
         match config::load_for_scheduler(&self.paths.config) {
-            Ok((next, errors)) => {
+            Ok((mut next, errors)) => {
+                leasing::add_leased(&mut next, &self.leasing.leases);
                 let previous_errors = std::mem::replace(&mut self.task_config_errors, errors);
                 let now = Utc::now();
                 self.budgets = budget::Tracker::new(&next);
@@ -1090,6 +1138,8 @@ impl Engine {
 
     async fn recover(&mut self) -> Result<()> {
         self.suspensions = self.store.suspensions()?;
+        self.recover_loans()?;
+        self.recover_leases()?;
         self.recover_cleanup()?;
         self.config_stamp = config::stamp(&self.paths.config)?;
         self.overrides = self
@@ -1108,6 +1158,7 @@ impl Engine {
         for mut run in self.store.tracked()? {
             if run.target.is_none()
                 && matches!(run.status, RunStatus::Starting | RunStatus::Working)
+                && !self.is_lent(&run)
             {
                 // A target is saved before its tab exists, so a run without
                 // one never had a tab.
@@ -1380,7 +1431,7 @@ impl Engine {
             .store
             .tracked()?
             .iter()
-            .filter(|run| occupies_slot(run))
+            .filter(|run| self.occupies_slot(run))
             .count())
     }
 
@@ -1526,7 +1577,7 @@ impl Engine {
         // The runs that hold an execution slot or wait in the queue for one.
         let busy = || {
             tracked.iter().filter(|run| {
-                occupies_slot(run) || (run.status == RunStatus::Queued && !run.released)
+                self.occupies_slot(run) || (run.status == RunStatus::Queued && !run.released)
             })
         };
         let mut available = config
@@ -1815,7 +1866,12 @@ impl Engine {
                 continue;
             }
             let now = Utc::now();
-            let task = match self.admission(&run, &config, &resources, now)? {
+            let awaited = match config.tasks.get(&run.task_id) {
+                Some(task) if !wants_screening => self.awaited_worker(&run, task, now)?,
+                _ => None,
+            };
+            let own = awaited.is_none().then_some(&resources);
+            let task = match self.admission(&run, &config, own, now)? {
                 Admission::Start(task) => task,
                 Admission::Expired(deadline) => {
                     self.expire_run(run, deadline, now)?;
@@ -1913,7 +1969,8 @@ impl Engine {
                 preflight_available -= 1;
                 continue;
             }
-            if available == 0 {
+            // Its worker takes the run at the next exchange.
+            if available == 0 || awaited.is_some() {
                 continue;
             }
             run.repo = task.repo.clone();
@@ -1966,6 +2023,9 @@ impl Engine {
         now: DateTime<Utc>,
     ) -> Result<()> {
         begin_segment(run, now)?;
+        if run.worker_id.is_none() {
+            run.worker_id.clone_from(&self.config.settings.worker_id);
+        }
         if let Some(screened) = screened {
             run.deadline = run.deadline.map(|at| at - screened.elapsed);
         }
@@ -2037,6 +2097,8 @@ impl Engine {
         let memory = self.store.task_memory(task)?;
         let pulled =
             check.is_none() && !run.manual && !run.rescheduled && self.store.was_pulled(&run.id)?;
+        // The checks run here; a passed run may still go to another worker.
+        run.worker_id.clone_from(&self.config.settings.worker_id);
         self.persist_event(
             &mut run,
             "running preflight screening before reserving an execution slot",
@@ -2210,7 +2272,7 @@ impl Engine {
         &self,
         run: &RunRecord,
         config: &'a Config,
-        resources: &ResourceUse<'a>,
+        resources: Option<&ResourceUse<'a>>,
         now: DateTime<Utc>,
     ) -> Result<Admission<'a>> {
         if let Some(deadline) = self.start_deadline(run).filter(|at| *at <= now) {
@@ -2254,13 +2316,16 @@ impl Engine {
                 ));
             }
         }
+        // Without `resources` the run goes to a worker, whose resources and
+        // usage decide whether it takes the run.
         if !self.needs_screening(run, task)
             && !self.is_screening_running(run)
-            && let Some((name, limit)) = resources.full(task)
+            && let Some((name, limit)) = resources.and_then(|used| used.full(task))
         {
             return Ok(Admission::Full(name, limit));
         }
-        if !run.manual
+        if resources.is_some()
+            && !run.manual
             && let Some(block) = self.usage_block(task, now)
         {
             // A low window drops an early run instead of deferring the
@@ -2316,18 +2381,42 @@ impl Engine {
         check: Option<FollowUp>,
     ) -> Result<()> {
         let task = &config.tasks[&run.task_id];
-        let memory = self.store.task_memory(task)?;
-        let hold = self.store.task_hold(task)?;
-        let check = check.or_else(|| screened.as_ref().and_then(|s| s.follow_up.clone()));
-        let pulled =
-            check.is_none() && !run.manual && !run.rescheduled && self.store.was_pulled(&run.id)?;
-        let settings = if run.manual {
-            self.store.manual_settings(&run.id)?
-        } else {
-            None
+        let directory = self.paths.run_dir(&run.id);
+        // The context of a leased run is the origin's, not this machine's.
+        let (memory, hold, check, pulled, settings, offered) = match self.leased(&run.id) {
+            Some(lease) => (
+                lease.memory.clone(),
+                lease.hold.clone(),
+                lease.follow_up.clone(),
+                lease.pulled,
+                lease.settings.clone(),
+                lease
+                    .candidates
+                    .is_some()
+                    .then(|| directory.join(leasing::PENDING)),
+            ),
+            None => {
+                let check = check.or_else(|| screened.as_ref().and_then(|s| s.follow_up.clone()));
+                let pulled = check.is_none()
+                    && !run.manual
+                    && !run.rescheduled
+                    && self.store.was_pulled(&run.id)?;
+                let settings = if run.manual {
+                    self.store.manual_settings(&run.id)?
+                } else {
+                    None
+                };
+                (
+                    self.store.task_memory(task)?,
+                    self.store.task_hold(task)?,
+                    check,
+                    pulled,
+                    settings,
+                    None,
+                )
+            }
         };
         let overlay = self.prepare_files(&run, Some(task))?;
-        let directory = self.paths.run_dir(&run.id);
         let tern = self.tern()?;
         let tools = self.tools.clone();
         let sender = self.worker_tx.clone();
@@ -2370,6 +2459,9 @@ impl Engine {
                             None,
                         ),
                     };
+                    if offered.is_some() {
+                        checks.pending = offered;
+                    }
                     if !ran_probe && !task.probe.is_empty() {
                         let _guard = worktree::repository_guard(&run.repo).await;
                         if let Some(stop) = checks
@@ -2567,7 +2659,7 @@ impl Engine {
         // The run holds no slot now, so it is not among the holders.
         if let Some(task) = self.config.tasks.get(&run.task_id) {
             let tracked = self.store.tracked()?;
-            let holders = tracked.iter().filter(|other| occupies_slot(other));
+            let holders = tracked.iter().filter(|other| self.occupies_slot(other));
             if let Some((name, limit)) = self.resource_use(&self.config, holders).full(task) {
                 return Err(CommandError::new(
                     ErrorCode::ResourceExhausted,
@@ -2833,6 +2925,7 @@ impl Engine {
                     )?;
                     return Ok(());
                 }
+                run.worker_id = None;
                 self.persist_event(
                     &mut run,
                     "preflight screening passed; queued for execution",
@@ -2968,17 +3061,7 @@ impl Engine {
                 items,
                 ack,
             } => {
-                let result = self.atomically(|engine| {
-                    let mut run = engine.record(&run_id)?;
-                    if run.status != RunStatus::Starting {
-                        bail!("run no longer permits startup");
-                    }
-                    run.preflight_key = Some(String::new());
-                    engine.persist(&mut run, "candidate list supersedes whole-run comparisons")?;
-                    engine
-                        .store
-                        .offer_candidates(&run, &scope, items, Utc::now())
-                });
+                let result = self.record_candidates(&run_id, &scope, items);
                 let _ = ack.send(result.map_err(|error| format!("{error:#}")));
             }
             WorkerEvent::Inputs {
@@ -2988,49 +3071,26 @@ impl Engine {
                 base_sha,
                 ack,
             } => {
-                let result = (|| {
-                    let mut run = self.record(&run_id)?;
-                    if run.status != RunStatus::Starting {
-                        bail!("run no longer permits startup");
-                    }
-                    run.preflight_key = key;
-                    let previous = self
-                        .store
-                        .baseline(&run, &fingerprint, base_sha.is_some())?;
-                    self.persist_event(
-                        &mut run,
-                        "task inputs recorded",
-                        RunEvent::Inputs {
-                            fingerprint: &fingerprint,
-                            base_sha: base_sha.as_deref(),
-                        },
-                    )?;
-                    Ok(previous)
-                })();
-                let _ = ack.send(result.map_err(|error: eyre::Report| format!("{error:#}")));
+                let result = self.record_inputs(&run_id, key, &fingerprint, base_sha.as_deref());
+                let _ = ack.send(result.map_err(|error| format!("{error:#}")));
             }
             WorkerEvent::Inconclusive {
                 run_id,
                 reason,
                 ack,
             } => {
-                let result = (|| {
-                    let mut run = self.record(&run_id)?;
-                    if run.status != RunStatus::Starting {
-                        bail!("run no longer permits startup");
-                    }
-                    self.store.forget_candidates(&run.task_id)?;
-                    // A non-null key makes this the latest keyed attempt.
-                    // No valid check key can match the empty string.
-                    run.preflight_key = Some(String::new());
-                    self.persist_event(
-                        &mut run,
-                        &format!("preflight inconclusive: {reason}"),
-                        RunEvent::PreflightInconclusive,
-                    )
-                })();
-                let _ = ack.send(result.map_err(|error: eyre::Report| format!("{error:#}")));
+                let result = self.record_inconclusive(&run_id, &reason);
+                let _ = ack.send(result.map_err(|error| format!("{error:#}")));
             }
+            WorkerEvent::LentBranch { run_id, published } => {
+                self.lent_branch(&run_id, published, Utc::now())?;
+            }
+            WorkerEvent::Synced { sent_at, result } => self.synced(sent_at, result).await?,
+            WorkerEvent::Uploaded {
+                run_id,
+                segment,
+                result,
+            } => self.uploaded(&run_id, segment, result)?,
             WorkerEvent::Finished { run_id } => {
                 self.workers.remove(&run_id);
                 let mut run = self.record(&run_id)?;
@@ -3151,6 +3211,120 @@ impl Engine {
         Ok(())
     }
 
+    /// A run whose checks passed may start; its inputs become the record that
+    /// later runs compare with.
+    fn starting(&self, id: &str) -> Result<RunRecord> {
+        let run = self.record(id)?;
+        if run.status != RunStatus::Starting {
+            bail!("run no longer permits startup");
+        }
+        Ok(run)
+    }
+
+    fn record_candidates(
+        &mut self,
+        id: &str,
+        scope: &str,
+        items: Vec<preflight::candidates::Candidate>,
+    ) -> Result<Vec<preflight::candidates::Candidate>> {
+        self.atomically(|engine| {
+            let mut run = engine.starting(id)?;
+            run.preflight_key = Some(String::new());
+            engine.persist(&mut run, "candidate list supersedes whole-run comparisons")?;
+            engine
+                .store
+                .offer_candidates(&run, scope, items, Utc::now())
+        })
+    }
+
+    fn record_inputs(
+        &mut self,
+        id: &str,
+        key: Option<String>,
+        fingerprint: &str,
+        base_sha: Option<&str>,
+    ) -> Result<Option<Baseline>> {
+        let mut run = self.starting(id)?;
+        run.preflight_key = key;
+        let previous = self.store.baseline(&run, fingerprint, base_sha.is_some())?;
+        self.persist_event(
+            &mut run,
+            "task inputs recorded",
+            RunEvent::Inputs {
+                fingerprint,
+                base_sha,
+            },
+        )?;
+        Ok(previous)
+    }
+
+    fn record_inconclusive(&mut self, id: &str, reason: &str) -> Result<()> {
+        let mut run = self.starting(id)?;
+        self.store.forget_candidates(&run.task_id)?;
+        // A non-null key makes this the latest keyed attempt.
+        // No valid check key can match the empty string.
+        run.preflight_key = Some(String::new());
+        self.persist_event(
+            &mut run,
+            &format!("preflight inconclusive: {reason}"),
+            RunEvent::PreflightInconclusive,
+        )
+    }
+
+    /// Commit all effects of one report together.
+    fn commit_report(
+        &mut self,
+        run: &mut RunRecord,
+        report: Report,
+        stamp: Option<String>,
+        finished_at: DateTime<Utc>,
+        reporter: Reporter,
+    ) -> Result<()> {
+        let Report {
+            result,
+            next_run,
+            memory,
+            follow_up,
+            hold,
+            candidates,
+        } = report;
+        run.status = match result.outcome {
+            Outcome::Success => RunStatus::Success,
+            Outcome::NoChanges => RunStatus::NoChanges,
+            Outcome::NeedsAttention => RunStatus::Attention,
+            Outcome::Failed => RunStatus::Failed,
+        };
+        run.summary = Some(result.summary);
+        run.artifacts = result.artifacts;
+        run.report_stamp = stamp;
+        run.finished_at = Some(finished_at);
+        run.deadline = None;
+        self.atomically(|engine| {
+            let event = match run.status {
+                RunStatus::NoChanges => RunEvent::AgentNoChanges,
+                RunStatus::Attention if engine.pending_pr(run).is_some() => RunEvent::MergeWait,
+                RunStatus::Attention => RunEvent::HumanWait,
+                _ => RunEvent::AgentResult,
+            };
+            let alert = reporter == Reporter::Here
+                && (matches!(event, RunEvent::HumanWait) || run.status == RunStatus::Failed);
+            engine.persist_event(
+                run,
+                "business result and native session committed before tab cleanup",
+                event,
+            )?;
+            if alert {
+                engine.store.enqueue_notice(&Notice::run(run))?;
+            }
+            // Only the origin of a leased run keeps its task's context.
+            if engine.leased(&run.id).is_some() {
+                return Ok(());
+            }
+            engine.apply_context(run, next_run, memory, follow_up, candidates)?;
+            engine.apply_hold(run, hold)
+        })
+    }
+
     async fn observe_all(&mut self) -> Result<()> {
         let mut observations = JoinSet::new();
         for run in self.store.tracked()? {
@@ -3191,7 +3365,11 @@ impl Engine {
             self.last_observed_at = Some(now);
         }
         for run in self.store.tracked()? {
-            if run.status.holds_slot() && run.deadline.is_some_and(|deadline| deadline <= now) {
+            // The worker of a lent run enforces its deadline.
+            if run.status.holds_slot()
+                && run.deadline.is_some_and(|deadline| deadline <= now)
+                && !self.is_lent(&run)
+            {
                 self.interrupt_run(run, true).await?;
             }
         }
@@ -3423,41 +3601,15 @@ impl Engine {
                             return Ok(());
                         }
                         match read_result(&run.result_path) {
-                            Ok(Report {
-                                result,
-                                next_run,
-                                memory,
-                                follow_up,
-                                hold,
-                                candidates,
-                            }) => {
-                                run.status = match result.outcome {
-                                    Outcome::Success => RunStatus::Success,
-                                    Outcome::NoChanges => RunStatus::NoChanges,
-                                    Outcome::NeedsAttention => RunStatus::Attention,
-                                    Outcome::Failed => RunStatus::Failed,
-                                };
-                                run.summary = Some(result.summary);
-                                run.artifacts = result.artifacts;
-                                run.report_stamp = fresh;
-                                run.finished_at = Some(Utc::now());
-                                run.deadline = None;
-                                // Commit all effects of one report before closing its tab.
-                                self.atomically(|engine| {
-                                    let event = match run.status {
-                                        RunStatus::NoChanges => RunEvent::AgentNoChanges,
-                                        RunStatus::Attention if engine.pending_pr(&run).is_some() => RunEvent::MergeWait,
-                                        RunStatus::Attention => RunEvent::HumanWait,
-                                        _ => RunEvent::AgentResult,
-                                    };
-                                    let alert = matches!(event, RunEvent::HumanWait) || run.status == RunStatus::Failed;
-                                    engine.persist_event(&mut run, "business result and native session committed before tab cleanup", event)?;
-                                    if alert {
-                                        engine.store.enqueue_notice(&Notice::run(&run))?;
-                                    }
-                                    engine.apply_context(&run, next_run, memory, follow_up, candidates)?;
-                                    engine.apply_hold(&run, hold)
-                                })?;
+                            Ok(report) => {
+                                // Before the tab closes.
+                                self.commit_report(
+                                    &mut run,
+                                    report,
+                                    fresh,
+                                    Utc::now(),
+                                    Reporter::Here,
+                                )?;
                                 if run.status.is_success() {
                                     self.close_success(&mut run).await?;
                                 }
@@ -3578,7 +3730,17 @@ impl Engine {
         Ok(())
     }
 
-    async fn interrupt_run(&mut self, mut run: RunRecord, timed_out: bool) -> Result<RunRecord> {
+    async fn interrupt_run(&mut self, run: RunRecord, timed_out: bool) -> Result<RunRecord> {
+        self.stop_run(run, timed_out, true).await
+    }
+
+    /// `alert` is false for a stop that needs nothing from a person.
+    async fn stop_run(
+        &mut self,
+        mut run: RunRecord,
+        timed_out: bool,
+        alert: bool,
+    ) -> Result<RunRecord> {
         if run.status == RunStatus::Queued {
             run.status = RunStatus::Cancelled;
             run.released = true;
@@ -3586,6 +3748,9 @@ impl Engine {
             run.summary = Some("queued run cancelled explicitly".into());
             self.persist(&mut run, "manual queue cancellation")?;
             return Ok(run);
+        }
+        if self.is_lent(&run) {
+            return self.stop_lent(run);
         }
         run.status = if timed_out {
             RunStatus::TimedOut
@@ -3612,11 +3777,12 @@ impl Engine {
         }
         run.awaiting_stop = run.target.is_some();
         run.interrupt_sent = false;
-        self.persist_alert(
-            &mut run,
-            "interruption intent recorded before sending input",
-            RunEvent::State,
-        )?;
+        let reason = "interruption intent recorded before sending input";
+        if alert {
+            self.persist_alert(&mut run, reason, RunEvent::State)?;
+        } else {
+            self.persist(&mut run, reason)?;
+        }
         self.signal_interrupt(&mut run).await?;
         Ok(run)
     }
@@ -3771,7 +3937,20 @@ impl Engine {
                 task_id,
                 choice,
                 guard,
-            } => self.request_once(&key, &task_id, choice, guard.as_ref()),
+            } => self.request_once(&key, &task_id, choice, guard.as_ref(), None),
+            Command::RunOn {
+                worker,
+                task_id,
+                choice,
+                guard,
+                key,
+            } => self.request_on(&worker, &task_id, choice, guard.as_ref(), key.as_deref()),
+            Command::WorkerSync(request) => Ok(serde_json::to_value(
+                self.worker_sync(*request, Utc::now())?,
+            )?),
+            Command::WorkerSessions { run_id, transcript } => {
+                self.adopt_sessions(&run_id, &transcript)
+            }
             Command::Resume { run_id, expected } => {
                 let run = self
                     .checked_run(&run_id, RunAction::Resume, expected)
@@ -3994,12 +4173,6 @@ fn advisor_followup(session: &NativeSession, since: DateTime<Utc>) -> bool {
     advisor
 }
 
-/// Whether `run` occupies an execution slot: it is starting or working, or
-/// its interruption has not settled.
-fn occupies_slot(run: &RunRecord) -> bool {
-    run.status.holds_slot() || run.awaiting_stop
-}
-
 /// What dispatch does with a queued run that an execution slot is free for.
 enum Admission<'a> {
     Expired(DateTime<Utc>),
@@ -4101,6 +4274,8 @@ fn new_record(task: &Task, paths: &Paths, scheduled_at: DateTime<Utc>, manual: b
         rescheduled: false,
         approval: None,
         preflight_key: None,
+        worker_id: None,
+        requested_worker: None,
     }
 }
 
