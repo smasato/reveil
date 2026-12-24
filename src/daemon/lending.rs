@@ -22,6 +22,7 @@ const REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
 /// every [`RECHECK`] never overlap.
 const LOOK_TIMEOUT: Duration = Duration::from_secs(240);
 const PUBLISHED: &str = "its work is already published";
+const CLAIMED: &str = "it has claimed work that it may have changed";
 const UNCERTAIN: &str = "cannot tell whether its work is published";
 /// Most of one check log that travels with an assignment.
 const MAX_LOG_BYTES: usize = 256 * 1024;
@@ -895,6 +896,10 @@ impl Engine {
                 self.keep_waiting(run, lost, Some(PUBLISHED))?;
                 continue;
             }
+            if run.status.holds_slot() && self.store.has_claims(&id)? {
+                self.keep_waiting(run, lost, Some(CLAIMED))?;
+                continue;
+            }
             if run.requested_worker.is_some() || !run.status.holds_slot() {
                 self.keep_waiting(run, lost, None)?;
                 continue;
@@ -953,6 +958,7 @@ impl Engine {
             // The interruption may have come during the search.
             _ if loan.stop => self.close_stopped(run, now).map(drop),
             _ if loan.published => self.keep_waiting(run, lost, Some(PUBLISHED)),
+            _ if self.store.has_claims(id)? => self.keep_waiting(run, lost, Some(CLAIMED)),
             Ok(_) => {
                 let why = format!("worker {} did not come back", loan.worker);
                 self.start_over(run, &why, now)

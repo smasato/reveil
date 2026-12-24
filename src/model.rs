@@ -550,6 +550,20 @@ pub struct LockRecord {
     pub acquired_at: DateTime<Utc>,
 }
 
+/// A work item outside reveil that one run at a time may work on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claim {
+    pub key: String,
+    pub run_id: String,
+    pub task_id: String,
+    /// What the run recorded for whoever takes over, such as the item's
+    /// state before the run changed it.
+    pub note: Option<String>,
+    pub claimed_at: DateTime<Utc>,
+    /// The run is over and did not finish the item.
+    pub abandoned: bool,
+}
+
 /// A pair on the wire, preserving the dashboard's status/segment guard.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RunGuard(pub Option<RunStatus>, pub Option<u32>);
@@ -745,6 +759,21 @@ pub enum Command {
         force: bool,
     },
     LockList,
+    /// Claim a work item for an active run; never waits. `take_over` accepts
+    /// an abandoned claim.
+    ClaimAcquire {
+        key: String,
+        run_id: String,
+        note: Option<String>,
+        take_over: bool,
+    },
+    /// Give a claim back. Without `force` only its run may do so.
+    ClaimRelease {
+        key: String,
+        run_id: Option<String>,
+        force: bool,
+    },
+    ClaimList,
     ClearMemory {
         task_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

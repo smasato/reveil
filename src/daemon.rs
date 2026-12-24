@@ -767,6 +767,9 @@ impl Engine {
             // A run that gave up its slot cannot keep shared resources.
             self.store.release_inactive_locks()?;
         }
+        if run.status == RunStatus::Success {
+            self.store.settle_claims(&run.id)?;
+        }
         // A next run requested by a run that later needs a human or failed
         // is not trusted.
         if matches!(
@@ -4118,6 +4121,25 @@ impl Engine {
                 self.store.delete_lock(&name)?;
                 Ok(json!({"released": true, "lock": lock}))
             }
+            Command::ClaimAcquire {
+                key,
+                run_id,
+                note,
+                take_over,
+            } => self.claim(&key, &run_id, note, take_over),
+            Command::ClaimRelease { key, run_id, force } => {
+                let Some(claim) = self.store.claim(&key)? else {
+                    return Ok(json!({"released": false, "claim": null}));
+                };
+                if !force && run_id.as_deref() != Some(claim.run_id.as_str()) {
+                    bail!(
+                        "{key} is claimed by run {}; release it as that run or pass --force",
+                        claim.run_id
+                    );
+                }
+                self.store.delete_claim(&key)?;
+                Ok(json!({"released": true, "claim": claim}))
+            }
             Command::ClearMemory { task_id, expected } => {
                 if !self.config.tasks.contains_key(&task_id) {
                     return Err(CommandError::task_not_found(&task_id).into());
@@ -4165,6 +4187,61 @@ impl Engine {
 }
 
 /// Lock names share the task key alphabet.
+impl Engine {
+    fn claim(
+        &mut self,
+        key: &str,
+        run_id: &str,
+        note: Option<String>,
+        take_over: bool,
+    ) -> Result<Value> {
+        if key.is_empty() || key.len() > MAX_CLAIM_KEY || !key.bytes().all(|b| b.is_ascii_graphic())
+        {
+            bail!(
+                "a claim needs 1 to {MAX_CLAIM_KEY} printable ASCII characters without spaces, \
+                 like issue:PRC-12"
+            );
+        }
+        if note
+            .as_ref()
+            .is_some_and(|note| note.len() > MAX_CLAIM_NOTE)
+        {
+            bail!("the note of a claim is limited to {MAX_CLAIM_NOTE} bytes");
+        }
+        let run = self.record(run_id)?;
+        if !run.status.holds_slot() {
+            bail!(
+                "run {run_id} is {:?}; only a starting or working run can claim work",
+                run.status
+            );
+        }
+        let previous = self.store.claim(key)?;
+        let (acquired, note, taken_from) = match previous {
+            None => (true, note, None),
+            // Keep the first note: it may hold the state before any change.
+            Some(claim) if claim.run_id == run_id => {
+                return Ok(json!({"acquired": true, "claim": claim, "taken_from": null}));
+            }
+            Some(claim) if claim.abandoned && take_over => {
+                (true, note.or(claim.note), Some(claim.run_id))
+            }
+            Some(_) => (false, None, None),
+        };
+        if acquired {
+            self.store
+                .put_claim(key, run_id, note.as_deref(), Utc::now())?;
+        }
+        Ok(json!({
+            "acquired": acquired,
+            "claim": self.store.claim(key)?,
+            "taken_from": taken_from,
+        }))
+    }
+}
+
+const MAX_CLAIM_KEY: usize = 200;
+const MAX_CLAIM_NOTE: usize = 4096;
+
 fn check_lock_name(name: &str) -> Result<()> {
     let valid = !name.is_empty()
         && name

@@ -84,7 +84,7 @@ reveil run docs-review --worker studio
 - The expanded prompt, model settings, task memory, held PR, follow-up request, uninvestigated candidates, and check logs.
 - The text files in `bin/` next to the origin's `config.toml`. They replace files with the same name on the worker, so prompts can call them by the same path. Other files on the worker stay.
 
-Within a lent run, `reveil history`, `show`, `insights`, `report`, `task memory`, `task hold`, `task follow-up`, and `lock` for a name in `shared_locks` go to the origin. They fail while it is unreachable.
+Within a lent run, `reveil history`, `show`, `insights`, `report`, `task memory`, `task hold`, `task follow-up`, [`claim`](scheduling/concurrency.md#claims-on-work-items), and `lock` for a name in `shared_locks` go to the origin. They fail while it is unreachable.
 
 If a run needs a reply, answer in its Tern tab on the worker. Use `resume` on the worker as well. `interrupt` and `clear` work on the origin; the worker applies them at its next report. An interrupted run never starts over, even if its worker stays offline.
 
@@ -99,6 +99,8 @@ After `grace`, the worker stops its agent. Five minutes later, the origin looks 
 | Not found | Closes the run as `interrupted` and starts the work over in a new run. The old run has a note with the new run ID |
 | Found | Keeps the task locked and waits for the worker, because repeating the work could open a second PR. It notifies you once |
 | Cannot tell | Checks again every five minutes and keeps the task locked. It notifies you once if two checks in a row cannot tell |
+
+If the run has [claimed a work item](scheduling/concurrency.md#claims-on-work-items), the origin does not look. It treats the work as found, because the run may have changed the item before it pushed anything.
 
 Once the origin has found published work, or the worker has reported pushing its branch, the run counts as published for good. Deleting the branch after a merge does not make the origin repeat the work.
 

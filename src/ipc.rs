@@ -162,6 +162,9 @@ fn method(command: &Command) -> &'static str {
         Command::LockAcquire { .. } => "lock acquire",
         Command::LockRelease { .. } => "lock release",
         Command::LockList => "lock list",
+        Command::ClaimAcquire { .. } => "claim acquire",
+        Command::ClaimRelease { .. } => "claim release",
+        Command::ClaimList => "claim list",
         Command::ClearMemory { .. } => "task memory clear",
         Command::CancelFollowUp { .. } | Command::CancelFollowUpIfCurrent { .. } => {
             "task follow-up cancel"

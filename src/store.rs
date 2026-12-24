@@ -5,6 +5,7 @@
 
 mod budget;
 mod candidates;
+mod claims;
 pub(crate) mod cleanup;
 pub(crate) mod compare;
 mod continuity;
@@ -427,6 +428,7 @@ impl Store {
             conn.execute_batch(&format!("ALTER TABLE runs ADD COLUMN {column} TEXT"))?;
         }
         delegation::initialize(&conn)?;
+        claims::initialize(&conn)?;
         outbox::initialize(&conn)?;
         freshness::initialize(&conn)?;
         dispatch::initialize(&conn)?;

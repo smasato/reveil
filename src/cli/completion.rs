@@ -2,7 +2,7 @@
 
 use super::{Cli, read_task_state};
 use crate::config;
-use crate::model::{LockRecord, RunAction, RunGuard, Task};
+use crate::model::{Claim, LockRecord, RunAction, RunGuard, Task};
 use crate::paths::Paths;
 use crate::store::{RunSelection, Store};
 use std::ffi::{OsStr, OsString};
@@ -349,6 +349,29 @@ pub(super) fn lock_holders<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
         .into_iter()
         .filter(|lock| input.lock.is_empty() || lock.name == input.lock)
         .map(|lock| Candidate::described(lock.run_id, lock.name))
+        .collect()
+}
+
+fn claims(input: &Input<'_>) -> Vec<Claim> {
+    let Some(paths) = input.paths() else {
+        return Vec::new();
+    };
+    Store::open_readonly(&paths.database)
+        .and_then(|store| store.claims())
+        .unwrap_or_default()
+}
+
+pub(super) fn claim_keys<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
+    claims(&Input::at(ctx))
+        .into_iter()
+        .map(|claim| Candidate::described(claim.key, claim.run_id))
+        .collect()
+}
+
+pub(super) fn claim_holders<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
+    claims(&Input::at(ctx))
+        .into_iter()
+        .map(|claim| Candidate::described(claim.run_id, claim.key))
         .collect()
 }
 

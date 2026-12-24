@@ -34,3 +34,31 @@ Use the shared resource only after acquiring the lock, then release it with `rev
 Only runs in `starting` or `working` can use `acquire`. If the run already holds the lock, acquiring it again succeeds. Without `--wait`, reveil tries once. With `--wait`, it retries every five seconds. The exit code is 0 on success or 3 if the wait expires while another run still holds the lock. Acquisition order is not guaranteed.
 
 reveil releases named locks automatically when a run gives up its slot, for example when it finishes, pauses for human action, or is interrupted. On restart, reveil also releases locks held by runs that are no longer active. To release a lock on behalf of another run, first make sure it isn't using the shared resource, then use `reveil lock release NAME --force`. This is separate from `clear`, which unblocks the task itself.
+
+## Claims on work items
+
+When several tasks pick work from the same list, such as an issue tracker, two runs could pick the same item. A named lock cannot prevent this for long: it ends with the run's slot, while a changed issue stays changed. Instruct omp to claim the item before it changes anything outside the worktree:
+
+```sh
+reveil claim acquire issue:PRC-12 --run RUN_ID --note '{"status":"Todo","assignee":null}'
+```
+
+The item name is up to you: 1 to 200 printable ASCII characters without spaces. Every task must write it the same way. reveil does not read or change the item itself. The optional note, up to 4 KiB, tells a later run how to undo or continue the work. If the run already has the claim, `acquire` succeeds and keeps the first note, so ask again after a `resume`. If another run has the claim, the exit code is 3.
+
+| What happens to the run | What happens to the claim |
+| --- | --- |
+| It succeeds | reveil releases it. Leave the item in a state that other tasks do not pick |
+| It undoes its changes | The run releases it with `reveil claim release issue:PRC-12 --run RUN_ID` |
+| It waits for a person, fails, or is interrupted | It stays with the run, which may still continue |
+| It is over without success, for example after `clear` | The claim is abandoned. It still keeps other runs away |
+
+A later run can find and take over what others left behind:
+
+```sh
+reveil --json claim list --abandoned
+reveil claim acquire issue:PRC-12 --run RUN_ID --take-over
+```
+
+`--take-over` keeps the note and works only on abandoned claims. Check the current state of the item before you change it, because a person may have continued the work. To drop a claim yourself, use `reveil claim release ITEM --force`.
+
+[Lent runs](../delegation.md) claim items on the origin, so claims hold across machines. If the origin is unreachable, `acquire` fails and the item stays untouched.

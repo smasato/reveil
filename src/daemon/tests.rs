@@ -1354,6 +1354,101 @@ async fn locks_belong_to_one_active_run_and_end_with_its_slot() {
     );
 }
 
+#[tokio::test]
+async fn a_claim_outlives_its_run_until_the_item_is_settled() {
+    let (_root, mut engine, task) = fixture();
+    let mut first = active_run(&mut engine, &task);
+    let mut second_task = task.clone();
+    second_task.id = "second".into();
+    let mut second = active_run(&mut engine, &second_task);
+    let acquire = |run: &RunRecord, note: Option<&str>, take_over| Command::ClaimAcquire {
+        key: "issue:PRC-12".into(),
+        run_id: run.id.clone(),
+        note: note.map(str::to_owned),
+        take_over,
+    };
+
+    let got = engine
+        .command(acquire(&first, Some("was Todo"), false))
+        .await
+        .unwrap();
+    assert_eq!(got["acquired"], true);
+    // A resumed agent asks again. By now the item has changed.
+    let again = engine
+        .command(acquire(&first, Some("was In Progress"), false))
+        .await
+        .unwrap();
+    assert_eq!(again["acquired"], true);
+    assert_eq!(again["claim"]["note"], "was Todo");
+
+    // The run stops for a person, then fails: nobody else may touch the item.
+    for status in [RunStatus::Attention, RunStatus::Failed] {
+        first.status = status;
+        engine.persist(&mut first, "stopped").unwrap();
+        let busy = engine.command(acquire(&second, None, true)).await.unwrap();
+        assert_eq!(busy["acquired"], false, "{status:?}");
+        assert_eq!(busy["claim"]["abandoned"], false);
+    }
+
+    // Once the run is cleared, taking over is a decision of its own.
+    first.released = true;
+    engine.persist(&mut first, "cleared").unwrap();
+    let left = engine.command(acquire(&second, None, false)).await.unwrap();
+    assert_eq!(left["acquired"], false);
+    assert_eq!(left["claim"]["abandoned"], true);
+    let taken = engine.command(acquire(&second, None, true)).await.unwrap();
+    assert_eq!(taken["acquired"], true);
+    assert_eq!(taken["taken_from"], first.id.as_str());
+    assert_eq!(taken["claim"]["note"], "was Todo");
+    let release = |run: &RunRecord| Command::ClaimRelease {
+        key: "issue:PRC-12".into(),
+        run_id: Some(run.id.clone()),
+        force: false,
+    };
+    assert!(engine.command(release(&first)).await.is_err());
+
+    second.status = RunStatus::Success;
+    engine.persist(&mut second, "finished").unwrap();
+    let listed = engine.command(Command::ClaimList).await.unwrap();
+    assert_eq!(listed["claims"], json!([]));
+    assert!(
+        engine.command(acquire(&second, None, false)).await.is_err(),
+        "a finished run cannot claim work"
+    );
+}
+
+#[tokio::test]
+async fn a_run_without_changes_does_not_settle_its_claim() {
+    let (_root, mut engine, task) = fixture();
+    let mut run = active_run(&mut engine, &task);
+    for key in ["", "issue 12", "課題"] {
+        let bad = Command::ClaimAcquire {
+            key: key.into(),
+            run_id: run.id.clone(),
+            note: None,
+            take_over: false,
+        };
+        assert!(engine.command(bad).await.is_err(), "{key:?}");
+    }
+    let acquire = Command::ClaimAcquire {
+        key: "issue:PRC-12".into(),
+        run_id: run.id.clone(),
+        note: None,
+        take_over: false,
+    };
+    engine.command(acquire).await.unwrap();
+    run.status = RunStatus::NoChanges;
+    engine.persist(&mut run, "finished").unwrap();
+    let listed = engine.command(Command::ClaimList).await.unwrap();
+    assert_eq!(listed["claims"][0]["abandoned"], true);
+    let release = Command::ClaimRelease {
+        key: "issue:PRC-12".into(),
+        run_id: Some(run.id.clone()),
+        force: false,
+    };
+    assert_eq!(engine.command(release).await.unwrap()["released"], true);
+}
+
 async fn reserve(engine: &mut Engine, run: &RunRecord, branch: &str) -> Result<bool, String> {
     let (ack, response) = oneshot::channel();
     engine

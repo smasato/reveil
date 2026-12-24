@@ -44,6 +44,7 @@ impl Engine {
                 .collect::<Result<Vec<_>>>()
                 .map(Value::Array),
             Command::LockList => Ok(json!({"locks": self.store.locks()?})),
+            Command::ClaimList => Ok(json!({"claims": self.store.claims()?})),
             Command::RunPreview { task_id } => self.preview_run(&task_id),
             Command::PreviewReschedule { task_id, due_at } => Ok(serde_json::to_value(
                 self.preview_reschedule(&task_id, due_at, Utc::now)?,

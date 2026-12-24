@@ -52,7 +52,7 @@ See [Scripting and conditional operations](automation.md) for conditional operat
 | `reveil cleanup inspect RUN_ID` | See why reveil kept a worktree and whether cleanup can be retried. |
 | `reveil cleanup retry RUN_ID` | Ask the daemon to recheck whether cleanup is safe and try again. |
 
-The CLI does not start the daemon automatically. When the daemon is stopped, you can still view and edit the configuration, read saved history, and use `schedule`, `simulate`, `insights`, `report`, `task memory show`, `task hold show`, and `task follow-up list`. The daemon is required for run operations, `run --dry-run`, `status`, rescheduling the next run, clearing task memory, cancelling follow-ups, and operating named locks. Because `history` and `show` now retrieve data differently, [update the installed daemon](../daemon.md#update-the-installed-service) when you update the CLI.
+The CLI does not start the daemon automatically. When the daemon is stopped, you can still view and edit the configuration, read saved history, and use `schedule`, `simulate`, `insights`, `report`, `task memory show`, `task hold show`, and `task follow-up list`. The daemon is required for run operations, `run --dry-run`, `status`, rescheduling the next run, clearing task memory, cancelling follow-ups, and operating named locks and claims. Because `history` and `show` now retrieve data differently, [update the installed daemon](../daemon.md#update-the-installed-service) when you update the CLI.
 
 ## Text and JSON output
 
@@ -76,6 +76,7 @@ Use `--json` in scripts. This gives you full run IDs even when a table omits the
 | `reveil --json fleet doctor` | Each worker's `checks` lists the diagnostic `name`, `result`, and `detail`. |
 | `reveil --json fleet schedule --next 12h` | `workers` contains a forecast for each machine. Each machine's `hours` shows slot usage, wait times, and counts of runs that could not be estimated, by hour. |
 | `reveil --json show RUN_ID` | `run.status`, `run.summary`, `run.approval`, `run.pr_check`, `run.artifacts`, `run.cleanup`, `run.rescheduled`, and `events`. |
+| `reveil --json claim list` | `claims`, each with `key`, `run_id`, `task_id`, `note`, `claimed_at`, and `abandoned`. |
 | `reveil --json cleanup list` | `id`, `task_id`, `worktree`, `branch`, `age_seconds`, `reason`, `pull_requests`, `retryable`, and other fields for each leftover worktree. If there are none, the result is `[]`. |
 
 To count runs by reason, use `events[].version` and `events[].kind` rather than the display text in `events[].reason`. In version `1`, for example, `usage_pulled_forward` includes the usage `window` used to decide whether to pull the run forward, the `remaining` percentage, and the reset time in `resets_at`. `next_run.override.usage_deferred` tells you whether the next run was deferred because of usage.

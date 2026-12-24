@@ -243,6 +243,33 @@ async fn unpublished_work_of_a_silent_worker_starts_over() {
 }
 
 #[tokio::test]
+async fn a_silent_worker_that_claimed_work_is_waited_for() {
+    for during_search in [false, true] {
+        let (_root, mut engine, task) = origin();
+        let run = lent(&mut engine, &task);
+        let claim = Command::ClaimAcquire {
+            key: "issue:PRC-12".into(),
+            run_id: run.id.clone(),
+            note: None,
+            take_over: false,
+        };
+        silence(&mut engine, &run);
+        if during_search {
+            engine.command(claim).await.unwrap();
+            // Nothing was pushed, but the issue may already have changed.
+            engine.lent_branch(&run.id, Ok(false), Utc::now()).unwrap();
+        } else {
+            engine.command(claim).await.unwrap();
+            engine.check_silent_workers(Utc::now()).unwrap();
+        }
+        let waiting = engine.record(&run.id).unwrap();
+        assert_eq!(waiting.status, RunStatus::Working);
+        assert!(waiting.summary.unwrap().contains("claimed work"));
+        assert_eq!(runs_of(&engine, &task).len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn published_work_of_a_silent_worker_is_never_repeated() {
     let (_root, mut engine, task) = origin();
     let run = lent(&mut engine, &task);

@@ -169,6 +169,11 @@ enum Commands {
     /// holding an execution slot (finished, waiting for a human, interrupted,
     /// timed out) or the daemon restarts without it.
     Lock(LockCmd),
+    /// Claim work items outside reveil, such as issues, for one run at a time.
+    ///
+    /// Unlike a lock, a claim stays when its run stops before finishing the
+    /// item, until the run or a later one deals with it.
+    Claim(ClaimCmd),
     /// Print a shell completion script.
     Completion(CompletionCmd),
 }
@@ -888,6 +893,65 @@ enum LockSub {
 }
 
 #[derive(Debug, Args)]
+#[usage(arg_required_else_help)]
+struct ClaimCmd {
+    #[usage(subcommand)]
+    command: Option<ClaimSub>,
+}
+
+#[derive(Debug, Subcommands)]
+enum ClaimSub {
+    /// Claim an item for a running run before changing it. Never waits.
+    ///
+    /// Exits 0 once the run has the claim (also when it already did) and 3
+    /// when another run has it.
+    Acquire(ClaimAcquire),
+    /// Give an item back after undoing the changes to it. Success does this
+    /// by itself.
+    Release(ClaimRelease),
+    /// List claims, also those of runs that are over.
+    List(ClaimList),
+}
+
+#[derive(Debug, Args)]
+struct ClaimAcquire {
+    /// Item, e.g. "issue:PRC-12". Every task must write it the same way.
+    #[usage(value_name = "ITEM", complete = completion::claim_keys)]
+    key: String,
+    /// Run that claims the item; it must be starting or working.
+    #[usage(long, value_name = "RUN", complete = completion::runs)]
+    run: String,
+    /// What a later run needs to undo or continue the work, like the item's
+    /// state before any change. The first note of a claim stays.
+    #[usage(long, value_name = "TEXT")]
+    note: Option<String>,
+    /// Also accept an item that a run left behind. Keeps its note unless
+    /// --note is given.
+    #[usage(long)]
+    take_over: bool,
+}
+
+#[derive(Debug, Args)]
+struct ClaimRelease {
+    /// Item to give back.
+    #[usage(value_name = "ITEM", complete = completion::claim_keys)]
+    key: String,
+    /// Run that has the claim.
+    #[usage(long, value_name = "RUN", complete = completion::claim_holders)]
+    run: Option<String>,
+    /// Release the claim whoever has it.
+    #[usage(long)]
+    force: bool,
+}
+
+#[derive(Debug, Args)]
+struct ClaimList {
+    /// Only items that a run left behind.
+    #[usage(long)]
+    abandoned: bool,
+}
+
+#[derive(Debug, Args)]
 struct LockAcquire {
     /// Lock name, e.g. "ui-verify".
     #[usage(value_name = "NAME", complete = completion::lock_names)]
@@ -1039,6 +1103,7 @@ impl Commands {
             Self::Task(TaskCmd {
                 command: Some(TaskSub::Memory(_) | TaskSub::Hold(_) | TaskSub::FollowUp(_)),
             }) => true,
+            Self::Claim(_) => true,
             Self::Lock(LockCmd { command: Some(sub) }) => match sub {
                 LockSub::Acquire(lock) => shared(&lock.name),
                 LockSub::Release(lock) => shared(&lock.name),
@@ -1229,6 +1294,7 @@ async fn execute(cli: Cli) -> Result<()> {
         Some(Commands::Daemon(command)) => daemon_command(command, paths, json).await,
         Some(Commands::Service(command)) => service_command(command, &paths, json).await,
         Some(Commands::Lock(command)) => lock_command(command, &paths, json).await,
+        Some(Commands::Claim(command)) => claim_command(command, &paths, json).await,
         Some(Commands::Completion(command)) => {
             let shell = usage_rs::complete::Shell::from_name(&command.shell)
                 .ok_or_else(|| eyre!("unsupported shell {}", command.shell))?;
@@ -1242,7 +1308,8 @@ async fn execute(cli: Cli) -> Result<()> {
     }
 }
 
-/// Exit status of `lock acquire` when the wait ends without the lock.
+/// Exit status of `lock acquire` when the wait ends without the lock, and of
+/// `claim acquire` when another run holds the claim.
 const LOCK_BUSY_EXIT: i32 = 3;
 
 /// Delay between attempts while waiting for a lock.
@@ -1326,6 +1393,106 @@ async fn lock_command(command: LockCmd, paths: &Paths, json: bool) -> Result<()>
                     })
                     .collect::<Vec<_>>();
                 print_table(&["NAME", "RUN", "ACQUIRED"], &rows, "");
+            })
+        }
+    }
+}
+
+async fn claim_command(command: ClaimCmd, paths: &Paths, json: bool) -> Result<()> {
+    match command.command {
+        None => Ok(()),
+        Some(ClaimSub::Acquire(acquire)) => {
+            let result = ipc::call(
+                paths,
+                crate::model::Command::ClaimAcquire {
+                    key: acquire.key.clone(),
+                    run_id: acquire.run.clone(),
+                    note: acquire.note,
+                    take_over: acquire.take_over,
+                },
+            )
+            .await?;
+            if result["acquired"] == true {
+                return emit(json, &result, || {
+                    outln!("run {} has claimed {}", acquire.run, acquire.key);
+                    if let Some(from) = result["taken_from"].as_str() {
+                        outln!("taken over from run {from}");
+                    }
+                    if let Some(note) = result["claim"]["note"].as_str() {
+                        outln!("note: {note}");
+                    }
+                });
+            }
+            emit(json, &result, || {
+                let claim = &result["claim"];
+                eprintln!(
+                    "reveil: {} is claimed by run {} ({}){}",
+                    acquire.key,
+                    field(claim, "run_id"),
+                    field(claim, "task_id"),
+                    if claim["abandoned"] == true {
+                        ", which is over; check the item, then pass --take-over"
+                    } else {
+                        ""
+                    }
+                )
+            })?;
+            std::process::exit(LOCK_BUSY_EXIT);
+        }
+        Some(ClaimSub::Release(release)) => {
+            if release.run.is_none() && !release.force {
+                bail!("pass --run RUN to release a run's claim, or --force");
+            }
+            let result = ipc::call(
+                paths,
+                crate::model::Command::ClaimRelease {
+                    key: release.key.clone(),
+                    run_id: release.run,
+                    force: release.force,
+                },
+            )
+            .await?;
+            emit(json, &result, || {
+                if result["released"] == true {
+                    outln!("released {}", release.key)
+                } else {
+                    outln!("{} was not claimed", release.key)
+                }
+            })
+        }
+        Some(ClaimSub::List(list)) => {
+            let result = ipc::call(paths, crate::model::Command::ClaimList).await?;
+            let claims: Vec<Value> = result["claims"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|claim| !list.abandoned || claim["abandoned"] == true)
+                .cloned()
+                .collect();
+            let result = json!({"claims": claims});
+            emit(json, &result, || {
+                if claims.is_empty() {
+                    outln!("no claims");
+                    return;
+                }
+                let rows = claims
+                    .iter()
+                    .map(|claim| {
+                        let state = if claim["abandoned"] == true {
+                            "abandoned"
+                        } else {
+                            "held"
+                        };
+                        vec![
+                            field(claim, "key"),
+                            state.into(),
+                            field(claim, "task_id"),
+                            field(claim, "run_id"),
+                            field(claim, "claimed_at"),
+                        ]
+                    })
+                    .collect::<Vec<_>>();
+                print_table(&["ITEM", "STATE", "TASK", "RUN", "CLAIMED"], &rows, "");
             })
         }
     }
