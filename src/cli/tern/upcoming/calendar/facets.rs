@@ -2,6 +2,7 @@ use super::{Entry, Filters, Kind, NO_WORKER, Source};
 use crate::cli::tern::{
     facets::{Repositories, Status, StatusCounts, StatusFilter, StatusScope},
     layout,
+    workers::UNRECORDED,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -17,8 +18,6 @@ const REPO: &str = "cal-repo";
 const REPO_CHIP: &str = "cal-chip-repo";
 const WORKER: &str = "cal-worker";
 const WORKER_CHIP: &str = "cal-chip-worker";
-/// Picks the runs without a recorded machine. Not a valid `worker_id`.
-const UNRECORDED: &str = "-";
 
 fn worker_name(pick: &str) -> &str {
     if pick == UNRECORDED { NO_WORKER } else { pick }

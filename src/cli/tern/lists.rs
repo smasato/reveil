@@ -5,6 +5,7 @@ use super::{
     facets::{Repositories, Status, StatusCounts, StatusScope, run_status},
     field, format_duration, items, layout, local_time, local_time_tz, operations, relative,
     resources, run_tone, scalar_text, status_label, time_cell, timestamp,
+    workers::{self, Workers},
 };
 use crate::model::RunStatus;
 use chrono::{DateTime, Utc};
@@ -97,10 +98,12 @@ fn pr_cell(run: &Value) -> Cell {
 
 fn matches_run_scope(run: &Value, f: &Filters, status: &str) -> bool {
     (f.repo.is_empty() || f.repo == text(run, "repo"))
+        && workers::matches(run, &f.worker)
         && f.action.matches(run)
         && (f.matches(
             ["task_id", "id", "branch", "repo", "summary", "status"].map(|k| text(run, k)),
         ) || (status.contains('_') && f.matches([status_label(status).as_str()]))
+            || f.matches(workers::names(run))
             || f.matches(
                 std::iter::once(attention::label(run)).chain(run["pr_check"]["reason"].as_str()),
             )
@@ -121,19 +124,6 @@ pub(super) fn visible_runs<'a>(
 
 pub(in crate::cli::tern) fn run_filter_event(f: &mut Filters, event: &Event) -> bool {
     f.statuses.event(StatusScope::Runs, event)
-}
-
-/// The machine that executed the run, or the one it was requested on.
-pub(super) fn worker_cell(run: &Value) -> Option<TextCell> {
-    let name = |key: &str| run[key].as_str().filter(|name| !name.is_empty());
-    match (name("worker_id"), name("requested_worker")) {
-        (Some(worker), _) => Some(TextCell::new(worker)),
-        (None, Some(worker)) => Some(
-            TextCell::new(format!("{worker} (requested)"))
-                .title("Not started. Only this worker may execute the run."),
-        ),
-        (None, None) => None,
-    }
 }
 
 pub(super) fn run_table<'a>(
@@ -208,7 +198,7 @@ fn build_run_table<'a>(
                 .cell("branch", field(run, "branch"))
                 .cell("scheduled", date(scheduled))
                 .cell("deadline", date(timestamp(&run["deadline"])));
-            if let Some(worker) = worker_cell(run) {
+            if let Some(worker) = workers::cell(run) {
                 has_worker = true;
                 row = row.cell("worker", worker);
             }
@@ -298,9 +288,40 @@ fn action_options(live: Option<&[Value]>, action: ActionFilter) -> Vec<SelectOpt
     actions
 }
 
+/// What the repo and worker filters of a run list offer.
+pub(super) struct RunFacets<'a> {
+    repos: Repositories<'a>,
+    workers: Workers<'a>,
+}
+
+impl<'a> RunFacets<'a> {
+    /// `repos` and `workers` stay selectable without a loaded run.
+    pub(super) fn new(
+        runs: &'a [Value],
+        f: &'a Filters,
+        repos: impl IntoIterator<Item = &'a str>,
+        workers: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        Self {
+            repos: Repositories::new(
+                repos
+                    .into_iter()
+                    .chain(runs.iter().map(|run| text(run, "repo"))),
+                &f.repo,
+            ),
+            workers: Workers::new(
+                workers
+                    .into_iter()
+                    .chain(runs.iter().flat_map(workers::names)),
+                &f.worker,
+            ),
+        }
+    }
+}
+
 fn filtered_runs(
     page: ui::Col<()>,
-    repos: Repositories<'_>,
+    RunFacets { repos, workers }: RunFacets<'_>,
     mut chips: Vec<ui::Button<()>>,
     runs: &[Value],
     f: &Filters,
@@ -330,13 +351,19 @@ fn filtered_runs(
     }
     let shown = visible.len();
     let placeholder = if active {
-        "Search tasks, run IDs, branches, repos, results, PRs"
+        "Search tasks, run IDs, branches, repos, workers, results, PRs"
     } else {
-        "Search loaded tasks, run IDs, branches, repos, results, PRs"
+        "Search loaded tasks, run IDs, branches, repos, workers, results, PRs"
+    };
+    let unrecorded = if active {
+        "Not assigned"
+    } else {
+        "Not recorded"
     };
     let controls = layout::toolbar()
         .child(f.statuses.selector(scope, &counts))
         .child(repos.selector("repo", &f.repo))
+        .children(workers.selector(&f.worker, unrecorded))
         .child(
             ui::select()
                 .key("action")
@@ -350,6 +377,7 @@ fn filtered_runs(
     if !f.repo.is_empty() {
         chips.push(repos.chip("clear-repo", &f.repo));
     }
+    chips.extend(workers::chip(&f.worker, unrecorded));
     let action = match f.action {
         ActionFilter::All => None,
         ActionFilter::NeedsAction => Some("Needs action"),
@@ -430,7 +458,7 @@ pub(super) fn history<'a>(
     page: ui::Col<()>,
     scope: ui::Row<()>,
     chips: Vec<ui::Button<()>>,
-    known_repos: impl IntoIterator<Item = &'a str>,
+    facets: RunFacets<'a>,
     runs: &'a [Value],
     f: &'a Filters,
     now: DateTime<Utc>,
@@ -475,13 +503,15 @@ pub(super) fn history<'a>(
         ),
         (attention_stat(runs), "summary-history-attention"),
     ]);
-    let repo = Repositories::new(
-        known_repos
-            .into_iter()
-            .chain(runs.iter().map(|run| text(run, "repo"))),
-        &f.repo,
-    );
-    filtered_runs(page.child(summary), repo, chips, runs, f, Some(scope), now)
+    filtered_runs(
+        page.child(summary),
+        facets,
+        chips,
+        runs,
+        f,
+        Some(scope),
+        now,
+    )
 }
 
 pub(super) fn runs(
@@ -581,8 +611,8 @@ pub(super) fn runs(
                 ),
                 (StatItem::new("Dispatch", dispatch).tone(dispatch_tone), ""),
             ]);
-            let repo = Repositories::new(runs.iter().map(|run| text(run, "repo")), &f.repo);
-            let page = filtered_runs(page.child(summary), repo, Vec::new(), runs, f, None, now);
+            let facets = RunFacets::new(runs, f, [], workers::known(value));
+            let page = filtered_runs(page.child(summary), facets, Vec::new(), runs, f, None, now);
             resources::panel(page, value, now)
         }
         None => page.child(run_table(runs.iter(), "No tracked runs", true, now)),
@@ -1111,6 +1141,38 @@ mod tests {
     }
 
     #[test]
+    fn runs_are_found_by_worker_through_search_and_the_filter() {
+        let status = json!({"worker_id": "mini", "workers": [{"id": "studio"}], "runs": [
+            {"id": "here", "status": "working", "worker_id": "mini"},
+            {"id": "lent", "status": "working", "worker_id": "studio"},
+            {"id": "pinned", "status": "queued", "requested_worker": "studio"},
+            {"id": "open", "status": "queued"},
+        ]});
+        let ids = |f: &Filters| {
+            visible_runs(items(&status["runs"]), f)
+                .map(|run| text(run, "id").to_owned())
+                .collect::<Vec<_>>()
+        };
+        let mut f = Filters::default();
+        f.set_text("STUDIO");
+        assert_eq!(ids(&f), ["lent", "pinned"]);
+        f.set_text("");
+        f.worker = "studio".into();
+        assert_eq!(ids(&f), ["lent", "pinned"]);
+        f.worker = workers::UNRECORDED.into();
+        assert_eq!(ids(&f), ["open"]);
+
+        let render = |status: &Value, f: &Filters| {
+            View::new()
+                .main(runs(ui::col(), status, Some(f), Utc::now(), true))
+                .plain(200)
+        };
+        assert!(render(&status, &f).contains("Worker: Not assigned"));
+        let single = json!({"worker_id": "mini", "workers": [], "runs": []});
+        assert!(!render(&single, &Filters::default()).contains("Worker"));
+    }
+
+    #[test]
     fn history_keeps_duration_before_dropping_the_summary() {
         let view = View::new().main(run_table(std::iter::empty(), "none", false, Utc::now()));
         let json = view.regions()[0].unwrap().to_json();
@@ -1164,14 +1226,15 @@ mod tests {
             {"id": "unchanged", "status": "no_changes"},
             {"id": "preflight", "status": "no_changes"},
         ]);
+        let filters = Filters::default();
         let text = View::new()
             .main(history(
                 ui::col(),
                 ui::row(),
                 Vec::new(),
-                [],
+                RunFacets::new(items(&runs), &filters, [], []),
                 items(&runs),
-                &Filters::default(),
+                &filters,
                 Utc::now(),
             ))
             .plain(160);

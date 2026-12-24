@@ -5,6 +5,7 @@ use super::{
     resources::{self, Constraints},
     run_tone, status_label, time_cell, timestamp,
     upcoming::{Occurrence, Upcoming},
+    workers,
 };
 use crate::{cli, paths::Paths, store::Store};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -12,7 +13,7 @@ use eyre::Result;
 use serde_json::Value;
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
 };
 use tern_sdk::ui::{self, Column, Icon, StatItem, TableRow, TextCell, Tone};
 
@@ -31,6 +32,8 @@ pub(super) struct Overview {
     total: usize,
     config_error: Option<String>,
     task_config_errors: BTreeMap<String, String>,
+    /// The other machines that enabled tasks prefer.
+    workers: BTreeSet<String>,
     counts: HashMap<String, i64>,
     history_error: Option<String>,
 }
@@ -262,6 +265,7 @@ pub(super) fn run_matches(status: &Value, run: &Value, f: &Filters) -> bool {
             .into_iter()
             .filter_map(|key| run[key].as_str()),
         ) || (state.contains('_') && f.matches([status_label(state).as_str()]))
+            || f.matches(workers::names(run))
             || f.matches(
                 std::iter::once(attention::label(run)).chain(run["pr_check"]["reason"].as_str()),
             )
@@ -297,6 +301,14 @@ impl Overview {
                 data.task_config_errors = task_config_errors;
                 data.enabled = config.tasks.values().filter(|t| t.enabled).count();
                 data.total = config.tasks.len();
+                data.workers = config
+                    .tasks
+                    .values()
+                    .filter(|task| task.enabled)
+                    .flat_map(|task| &task.workers)
+                    .filter(|id| Some(*id) != config.settings.worker_id.as_ref())
+                    .cloned()
+                    .collect();
                 let schedule = Upcoming::new(&config, &overrides, now);
                 data.schedule = schedule.rows;
                 data.schedule_errors = schedule.errors;
@@ -531,7 +543,7 @@ impl Overview {
                     .and_then(|s| s.model.as_deref())
                     .unwrap_or(EMPTY),
             );
-        match lists::worker_cell(run) {
+        match workers::cell(run) {
             Some(worker) => row.cell("worker", worker),
             None => row,
         }
@@ -571,7 +583,7 @@ impl Overview {
                         .map(|run| self.active_row(status, run, now))
                         .collect::<Vec<_>>(),
                 );
-            if runs.iter().any(|run| lists::worker_cell(run).is_some()) {
+            if runs.iter().any(|run| workers::names(run).next().is_some()) {
                 table.col(Column::new("worker", "Worker").priority(3.7))
             } else {
                 table
@@ -826,6 +838,10 @@ impl Overview {
                     now,
                 ));
             }
+        }
+        // Cached reports would pass off old connections as current.
+        if online {
+            page = page.children(workers::card(status, &self.workers, now));
         }
         if !constraint_rows.is_empty() {
             page = page.child(
@@ -1152,6 +1168,18 @@ rrule = "FREQ=DAILY;COUNT=1"
         assert!(row("lent").contains("studio"), "{text}");
         assert!(row("local").contains("mini"), "{text}");
         assert!(row("pinned").contains("studio (requested)"), "{text}");
+        let mut f = Filters::default();
+        f.set_text("studio");
+        assert!(run_matches(
+            &Value::Null,
+            &json!({"worker_id": "studio"}),
+            &f
+        ));
+        assert!(!run_matches(
+            &Value::Null,
+            &json!({"worker_id": "mini"}),
+            &f
+        ));
         assert!(
             !row("open").contains("studio") && !row("open").contains("mini"),
             "{text}"

@@ -51,6 +51,7 @@ struct SavedView {
     status: String,
     statuses: StatusFilter,
     repo: String,
+    worker: String,
     task: Option<String>,
     action: String,
     constraint: String,
@@ -214,6 +215,7 @@ impl Dashboard {
             statuses: f.statuses.clone(),
             action: f.action.key().to_owned(),
             repo: f.repo.clone(),
+            worker: f.worker.clone(),
             ..Default::default()
         };
         match self.tab {
@@ -269,6 +271,7 @@ impl Dashboard {
         f.status = view.status;
         f.statuses = view.statuses;
         f.repo = view.repo;
+        f.worker = view.worker;
         f.action = action;
         f.expanded = false;
         Ok(())

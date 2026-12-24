@@ -16,6 +16,7 @@ mod resources;
 mod run_detail;
 pub(super) mod tasks;
 pub(super) mod upcoming;
+mod workers;
 
 use super::scalar_text;
 pub(super) use attention::needs_action;

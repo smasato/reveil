@@ -179,7 +179,7 @@ enum Page {
     Tasks,
     Schedule,
     Runs,
-    History(Option<history::Request>),
+    History(Option<Box<history::Request>>),
     Cleanup,
     Locks,
     Analytics,
@@ -217,12 +217,14 @@ impl Page {
                 Tab::Tasks => Self::Tasks,
                 Tab::Schedule => Self::Schedule,
                 Tab::Runs => Self::Runs,
-                Tab::Insights if app.insight_task.is_some() => Self::History(app.history_refresh()),
+                Tab::Insights if app.insight_task.is_some() => {
+                    Self::History(app.history_refresh().map(Box::new))
+                }
                 Tab::Insights if app.reports.analytics() => Self::Analytics,
                 Tab::Insights => Self::Report,
                 Tab::Cleanup => Self::Cleanup,
                 Tab::Locks => Self::Locks,
-                Tab::History => Self::History(app.history_refresh()),
+                Tab::History => Self::History(app.history_refresh().map(Box::new)),
             }
         })
     }

@@ -51,7 +51,11 @@ A scheduled occurrence appears under the first machine in the task's `workers`. 
 
 Schedule calculates upcoming occurrences from the RRULE and any change to the next occurrence. Overrides whose scheduled time has passed no longer count as upcoming. Scheduled follow-ups appear under **Pending follow-ups** in task details. They do not count toward the launch rate or average duration of recurring runs.
 
-In Overview, **Running & queued** shows each run's machine under **Worker**. During preflight checks that run before a slot is reserved, it shows the machine running the checks. While a run waits to start, including after those checks pass, it shows the machine chosen for the run, marked `(requested)`, or nothing if none was chosen.
+In Overview, **Running & queued** shows each run's machine under **Worker**. During preflight checks that run before a slot is reserved, it shows the machine running the checks, marked `(checks)` if the run was requested on another one, which follows as `(requested)`. While a run waits to start, including after those checks pass, it shows the machine chosen for the run, marked `(requested)`, or nothing if none was chosen.
+
+Runs and History can filter by **Worker** once there is more than one machine. **Not assigned** in Runs and **Not recorded** in History select runs without a machine. Search in Overview, Runs, and History also finds machine names.
+
+If you use delegation, the **Workers** card in Overview shows, on the origin, whether each worker is available, its free slots, lent runs, providers with low usage, and last report. If a worker takes no runs, **Status** says why. **Not reported** marks a worker that an enabled task names but that has not contacted the daemon since it started. On a worker, the card shows the origin, the last contact with it, any connection error, and the runs taken from it. The card is hidden while the daemon is offline.
 
 Queued runs appear in Runs. In a run's **Execution details**, **Trigger** distinguishes recurring runs, runs pulled forward, follow-ups, and other triggers. Select **Needs action** in Runs or History to see only runs that need your attention.
 

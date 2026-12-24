@@ -3,7 +3,7 @@ use super::super::{
     attention::{ActionFilter, Category},
     facets::{StatusFilter, StatusScope, run_status},
     insights::{COUNT_HISTORY_PREFIX, PERIOD_HISTORY, REASON_HISTORY_PREFIX, reason_label},
-    layout, lists, local_time_tz,
+    layout, lists, local_time_tz, workers,
 };
 use super::{Dashboard, Tab};
 use crate::{
@@ -283,8 +283,10 @@ struct Listing {
     limit: usize,
     /// Also true after advancing through a page with no matching runs.
     reading_older: bool,
-    /// Keep a known repo selectable when changing criteria hides its last row.
+    /// Keep a known repo or worker selectable when changing criteria hides its
+    /// last row.
     repos: HashSet<String>,
+    workers: HashSet<String>,
 }
 
 impl Listing {
@@ -299,10 +301,15 @@ impl Listing {
         self.reading_older = false;
     }
 
-    fn remember_repos(&mut self, runs: &[Value]) {
+    fn remember_facets(&mut self, runs: &[Value]) {
         for repo in runs.iter().filter_map(|run| run["repo"].as_str()) {
             if !repo.is_empty() && !self.repos.contains(repo) {
                 self.repos.insert(repo.to_owned());
+            }
+        }
+        for worker in runs.iter().flat_map(workers::names) {
+            if !self.workers.contains(worker) {
+                self.workers.insert(worker.to_owned());
             }
         }
     }
@@ -360,6 +367,7 @@ struct Read {
     criteria: Criteria,
     statuses: StatusFilter,
     repo: String,
+    worker: String,
     action: ActionFilter,
     subset: Option<Arc<Subset>>,
 }
@@ -485,6 +493,7 @@ impl Read {
         let post_filter = self.subset.is_some()
             || self.action != ActionFilter::All
             || !self.repo.is_empty()
+            || !self.worker.is_empty()
             || needs_run_data
             || matches!(self.criteria.agent, Agent::NotStarted);
         let mut reader = HistoryReader::default();
@@ -500,6 +509,7 @@ impl Read {
                 let id = run_id(run);
                 !known.contains(id)
                     && (self.repo.is_empty() || run["repo"].as_str() == Some(self.repo.as_str()))
+                    && workers::matches(run, &self.worker)
                     && (!needs_run_data
                         || self
                             .statuses
@@ -548,6 +558,7 @@ impl Dashboard {
             criteria,
             statuses: filters.statuses.clone(),
             repo: filters.repo.clone(),
+            worker: filters.worker.clone(),
             action: filters.action,
             subset: self.history_ui.subset().cloned(),
         }
@@ -555,7 +566,7 @@ impl Dashboard {
 
     fn replace_history(&mut self, mut page: HistoryPage, limit: usize) {
         let listing = self.history_ui.listing_mut();
-        listing.remember_repos(&page.runs);
+        listing.remember_facets(&page.runs);
         let pending = page.runs.split_off(limit.min(page.runs.len()));
         self.history = Value::Array(page.runs);
         listing.cursor = page.next_cursor;
@@ -726,7 +737,7 @@ impl Dashboard {
                     runs.extend(listing.pending.drain(..from_pending));
                     if fetched {
                         let needed = PAGE_SIZE - from_pending;
-                        listing.remember_repos(&page.runs);
+                        listing.remember_facets(&page.runs);
                         listing.pending = page.runs.split_off(needed.min(page.runs.len())).into();
                         runs.append(&mut page.runs);
                         listing.cursor = page.next_cursor;
@@ -869,13 +880,18 @@ impl Dashboard {
             }
             page = page.child(ui::text(label).tone(Tone::Muted));
         }
-        // In a loaded drilldown only repos actually in the snapshot can match.
-        let repos = listing
-            .repos
-            .iter()
-            .filter(|_| !snapshot)
-            .map(String::as_str);
-        let page = lists::history(page, scope, chips, repos, self.runs(), self.filter(), now);
+        // In a loaded drilldown only what the snapshot holds can match.
+        let repos = listing.repos.iter().map(String::as_str);
+        let workers = listing.workers.iter().map(String::as_str);
+        let facets = lists::RunFacets::new(
+            self.runs(),
+            self.filter(),
+            repos.filter(|_| !snapshot),
+            workers
+                .chain(workers::known(&self.status))
+                .filter(|_| !snapshot),
+        );
+        let page = lists::history(page, scope, chips, facets, self.runs(), self.filter(), now);
         if !snapshot && listing.has_more() {
             page.child(
                 ui::row().child(
@@ -910,6 +926,7 @@ impl Dashboard {
                     criteria,
                     statuses: StatusFilter::All,
                     repo: String::new(),
+                    worker: String::new(),
                     action: ActionFilter::All,
                     subset: subset.map(Arc::new),
                 },
@@ -1065,6 +1082,13 @@ impl Dashboard {
                 path.clone_into(&mut read.repo);
             }
             ("clear-repo", None) => read.repo.clear(),
+            ("worker", Some(value)) => {
+                let Some(worker) = value.as_str() else {
+                    return Ok(true);
+                };
+                worker.clone_into(&mut read.worker);
+            }
+            ("clear-worker", None) => read.worker.clear(),
             _ if StatusScope::History.handles(key) => {
                 if !read.statuses.event(StatusScope::History, event)
                     || read.statuses == self.filter().statuses
@@ -1077,6 +1101,7 @@ impl Dashboard {
         let filters = self.filter_mut();
         filters.statuses.clone_from(&read.statuses);
         filters.repo.clone_from(&read.repo);
+        filters.worker.clone_from(&read.worker);
         filters.action = read.action;
         if !snapshot {
             let limit = self.history_start().1;
@@ -1462,6 +1487,48 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ids(&app), ["right-timeout"]);
+    }
+
+    #[tokio::test]
+    async fn the_worker_filter_reads_past_the_loaded_runs_and_resets() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let mut store = Store::open(&paths.database).unwrap();
+        for (index, (id, worker)) in [
+            ("lent", Some("studio")),
+            ("unrecorded", None),
+            ("latest", Some("mini")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = at(13) + TimeDelta::seconds(index as i64);
+            let mut row = run(id, "job", at, RunStatus::Success);
+            row.worker_id = worker.map(str::to_owned);
+            store.save(&row, "recorded").unwrap();
+        }
+        let mut app = Dashboard {
+            tab: Tab::History,
+            history_filter: Some((None, 1)),
+            ..Dashboard::default()
+        };
+        reload_history(&mut app, &paths).await;
+        assert_eq!(ids(&app), ["latest"]);
+        for (worker, expected) in [("studio", "lent"), (workers::UNRECORDED, "unrecorded")] {
+            history_event(&mut app, &paths, change("worker", json!(worker)))
+                .await
+                .unwrap();
+            assert_eq!(ids(&app), [expected]);
+        }
+        history_event(&mut app, &paths, click("clear-worker"))
+            .await
+            .unwrap();
+        assert_eq!(ids(&app), ["latest"]);
+
+        app.filter_mut().worker = "studio".into();
+        assert!(app.has_active_filters());
+        app.clear_list_filters(&paths);
+        assert!(app.filter().worker.is_empty() && !app.has_active_filters());
     }
 
     #[tokio::test]

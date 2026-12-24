@@ -176,6 +176,7 @@ impl Dashboard {
             || !filter.status.is_empty()
             || filter.statuses.is_active()
             || !filter.repo.is_empty()
+            || !filter.worker.is_empty()
             || filter.action != ActionFilter::All
             || (self.tab == Tab::Tasks && !self.tasks.constraint_filter().is_empty())
             || (self.tab == Tab::Schedule
@@ -212,11 +213,13 @@ impl Dashboard {
         let filter = self.filter_mut();
         let mut reload_history = filter.statuses.is_active()
             || !filter.repo.is_empty()
+            || !filter.worker.is_empty()
             || filter.action != ActionFilter::All;
         filter.clear();
         filter.status.clear();
         filter.statuses = Default::default();
         filter.repo.clear();
+        filter.worker.clear();
         filter.action = ActionFilter::All;
         if self.tab == Tab::Tasks {
             self.tasks.set_constraint_filter("");
@@ -782,6 +785,7 @@ impl Dashboard {
             match control {
                 "clear-status" => self.filter_mut().status.clear(),
                 "clear-repo" => self.filter_mut().repo.clear(),
+                "clear-worker" => self.filter_mut().worker.clear(),
                 "clear-action" => self.filter_mut().action = ActionFilter::All,
                 "clear-constraint" => self.tasks.set_constraint_filter(""),
                 "clear-bucket" => self.upcoming.clear_bucket(),
@@ -925,6 +929,8 @@ impl Dashboard {
                         }
                     } else if e.id.ends_with(".repo") {
                         self.filter_mut().repo = value.to_owned();
+                    } else if self.tab == Tab::Runs && e.id.ends_with(".worker") {
+                        self.filter_mut().worker = value.to_owned();
                     } else if e.id.ends_with(".status") {
                         self.filter_mut().status = value.to_owned();
                     }

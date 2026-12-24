@@ -36,7 +36,7 @@ ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes mini.example \
   '"$HOME/.local/bin/reveil" --json status --worker'
 ```
 
-`reveil worker status` shows the connection on either machine.
+`reveil worker status` and the **Workers** card in [`reveil ui`](dashboard.md) show the connection on either machine.
 
 ### Settings on the worker
 

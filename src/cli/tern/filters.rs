@@ -9,6 +9,7 @@ pub(super) struct Filters {
     pub statuses: StatusFilter,
     pub action: ActionFilter,
     pub repo: String,
+    pub worker: String,
     pub display: Display,
     pub screen: &'static str,
     pub narrow: bool,
