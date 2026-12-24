@@ -17,10 +17,10 @@ use crate::{config::Config, paths::Paths};
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeDelta, Timelike, Utc};
 use clock::{Slice, Week};
 use facets::Facets;
-use layout::{Scale, Zoom};
-use preferences::{Hours, Period, Preferences, Window};
+use layout::{Rows, Scale, Zoom};
+use preferences::{Colour, Hours, Period, Preferences, Window};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     ops::{ControlFlow, Range},
     path::PathBuf,
     rc::Rc,
@@ -41,6 +41,8 @@ const LAST_DATE: NaiveDate = NaiveDate::from_ymd_opt(9999, 12, 31).unwrap();
 struct Source {
     task: String,
     repo: PathBuf,
+    /// The machine that executed a run, or that a plan would run on now.
+    worker: Option<String>,
     kind: Kind,
 }
 
@@ -49,6 +51,9 @@ enum Kind {
         origin: Origin,
         reason: Option<String>,
         estimate: Option<Estimate>,
+        /// Another machine comes first; which one executes the run is only
+        /// known when it starts.
+        prefers: bool,
     },
     Run {
         id: String,
@@ -60,16 +65,25 @@ enum Kind {
 }
 
 impl Source {
-    fn plan(task: &Task, estimate: Option<Estimate>, change: Option<&Override>) -> Rc<Self> {
+    fn plan(
+        task: &Task,
+        estimate: Option<Estimate>,
+        change: Option<&Override>,
+        own: Option<&str>,
+    ) -> Rc<Self> {
+        // Without a worker_id this machine lends nothing.
+        let worker = own.map(|own| task.workers.first().map_or(own, String::as_str));
         Rc::new(Self {
             task: task.id.clone(),
             repo: task.repo.clone(),
+            worker: worker.map(str::to_owned),
             kind: Kind::Plan {
                 origin: change.map_or(Origin::Regular, |o| {
                     Origin::of(o.source_run.as_deref(), o.usage_deferred)
                 }),
                 reason: change.and_then(|o| o.reason.clone()),
                 estimate,
+                prefers: worker != own,
             },
         })
     }
@@ -94,10 +108,18 @@ impl Source {
         filters.matches([
             self.task.as_str(),
             self.repo.to_str().unwrap_or_default(),
+            self.worker.as_deref().unwrap_or_default(),
             self.label(),
         ])
     }
+
+    fn worker_label(&self) -> &str {
+        self.worker.as_deref().unwrap_or(NO_WORKER)
+    }
 }
+
+/// Runs from before machines had an ID.
+const NO_WORKER: &str = "Not recorded";
 
 struct Entry {
     id: String,
@@ -216,6 +238,22 @@ impl Day {
     fn position(&self, id: &str) -> Option<usize> {
         self.matching().position(|e| e.id == id)
     }
+
+    fn rows<'a>(&'a self, visible: &'a [usize]) -> Rows<'a> {
+        Rows {
+            entries: &self.entries,
+            visible,
+        }
+    }
+
+    /// The matching entries of one machine, in wall-clock order.
+    fn of_worker(&self, worker: Option<&str>) -> Vec<usize> {
+        self.visible
+            .iter()
+            .copied()
+            .filter(|&i| self.entries[i].source.worker.as_deref() == worker)
+            .collect()
+    }
 }
 
 struct Position {
@@ -262,6 +300,13 @@ pub(in crate::cli::tern) struct Calendar {
     cols: Option<u32>,
     pinned_minute: Option<u32>,
     palette: view::Palette,
+    /// This machine's `worker_id`.
+    own: Option<String>,
+    /// Every machine that the configuration or the shown runs name.
+    workers: BTreeSet<String>,
+    /// Every machine seen so far. Its position picks its colour, so a colour
+    /// stays through week and filter changes.
+    worker_order: Vec<String>,
     agenda: Option<Agenda>,
     recenter: bool,
 }
@@ -319,6 +364,37 @@ impl Calendar {
             Period::Week | Period::Three if self.agenda.is_none() => 0..self.date_count(),
             _ => self.index()..self.index() + 1,
         }
+    }
+
+    /// With one machine there is nothing to tell apart.
+    fn multi(&self) -> bool {
+        self.workers.len() > 1
+    }
+
+    /// This machine first, then the others by name, then the unrecorded.
+    fn lane_order(&self, worker: Option<&str>) -> (bool, bool) {
+        (worker.is_none(), worker != self.own.as_deref())
+    }
+
+    /// The machines that get a column of their own in each day, this one
+    /// first. A week leaves too little width, as does a narrow window.
+    fn worker_lanes(&self, cols: u32) -> Vec<Option<&str>> {
+        let range = self.range(cols);
+        if !self.multi() || self.period(cols) == Period::Week {
+            return Vec::new();
+        }
+        let shown: BTreeSet<Option<&str>> = self.days[range.clone()]
+            .iter()
+            .flat_map(Day::matching)
+            .map(|entry| entry.source.worker.as_deref())
+            .collect();
+        let mut lanes: Vec<_> = shown.into_iter().collect();
+        lanes.sort_by_key(|worker| self.lane_order(*worker));
+        let width = cols.saturating_sub(view::GUTTER_COLS) as usize / range.len();
+        if lanes.len() < 2 || width / lanes.len() < view::LANE_COLS {
+            lanes.clear();
+        }
+        lanes
     }
 
     fn zoom(&self, cols: u32) -> Zoom {
@@ -396,9 +472,19 @@ impl Calendar {
     fn add_run(&mut self, week: &Week, run: CalendarRun) {
         let end = run.end.unwrap_or(self.now).min(self.now);
         self.palette.reserve(&run.repo);
+        // An occurrence that never started was dropped here.
+        let worker = run.worker.or_else(|| {
+            matches!(run.status, RunStatus::Skipped | RunStatus::Missed)
+                .then(|| self.own.clone())
+                .flatten()
+        });
+        if let Some(worker) = &worker {
+            self.add_worker(worker);
+        }
         let source = Rc::new(Source {
             task: run.task,
             repo: run.repo,
+            worker,
             kind: Kind::Run {
                 id: run.id,
                 segment: run.segment,
@@ -408,6 +494,15 @@ impl Calendar {
             },
         });
         self.push(week, &source, run.start, end);
+    }
+
+    fn add_worker(&mut self, worker: &str) {
+        if !self.workers.contains(worker) {
+            if !self.worker_order.iter().any(|seen| seen == worker) {
+                self.worker_order.push(worker.to_owned());
+            }
+            self.workers.insert(worker.to_owned());
+        }
     }
 
     fn add_plans(
@@ -425,13 +520,14 @@ impl Calendar {
         let after = self
             .now
             .max(week.start - duration - TimeDelta::nanoseconds(1));
-        let regular = Source::plan(task, estimate, None);
+        let own = self.own.clone();
+        let regular = Source::plan(task, estimate, None, own.as_deref());
         scan_task(task, change, after, |at, replaced| {
             if at >= week.end {
                 return ControlFlow::Break(());
             }
             let source = if replaced {
-                &Source::plan(task, estimate, change)
+                &Source::plan(task, estimate, change, own.as_deref())
             } else {
                 &regular
             };
@@ -454,8 +550,18 @@ impl Calendar {
         let window = self.prefs.window();
         let week = dates.during(window.from, window.until);
         let mut errors = Vec::new();
+        self.own.clone_from(&config.settings.worker_id);
+        self.workers.clear();
+        if let Some(own) = self.own.clone() {
+            self.add_worker(&own);
+        }
         for task in config.tasks.values().filter(|t| t.enabled) {
             self.palette.reserve(&task.repo);
+            if self.own.is_some() {
+                for worker in &task.workers {
+                    self.add_worker(worker);
+                }
+            }
         }
         for day in &mut self.days {
             day.entries.clear();
@@ -743,7 +849,9 @@ impl Calendar {
         Effect::Redraw
     }
 
-    fn activate(&mut self, id: &str, count: usize) -> Effect {
+    /// Open an entry, or `count` of them from `id` on. `lane` takes those of
+    /// its machine only.
+    fn activate(&mut self, id: &str, count: usize, lane: bool) -> Effect {
         let Some((index, start)) = self
             .days
             .iter()
@@ -753,13 +861,18 @@ impl Calendar {
             return Effect::None;
         };
         let day = &self.days[index];
-        if count == 0 || count > day.visible.len() - start {
-            return Effect::None;
-        }
         if count > 1 && self.agenda.is_none() {
-            let ids: HashSet<_> = (start..start + count)
-                .map(|i| day.at(i).id.clone())
+            let worker = &day.at(start).source.worker;
+            let ids: HashSet<_> = day
+                .matching()
+                .skip(start)
+                .filter(|entry| !lane || entry.source.worker == *worker)
+                .take(count)
+                .map(|entry| entry.id.clone())
                 .collect();
+            if ids.len() < count {
+                return Effect::None;
+            }
             self.open_agenda();
             if !ids.contains(&self.filters.selected) {
                 id.clone_into(&mut self.filters.selected);
@@ -811,11 +924,11 @@ impl Calendar {
                         self.set_zoom(zoom);
                     }
                     "cal-colour" => {
-                        self.prefs.by_status = match value {
-                            "repo" => false,
-                            "status" => true,
-                            _ => return Effect::None,
+                        let Some(colour) = Colour::ALL.into_iter().find(|c| c.key() == value)
+                        else {
+                            return Effect::None;
                         };
+                        self.prefs.colour = colour;
                         self.save_preferences();
                     }
                     _ => return self.change_hours(key, value),
@@ -824,7 +937,7 @@ impl Calendar {
             Event::Select(s) | Event::Activate(s)
                 if self.agenda.is_some() && s.id.ends_with(".calendar-agenda") =>
             {
-                return self.activate(&s.item, 1);
+                return self.activate(&s.item, 1, false);
             }
             Event::Action(a) => {
                 if let Some((kind, date)) = a
@@ -849,14 +962,14 @@ impl Calendar {
                     return Effect::None;
                 }
                 if let Some(id) = a.act.strip_prefix("calendar-open:") {
-                    return self.activate(id, 1);
+                    return self.activate(id, 1, false);
                 }
-                if let Some((count, id)) = a
-                    .act
-                    .strip_prefix("calendar-more:")
-                    .and_then(|s| s.split_once(':'))
-                {
-                    return self.activate(id, count.parse().unwrap_or_default());
+                for (prefix, lane) in [("calendar-more:", false), ("calendar-lane:", true)] {
+                    if let Some((count, id)) =
+                        a.act.strip_prefix(prefix).and_then(|s| s.split_once(':'))
+                    {
+                        return self.activate(id, count.parse().unwrap_or_default(), lane);
+                    }
                 }
                 if let Some(minute) = a
                     .act

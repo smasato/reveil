@@ -45,6 +45,11 @@
 .cal-axis > button:nth-child(even) { color: var(--t3); }
 .cal-axis > button:hover { color: var(--accent); background-color: var(--l1); }
 .cal-column { position: relative; border-left: 1px solid var(--l2); background: repeating-linear-gradient(to bottom, var(--l1) 0 1px, transparent 1px var(--cal-step)); }
+.cal-split { flex-direction: row; }
+.cal-worker { display: flex; flex-direction: column; flex: 1 1 0; min-width: 0; min-height: 0; height: 100%; }
+.cal-worker + .cal-worker { border-left: 1px dashed var(--l2); }
+.cal-heads { display: flex; min-width: 0; margin: 0 -4px -3px; }
+.cal-head { flex: 1 1 0; min-width: 0; padding: 2px 6px; border-top: 2px solid var(--cal-color); color: var(--cal-color); font-size: 11px; font-weight: 600; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .cal-now { position: absolute; inset: 0; pointer-events: none; }
 .cal-line { background-color: var(--bad); height: 2px; flex-shrink: 0; }
 .cal-space { min-height: 0; }
@@ -61,7 +66,9 @@
 .cal-ink { position: absolute; inset: 0; display: flex; flex-direction: column; pointer-events: none; }
 .cal-stroke { min-height: 2px; border-radius: 2px; border-top: 2px solid var(--cal-color); border-bottom: 0; }
 .cal-stroke.cal-dashed { border-top-style: dashed; }
-.cal-cluster { justify-content: center; background-color: var(--l1); border: 1px solid var(--l2); font-size: 11px; }
+.cal-cluster { position: relative; justify-content: center; background-color: var(--l1); border: 1px solid var(--l2); font-size: 11px; }
+.cal-mix { position: absolute; left: 0; right: 0; bottom: 0; display: flex; height: 3px; }
+.cal-part { background-color: var(--cal-color); }
 .cal-cluster.cal-failed { color: var(--bad); border-left: 3px solid var(--bad); background-color: color-mix(in srgb, var(--bad) 12%, transparent); }
 .cal-cluster.cal-warning { color: light-dark(#975008, #f0ac60); border-left: 3px solid currentColor; }
 .cal-card:hover { background-color: color-mix(in srgb, var(--accent) 15%, transparent); }

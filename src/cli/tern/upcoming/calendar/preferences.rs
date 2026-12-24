@@ -1,6 +1,6 @@
 use super::{Calendar, Effect, Paths, facets::Facets, layout::Zoom};
 use crate::cli::tern::{facets::Repositories, layout, save_state};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::{fs, os::unix::fs::DirBuilderExt, path::Path};
 use tern_sdk::ui::{self, SelectOption, Tone};
@@ -31,6 +31,51 @@ pub(super) enum Hours {
     All,
     Work,
     Custom,
+}
+
+/// What the colour of an entry stands for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Colour {
+    #[default]
+    Repo,
+    Status,
+    Worker,
+}
+
+impl Colour {
+    pub const ALL: [Self; 3] = [Self::Repo, Self::Status, Self::Worker];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Repo => "repo",
+            Self::Status => "status",
+            Self::Worker => "worker",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Repo => "Repository",
+            Self::Status => "Status",
+            Self::Worker => "Worker",
+        }
+    }
+}
+
+/// Views saved before `Worker` hold `by_status`, a boolean.
+fn colour<'de, D: Deserializer<'de>>(value: D) -> Result<Colour, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        ByStatus(bool),
+        Colour(Colour),
+    }
+    Ok(match Saved::deserialize(value)? {
+        Saved::ByStatus(true) => Colour::Status,
+        Saved::ByStatus(false) => Colour::Repo,
+        Saved::Colour(colour) => colour,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,7 +124,8 @@ pub(super) struct Preferences {
     pub period: Period,
     pub zooms: [Zoom; 3],
     pub facets: Facets,
-    pub by_status: bool,
+    #[serde(alias = "by_status", deserialize_with = "colour")]
+    pub colour: Colour,
     pub hours: Hours,
     pub custom: Window,
 }
@@ -274,15 +320,18 @@ impl Calendar {
                     .key("cal-colour")
                     .label("Color")
                     .size(ui::Size::Sm)
-                    .value(if self.prefs.by_status {
-                        "status"
-                    } else {
-                        "repo"
-                    })
-                    .options(vec![
-                        SelectOption::new("repo", "Repository"),
-                        SelectOption::new("status", "Status"),
-                    ]),
+                    .value(self.prefs.colour.key())
+                    .options(
+                        Colour::ALL
+                            .into_iter()
+                            .filter(|&colour| {
+                                colour != Colour::Worker
+                                    || self.multi()
+                                    || self.prefs.colour == colour
+                            })
+                            .map(|colour| SelectOption::new(colour.key(), colour.label()))
+                            .collect::<Vec<_>>(),
+                    ),
             );
         }
         row

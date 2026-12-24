@@ -41,6 +41,14 @@ After three or more consecutive no-change reports, **Recommendations** suggests 
 
 ## Schedule, Runs, pending approvals, and Timeline
 
+When runs execute on [more than one machine](delegation.md), **Schedule › Calendar** tells the machines apart:
+
+- **Day** and **3 Days** give each machine its own column if the window is wide enough. **Week** does not.
+- **Color › Worker** colors entries by machine and shows how the time divides between them. A strip under each group shows the machines in it.
+- **Worker** filters by machine. **Not recorded** covers runs from before the machine had a `worker_id`.
+
+A scheduled occurrence appears under the first machine in the task's `workers`. The machine is chosen when the run starts, so it can still run elsewhere. Skipped and missed occurrences appear under the machine that scheduled them.
+
 Schedule calculates upcoming occurrences from the RRULE and any change to the next occurrence. Overrides whose scheduled time has passed no longer count as upcoming. Scheduled follow-ups appear under **Pending follow-ups** in task details. They do not count toward the launch rate or average duration of recurring runs.
 
 Queued runs appear in Runs. In a run's **Execution details**, **Trigger** distinguishes recurring runs, runs pulled forward, follow-ups, and other triggers. Select **Needs action** in Runs or History to see only runs that need your attention.

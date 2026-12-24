@@ -1,7 +1,7 @@
 //! Reserve a line for a short entry's label without adding those pixels to
 //! its measured duration. Positions are fractions of the displayed window.
 
-use super::Day;
+use super::Entry;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
@@ -95,6 +95,7 @@ pub(super) struct Scale {
 }
 
 pub(super) struct Block {
+    /// Positions among the entries that were laid out.
     pub rows: Range<usize>,
     pub top: f64,
     pub bottom: f64,
@@ -107,8 +108,20 @@ pub(super) struct Band {
     pub lanes: Vec<Vec<Block>>,
 }
 
-impl Day {
-    pub(super) fn bands(&self, scale: Scale, limit: usize) -> Vec<Band> {
+/// Entries of a day to lay out side by side: all that match, or those of one
+/// machine. `visible` holds their indices in wall-clock order.
+#[derive(Clone, Copy)]
+pub(super) struct Rows<'a> {
+    pub entries: &'a [Entry],
+    pub visible: &'a [usize],
+}
+
+impl<'a> Rows<'a> {
+    pub fn at(self, index: usize) -> &'a Entry {
+        &self.entries[self.visible[index]]
+    }
+
+    pub fn bands(self, scale: Scale, limit: usize) -> Vec<Band> {
         let mut bands = Vec::<Band>::new();
         let limit = limit.max(1);
         let line = f64::from(LABEL_PX) / f64::from(scale.height.max(LABEL_PX));
@@ -191,7 +204,7 @@ impl Day {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Entry, Kind, Origin, Slice, Source};
+    use super::super::{Day, Entry, Kind, Origin, Slice, Source};
     use super::*;
     use chrono::{DateTime, Utc};
     use std::rc::Rc;
@@ -200,10 +213,12 @@ mod tests {
         let source = Rc::new(Source {
             task: "check".into(),
             repo: "/repo".into(),
+            worker: None,
             kind: Kind::Plan {
                 origin: Origin::Regular,
                 reason: None,
                 estimate: None,
+                prefers: false,
             },
         });
         let at = DateTime::<Utc>::UNIX_EPOCH;
@@ -276,7 +291,9 @@ mod tests {
         let position =
             |minute| (fraction(minute) - fraction(start)) / (fraction(end) - fraction(start));
         let day = markers((start..510).map(position));
-        let bands = day.bands(Zoom::Pct200.scale(start, end, 0), 1);
+        let bands = day
+            .rows(&day.visible)
+            .bands(Zoom::Pct200.scale(start, end, 0), 1);
         assert_eq!(rows(&bands), [0..9, 9..19, 19..29, 29..39, 39..49]);
     }
 
@@ -285,7 +302,7 @@ mod tests {
         let day = markers((0..60).flat_map(|minute| [f64::from(minute) / 60.; 2]));
         for (zoom, group) in [(Zoom::Pct300, 5), (Zoom::Pct400, 5), (Zoom::Pct600, 2)] {
             let scale = zoom.scale(0, 60, 0);
-            let bands = day.bands(scale, 2);
+            let bands = day.rows(&day.visible).bands(scale, 2);
             let group_rows = group * 2;
             assert!(
                 rows(&bands)
@@ -306,7 +323,7 @@ mod tests {
     fn a_single_lane_does_not_turn_tight_overlaps_into_a_daylong_block() {
         let day = markers((0..60).map(|minute| f64::from(minute) / 60.));
         let scale = Zoom::Pct600.scale(0, 60, 0);
-        let bands = day.bands(scale, 1);
+        let bands = day.rows(&day.visible).bands(scale, 1);
         assert!(bands.iter().all(|band| band.lanes.len() == 1));
         assert!(bands.windows(2).all(|pair| pair[0].bottom <= pair[1].top));
         assert!(rows(&bands).into_iter().flatten().eq(0..60));
@@ -319,7 +336,8 @@ mod tests {
     fn a_marker_near_the_window_end_keeps_a_label_inside_the_grid() {
         let position = 0.99;
         let scale = Zoom::default().scale(480, 540, 0);
-        let bands = markers([position]).bands(scale, 1);
+        let day = markers([position]);
+        let bands = day.rows(&day.visible).bands(scale, 1);
         let block = &bands[0].lanes[0][0];
         assert_eq!(block.bottom, 1.);
         assert!(block.top < position);
@@ -329,7 +347,8 @@ mod tests {
     #[test]
     fn overlapping_marker_targets_use_separate_lanes() {
         let scale = Zoom::Pct100.scale(0, 60, 0);
-        let bands = markers([0., 0.25]).bands(scale, 2);
+        let day = markers([0., 0.25]);
+        let bands = day.rows(&day.visible).bands(scale, 2);
         let [band] = bands.as_slice() else {
             panic!("targets less than 24 pixels apart must share a band");
         };
@@ -342,7 +361,8 @@ mod tests {
     #[test]
     fn a_one_minute_window_still_has_space_for_its_card() {
         let scale = Zoom::Pct67.scale(1439, 1440, 0);
-        let bands = markers([0.5]).bands(scale, 1);
+        let day = markers([0.5]);
+        let bands = day.rows(&day.visible).bands(scale, 1);
         let block = &bands[0].lanes[0][0];
         assert!((block.bottom - block.top) * f64::from(scale.height) >= f64::from(LABEL_PX));
         assert_eq!((block.top, block.bottom), (0., 1.));
@@ -354,7 +374,7 @@ mod tests {
         for fit_px in [0, 8] {
             let scale = Zoom::Fit.scale(482, 491, fit_px);
             assert_eq!(scale.height, fit_px);
-            let bands = day.bands(scale, 1);
+            let bands = day.rows(&day.visible).bands(scale, 1);
             assert_eq!(bands.len(), 1);
             assert_eq!(bands[0].lanes.len(), 1);
             assert_eq!((bands[0].top, bands[0].bottom), (0., 1.));

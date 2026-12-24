@@ -1,11 +1,28 @@
-use super::{Entry, Filters, Kind, Source};
-use crate::cli::tern::facets::{Repositories, Status, StatusCounts, StatusFilter, StatusScope};
+use super::{Entry, Filters, Kind, NO_WORKER, Source};
+use crate::cli::tern::{
+    facets::{Repositories, Status, StatusCounts, StatusFilter, StatusScope},
+    layout,
+};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
-use tern_sdk::{Event, ui};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
+use tern_sdk::{
+    Event,
+    ui::{self, SelectOption},
+};
 
 const REPO: &str = "cal-repo";
 const REPO_CHIP: &str = "cal-chip-repo";
+const WORKER: &str = "cal-worker";
+const WORKER_CHIP: &str = "cal-chip-worker";
+/// Picks the runs without a recorded machine. Not a valid `worker_id`.
+const UNRECORDED: &str = "-";
+
+fn worker_name(pick: &str) -> &str {
+    if pick == UNRECORDED { NO_WORKER } else { pick }
+}
 
 fn status(kind: &Kind) -> Status {
     match *kind {
@@ -19,6 +36,8 @@ fn status(kind: &Kind) -> Status {
 pub(super) struct Facets {
     status: StatusFilter,
     repo: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker: Option<String>,
 }
 
 impl Facets {
@@ -26,8 +45,15 @@ impl Facets {
         self.repo.as_deref().is_none_or(|repo| repo == path)
     }
 
+    fn matches_worker(&self, worker: Option<&str>) -> bool {
+        self.worker
+            .as_deref()
+            .is_none_or(|pick| pick == worker.unwrap_or(UNRECORDED))
+    }
+
     pub(super) fn matches(&self, source: &Source) -> bool {
         self.matches_repo(&source.repo)
+            && self.matches_worker(source.worker.as_deref())
             && self.status.matches(
                 status(&source.kind),
                 matches!(source.kind, Kind::Run { running: true, .. }),
@@ -35,7 +61,7 @@ impl Facets {
     }
 
     pub(super) fn active(&self) -> bool {
-        self.repo.is_some() || self.status.is_active()
+        self.repo.is_some() || self.worker.is_some() || self.status.is_active()
     }
 
     pub(super) fn event(&mut self, event: &Event) -> bool {
@@ -47,6 +73,19 @@ impl Facets {
                 if action.act == "click" && action.id.rsplit('.').next() == Some(REPO_CHIP) =>
             {
                 self.repo = None;
+                true
+            }
+            Event::Action(action)
+                if action.act == "click" && action.id.rsplit('.').next() == Some(WORKER_CHIP) =>
+            {
+                self.worker = None;
+                true
+            }
+            Event::Change(change) if change.id.rsplit('.').next() == Some(WORKER) => {
+                let Some(value) = change.value.as_str() else {
+                    return false;
+                };
+                self.worker = (!value.is_empty()).then(|| value.to_owned());
                 true
             }
             Event::Change(change) if change.id.rsplit('.').next() == Some(REPO) => {
@@ -68,6 +107,12 @@ impl Facets {
         if let Some(repo) = self.repo.as_deref().and_then(Path::to_str) {
             chips.push(repos.chip(REPO_CHIP, repo));
         }
+        if let Some(worker) = &self.worker {
+            chips.push(
+                layout::chip(WORKER_CHIP, &format!("Worker: {}", worker_name(worker)))
+                    .title("Remove worker filter"),
+            );
+        }
         chips
     }
 
@@ -76,8 +121,10 @@ impl Facets {
         row: ui::Row<()>,
         entries: impl Iterator<Item = &'a Entry>,
         search: &Filters,
+        multi: bool,
     ) -> (ui::Row<()>, Repositories<'a>) {
         let mut counts = StatusCounts::default();
+        let mut workers: BTreeSet<&str> = self.worker.as_deref().into_iter().collect();
         let selected = self
             .repo
             .as_deref()
@@ -89,16 +136,39 @@ impl Facets {
                 if !source.matches(search) {
                     return None;
                 }
+                let worker = source.worker.as_deref();
                 if self.matches_repo(&source.repo) {
-                    counts[status(&source.kind).index()] += 1;
+                    workers.insert(worker.unwrap_or(UNRECORDED));
+                    if self.matches_worker(worker) {
+                        counts[status(&source.kind).index()] += 1;
+                    }
                 }
-                source.repo.to_str()
+                self.matches_worker(worker)
+                    .then(|| source.repo.to_str())
+                    .flatten()
             }),
             selected,
         );
-        let row = row
+        let mut row = row
             .child(self.status.selector(StatusScope::Calendar, &counts))
             .child(repos.selector(REPO, selected).aria("Calendar repository"));
+        if multi || self.worker.is_some() {
+            let mut options = vec![SelectOption::new("", "All")];
+            options.extend(
+                workers
+                    .into_iter()
+                    .map(|worker| SelectOption::new(worker, worker_name(worker))),
+            );
+            row = row.child(
+                ui::select()
+                    .key(WORKER)
+                    .label("Worker")
+                    .aria("Calendar worker")
+                    .size(ui::Size::Sm)
+                    .value(self.worker.as_deref().unwrap_or_default())
+                    .options(options),
+            );
+        }
         (row, repos)
     }
 }
@@ -129,6 +199,7 @@ mod tests {
         Source {
             task: task.into(),
             repo: repo.into(),
+            worker: None,
             kind: Kind::Run {
                 id: task.into(),
                 segment: 0,
@@ -163,10 +234,12 @@ mod tests {
         .map(|origin| Source {
             task: "check".into(),
             repo: "/work/repo".into(),
+            worker: None,
             kind: Kind::Plan {
                 origin,
                 reason: None,
                 estimate: None,
+                prefers: false,
             },
         });
         pick(&mut facets, STATUS, "scheduled");
@@ -303,7 +376,7 @@ mod tests {
         pick(&mut facets, REPO, "/left/repo");
         pick(&mut facets, STATUS, "toggle:failed");
         let row: ui::Node<()> = facets
-            .controls(ui::row(), entries.iter(), &search("build"))
+            .controls(ui::row(), entries.iter(), &search("build"), false)
             .0
             .into();
         let [status, repo] = row.child_nodes() else {
@@ -317,7 +390,7 @@ mod tests {
         );
 
         let row: ui::Node<()> = facets
-            .controls(ui::row(), entries.iter(), &search("remote"))
+            .controls(ui::row(), entries.iter(), &search("remote"), false)
             .0
             .into();
         let [status, repo] = row.child_nodes() else {

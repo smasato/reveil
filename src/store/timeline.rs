@@ -21,6 +21,8 @@ pub(crate) struct CalendarRun {
     pub repo: PathBuf,
     pub status: RunStatus,
     pub segment: u32,
+    /// The machine that executed it. `None` without a recorded one.
+    pub worker: Option<String>,
     pub start: DateTime<Utc>,
     pub end: Option<DateTime<Utc>>,
 }
@@ -840,6 +842,7 @@ mod tests {
             repo: resumed.repo.clone(),
             status,
             segment,
+            worker: None,
             start: minute(start),
             end: Some(minute(end)),
         };
@@ -865,6 +868,7 @@ mod tests {
         let mut crossing = launched("crossing", "old-task", minute(-10), 30 * 60);
         crossing.manual = true;
         crossing.repo = PathBuf::from("/old-repo");
+        crossing.worker_id = Some("studio".into());
         store.save(&crossing, "finished").unwrap();
         for other in [
             launched("ends-at-midnight", "job", minute(-15), 15 * 60),
@@ -882,6 +886,7 @@ mod tests {
                 repo: crossing.repo,
                 status: RunStatus::Success,
                 segment: 0,
+                worker: Some("studio".into()),
                 start: minute(-10),
                 end: Some(minute(20)),
             }]
@@ -953,6 +958,7 @@ mod tests {
             repo: stopped.repo.clone(),
             status: RunStatus::Interrupted,
             segment: 0,
+            worker: None,
             start: base(),
             end: None,
         };
@@ -999,6 +1005,7 @@ mod tests {
             repo: stopped.repo.clone(),
             status: RunStatus::Interrupted,
             segment: 0,
+            worker: None,
             start: minute(20),
             end: None,
         };

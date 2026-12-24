@@ -9,10 +9,12 @@ fn source(estimate: Option<Estimate>) -> Rc<Source> {
     Rc::new(Source {
         task: "check".into(),
         repo: "/repo".into(),
+        worker: None,
         kind: Kind::Plan {
             origin: Origin::Regular,
             reason: None,
             estimate,
+            prefers: false,
         },
     })
 }
@@ -31,7 +33,9 @@ fn concurrent_runs_share_width_only_while_they_overlap() {
         );
     }
     calendar.refilter(false);
-    let bands = calendar.days[0].bands(calendar.scale(160), 3);
+    let bands = calendar.days[0]
+        .rows(&calendar.days[0].visible)
+        .bands(calendar.scale(160), 3);
     assert_eq!(bands.len(), 2);
     assert_eq!(bands[0].lanes.len(), 2);
     assert_eq!(bands[0].lanes[1][0].rows, 1..2);
@@ -55,7 +59,8 @@ fn dense_markers_open_only_the_group_and_keep_day_pagination_separate() {
     calendar.refilter(false);
     let day = calendar.day();
     let groups = |day: &Day, scale| {
-        day.bands(scale, 3)
+        day.rows(&day.visible)
+            .bands(scale, 3)
             .into_iter()
             .flat_map(|band| band.lanes.into_iter().flatten())
             .map(|block| block.rows)
@@ -195,6 +200,7 @@ fn live_time_stops_at_now_and_skips_contribute_no_slot_time() {
                 repo: "/tmp".into(),
                 status,
                 segment: 0,
+                worker: None,
                 start: week.start,
                 end,
             },
@@ -206,6 +212,163 @@ fn live_time_stops_at_now_and_skips_contribute_no_slot_time() {
     assert_eq!(calendar.run_row(&calendar.day().at(1).id), Some("skip"));
     let view = calendar.view(ui::col(), 80, now);
     assert!(View::new().main(view).plain(80).contains("35m actual"));
+}
+
+/// Two machines on one Monday: this one, `mini`, and `studio`.
+fn two_machines() -> (Week, Calendar) {
+    let week = monday();
+    let mut calendar = Calendar {
+        focus: Some(week.first),
+        now: week.end,
+        own: Some("mini".into()),
+        ..Default::default()
+    };
+    calendar.add_worker("mini");
+    for (id, worker, status) in [
+        ("a", Some("mini"), RunStatus::Success),
+        ("b", Some("studio"), RunStatus::Success),
+        ("c", Some("mini"), RunStatus::Success),
+        ("d", Some("studio"), RunStatus::Failed),
+        ("old", None, RunStatus::Success),
+        ("skip", None, RunStatus::Skipped),
+    ] {
+        calendar.add_run(
+            &week,
+            CalendarRun {
+                id: id.into(),
+                task: format!("task-{id}"),
+                repo: "/tmp".into(),
+                status,
+                segment: 0,
+                worker: worker.map(str::to_owned),
+                start: week.start,
+                end: Some(if status == RunStatus::Skipped {
+                    week.start
+                } else {
+                    week.start + TimeDelta::minutes(10)
+                }),
+            },
+        );
+    }
+    calendar.refilter(false);
+    (week, calendar)
+}
+
+#[test]
+fn each_machine_gets_a_column_where_there_is_room() {
+    let (week, mut calendar) = two_machines();
+    assert!(calendar.worker_lanes(200).is_empty(), "a week stays whole");
+    calendar.prefs.period = Period::Day;
+    assert_eq!(
+        calendar.worker_lanes(120),
+        [Some("mini"), Some("studio"), None]
+    );
+    assert!(calendar.worker_lanes(40).is_empty());
+    calendar.prefs.period = Period::Three;
+    assert!(calendar.worker_lanes(100).is_empty());
+    assert_eq!(calendar.worker_lanes(130).len(), 3);
+    calendar.prefs.period = Period::Day;
+    let text = View::new()
+        .main(calendar.view(ui::col(), 120, week.end))
+        .plain(120);
+    for head in ["mini · 20m", "studio · 20m", "Not recorded · 10m"] {
+        assert!(text.contains(head), "{head}: {text}");
+    }
+
+    // The entries of the other machines between the two do not join the group.
+    let day = calendar.day();
+    let first = day.of_worker(Some("studio"))[0];
+    let id = day.entries[first].id.clone();
+    assert_eq!(
+        calendar.event(&click(&format!("calendar-lane:3:{id}"))),
+        Effect::None
+    );
+    assert_eq!(
+        calendar.event(&click(&format!("calendar-lane:2:{id}"))),
+        Effect::Redraw
+    );
+    let shown: Vec<_> = calendar
+        .day()
+        .matching()
+        .map(|entry| entry.source.task.as_str())
+        .collect();
+    assert_eq!(shown, ["task-b", "task-d"]);
+}
+
+#[test]
+fn the_worker_filter_covers_unrecorded_runs_and_counts_skips_where_they_were_decided() {
+    let (week, mut calendar) = two_machines();
+    let shown = |calendar: &Calendar| -> Vec<String> {
+        calendar
+            .day()
+            .matching()
+            .map(|entry| entry.source.task.clone())
+            .collect()
+    };
+    calendar.event(&change("cal-worker", "mini"));
+    assert_eq!(shown(&calendar), ["task-a", "task-c", "task-skip"]);
+    calendar.event(&change("cal-worker", "-"));
+    assert_eq!(shown(&calendar), ["task-old"]);
+    let text = View::new()
+        .main(calendar.view(ui::col(), 160, week.end))
+        .plain(160);
+    assert!(text.contains("Worker: Not recorded"), "{text}");
+    assert!(calendar.has_filters());
+    calendar.event(&button_click("cal-chip-worker"));
+    assert!(!calendar.has_filters());
+    assert_eq!(shown(&calendar).len(), 6);
+}
+
+#[test]
+fn a_plan_names_the_machine_it_prefers_without_promising_it() {
+    let week = monday();
+    let config = crate::config::parse(
+        r#"
+[settings]
+worker_id = "mini"
+[tasks.lent]
+repo = "/tmp"
+base_branch = "main"
+enabled = true
+timezone = "UTC"
+prompt = "Check"
+dtstart = "2026-12-07T01:00:00"
+rrule = "FREQ=DAILY;COUNT=1"
+workers = ["studio"]
+"#,
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(None, Some(dir.path().join("state"))).unwrap();
+    let mut calendar = Calendar {
+        focus: Some(week.first),
+        ..Default::default()
+    };
+    calendar.reload(
+        &paths,
+        &config,
+        &BTreeMap::new(),
+        &Estimates::default(),
+        week.start - TimeDelta::days(1),
+    );
+    calendar.move_by(0);
+    let text = View::new()
+        .main(calendar.view(ui::col(), 160, week.start))
+        .plain(160);
+    assert!(text.contains(" · prefers studio"), "{text}");
+}
+
+#[test]
+fn a_view_saved_before_worker_colours_keeps_its_colour() {
+    for (saved, colour) in [
+        (serde_json::json!({"by_status": true}), Colour::Status),
+        (serde_json::json!({"by_status": false}), Colour::Repo),
+        (serde_json::json!({"colour": "worker"}), Colour::Worker),
+    ] {
+        let mut calendar = Calendar::default();
+        calendar.apply_view_settings(&saved).unwrap();
+        assert_eq!(calendar.prefs.colour, colour);
+    }
 }
 
 fn change(key: &str, value: &str) -> Event {
@@ -298,6 +461,7 @@ fn day_counts_open_exact_clipped_segments_and_restore_the_grid_cursor() {
                 repo: repo.into(),
                 status,
                 segment,
+                worker: None,
                 start: hour(from),
                 end: Some(hour(end)),
             },
@@ -391,6 +555,7 @@ fn group_alerts_and_slot_totals_follow_status_repo_search_and_agenda() {
                 repo: repo.into(),
                 status,
                 segment: 0,
+                worker: None,
                 start,
                 end: Some(if status == RunStatus::Skipped {
                     start
@@ -563,7 +728,7 @@ rrule = "FREQ=HOURLY"
     assert!(calendar.invalid_window.is_none());
     let mut restored = Calendar::default();
     load(&mut restored);
-    assert!(restored.prefs.by_status);
+    assert!(restored.prefs.colour == Colour::Status);
     assert_eq!(restored.prefs.facets, calendar.prefs.facets);
     assert!(restored.prefs.facets.active());
     assert_eq!(

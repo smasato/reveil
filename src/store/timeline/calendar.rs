@@ -3,7 +3,7 @@ use eyre::{Context, Result};
 use rusqlite::params;
 use std::path::PathBuf;
 
-use super::super::{Store, decode_status, decode_time, encode_time};
+use super::super::{Store, decode_status, decode_time, encode_time, run_column};
 use super::{CalendarRun, SEGMENTS, closed_slots};
 use crate::model::RunStatus;
 
@@ -11,8 +11,7 @@ use crate::model::RunStatus;
 // started_at, so use the first start (or creation) to bound older segments.
 // Keep the SQL bounds inclusive at microsecond precision; filter exactly
 // against the caller's window when emitting each interval.
-const RUNS: &str = "SELECT id, task_id, repo, status, segment, scheduled_at, \
-     started_at, finished_at, awaiting_stop FROM runs \
+const RUNS: &str = "FROM runs \
      WHERE (status IN ('skipped', 'missed') AND scheduled_at BETWEEN ?1 AND ?2) \
         OR (status NOT IN ('queued', 'skipped', 'missed') \
          AND COALESCE(first_started_at, CASE WHEN segment > 0 THEN created_at ELSE started_at END) <= ?2 \
@@ -33,7 +32,11 @@ impl Store {
         }
         let mut runs = self
             .conn
-            .prepare_cached(RUNS)
+            .prepare_cached(&format!(
+                "SELECT id, task_id, repo, status, segment, scheduled_at, started_at, \
+                 finished_at, awaiting_stop, {} {RUNS}",
+                run_column("worker_id", &self.missing_columns)
+            ))
             .wrap_err("prepare calendar runs query")?;
         let mut segments = self
             .conn
@@ -63,6 +66,7 @@ impl Store {
                         repo: PathBuf::from(row.get_ref(2)?.as_str()?),
                         status,
                         segment,
+                        worker: row.get(9)?,
                         start,
                         end,
                     });
