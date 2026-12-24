@@ -1127,6 +1127,44 @@ rrule = "FREQ=DAILY;COUNT=1"
     }
 
     #[test]
+    fn running_and_queued_names_each_worker_when_known() {
+        let now = "2026-12-13T12:00:00Z".parse().unwrap();
+        let overview = Overview::default();
+        let render = |runs: Value| {
+            View::new()
+                .main(overview.view(
+                    ui::col(),
+                    &json!({"runs": runs}),
+                    &Filters::default(),
+                    now,
+                    true,
+                ))
+                .plain(160)
+        };
+        let text = render(json!([
+            {"id": "a", "task_id": "lent", "status": "working", "worker_id": "studio"},
+            {"id": "b", "task_id": "local", "status": "working", "worker_id": "mini"},
+            {"id": "c", "task_id": "pinned", "status": "queued", "requested_worker": "studio"},
+            {"id": "d", "task_id": "open", "status": "queued"},
+        ]));
+        let row = |task: &str| text.lines().find(|line| line.contains(task)).unwrap();
+        assert!(text.contains("Worker"), "{text}");
+        assert!(row("lent").contains("studio"), "{text}");
+        assert!(row("local").contains("mini"), "{text}");
+        assert!(row("pinned").contains("studio (requested)"), "{text}");
+        assert!(
+            !row("open").contains("studio") && !row("open").contains("mini"),
+            "{text}"
+        );
+
+        let single = render(json!([{"id": "a", "task_id": "local", "status": "working"}]));
+        assert!(
+            single.contains("local") && !single.contains("Worker"),
+            "{single}"
+        );
+    }
+
+    #[test]
     fn pr_checks_that_need_a_human_are_not_counted_as_waiting_for_merge() {
         let now = "2026-12-13T12:00:00Z".parse().unwrap();
         let overview = Overview::default();
