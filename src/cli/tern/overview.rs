@@ -515,7 +515,7 @@ impl Overview {
             TextCell::new(status_label(state)).dot(run_tone(state))
         };
         let since = timestamp(&run["started_at"]).or_else(|| timestamp(&run["created_at"]));
-        TableRow::new(run["id"].as_str().unwrap_or_default())
+        let row = TableRow::new(run["id"].as_str().unwrap_or_default())
             .menu("Open details")
             .cell("task", task)
             .cell("state", state)
@@ -530,7 +530,11 @@ impl Overview {
                     .get(task)
                     .and_then(|s| s.model.as_deref())
                     .unwrap_or(EMPTY),
-            )
+            );
+        match lists::worker_cell(run) {
+            Some(worker) => row.cell("worker", worker),
+            None => row,
+        }
     }
 
     fn live_group(
@@ -547,7 +551,7 @@ impl Overview {
             card = card.end(layout::card_link("View in Runs", "all-attention"));
         }
         let table = if group == Group::Active {
-            ui::table()
+            let table = ui::table()
                 .col(
                     Column::new("task", "Task")
                         .grow(1.)
@@ -566,7 +570,12 @@ impl Overview {
                     runs.iter()
                         .map(|run| self.active_row(status, run, now))
                         .collect::<Vec<_>>(),
-                )
+                );
+            if runs.iter().any(|run| lists::worker_cell(run).is_some()) {
+                table.col(Column::new("worker", "Worker").priority(3.7))
+            } else {
+                table
+            }
         } else {
             lists::run_table(runs.iter().copied(), "No matching runs", true, now)
         };

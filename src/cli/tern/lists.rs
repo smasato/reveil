@@ -124,7 +124,7 @@ pub(in crate::cli::tern) fn run_filter_event(f: &mut Filters, event: &Event) -> 
 }
 
 /// The machine that executed the run, or the one it was requested on.
-fn worker_cell(run: &Value) -> Option<TextCell> {
+pub(super) fn worker_cell(run: &Value) -> Option<TextCell> {
     let name = |key: &str| run[key].as_str().filter(|name| !name.is_empty());
     match (name("worker_id"), name("requested_worker")) {
         (Some(worker), _) => Some(TextCell::new(worker)),

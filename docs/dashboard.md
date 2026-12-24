@@ -51,6 +51,8 @@ A scheduled occurrence appears under the first machine in the task's `workers`. 
 
 Schedule calculates upcoming occurrences from the RRULE and any change to the next occurrence. Overrides whose scheduled time has passed no longer count as upcoming. Scheduled follow-ups appear under **Pending follow-ups** in task details. They do not count toward the launch rate or average duration of recurring runs.
 
+In Overview, **Running & queued** shows each run's machine under **Worker**. During preflight checks that run before a slot is reserved, it shows the machine running the checks. While a run waits to start, including after those checks pass, it shows the machine chosen for the run, marked `(requested)`, or nothing if none was chosen.
+
 Queued runs appear in Runs. In a run's **Execution details**, **Trigger** distinguishes recurring runs, runs pulled forward, follow-ups, and other triggers. Select **Needs action** in Runs or History to see only runs that need your attention.
 
 Overview and Runs show waits for a response in Tern, the scope and reason for launch pauses, and tasks with configuration problems. Before resuming launches, check which tasks or repositories are affected.
