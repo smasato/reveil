@@ -800,8 +800,7 @@ impl Overview {
                         .iter()
                         .map(|(task, reason)| (task.as_str(), reason.as_str())),
                 )
-            })
-            .children(operations::notifications(status, now, online));
+            });
         let searching = !f.text().trim().is_empty();
         if (online || !focused) && shown == 0 && (focused || searching) {
             page = page.child(layout::no_matches("No matching runs or tasks").frame(true));
@@ -1116,53 +1115,6 @@ rrule = "FREQ=DAILY;COUNT=1"
             overview.task_row(&status, &f, now, &f.selected),
             Some((task, None))
         );
-    }
-
-    #[test]
-    fn notification_delivery_reports_last_attempts_without_rendering_raw_errors() {
-        let now = "2026-12-13T12:00:00Z".parse().unwrap();
-        let overview = Overview::default();
-        let render = |status: &Value| {
-            View::new()
-                .main(overview.view(
-                    ui::col(),
-                    status,
-                    &Filters::default(),
-                    now,
-                    !status.is_null(),
-                ))
-                .plain(160)
-        };
-        assert!(!render(&Value::Null).contains("Test notification"));
-        let idle = render(&json!({"outbox": {"pending": 0, "retrying": 0, "failed": 0}}));
-        assert!(idle.contains("Test notification"));
-        assert!(!idle.contains("0 failed"));
-
-        let status = json!({
-            "outbox": {
-                "pending": 2, "retrying": 3, "failed": 1,
-                "next_retry_at": "2026-12-13T12:05:00Z",
-                "last_success_at": "2026-12-13T11:59:00Z",
-                "last_failure_at": "2026-12-13T11:58:00Z",
-                "last_failure_kind": "permission_denied",
-                "last_error": "private delivery options"
-            }
-        });
-        let text = render(&status);
-        for expected in [
-            "Notification delivery",
-            "2 pending",
-            "3 retrying",
-            "1 failed (last 24h)",
-            "Next retry:",
-            "in 5m",
-            "Last success:",
-            "Last failure · Permission denied:",
-            "2m ago",
-        ] {
-            assert!(text.contains(expected), "{expected}: {text}");
-        }
-        assert!(!text.contains("private delivery options"));
     }
 
     #[test]

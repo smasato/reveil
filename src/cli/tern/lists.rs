@@ -556,8 +556,10 @@ pub(super) fn runs(
     page = page
         .children(operations::observation(value, now))
         .children(operations::dispatch_suspensions(value, now, interactive))
-        .children(operations::task_config_errors(value))
-        .children(operations::notifications(value, now, interactive));
+        .children(operations::task_config_errors(value));
+    if standalone {
+        page = page.children(operations::notifications(value, now));
+    }
     page = match filters {
         Some(f) => {
             let summary = layout::summary([
@@ -790,7 +792,6 @@ mod tests {
         let now = REPORTED.parse().unwrap();
         let status = json!({
             "dispatch_suspended": "Tern did not answer",
-            "outbox": {"pending": 2},
         });
         let filters = Filters::default();
         let render = |interactive| {
@@ -799,10 +800,46 @@ mod tests {
                 .plain(200)
         };
         let live = render(true);
-        assert!(live.contains("[Resume dispatch]") && live.contains("[Test notification]"));
+        assert!(live.contains("[Resume dispatch]"));
         let offline = render(false);
-        assert!(offline.contains("Tern did not answer") && offline.contains("2 pending"));
-        assert!(!offline.contains("[Resume dispatch]") && !offline.contains("[Test notification]"));
+        assert!(offline.contains("Tern did not answer"));
+        assert!(!offline.contains("[Resume dispatch]"));
+    }
+
+    #[test]
+    fn notification_delivery_appears_only_in_cli_status_without_raw_errors() {
+        let now = "2026-12-13T12:00:00Z".parse().unwrap();
+        let status = json!({
+            "outbox": {
+                "pending": 2, "retrying": 3, "failed": 1,
+                "next_retry_at": "2026-12-13T12:05:00Z",
+                "last_success_at": "2026-12-13T11:59:00Z",
+                "last_failure_at": "2026-12-13T11:58:00Z",
+                "last_failure_kind": "permission_denied",
+                "last_error": "private delivery options"
+            }
+        });
+        let render = |filters: Option<&Filters>| {
+            View::new()
+                .main(runs(ui::col(), &status, filters, now, true))
+                .plain(160)
+        };
+        let text = render(None);
+        for expected in [
+            "Notification delivery",
+            "2 pending",
+            "3 retrying",
+            "1 failed (last 24h)",
+            "Next retry:",
+            "in 5m",
+            "Last success:",
+            "Last failure · Permission denied:",
+            "2m ago",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        assert!(!text.contains("private delivery options"));
+        assert!(!render(Some(&Filters::default())).contains("Notification delivery"));
     }
 
     #[test]

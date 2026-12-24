@@ -16,7 +16,9 @@ On shutdown, the daemon waits up to 2 seconds for delivery. Unsent notifications
 
 ## Check delivery and send a test notification
 
-In `reveil ui`, **Notification delivery** in Overview and Runs shows pending notifications and recent delivery results. Select **Test notification** and confirm to send the same single test notification as `reveil doctor --test-notification`. The daemon does not retry test notifications automatically. Diagnostic records do not store notification text or command arguments. You can also check `outbox` in `reveil --json status`.
+In a Tern terminal, `reveil status` shows pending notifications and recent delivery results under **Notification delivery**. For the individual fields, check `outbox` in `reveil --json status`. Diagnostic records do not store notification text or command arguments.
+
+To send a single test notification, run `reveil doctor --test-notification`, or choose **Send test notification** from **Quick open** in Overview or Runs of `reveil ui` and confirm. The daemon does not retry test notifications automatically.
 
 | Field | Meaning |
 | --- | --- |

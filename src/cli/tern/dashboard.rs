@@ -1414,12 +1414,12 @@ mod tests {
         )
         .unwrap();
         let mut app = Dashboard::default();
-        let test_button = "main.browser.list.notification-delivery.end.test-notification";
-        app.handle(&paths, click(test_button)).await.unwrap();
+        let send = || click_control(operations::TEST_NOTIFICATION);
+        app.handle(&paths, send()).await.unwrap();
         assert!(app.pending.is_none());
 
         app.status = json!({"runs":[]});
-        app.handle(&paths, click(test_button)).await.unwrap();
+        app.handle(&paths, send()).await.unwrap();
         let view = app.view(160);
         assert!(view.plain(160).contains("Send one sample notification"));
         drop(view);

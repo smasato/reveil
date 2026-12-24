@@ -403,14 +403,7 @@ pub(super) fn failure_label(kind: &Value) -> Option<&'static str> {
     })
 }
 
-pub(super) fn notifications(
-    status: &Value,
-    now: DateTime<Utc>,
-    interactive: bool,
-) -> Option<ui::Card<()>> {
-    if status.is_null() {
-        return None;
-    }
+pub(super) fn notifications(status: &Value, now: DateTime<Utc>) -> Option<ui::Card<()>> {
     let outbox = &status["outbox"];
     let next = timestamp(&outbox["next_retry_at"]);
     let success = timestamp(&outbox["last_success_at"]);
@@ -428,15 +421,10 @@ pub(super) fn notifications(
     })
     .peekable();
     let has_counts = counts.peek().is_some();
-    let has_health =
-        has_counts || next.is_some() || success.is_some() || failure.is_some() || kind.is_some();
-    if !interactive && !has_health {
+    if !has_counts && next.is_none() && success.is_none() && failure.is_none() && kind.is_none() {
         return None;
     }
     let mut card = layout::card("Notification delivery", Icon::Bell).key("notification-delivery");
-    if !has_health {
-        card = card.meta("No delivery activity recorded");
-    }
     if has_counts {
         card = card.child(layout::toolbar().children(counts));
     }
@@ -460,17 +448,6 @@ pub(super) fn notifications(
         } else {
             Tone::Muted
         }));
-    }
-    if interactive {
-        card = card.end(
-            layout::toolbar().child(
-                ui::button("Test notification")
-                    .key(TEST_NOTIFICATION)
-                    .icon(Icon::Bell)
-                    .title("Send one sample notification from the daemon")
-                    .on_click(()),
-            ),
-        );
     }
     Some(card)
 }

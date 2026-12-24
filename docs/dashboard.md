@@ -53,7 +53,7 @@ Schedule calculates upcoming occurrences from the RRULE and any change to the ne
 
 Queued runs appear in Runs. In a run's **Execution details**, **Trigger** distinguishes recurring runs, runs pulled forward, follow-ups, and other triggers. Select **Needs action** in Runs or History to see only runs that need your attention.
 
-Overview and Runs show waits for a response in Tern, the scope and reason for launch pauses, tasks with configuration problems, and notification delivery status. Before resuming launches, check which tasks or repositories are affected.
+Overview and Runs show waits for a response in Tern, the scope and reason for launch pauses, and tasks with configuration problems. Before resuming launches, check which tasks or repositories are affected.
 
 The **Timeline** in run details lets you follow the original run and its scheduled [follow-ups](scheduling/continuity.md#schedule-a-follow-up) as one case. You can trace back to the original run even if you open the timeline from a later run.
 
