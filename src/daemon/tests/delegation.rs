@@ -398,9 +398,22 @@ async fn an_interrupted_run_never_starts_over() {
         finished_at: Some(Utc::now()),
         ..starting
     };
+    // The origin goes down before it has recorded the end.
+    let result_path = engine.record(&run.id).unwrap().result_path;
+    std::fs::create_dir_all(&result_path).unwrap();
+    let unrecorded = Progress {
+        report: Some("{}".into()),
+        ..stopped.clone()
+    };
+    let failed = engine.worker_sync(request(0, vec![unrecorded]), Utc::now());
+    assert!(failed.is_err());
+    std::fs::remove_dir(&result_path).unwrap();
+    engine.recover().await.unwrap();
+    assert_eq!(engine.record(&run.id).unwrap().status, RunStatus::Starting);
     for _ in 0..2 {
         sync(&mut engine, 0, vec![stopped.clone()]);
     }
+    assert!(!engine.store.loans().unwrap()[&run.id].stop);
     assert_eq!(
         engine.record(&run.id).unwrap().status,
         RunStatus::Interrupted

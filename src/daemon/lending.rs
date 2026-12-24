@@ -590,15 +590,17 @@ impl Engine {
         loan.published |= progress.published;
         loan.contact = now;
         let interrupted = loan.stop;
-        loan.stop &= progress.paused || progress.status.holds_slot();
-        let stop = loan.stop;
         self.put_loan(&run.id, loan)?;
         if run.released {
             self.end_loan(&run.id)?;
             return Ok(Order::Settled);
         }
         if progress.paused {
-            return Ok(if stop { Order::Stop } else { Order::Keep });
+            return Ok(if interrupted {
+                Order::Stop
+            } else {
+                Order::Keep
+            });
         }
         let ended = progress
             .status
@@ -629,7 +631,16 @@ impl Engine {
             self.end_loan(&run.id)?;
             return Ok(Order::Settled);
         }
-        Ok(if stop { Order::Stop } else { Order::Keep })
+        if interrupted && progress.status.holds_slot() {
+            return Ok(Order::Stop);
+        }
+        if interrupted && let Some(mut loan) = self.lending.loans.get(&run.id).cloned() {
+            // Only now is the end recorded here. Forgetting the interruption
+            // earlier would let a crash in between start the run over.
+            loan.stop = false;
+            self.put_loan(&run.id, loan)?;
+        }
+        Ok(Order::Keep)
     }
 
     /// Copy the worker's state into the run here. A repeated report changes
