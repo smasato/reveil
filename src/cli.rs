@@ -770,6 +770,9 @@ struct StatusCmd {
     /// With --json --worker, stream one JSON line every five seconds.
     #[usage(long)]
     watch: bool,
+    /// With --json --worker, also name the running tasks and how long they have run.
+    #[usage(long)]
+    tasks: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1122,7 +1125,7 @@ async fn execute(cli: Cli) -> Result<()> {
             if !json || cmd.estimate_load || cmd.group_by.is_some() {
                 bail!("schedule --worker requires --json and only accepts --next");
             }
-            let snapshot = fleet::local_snapshot(&paths, Some(&cmd.next)).await?;
+            let snapshot = fleet::local_snapshot(&paths, Some(&cmd.next), false).await?;
             outln!("{snapshot}");
             Ok(())
         }
@@ -1151,12 +1154,15 @@ async fn execute(cli: Cli) -> Result<()> {
             if cmd.watch && !cmd.worker {
                 bail!("status --watch requires --worker");
             }
+            if cmd.tasks && !cmd.worker {
+                bail!("status --tasks requires --worker");
+            }
             if cmd.worker {
                 if !json {
                     bail!("status --worker requires --json");
                 }
                 loop {
-                    let snapshot = fleet::local_snapshot(&paths, None).await?;
+                    let snapshot = fleet::local_snapshot(&paths, None, cmd.tasks).await?;
                     outln!("{snapshot}");
                     if !cmd.watch || STDOUT_CLOSED.load(Ordering::Relaxed) {
                         return Ok(());

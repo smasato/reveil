@@ -1,0 +1,72 @@
+[widget]
+fleet = "全端末の要対応、実行枠、実行中のタスク"
+worker = "{id} の要対応、実行枠、実行中のタスク、委譲"
+
+[section]
+attention = "対応"
+slots = "実行枠"
+workers = "端末"
+running = "実行中"
+delegation = "委譲"
+
+[kind]
+recovery = "復旧待ち"
+needs_reply = "返信待ち"
+manual_review = "手動レビュー"
+check_unavailable = "確認できない PR"
+pr_closed = "閉じられた PR"
+unclassified = "未分類"
+other = "その他"
+merging = "マージ待ち"
+
+[card]
+none = "なし"
+oldest = "{count} · 最長 {age}"
+online = "{online} / {total} 接続中"
+status = "状態"
+queued = "順番待ち"
+preflight = "事前チェック"
+needs_action = "要対応 {count}"
+last_sample = "最終取得 {age}前"
+reconnected = "再接続 {count} 回"
+takes_from = "{id} から"
+lends_to = "{id} へ"
+runs = "{count} 件"
+low_usage = "{id} の残量が少ない"
+more = "ほか {count} 行"
+
+[room]
+offline = "オフライン"
+full = "受入不可（満杯）"
+more = "受入可 {count}"
+paused = "受入不可（{reason}）"
+
+[reason]
+on_battery = "電池で動作中"
+config_error = "設定エラー"
+waiting_for_tern = "Tern の応答待ち"
+paused = "停止中"
+
+[issue]
+config_error = "設定エラー"
+suspended = "起動停止中"
+backend_uncertain = "Tern の応答待ち"
+partial = "一部停止中"
+retrying = "通知を再送中"
+
+[problem]
+connecting = "接続中"
+invalid_response = "応答が不正"
+daemon_offline = "デーモン停止"
+worker_id_mismatch = "端末 ID の不一致"
+invalid_identity = "端末 ID が不正"
+invalid_counts = "件数が不正"
+disconnected = "切断"
+read_failed = "読み取り失敗"
+cli_unavailable = "CLI を実行できない"
+stale = "更新が途絶"
+
+[notice]
+new = "新しく {count} 件の対応が必要です"
+worker = "{id}: {text}"
+workers = "{text}（{count} 台）"

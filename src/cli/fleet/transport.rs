@@ -13,7 +13,7 @@ use tokio::io::AsyncReadExt;
 
 /// The Tern plugin reads the same file with this limit.
 const MAX_CONFIG_BYTES: u64 = 65536;
-/// Five summary rows leave 27 rows in a Tern widget card.
+/// The Tern plugin has the same limit.
 const MAX_WORKERS: usize = 27;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 // Up to 366 days of hourly forecasts, including both partial boundary hours.
@@ -54,6 +54,20 @@ struct Entry {
     local: bool,
     ssh: Option<String>,
     binary: Option<String>,
+    // Only the Tern plugin uses these. They are checked here so that both
+    // readers accept the same files.
+    #[serde(rename = "icon")]
+    _icon: Option<Icon>,
+    #[serde(default, rename = "tasks")]
+    _tasks: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Icon {
+    Server,
+    Monitor,
+    Laptop,
 }
 
 /// Read the workers listed in `fleet.json` beside the configuration file.
@@ -85,6 +99,7 @@ fn parse(text: &str) -> Result<Vec<Worker>> {
             local,
             ssh,
             binary,
+            ..
         } = entry;
         ensure!(
             valid_id(&id),
@@ -187,7 +202,9 @@ pub(super) async fn probe(
         return Err(INVALID_REQUEST);
     }
     if worker.ssh.is_none() {
-        return match tokio::time::timeout(PROBE_TIMEOUT, super::local_snapshot(paths, next)).await {
+        return match tokio::time::timeout(PROBE_TIMEOUT, super::local_snapshot(paths, next, false))
+            .await
+        {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(_)) => Err(LOCAL_UNAVAILABLE),
             Err(_) => Err(TIMED_OUT),
@@ -316,7 +333,7 @@ mod tests {
         let workers = parse(
             r#"[
                 { "id": "mini", "local": true },
-                { "id": "studio", "ssh": "studio.example" },
+                { "id": "studio", "ssh": "studio.example", "icon": "monitor", "tasks": true },
                 { "id": "lab", "local": false, "ssh": "me@lab.example", "binary": "/opt/homebrew/bin/reveil" }
             ]"#,
         )
@@ -461,6 +478,8 @@ mod tests {
             r#"[{"id":"a","ssh":["h"]}]"#,
             // A misspelled key must not silently fall back to the default path.
             r#"[{"id":"a","ssh":"h","binay":"/bin/reveil"}]"#,
+            r#"[{"id":"a","local":true,"icon":"rocket"}]"#,
+            r#"[{"id":"a","local":true,"tasks":"yes"}]"#,
             r#"[{"id":"a","local":true}] trailing"#,
         ] {
             assert!(parse(text).is_err(), "{text}");

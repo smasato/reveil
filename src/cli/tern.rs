@@ -181,6 +181,20 @@ fn worker_snapshot_at(status: &Value, now: DateTime<Utc>) -> Result<Value> {
     Ok(snapshot)
 }
 
+/// The tasks of the runs that hold a slot on this machine, and for how many
+/// seconds. A snapshot has them only on request: task names may be private.
+pub(super) fn running_tasks(status: &Value, now: DateTime<Utc>) -> Vec<Value> {
+    items(&status["runs"])
+        .iter()
+        .filter(|run| run["holds_slot"] == true)
+        .map(|run| {
+            let since = timestamp(&run["started_at"]);
+            let secs = since.map_or(0, |at| u64::try_from((now - at).num_seconds()).unwrap_or(0));
+            serde_json::json!({"task": run["task_id"], "secs": secs})
+        })
+        .collect()
+}
+
 /// Since when the run has waited for a human: its report or failure, the
 /// oldest pending approval of a live wait, or else its last change.
 fn action_since(run: &Value) -> Option<DateTime<Utc>> {
@@ -317,6 +331,27 @@ fn worker_snapshot_separates_borrowed_runs_and_hides_why_a_worker_is_paused() {
     assert_eq!(snapshot["workers"][1]["unavailable"], "paused");
     assert_eq!(snapshot["workers"][2]["unavailable"], "on battery");
     assert!(!snapshot.to_string().contains("private"));
+}
+
+#[test]
+fn running_tasks_are_named_only_on_request_and_only_where_they_run() {
+    use serde_json::json;
+    let status = json!({"runs": [
+        {"id": "a", "task_id": "docs-review", "status": "working", "holds_slot": true,
+            "started_at": "2030-04-07T09:00:00Z", "summary": "private"},
+        {"id": "b", "task_id": "lent", "status": "working", "holds_slot": false,
+            "started_at": "2030-04-07T09:00:00Z"},
+        {"id": "c", "task_id": "ahead", "status": "starting", "holds_slot": true,
+            "started_at": "2030-04-07T09:10:00Z"},
+        {"id": "d", "task_id": "waiting", "status": "queued", "holds_slot": false},
+    ]});
+    let now = "2030-04-07T09:05:00Z".parse().unwrap();
+    assert_eq!(
+        json!(running_tasks(&status, now)),
+        json!([{"task": "docs-review", "secs": 300}, {"task": "ahead", "secs": 0}])
+    );
+    let plain = worker_snapshot(&status).unwrap().to_string();
+    assert!(!plain.contains("docs-review"));
 }
 
 #[test]

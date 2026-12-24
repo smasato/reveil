@@ -19,9 +19,18 @@ local function validId(id)
 		and string.match(id, "^[a-z][a-z0-9-]*$") ~= nil
 end
 
-local function localCommand()
+local ICONS = { "server", "monitor", "laptop" }
+
+-- Task names cross the connection only for a worker that fleet.json opts in.
+local function watching(command, tasks)
+	for _, word in { "--json", "status", "--worker", "--watch" } do table.insert(command, word) end
+	if tasks then table.insert(command, "--tasks") end
+	return command
+end
+
+local function localCommand(tasks)
 	local installed = home .. "/.local/bin/reveil"
-	return { if tern.fs.exists(installed) then installed else "reveil", "--json", "status", "--worker", "--watch" }
+	return watching({ if tern.fs.exists(installed) then installed else "reveil" }, tasks)
 end
 
 local function remoteCommand(entry)
@@ -31,39 +40,42 @@ local function remoteCommand(entry)
 	if binary then
 		assert(type(binary) == "string" and string.match(binary, "^/[%w_./-]+$"), "Expected an absolute reveil path")
 	end
-	return {
+	return watching({
 		"/usr/bin/ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes",
 		"-oForwardAgent=no", "-oConnectTimeout=5", "-oServerAliveInterval=5", "-oServerAliveCountMax=2",
-		"--", entry.ssh, "exec", binary or '"$HOME/.local/bin/reveil"', "--json", "status", "--worker", "--watch",
-	}
+		"--", entry.ssh, "exec", binary or '"$HOME/.local/bin/reveil"',
+	}, entry.tasks)
 end
 
 if configured then
 	local entries = tern.json.decode(tern.fs.read(fleetPath, 65536))
-	-- Five summary rows leave 27 rows in a Tern widget card.
 	assert(type(entries) == "table" and #entries >= 1 and #entries <= 27, "Expected 1–27 workers in fleet.json")
 	local ids, destinations = {}, {}
 	for _, entry in ipairs(entries) do
 		assert(validId(entry.id) and not ids[entry.id], "Invalid or duplicate worker id")
 		local localWorker = entry["local"] == true
 		assert(localWorker ~= (entry.ssh ~= nil), "Specify either local or ssh for each worker")
+		assert(entry.icon == nil or table.find(ICONS, entry.icon), "Expected icon server, monitor or laptop")
+		assert(entry.tasks == nil or type(entry.tasks) == "boolean", "Expected true or false for tasks")
 		local destination = entry.ssh or true
 		assert(not destinations[destination], "Duplicate worker destination")
 		ids[entry.id], destinations[destination] = true, true
 		table.insert(workers, {
-			id = entry.id, problem = "Connecting", reconnects = 0, remote = not localWorker,
-			command = if localWorker then localCommand() else remoteCommand(entry),
+			id = entry.id, icon = entry.icon or "server", problem = "connecting", reconnects = 0,
+			remote = not localWorker,
+			command = if localWorker then localCommand(entry.tasks) else remoteCommand(entry),
 		})
 	end
 else
 	-- Only explicitly configured workers pin the identity returned by the daemon.
-	workers[1] = { name = "Local", problem = "Connecting", reconnects = 0, command = localCommand() }
+	workers[1] = { name = "Local", problem = "connecting", reconnects = 0, command = localCommand(false) }
 end
 
 local STYLES = { "text", "bar", "ring" }
 tern.chrome.widget("fleet", {
 	name = "Reveil Fleet",
-	description = "All workers: runs that need action, online workers and execution slots",
+	description = tern.i18n.t("widget.fleet"),
+	icon = "server",
 	styles = STYLES,
 	render = function() return fleetView end,
 })
@@ -72,7 +84,8 @@ if configured then
 	for _, worker in workers do
 		tern.chrome.widget(worker.id, {
 			name = `Reveil {worker.id}`,
-			description = `Runs that need action, slots and lent runs on {worker.id}`,
+			description = tern.i18n.t("widget.worker", { id = worker.id }),
+			icon = worker.icon,
 			styles = STYLES,
 			render = function() return worker.view end,
 		})
@@ -122,6 +135,18 @@ local function actionable(s)
 	if type(tokens) ~= "table" or #tokens ~= action then return false end
 	for index = 1, action do
 		if type(tokens[index]) ~= "string" then return false end
+	end
+	return true
+end
+
+-- The tasks that hold a slot, when they were asked for.
+local function named(s)
+	if s.running == nil then return true end
+	if type(s.running) ~= "table" then return false end
+	for _, run in s.running do
+		if type(run) ~= "table" or type(run.task) ~= "string" or #run.task > 200 or not count(run.secs) then
+			return false
+		end
 	end
 	return true
 end
@@ -208,8 +233,9 @@ local function announce(worker, new)
 				other.unannounced = nil
 			end
 		end
-		local text = if total == 1 then "1 new run needs action" else `{total} new runs need action`
-		text = if from == 1 then `Worker {label}: {text}` else `{text} on {from} workers`
+		local text = tern.i18n.t("notice.new", { count = total })
+		text = if from == 1 then tern.i18n.t("notice.worker", { id = label, text = text })
+			else tern.i18n.t("notice.workers", { text = text, count = from })
 		-- As the daemon hands over its own notices: the text is an argument, never script source.
 		pcall(tern.process.run, {
 			"/usr/bin/osascript", "-e", "on run argv",
@@ -228,22 +254,22 @@ local function accept(worker, line)
 	end
 	local ok, s = pcall(tern.json.decode, line)
 	if not ok or type(s) ~= "table" or type(s.online) ~= "boolean" then
-		return unavailable(worker, "Invalid response")
+		return unavailable(worker, "invalid_response")
 	end
-	if not s.online then return unavailable(worker, "Daemon offline") end
-	if worker.id and s.worker_id ~= worker.id then return unavailable(worker, "Worker ID mismatch") end
+	if not s.online then return unavailable(worker, "daemon_offline") end
+	if worker.id and s.worker_id ~= worker.id then return unavailable(worker, "worker_id_mismatch") end
 	if (s.worker_id and not validId(s.worker_id)) or (s.worker_name and type(s.worker_name) ~= "string") then
-		return unavailable(worker, "Invalid identity")
+		return unavailable(worker, "invalid_identity")
 	end
 	for _, key in COUNTS do
-		if not count(s[key]) then return unavailable(worker, "Invalid counts") end
+		if not count(s[key]) then return unavailable(worker, "invalid_counts") end
 	end
 	if s.occupied_preflight_slots ~= nil or s.max_preflight_concurrent ~= nil then
 		if not count(s.occupied_preflight_slots) or not count(s.max_preflight_concurrent) then
-			return unavailable(worker, "Invalid counts")
+			return unavailable(worker, "invalid_counts")
 		end
 	end
-	if not actionable(s) or not delegated(s) then return unavailable(worker, "Invalid counts") end
+	if not actionable(s) or not delegated(s) or not named(s) then return unavailable(worker, "invalid_counts") end
 	-- A worker's own daemon announces its runs on its machine. Only the runs of
 	-- remote workers are unheard of here.
 	if worker.remote and macos then
@@ -263,13 +289,13 @@ local function start(worker)
 		stdout = function(line) accept(worker, line) end,
 		exit = function(result)
 			worker.child = nil
-			unavailable(worker, if result.status == 255 then "Disconnected" else "Read failed")
+			unavailable(worker, if result.status == 255 then "disconnected" else "read_failed")
 		end,
 	})
 	if ok then
 		worker.child = child
 	else
-		unavailable(worker, "CLI unavailable")
+		unavailable(worker, "cli_unavailable")
 	end
 end
 
@@ -281,7 +307,7 @@ local function tick()
 		if not worker.child then
 			start(worker)
 		elseif tern.now() - worker.received > 15000 then
-			unavailable(worker, "Stale")
+			unavailable(worker, "stale")
 			worker.child:kill()
 		end
 		-- The age of its last good sample grows while a worker stays unavailable.
@@ -296,5 +322,6 @@ tern.on("unload", function()
 		if worker.child then worker.child:kill() end
 	end
 end)
+tern.on("locale", refresh)
 refresh()
 tick()

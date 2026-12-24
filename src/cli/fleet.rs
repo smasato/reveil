@@ -12,7 +12,12 @@ use tokio::task::JoinSet;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub(super) async fn local_snapshot(paths: &Paths, next: Option<&str>) -> Result<Value> {
+/// `tasks` also names the running tasks, for a reader that may see them.
+pub(super) async fn local_snapshot(
+    paths: &Paths,
+    next: Option<&str>,
+    tasks: bool,
+) -> Result<Value> {
     let Some(status) = ipc::call_opt(paths, Command::Status).await? else {
         return Ok(json!({"online": false, "cli_version": VERSION}));
     };
@@ -23,6 +28,9 @@ pub(super) async fn local_snapshot(paths: &Paths, next: Option<&str>) -> Result<
         return Ok(snapshot);
     }
     let mut snapshot = tern::worker_snapshot(&status)?;
+    if tasks {
+        snapshot["running"] = tern::running_tasks(&status, Utc::now()).into();
+    }
     snapshot["cli_version"] = VERSION.into();
     snapshot["daemon_version"] = status["daemon_version"].clone();
     Ok(snapshot)

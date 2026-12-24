@@ -40,7 +40,21 @@ ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes studio.example \
   '"$HOME/.local/bin/reveil" --json status --worker'
 ```
 
-If the remote executable is elsewhere, specify its absolute path in that entry, for example `"binary": "/opt/homebrew/bin/reveil"`. The JSON Fleet uses does not include prompts, conversations, approval details, or error details.
+If the remote executable is elsewhere, specify its absolute path in that entry, for example `"binary": "/opt/homebrew/bin/reveil"`. The JSON Fleet uses does not include task names unless you turn on `tasks`, and never includes prompts, conversations, approval details, or error details.
+
+Two optional settings change what the widgets show for an entry:
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `icon` | `"server"` | Icon of the machine: `"server"`, `"monitor"`, or `"laptop"` |
+| `tasks` | `false` | List the names and running times of the tasks that are running on that machine. The names cross the connection only for these entries. Update reveil on the Worker before you turn this on |
+
+```json
+[
+  { "id": "mini", "local": true, "icon": "laptop", "tasks": true },
+  { "id": "studio", "ssh": "studio.example", "icon": "monitor", "tasks": true }
+]
+```
 
 After creating or changing `fleet.json`, run `tern plugin reload reveil`. The Widget Bar editor then offers these widgets. Add the ones you want:
 
@@ -49,11 +63,20 @@ After creating or changing `fleet.json`, run `tern plugin reload reveil`. The Wi
 | **Reveil Fleet** (`reveil/fleet`) | All Workers: how many are online, the total of their run slots, and what needs attention |
 | **Reveil mini** (`reveil/mini`), one for each entry | That Worker: its slots, preflight slots, and queue, what needs attention there, and the runs it lends or takes |
 
-Each widget can also show the share of slots in use as a bar or a ring. Choose the style in the editor.
+Each widget can also show the share of slots in use as a bar or a ring. Choose the style in the editor. The widgets follow Tern's language, in English or Japanese.
 
-`Fleet 2/2 online · 1/6` means both Workers are online and one of their six total run slots is in use. Hover over the widget to see the breakdown of items needing attention, the longest wait, merge waits, the queue, and each Worker's status. Workers awaiting recovery appear first. Runs that are only waiting for a merge do not count as warnings.
+The bar shows an icon and the slots in use. `1/6` means one of six run slots is in use. `1/6 · 2` means two runs also need attention. On the widget of a machine that takes lent runs, `+2` means it accepts two more. The icon changes with the most pressing state:
 
-If a Worker [lends runs to another machine](delegation.md), both widgets show what the lender knows about that machine:
+| Icon | Meaning |
+| --- | --- |
+| Bell | Runs need attention |
+| Plug | A Worker does not answer |
+| Warning | A Worker has a problem, such as a configuration error |
+| Pause | The machine takes no lent runs now |
+
+Hover over a widget to see what needs attention with the longest wait, one bar for each run slot, and the running tasks if `tasks` is on. The Fleet card also lists each Worker with its share of slots in use. Workers awaiting recovery appear first. Runs that are only waiting for a merge do not count as warnings.
+
+If a Worker [lends runs to another machine](delegation.md), the card shows what the lender knows about that machine:
 
 - `takes 2 more`: How many more runs it accepts now. This is the smaller of its free slots and what is left of `max_runs`, so it can be lower than the free slots.
 - `takes no runs`: Followed by the reason: `on battery`, `config error`, `waiting for Tern`, or `paused`.
