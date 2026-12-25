@@ -278,7 +278,7 @@ impl Engine {
                 .resource_use(&self.config, holders())
                 .full(task)
                 .is_none()
-            && self.usage_block(task, now).is_none()
+            && !(task.usage_defer && self.usage_block(task, now).is_some())
     }
 
     /// The scarcer of CPU and memory on `machine`, in percent, with a share

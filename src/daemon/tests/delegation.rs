@@ -748,6 +748,9 @@ async fn a_busy_worker_still_takes_what_cannot_start_here() {
     with_usage(&mut engine, &[&task], 0.0, Utc::now() + TimeDelta::hours(1));
     engine.load.current = load(5., 5.);
     assert_eq!(chosen(&engine, &task).as_deref(), Some("studio"));
+    // Low usage does not keep such a task from starting here.
+    task.usage_defer = false;
+    assert_eq!(chosen(&engine, &task), None);
 
     // An idle worker without room gets nothing.
     let (_root, mut engine, task) = balanced(load(90., 90.), load(5., 5.));
