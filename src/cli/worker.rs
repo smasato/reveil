@@ -136,14 +136,24 @@ pub(super) async fn status(paths: &Paths, json: bool) -> Result<()> {
     let status = ipc::call(paths, Command::Status).await?;
     let value = json!({
         "worker_id": status["worker_id"],
+        "load": status["load"],
         "workers": status["workers"],
         "origin": status["origin"],
     });
     emit(json, &value, || print_status(&value))
 }
 
+/// `load` of a machine as `CPU / memory`, unless it is unknown.
+pub(super) fn load_text(load: &Value) -> Option<String> {
+    let (cpu, memory) = (load["cpu"].as_f64()?, load["memory"].as_f64()?);
+    Some(format!("{cpu:.0}% / {memory:.0}%"))
+}
+
 fn print_status(value: &Value) {
     let text = |row: &Value, key: &str| scalar_text(&row[key]);
+    if let Some(load) = load_text(&value["load"]) {
+        outln!("CPU / memory of this machine: {load}");
+    }
     let runs = |row: &Value| row["runs"].as_array().map_or(0, Vec::len).to_string();
     let origin = &value["origin"];
     if origin.is_object() {
@@ -168,13 +178,18 @@ fn print_status(value: &Value) {
                 text(worker, "id"),
                 state.to_owned(),
                 text(worker, "capacity"),
+                load_text(&worker["load"]).unwrap_or_else(|| "-".into()),
                 runs(worker),
                 text(worker, "last_seen_at"),
             ]
         })
         .collect();
     if !rows.is_empty() {
-        print_table(&["WORKER", "STATE", "FREE", "RUNS", "LAST SEEN"], &rows, "");
+        print_table(
+            &["WORKER", "STATE", "FREE", "CPU / MEM", "RUNS", "LAST SEEN"],
+            &rows,
+            "",
+        );
     } else if !origin.is_object() {
         outln!("no worker has reported, and this machine takes no runs from another");
     }

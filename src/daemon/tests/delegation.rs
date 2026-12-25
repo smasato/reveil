@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::delegation::{Link, Order, PROTOCOL, Progress, Reply, Request};
+use crate::model::delegation::{Link, Load, Order, PROTOCOL, Placement, Progress, Reply, Request};
 
 const GRACE: i64 = 3600;
 
@@ -22,6 +22,7 @@ fn request(capacity: usize, runs: Vec<Progress>) -> Request {
         capacity,
         unavailable: None,
         low_providers: Vec::new(),
+        load: None,
         runs,
         refused: BTreeMap::new(),
     }
@@ -659,6 +660,173 @@ async fn a_worker_that_cannot_start_a_run_gives_it_back_for_a_while() {
         engine.awaited_worker(next, &task, Utc::now()).unwrap(),
         None
     );
+}
+
+fn load(cpu: f64, memory: f64) -> Option<Load> {
+    Some(Load { cpu, memory })
+}
+
+/// [`origin`], which compares its own load `own` with the `studio` one.
+fn balanced(own: Option<Load>, studio: Option<Load>) -> (tempfile::TempDir, Engine, Task) {
+    let (root, mut engine, task) = origin();
+    Arc::make_mut(&mut engine.config)
+        .settings
+        .delegation
+        .placement = Placement::Load;
+    engine.load.current = own;
+    report_load(&mut engine, studio);
+    (root, engine, task)
+}
+
+fn report_load(engine: &mut Engine, load: Option<Load>) -> Reply {
+    let report = Request {
+        load,
+        ..request(3, Vec::new())
+    };
+    engine.worker_sync(report, Utc::now()).unwrap()
+}
+
+#[tokio::test]
+async fn the_scarcer_of_cpu_and_memory_decides_where_a_run_goes() {
+    let there = Some("studio".to_owned());
+    for (own, studio, expected) in [
+        (load(20., 40.), load(90., 40.), None),
+        (load(20., 40.), load(10., 95.), None),
+        (load(90., 40.), load(20., 40.), there.clone()),
+        (load(20., 95.), load(60., 40.), there.clone()),
+        // About equal: the order of `workers` decides.
+        (load(20., 40.), load(20., 49.), there.clone()),
+        // Unknown on either side: the same.
+        (None, load(90., 90.), there.clone()),
+        (load(5., 5.), None, there),
+    ] {
+        let (_root, engine, task) = balanced(own, studio);
+        let chosen = engine.willing_worker(&task, Utc::now()).unwrap();
+        assert_eq!(chosen, expected, "{own:?} against {studio:?}");
+    }
+
+    // Named first, this machine gives runs away only when it is busier.
+    for (own, expected) in [(45., None), (80., Some("studio".to_owned()))] {
+        let (_root, engine, mut task) = balanced(load(own, 0.), load(40., 0.));
+        task.workers = vec!["mini".into(), "studio".into()];
+        assert_eq!(engine.willing_worker(&task, Utc::now()).unwrap(), expected);
+    }
+
+    // Without the setting, load does not matter.
+    let (_root, mut engine, task) = balanced(load(0., 0.), load(99., 99.));
+    Arc::make_mut(&mut engine.config)
+        .settings
+        .delegation
+        .placement = Placement::Preferred;
+    assert!(engine.willing_worker(&task, Utc::now()).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_busy_worker_still_takes_what_cannot_start_here() {
+    let busy = || balanced(load(5., 5.), load(90., 90.));
+    let chosen = |engine: &Engine, task: &Task| engine.willing_worker(task, Utc::now()).unwrap();
+
+    let (_root, mut engine, task) = busy();
+    assert_eq!(chosen(&engine, &task), None);
+    Arc::make_mut(&mut engine.config).settings.max_concurrent = 0;
+    assert_eq!(chosen(&engine, &task).as_deref(), Some("studio"));
+
+    let (_root, mut engine, mut task) = busy();
+    task.resources = vec!["tests".into()];
+    let config = Arc::make_mut(&mut engine.config);
+    config.settings.resource_limits.insert("tests".into(), 1);
+    config.tasks.insert(task.id.clone(), task.clone());
+    assert_eq!(chosen(&engine, &task), None);
+    let mut holder = engine.enqueue(&task, Utc::now(), false).unwrap();
+    engine
+        .reserve_slot(&mut holder, &task, None, Utc::now())
+        .unwrap();
+    assert_eq!(chosen(&engine, &task).as_deref(), Some("studio"));
+
+    let (_root, mut engine, mut task) = busy();
+    task.model = Some("anthropic/claude-opus-5-5".into());
+    with_usage(&mut engine, &[&task], 0.0, Utc::now() + TimeDelta::hours(1));
+    engine.load.current = load(5., 5.);
+    assert_eq!(chosen(&engine, &task).as_deref(), Some("studio"));
+
+    // An idle worker without room gets nothing.
+    let (_root, mut engine, task) = balanced(load(90., 90.), load(5., 5.));
+    sync(&mut engine, 0, Vec::new());
+    assert_eq!(chosen(&engine, &task), None);
+}
+
+#[tokio::test]
+async fn a_full_queue_is_spread_before_the_measurements_follow() {
+    let (_root, mut engine, task) = balanced(load(20., 20.), load(20., 20.));
+    let config = Arc::make_mut(&mut engine.config);
+    config.settings.max_concurrent = 4;
+    let tasks: Vec<Task> = (0..4)
+        .map(|n| Task {
+            id: format!("review-{n}"),
+            ..task.clone()
+        })
+        .collect();
+    for task in &tasks {
+        config.tasks.insert(task.id.clone(), task.clone());
+    }
+    for task in &tasks {
+        engine.enqueue(task, Utc::now(), false).unwrap();
+    }
+    let mut report = Request {
+        load: load(20., 20.),
+        ..request(4, Vec::new())
+    };
+    while let Some(lent) = engine
+        .worker_sync(report.clone(), Utc::now())
+        .unwrap()
+        .assignment
+    {
+        report.runs.push(Progress {
+            branch: format!("omp/1-{}", lent.run.task_id),
+            started_at: Some(Utc::now()),
+            ..working(&lent.run)
+        });
+    }
+    let lent = report.runs.len();
+    assert!((1..4).contains(&lent), "{lent} of 4 were lent");
+
+    // Once they have settled, only the measured load counts.
+    let later = Utc::now() + TimeDelta::minutes(6);
+    let reply = engine.worker_sync(report, later).unwrap();
+    assert!(reply.assignment.is_some());
+}
+
+#[tokio::test]
+async fn a_run_follows_the_load_from_queue_to_start() {
+    // The worker became busy after the run began to wait for it.
+    let (_root, mut engine, task) = balanced(load(50., 50.), load(10., 10.));
+    let run = engine.enqueue(&task, Utc::now(), false).unwrap();
+    engine.dispatch().await.unwrap();
+    assert_eq!(engine.record(&run.id).unwrap().status, RunStatus::Queued);
+    let reply = report_load(&mut engine, load(95., 50.));
+    assert!(reply.assignment.is_none());
+    engine.dispatch().await.unwrap();
+    let started = engine.record(&run.id).unwrap();
+    assert_eq!(started.worker_id.as_deref(), Some("mini"));
+
+    // The record of a lent run says what was compared.
+    let (_root, mut engine, task) = balanced(load(50., 50.), load(10., 10.));
+    let run = engine.enqueue(&task, Utc::now(), false).unwrap();
+    let reply = report_load(&mut engine, load(10., 12.));
+    assert_eq!(reply.assignment.unwrap().run.id, run.id);
+    let reasons = event_reasons(&engine, &run);
+    let expected = "run lent to worker studio (load: mini 50%, studio 12%)";
+    assert!(reasons.iter().any(|r| r == expected), "{reasons:?}");
+    let status = engine.status().unwrap();
+    assert_eq!(status["load"]["cpu"], 50.);
+    assert_eq!(status["workers"][0]["load"]["memory"], 12.);
+}
+
+#[test]
+fn a_worker_that_does_not_report_its_load_is_understood() {
+    let mut old = serde_json::to_value(request(1, Vec::new())).unwrap();
+    old.as_object_mut().unwrap().remove("load");
+    assert_eq!(serde_json::from_value::<Request>(old).unwrap().load, None);
 }
 
 /// `studio` as a daemon of its own, with the checkout the task names.

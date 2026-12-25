@@ -387,6 +387,7 @@ impl Engine {
             "occupied_preflight_slots": occupied_preflight,
             "worker_id": config.settings.worker_id,
             "worker_name": config.settings.worker_name,
+            "load": self.load.current,
             "workers": self.worker_status(now),
             "origin": self.link_status(),
             "backend_uncertain": self.backend_uncertain(),

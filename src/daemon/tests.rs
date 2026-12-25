@@ -139,6 +139,7 @@ fn engine_for(paths: Paths, config: Config) -> Engine {
         pulled: HashSet::new(),
         lending: lending::Lending::default(),
         leasing: leasing::Leasing::default(),
+        load: load::Meter::default(),
     };
     stand_in_tern(&mut engine, &root, &tern_state(&root));
     engine

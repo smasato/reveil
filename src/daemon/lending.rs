@@ -6,7 +6,9 @@
 //! execution slot. Only its worker talks to the agent.
 
 use super::*;
-use crate::model::delegation::{Assignment, Order, PROTOCOL, Progress, Reply, Request};
+use crate::model::delegation::{
+    Assignment, Load, Order, PROTOCOL, Placement, Progress, Reply, Request,
+};
 use crate::store::delegation::Loan;
 use std::process::Stdio;
 
@@ -17,6 +19,14 @@ const COOLDOWN: TimeDelta = TimeDelta::minutes(30);
 /// Extra time after the grace period in which a worker stops its agent.
 const RECLAIM_MARGIN: TimeDelta = TimeDelta::minutes(5);
 const RECHECK: TimeDelta = TimeDelta::minutes(5);
+/// A later machine of `workers` must be less busy than an earlier one by more
+/// than this many points, so that small differences do not decide.
+const LOAD_MARGIN: f64 = 10.;
+/// Expected use by a run that started less than [`SETTLING`] ago. Its agent
+/// reads before it builds or tests, so measurements do not show it yet.
+/// Without this, every run of a full queue would go to the same machine.
+const NEW_RUN_LOAD: f64 = 10.;
+const SETTLING: TimeDelta = TimeDelta::minutes(5);
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Limit for all questions about one silent worker, so that rounds started
 /// every [`RECHECK`] never overlap.
@@ -45,6 +55,7 @@ struct Peer {
     capacity: usize,
     unavailable: Option<String>,
     low_providers: Vec<String>,
+    load: Option<Load>,
     /// Tasks the worker could not start, until when they stay here.
     cooldown: HashMap<String, DateTime<Utc>>,
 }
@@ -182,30 +193,152 @@ impl Engine {
         self.willing_worker(task, now)
     }
 
-    /// The preferred worker that would take a run of `task` now, once the
-    /// checks here pass.
+    /// The worker that would take a run of `task` now, once the checks here
+    /// pass, or `None` when the run belongs here.
     pub(super) fn willing_worker(&self, task: &Task, now: DateTime<Utc>) -> Result<Option<String>> {
+        if task.workers.is_empty() {
+            return Ok(None);
+        }
+        if self.config.settings.delegation.placement == Placement::Load {
+            return self.least_busy_worker(task, now);
+        }
         let own = self.config.settings.worker_id.as_deref();
         for worker in &task.workers {
             if Some(worker.as_str()) == own {
                 break;
             }
-            let Some(peer) = self.lending.peers.get(worker) else {
-                continue;
-            };
-            let provider = task.model.as_deref().and_then(usage::provider_of);
-            let willing = peer.online(now)
-                && peer.capacity > 0
-                && peer
-                    .cooldown
-                    .get(&task.id)
-                    .is_none_or(|until| *until <= now)
-                && !provider.is_some_and(|p| peer.low_providers.iter().any(|low| low == p));
-            if willing && self.lent_resources(worker)?.full(task).is_none() {
+            if self.is_willing(worker, task, now)? {
                 return Ok(Some(worker.clone()));
             }
         }
         Ok(None)
+    }
+
+    fn is_willing(&self, worker: &str, task: &Task, now: DateTime<Utc>) -> Result<bool> {
+        let Some(peer) = self.lending.peers.get(worker) else {
+            return Ok(false);
+        };
+        let provider = task.model.as_deref().and_then(usage::provider_of);
+        Ok(peer.online(now)
+            && peer.capacity > 0
+            && peer
+                .cooldown
+                .get(&task.id)
+                .is_none_or(|until| *until <= now)
+            && !provider.is_some_and(|p| peer.low_providers.iter().any(|low| low == p))
+            && self.lent_resources(worker)?.full(task).is_none())
+    }
+
+    /// [`Placement::Load`]: `None` when this machine is the least busy one
+    /// that can start the run, or when no machine can. This machine has its
+    /// place in `workers`, or comes last. A machine whose load is unknown
+    /// neither replaces an earlier one nor is replaced.
+    fn least_busy_worker(&self, task: &Task, now: DateTime<Utc>) -> Result<Option<String>> {
+        let own = self
+            .config
+            .settings
+            .worker_id
+            .as_deref()
+            .unwrap_or_default();
+        let last = (!task.workers.iter().any(|worker| worker == own)).then_some(own);
+        let tracked = self.store.tracked()?;
+        let mut best: Option<(&str, Option<f64>)> = None;
+        for machine in task.workers.iter().map(String::as_str).chain(last) {
+            let able = if machine == own {
+                self.has_room(task, &tracked, now)
+            } else {
+                self.is_willing(machine, task, now)?
+            };
+            if !able {
+                continue;
+            }
+            let load = self.expected_load(machine, &tracked, now);
+            let better = match best {
+                None => true,
+                Some((_, least)) => least
+                    .zip(load)
+                    .is_some_and(|(least, load)| load + LOAD_MARGIN < least),
+            };
+            if better {
+                best = Some((machine, load));
+            }
+        }
+        Ok(best
+            .map(|(machine, _)| machine)
+            .filter(|machine| *machine != own)
+            .map(str::to_owned))
+    }
+
+    /// Whether a run of `task` could start here now.
+    fn has_room(&self, task: &Task, tracked: &[RunRecord], now: DateTime<Utc>) -> bool {
+        let holders = || tracked.iter().filter(|run| self.occupies_slot(run));
+        !self.backend_uncertain()
+            && holders().count() < self.config.settings.max_concurrent
+            && self
+                .resource_use(&self.config, holders())
+                .full(task)
+                .is_none()
+            && self.usage_block(task, now).is_none()
+    }
+
+    /// The scarcer of CPU and memory on `machine`, in percent, with a share
+    /// for each run that started too recently to show.
+    fn expected_load(
+        &self,
+        machine: &str,
+        tracked: &[RunRecord],
+        now: DateTime<Utc>,
+    ) -> Option<f64> {
+        let local = Some(machine) == self.config.settings.worker_id.as_deref();
+        let load = if local {
+            self.load.current
+        } else {
+            self.lending.peers.get(machine)?.load
+        }?;
+        let new = tracked
+            .iter()
+            .filter(|run| {
+                run.status.holds_slot()
+                    && run.started_at.is_some_and(|at| now - at < SETTLING)
+                    && match self.lending.loans.get(&run.id) {
+                        Some(loan) => loan.worker == machine,
+                        None => local,
+                    }
+            })
+            .count();
+        Some(load.cpu.max(load.memory) + new as f64 * NEW_RUN_LOAD)
+    }
+
+    /// Measure this machine while its load decides where runs execute.
+    pub(super) fn measure_load(&mut self) {
+        let settings = &self.config.settings;
+        if settings.worker.is_some() || settings.delegation.placement == Placement::Load {
+            self.load.sample();
+        } else if self.load.current.is_some() {
+            self.load = load::Meter::default();
+        }
+    }
+
+    /// What [`Placement::Load`] compares, for the record of its choice.
+    pub(super) fn describe_loads(&self, now: DateTime<Utc>) -> Result<Option<String>> {
+        if self.config.settings.delegation.placement != Placement::Load {
+            return Ok(None);
+        }
+        let tracked = self.store.tracked()?;
+        let own = self.config.settings.worker_id.iter();
+        let online = self
+            .lending
+            .peers
+            .iter()
+            .filter(|(_, peer)| peer.online(now));
+        let loads: Vec<String> = own
+            .chain(online.map(|(id, _)| id))
+            .map(|id| match self.expected_load(id, &tracked, now) {
+                Some(load) => format!("{id} {load:.0}%"),
+                None => format!("{id} unknown"),
+            })
+            .collect();
+        Ok(Some(loads.join(", ")))
     }
 
     /// Every check that decides whether the run starts has run here.
@@ -323,6 +456,7 @@ impl Engine {
                     "capacity": peer.capacity,
                     "unavailable": peer.unavailable,
                     "low_providers": peer.low_providers,
+                    "load": peer.load,
                     "runs": runs,
                 })
             })
@@ -358,6 +492,7 @@ impl Engine {
                 capacity: request.capacity,
                 unavailable: request.unavailable,
                 low_providers: request.low_providers,
+                load: request.load,
                 cooldown,
             },
         );
@@ -469,6 +604,10 @@ impl Engine {
         worker: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<RunRecord>> {
+        let loads = self
+            .describe_loads(now)?
+            .map(|loads| format!(" (load: {loads})"))
+            .unwrap_or_default();
         let screened = self.take_screened(&run.id);
         run.repo = task.repo.clone();
         run.timeout_secs = task.timeout_secs;
@@ -495,7 +634,7 @@ impl Engine {
             return Ok(None);
         }
         let mut run = self.record(&run.id)?;
-        self.persist(&mut run, &format!("run lent to worker {worker}"))?;
+        self.persist(&mut run, &format!("run lent to worker {worker}{loads}"))?;
         if let Some(peer) = self.lending.peers.get_mut(worker) {
             peer.capacity = peer.capacity.saturating_sub(1);
         }

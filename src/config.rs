@@ -86,7 +86,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use crate::model::delegation::{Link, Policy};
+use crate::model::delegation::{Link, Placement, Policy};
 use crate::model::{Budget, CommandError, ErrorCode, ModelSettings, Reschedule, Settings, Task};
 use crate::usage::{Pull, UsagePolicy, WindowPolicy};
 use explain::{IncludedSnippet, PromptPartKind, Scope, Trace};
@@ -192,6 +192,8 @@ struct RawFile {
 struct RawDelegation {
     grace: Option<RawDuration>,
     shared_locks: Option<Vec<String>>,
+    #[serde(default)]
+    placement: Placement,
 }
 
 /// Where this machine takes runs from.
@@ -933,7 +935,10 @@ pub(crate) fn valid_worker_id(id: &str) -> bool {
 }
 
 fn build_delegation(raw: &RawDelegation) -> Result<Policy> {
-    let mut policy = Policy::default();
+    let mut policy = Policy {
+        placement: raw.placement,
+        ..Policy::default()
+    };
     if let Some(grace) = &raw.grace {
         policy.grace_secs = duration_secs("delegation.grace", grace)?;
         // A worker reports every ten seconds; leave room for a few misses.
@@ -3859,6 +3864,13 @@ dtstart = "2025-01-01T08:00:00"
             5400
         );
         assert!(load("[delegation]\ngrace = '10s'\n").is_err());
+        let placement = |text: &str| load(text).map(|settings| settings.delegation.placement);
+        assert_eq!(placement("").unwrap(), Placement::Preferred);
+        assert_eq!(
+            placement("[delegation]\nplacement = 'load'\n").unwrap(),
+            Placement::Load
+        );
+        assert!(placement("[delegation]\nplacement = 'cpu'\n").is_err());
     }
 
     #[test]

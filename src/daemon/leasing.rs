@@ -362,6 +362,7 @@ impl Engine {
             capacity,
             unavailable,
             low_providers,
+            load: self.load.current,
             runs,
             refused: self.leasing.refused.clone(),
         })

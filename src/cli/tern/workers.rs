@@ -1,5 +1,6 @@
 //! Which machine a run belongs to, and how the machines are doing.
 use super::{EMPTY, items, layout, operations, time_cell, timestamp};
+use crate::cli::worker::load_text;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -141,7 +142,7 @@ pub(super) fn card(
     let workers = items(&status["workers"]);
     let origin = &status["origin"];
     let or_empty = |text: String| if text.is_empty() { EMPTY.into() } else { text };
-    let mut low_usage = false;
+    let (mut low_usage, mut loads) = (false, false);
     let mut rows: Vec<_> = workers
         .iter()
         .map(|worker| {
@@ -159,10 +160,13 @@ pub(super) fn card(
                 .collect::<Vec<_>>()
                 .join(", ");
             low_usage |= !low.is_empty();
+            let load = load_text(&worker["load"]).filter(|_| worker["online"] == true);
+            loads |= load.is_some();
             TableRow::new(id)
                 .cell("worker", id)
                 .cell("state", state(worker))
                 .cell("free", free)
+                .cell("load", load.unwrap_or_else(|| EMPTY.into()))
                 .cell("runs", or_empty(tasks(status, &worker["runs"])))
                 .cell("low", or_empty(low))
                 .cell(
@@ -186,6 +190,7 @@ pub(super) fn card(
                             .title("No contact since the daemon started."),
                     )
                     .cell("free", EMPTY)
+                    .cell("load", EMPTY)
                     .cell("runs", EMPTY)
                     .cell("low", EMPTY)
                     .cell("seen", EMPTY)
@@ -194,7 +199,11 @@ pub(super) fn card(
     if rows.is_empty() && !origin.is_object() {
         return None;
     }
-    let mut card = layout::card("Workers", Icon::Server).key("overview-workers");
+    let mut card = layout::card("Workers", Icon::Server)
+        .key("overview-workers")
+        .children(load_text(&status["load"]).map(|load| {
+            ui::text(format!("CPU / memory of this machine: {load}")).tone(Tone::Muted)
+        }));
     if let Some(from) = name(origin, "origin") {
         let taken = tasks(status, &origin["runs"]);
         card = card
@@ -222,6 +231,9 @@ pub(super) fn card(
                     .priority(3.)
                     .truncate(ui::Truncate::End),
             );
+        if loads {
+            table = table.col(Column::new("load", "CPU / memory").priority(3.7));
+        }
         if low_usage {
             table = table.col(Column::new("low", "Low usage").priority(3.5));
         }
@@ -257,6 +269,7 @@ mod tests {
                 {"id": "laptop", "online": true, "capacity": 7, "unavailable": "not on AC power",
                     "low_providers": [], "runs": []},
                 {"id": "open", "online": true, "capacity": 3, "unavailable": null,
+                    "load": {"cpu": 12.4, "memory": 55.5},
                     "low_providers": ["anthropic"], "runs": []},
                 {"id": "remote", "online": false, "capacity": 8, "unavailable": null,
                     "low_providers": [], "runs": []},
@@ -268,6 +281,7 @@ mod tests {
         assert!(row("laptop").contains("not on AC power") && !row("laptop").contains('7'));
         assert!(row("open").contains("Available") && row("open").contains("anthropic"));
         assert!(row("open").contains('3'), "{text}");
+        assert!(row("open").contains("12% / 56%"), "{text}");
         assert!(row("remote").contains("Offline") && !row("remote").contains('8'));
         assert!(row("unseen").contains("Not reported"));
         assert_eq!(text.matches("open").count(), 1, "{text}");

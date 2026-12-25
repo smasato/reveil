@@ -38,6 +38,7 @@ mod continuity;
 mod freshness;
 mod leasing;
 mod lending;
+mod load;
 mod merged_pr;
 mod outbox;
 mod queries;
@@ -428,6 +429,7 @@ pub async fn run(paths: Paths) -> Result<()> {
         pulled: HashSet::new(),
         lending: lending::Lending::default(),
         leasing: leasing::Leasing::default(),
+        load: load::Meter::default(),
     };
     let result = async {
         engine.recover().await?;
@@ -513,6 +515,7 @@ pub async fn run(paths: Paths) -> Result<()> {
                     engine.observe_all().await?;
                     engine.tick()?;
                     engine.check_silent_workers(Utc::now())?;
+                    engine.measure_load();
                     engine.link_tick(Utc::now()).await?;
                     engine.refresh_usage();
                     engine.refresh_budgets(Utc::now()).await?;
@@ -692,6 +695,7 @@ struct Engine {
     budgets: budget::Tracker,
     lending: lending::Lending,
     leasing: leasing::Leasing,
+    load: load::Meter,
 }
 
 impl Engine {
@@ -1989,6 +1993,11 @@ impl Engine {
             run.repo = task.repo.clone();
             run.timeout_secs = task.timeout_secs;
             run.summary = None;
+            if !task.workers.is_empty()
+                && let Some(loads) = self.describe_loads(now)?
+            {
+                tracing::info!(run = %run.id, task = %task.id, %loads, "run stays on this machine");
+            }
             let screened = self.take_screened(&run.id);
             resources.hold(task);
             self.reserve_slot(&mut run, task, screened.as_deref(), now)?;

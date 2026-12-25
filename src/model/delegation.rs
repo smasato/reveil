@@ -21,6 +21,25 @@ pub(crate) const NOT_ON_AC: &str = "not on AC power";
 pub(crate) const INVALID_CONFIG: &str = "its configuration is invalid";
 pub(crate) const NO_TERN: &str = "its Tern does not answer";
 
+/// How a run gets its machine when several could take it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Placement {
+    /// The first of the task's `workers` that can take the run.
+    #[default]
+    Preferred,
+    /// The least busy machine, this one included. The order of `workers`
+    /// decides between machines that are about equally busy.
+    Load,
+}
+
+/// Use of one machine, in percent of all its cores and of its memory.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Load {
+    pub cpu: f64,
+    pub memory: f64,
+}
+
 /// How this machine lends runs to other workers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Policy {
@@ -28,6 +47,8 @@ pub struct Policy {
     pub grace_secs: u64,
     /// Locks of `reveil lock` that a lent run takes here, not on its worker.
     pub shared_locks: Vec<String>,
+    #[serde(default)]
+    pub placement: Placement,
 }
 
 impl Default for Policy {
@@ -35,6 +56,7 @@ impl Default for Policy {
         Self {
             grace_secs: 60 * 60,
             shared_locks: Vec::new(),
+            placement: Placement::default(),
         }
     }
 }
@@ -109,6 +131,9 @@ pub struct Request {
     /// Model providers on which the worker has too little usage left.
     #[serde(default)]
     pub low_providers: Vec<String>,
+    /// `None` from a worker that has not measured it yet, or cannot.
+    #[serde(default)]
+    pub load: Option<Load>,
     /// Every lent run the worker still tracks.
     pub runs: Vec<Progress>,
     /// Runs the worker could not accept, with the reason.
