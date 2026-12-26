@@ -131,6 +131,10 @@ pub struct Request {
     /// Model providers on which the worker has too little usage left.
     #[serde(default)]
     pub low_providers: Vec<String>,
+    /// Resource use by this machine's own runs. The origin counts the
+    /// assignments it has already reserved on this worker separately.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub local_resources: BTreeMap<String, usize>,
     /// `None` from a worker that has not measured it yet, or cannot.
     #[serde(default)]
     pub load: Option<Load>,
@@ -219,6 +223,9 @@ pub struct Assignment {
     pub candidates: Option<String>,
     /// Check logs by file name; prompts may point the agent to them.
     pub logs: BTreeMap<String, String>,
+    /// Per-machine limits for this task's resources at assignment time.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resource_limits: BTreeMap<String, usize>,
     pub shared_locks: Vec<String>,
 }
 

@@ -1049,11 +1049,10 @@ impl Engine {
             self.record(id)?
         };
         if action == RunAction::Resume
-            && self
-                .leasing
-                .leases
-                .get(id)
-                .is_some_and(|lease| lease.paused || lease.settled)
+            && self.leasing.leases.get(id).map_or_else(
+                || crate::ssh::Origin::recorded(&self.paths.run_dir(id)),
+                |lease| lease.paused || lease.settled,
+            )
         {
             return Err(CommandError::new(
                 ErrorCode::DaemonRejected,
@@ -1897,7 +1896,9 @@ impl Engine {
             // Usage here must not defer checks for a run that a worker takes.
             let elsewhere = awaited.is_some()
                 || match config.tasks.get(&run.task_id) {
-                    Some(task) if wants_screening => self.willing_worker(task, now)?.is_some(),
+                    Some(task) if wants_screening => {
+                        self.willing_worker(&run, task, now)?.is_some()
+                    }
                     _ => false,
                 };
             let own = (!elsewhere).then_some(&resources);
@@ -2013,7 +2014,7 @@ impl Engine {
             }
             let screened = self.take_screened(&run.id);
             resources.hold(task);
-            self.reserve_slot(&mut run, task, screened.as_deref(), now)?;
+            self.reserve_slot(&mut run, task, screened.as_ref().map(|s| s.elapsed), now)?;
             available -= 1;
             self.start_reserved(run, screened, None).await?;
         }
@@ -2054,15 +2055,15 @@ impl Engine {
         &mut self,
         run: &mut RunRecord,
         task: &Task,
-        screened: Option<&Screened>,
+        screening_elapsed: Option<TimeDelta>,
         now: DateTime<Utc>,
     ) -> Result<()> {
         begin_segment(run, now)?;
         if run.worker_id.is_none() {
             run.worker_id.clone_from(&self.config.settings.worker_id);
         }
-        if let Some(screened) = screened {
-            run.deadline = run.deadline.map(|at| at - screened.elapsed);
+        if let Some(elapsed) = screening_elapsed {
+            run.deadline = run.deadline.map(|at| at - elapsed);
         }
         self.persist_event(
             run,
@@ -2360,25 +2361,9 @@ impl Engine {
             return Ok(Admission::Full(name, limit));
         }
         if resources.is_some()
-            && !run.manual
-            && let Some(block) = self.usage_block(task, now)
+            && let Some(decision) = self.usage_admission(run, task, now)?
         {
-            // A low window drops an early run instead of deferring the
-            // task.
-            if self.store.was_pulled(&run.id)? {
-                return Ok(Admission::Dropped(block));
-            }
-            if task.usage_defer {
-                if self
-                    .screenings
-                    .get(&run.id)
-                    .and_then(Screening::check_expires)
-                    .is_some()
-                {
-                    return Ok(Admission::Dropped(block));
-                }
-                return Ok(Admission::Deferred(task, block));
-            }
+            return Ok(decision);
         }
         if run.manual
             && let Some(change) = self.manual_change(run, task)?
@@ -2386,6 +2371,31 @@ impl Engine {
             return Ok(Admission::Changed(change));
         }
         Ok(Admission::Start(task))
+    }
+
+    /// Placement and admission must agree on which runs wait for quota.
+    fn usage_admission<'a>(
+        &self,
+        run: &RunRecord,
+        task: &'a Task,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Admission<'a>>> {
+        if !run.manual
+            && let Some(block) = self.usage_block(task, now)
+        {
+            let follow_up = self
+                .screenings
+                .get(&run.id)
+                .and_then(Screening::check_expires)
+                .is_some();
+            if self.store.was_pulled(&run.id)? || (task.usage_defer && follow_up) {
+                return Ok(Some(Admission::Dropped(block)));
+            }
+            if task.usage_defer {
+                return Ok(Some(Admission::Deferred(task, block)));
+            }
+        }
+        Ok(None)
     }
 
     fn prepare_files(&self, run: &RunRecord, task: Option<&Task>) -> Result<PathBuf> {
@@ -2684,18 +2694,34 @@ impl Engine {
             bail!("run is active or still stopping; inspect its Tern tab first");
         }
         self.check_unlocked(&run.task_id, Some(&run.id))?;
-        if self.slots()? >= self.config.settings.max_concurrent {
+        let tracked = self.store.tracked()?;
+        let holders = tracked.iter().filter(|other| self.occupies_slot(other));
+        if holders.clone().count() >= self.config.settings.max_concurrent {
             return Err(CommandError::new(
                 ErrorCode::ResourceExhausted,
                 "global execution limit reached; resume later",
             )
             .into());
         }
+        let assignment = self.leased(&run.id);
+        if assignment.is_some()
+            && self.config.settings.worker.as_ref().is_none_or(|link| {
+                self.active_assignments(&tracked, Some(&run.id)) >= link.max_runs
+            })
+        {
+            return Err(CommandError::new(
+                ErrorCode::ResourceExhausted,
+                "worker execution limit reached; resume later",
+            )
+            .into());
+        }
         // The run holds no slot now, so it is not among the holders.
         if let Some(task) = self.config.tasks.get(&run.task_id) {
-            let tracked = self.store.tracked()?;
-            let holders = tracked.iter().filter(|other| self.occupies_slot(other));
-            if let Some((name, limit)) = self.resource_use(&self.config, holders).full(task) {
+            let used = self.resource_use(&self.config, holders);
+            if let Some((name, limit)) = used
+                .full(task)
+                .or_else(|| assignment.and_then(|a| used.full_at(task, &a.resource_limits)))
+            {
                 return Err(CommandError::new(
                     ErrorCode::ResourceExhausted,
                     format!("resource '{name}' is at its limit of {limit}; resume later"),
@@ -4434,9 +4460,17 @@ impl<'a> ResourceUse<'a> {
 
     /// The first of `task`'s resources without room for another run, with
     /// its limit.
-    fn full(&self, task: &'a Task) -> Option<(&'a str, usize)> {
+    fn full<'t>(&self, task: &'t Task) -> Option<(&'t str, usize)> {
+        self.full_at(task, self.limits)
+    }
+
+    fn full_at<'t>(
+        &self,
+        task: &'t Task,
+        limits: &BTreeMap<String, usize>,
+    ) -> Option<(&'t str, usize)> {
         task.resources.iter().find_map(|name| {
-            let limit = *self.limits.get(name)?;
+            let limit = *limits.get(name)?;
             let held = self.held.get(name.as_str()).copied().unwrap_or(0);
             (held >= limit).then_some((name.as_str(), limit))
         })
@@ -4485,10 +4519,13 @@ fn new_record(task: &Task, paths: &Paths, scheduled_at: DateTime<Utc>, manual: b
     }
 }
 
-fn begin_segment(run: &mut RunRecord, now: DateTime<Utc>) -> Result<()> {
+fn run_timeout(run: &RunRecord) -> Result<TimeDelta> {
     let seconds = i64::try_from(run.timeout_secs).wrap_err("timeout exceeds supported duration")?;
-    let duration = TimeDelta::try_seconds(seconds)
-        .ok_or_else(|| eyre!("timeout exceeds supported duration"))?;
+    TimeDelta::try_seconds(seconds).ok_or_else(|| eyre!("timeout exceeds supported duration"))
+}
+
+fn begin_segment(run: &mut RunRecord, now: DateTime<Utc>) -> Result<()> {
+    let duration = run_timeout(run)?;
     let deadline = now
         .checked_add_signed(duration)
         .ok_or_else(|| eyre!("timeout deadline is outside supported dates"))?;

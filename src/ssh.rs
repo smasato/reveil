@@ -50,6 +50,11 @@ impl Origin {
             .wrap_err("record the run's origin")
     }
 
+    /// The file outlives the lease so a withdrawn run cannot resume as local work.
+    pub(crate) fn recorded(run_dir: &Path) -> bool {
+        run_dir.join(FILE).is_file()
+    }
+
     /// The origin file for a launch directory `<run>/launches/<launch>`.
     pub(crate) fn beside_launch(launch_dir: &Path) -> Option<std::path::PathBuf> {
         let path = launch_dir.parent()?.parent()?.join(FILE);

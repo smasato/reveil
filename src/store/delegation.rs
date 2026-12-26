@@ -48,6 +48,10 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
             published INTEGER NOT NULL,
             contact INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS delegation_cooldowns (
+            task_id TEXT PRIMARY KEY,
+            until INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS leases (
             run_id TEXT PRIMARY KEY REFERENCES runs (id),
             assignment TEXT NOT NULL,
@@ -135,6 +139,33 @@ impl Store {
             .execute("DELETE FROM loans WHERE run_id = ?1", [run_id])
             .wrap_err("delete loan")?;
         Ok(())
+    }
+
+    pub(crate) fn keep_local_until(&self, task: &str, until: DateTime<Utc>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO delegation_cooldowns (task_id, until) VALUES (?1, ?2)
+             ON CONFLICT(task_id) DO UPDATE SET until=excluded.until",
+            params![task, encode_time(until)],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn delegation_cooldowns(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<HashMap<String, DateTime<Utc>>> {
+        self.conn.execute(
+            "DELETE FROM delegation_cooldowns WHERE until <= ?1",
+            [encode_time(now)],
+        )?;
+        self.conn
+            .prepare("SELECT task_id, until FROM delegation_cooldowns")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .map(|row| {
+                let (task, until) = row?;
+                Ok((task, decode_time(until)?))
+            })
+            .collect()
     }
 
     pub(crate) fn leases(&self) -> Result<HashMap<String, Lease>> {

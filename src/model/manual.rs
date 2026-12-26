@@ -119,6 +119,9 @@ impl Task {
         field!("follow_up", &self.follow_up);
         field!("inputs", &self.inputs);
         field!("resources", &self.resources);
+        field!("workers", &self.workers);
+        field!("worker_id", &settings.worker_id);
+        field!("delegation.placement", &settings.delegation.placement);
         field!("auto_clear_merged_pr", &self.auto_clear_merged_pr);
         field!("tern_session", &settings.tern_session);
         ManualGuard(fields)

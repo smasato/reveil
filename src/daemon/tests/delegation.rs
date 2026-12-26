@@ -22,6 +22,7 @@ fn request(capacity: usize, runs: Vec<Progress>) -> Request {
         capacity,
         unavailable: None,
         low_providers: Vec::new(),
+        local_resources: BTreeMap::new(),
         load: None,
         runs,
         refused: BTreeMap::new(),
@@ -798,7 +799,8 @@ async fn a_worker_that_cannot_start_a_run_gives_it_back_for_a_while() {
     refusal
         .refused
         .insert(run.id.clone(), "no checkout".to_owned());
-    let reply = engine.worker_sync(refusal, Utc::now()).unwrap();
+    let refused_at = Utc::now();
+    let reply = engine.worker_sync(refusal, refused_at).unwrap();
     assert!(reply.assignment.is_none(), "not to the same worker again");
     let old = engine.record(&run.id).unwrap();
     assert!(old.released && old.status == RunStatus::Cancelled);
@@ -808,6 +810,45 @@ async fn a_worker_that_cannot_start_a_run_gives_it_back_for_a_while() {
         engine.awaited_worker(next, &task, Utc::now()).unwrap(),
         None
     );
+    let mut second = request(1, vec![]);
+    second.worker = "laptop".into();
+    let mut task = task;
+    task.workers.insert(0, "laptop".into());
+    Arc::make_mut(&mut engine.config)
+        .tasks
+        .insert(task.id.clone(), task.clone());
+    assert!(
+        engine
+            .worker_sync(second.clone(), refused_at)
+            .unwrap()
+            .assignment
+            .is_none()
+    );
+    let mut restarted = engine_for(engine.paths.clone(), (*engine.config).clone());
+    restarted.recover_loans().unwrap();
+    let expiry = refused_at + TimeDelta::minutes(30);
+    assert!(
+        restarted
+            .worker_sync(second.clone(), expiry - TimeDelta::seconds(1))
+            .unwrap()
+            .assignment
+            .is_none()
+    );
+    let mut explicit = next.clone();
+    explicit.requested_worker = Some("laptop".into());
+    assert_eq!(
+        restarted
+            .awaited_worker(&explicit, &task, refused_at)
+            .unwrap()
+            .as_deref(),
+        Some("laptop")
+    );
+    let assigned = restarted
+        .worker_sync(second, expiry)
+        .unwrap()
+        .assignment
+        .unwrap();
+    assert_eq!(assigned.run.id, next.id);
 }
 
 fn load(cpu: f64, memory: f64) -> Option<Load> {
@@ -834,6 +875,12 @@ fn report_load(engine: &mut Engine, load: Option<Load>) -> Reply {
     engine.worker_sync(report, Utc::now()).unwrap()
 }
 
+fn scheduled_worker(engine: &Engine, task: &Task) -> Option<String> {
+    let now = Utc::now();
+    let run = new_record(task, &engine.paths, now, false);
+    engine.willing_worker(&run, task, now).unwrap()
+}
+
 #[tokio::test]
 async fn the_scarcer_of_cpu_and_memory_decides_where_a_run_goes() {
     let there = Some("studio".to_owned());
@@ -849,7 +896,7 @@ async fn the_scarcer_of_cpu_and_memory_decides_where_a_run_goes() {
         (load(5., 5.), None, there),
     ] {
         let (_root, engine, task) = balanced(own, studio);
-        let chosen = engine.willing_worker(&task, Utc::now()).unwrap();
+        let chosen = scheduled_worker(&engine, &task);
         assert_eq!(chosen, expected, "{own:?} against {studio:?}");
     }
 
@@ -857,7 +904,7 @@ async fn the_scarcer_of_cpu_and_memory_decides_where_a_run_goes() {
     for (own, expected) in [(45., None), (80., Some("studio".to_owned()))] {
         let (_root, engine, mut task) = balanced(load(own, 0.), load(40., 0.));
         task.workers = vec!["mini".into(), "studio".into()];
-        assert_eq!(engine.willing_worker(&task, Utc::now()).unwrap(), expected);
+        assert_eq!(scheduled_worker(&engine, &task), expected);
     }
 
     // Without the setting, load does not matter.
@@ -866,13 +913,13 @@ async fn the_scarcer_of_cpu_and_memory_decides_where_a_run_goes() {
         .settings
         .delegation
         .placement = Placement::Preferred;
-    assert!(engine.willing_worker(&task, Utc::now()).unwrap().is_some());
+    assert!(scheduled_worker(&engine, &task).is_some());
 }
 
 #[tokio::test]
 async fn a_busy_worker_still_takes_what_cannot_start_here() {
     let busy = || balanced(load(5., 5.), load(90., 90.));
-    let chosen = |engine: &Engine, task: &Task| engine.willing_worker(task, Utc::now()).unwrap();
+    let chosen = scheduled_worker;
 
     let (_root, mut engine, task) = busy();
     assert_eq!(chosen(&engine, &task), None);
@@ -896,7 +943,17 @@ async fn a_busy_worker_still_takes_what_cannot_start_here() {
     with_usage(&mut engine, &[&task], 0.0, Utc::now() + TimeDelta::hours(1));
     engine.load.current = load(5., 5.);
     assert_eq!(chosen(&engine, &task).as_deref(), Some("studio"));
-    // Low usage does not keep such a task from starting here.
+    let manual = engine.enqueue(&task, Utc::now(), true).unwrap();
+    assert_eq!(
+        engine.awaited_worker(&manual, &task, Utc::now()).unwrap(),
+        None
+    );
+    engine.dispatch().await.unwrap();
+    assert_eq!(
+        engine.record(&manual.id).unwrap().worker_id.as_deref(),
+        Some("mini")
+    );
+    // A task that opts out of quota deferral can also start here.
     task.usage_defer = false;
     assert_eq!(chosen(&engine, &task), None);
 
@@ -904,6 +961,33 @@ async fn a_busy_worker_still_takes_what_cannot_start_here() {
     let (_root, mut engine, task) = balanced(load(90., 90.), load(5., 5.));
     sync(&mut engine, 0, Vec::new());
     assert_eq!(chosen(&engine, &task), None);
+}
+
+#[tokio::test]
+async fn worker_quota_uses_the_model_selected_for_this_run() {
+    let (_root, mut engine, task) = origin();
+    let mut state = request(1, vec![]);
+    state.low_providers.push("anthropic".into());
+    engine.worker_sync(state, Utc::now()).unwrap();
+    let run = engine
+        .queue(
+            &task,
+            Utc::now(),
+            queue::Source::Manual {
+                guard: task.manual_guard(&engine.config.settings),
+                settings: Some(ModelSettings {
+                    model: Some("anthropic/other".into()),
+                    thinking: None,
+                }),
+                worker: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        engine.awaited_worker(&run, &task, Utc::now()).unwrap(),
+        None
+    );
+    assert_eq!(scheduled_worker(&engine, &task).as_deref(), Some("studio"));
 }
 
 #[tokio::test]
@@ -1016,6 +1100,107 @@ fn answer(id: &str, order: Order) -> Box<Reply> {
         refusal: None,
         files: Vec::new(),
     })
+}
+
+#[tokio::test]
+async fn a_late_assignment_cannot_take_an_occupied_slot_or_resource() {
+    for (slots, local_limit, origin_limit, why) in [
+        (1, 2, 2, "at capacity"),
+        (2, 1, 2, "resource 'tests'"),
+        (2, 2, 1, "resource 'tests'"),
+    ] {
+        let (_root, mut engine, task) = worker();
+        limit_resources(&mut engine, slots, &[("tests", local_limit)]);
+        let link = engine.config.settings.worker.clone().unwrap();
+        let offer = engine.sync_request(&link, Utc::now()).unwrap();
+        assert_eq!(offer.capacity, 1);
+        let mut reply = handover(&task);
+        let assignment = reply.assignment.as_mut().unwrap();
+        assignment.task.resources = vec!["tests".into()];
+        assignment
+            .resource_limits
+            .insert("tests".into(), origin_limit);
+        let id = assignment.run.id.clone();
+        let local = holding(&mut engine, &task, "local", &["tests"]);
+        active_run(&mut engine, &local);
+        engine.synced(Utc::now(), Ok(reply)).await.unwrap();
+        let state = engine.sync_request(&link, Utc::now()).unwrap();
+        assert!(state.refused[&id].contains(why), "{state:?}");
+        assert!(engine.store.get(&id).unwrap().is_none());
+        assert_eq!(engine.slots().unwrap(), 1);
+    }
+}
+
+#[tokio::test]
+async fn the_origin_accounts_for_the_workers_own_resource_holders() {
+    let (_root, mut origin, mut task) = origin();
+    let (_other, mut worker, local) = worker();
+    limit_resources(&mut origin, 2, &[("tests", 1)]);
+    limit_resources(&mut worker, 2, &[("tests", 1)]);
+    task.resources = vec!["tests".into()];
+    Arc::make_mut(&mut origin.config)
+        .tasks
+        .insert(task.id.clone(), task.clone());
+    let local = holding(&mut worker, &local, "local", &["tests"]);
+    let holder = active_run(&mut worker, &local);
+    let run = origin.enqueue(&task, Utc::now(), false).unwrap();
+    let request = |worker: &Engine| {
+        worker
+            .sync_request(worker.config.settings.worker.as_ref().unwrap(), Utc::now())
+            .unwrap()
+    };
+    let busy = request(&worker);
+    assert_eq!(busy.capacity, 1);
+    assert!(
+        origin
+            .worker_sync(busy, Utc::now())
+            .unwrap()
+            .assignment
+            .is_none()
+    );
+    assert_eq!(
+        origin.awaited_worker(&run, &task, Utc::now()).unwrap(),
+        None
+    );
+    finish(&mut worker, &holder, RunStatus::Success, "done");
+    let reply = origin.worker_sync(request(&worker), Utc::now()).unwrap();
+    let assignment = reply.assignment.unwrap();
+    assert_eq!(assignment.run.id, run.id);
+    assert_eq!(assignment.resource_limits["tests"], 1);
+}
+
+#[tokio::test]
+async fn a_worker_rechecks_max_runs_even_with_a_spare_global_slot() {
+    let (_root, mut engine, task) = worker();
+    let second = handover(&task);
+    let mut first = handover(&task);
+    let assignment = first.assignment.as_mut().unwrap();
+    assignment.task.id = "first".into();
+    assignment.run.task_id = "first".into();
+    engine.synced(Utc::now(), Ok(first)).await.unwrap();
+    let id = second.assignment.as_ref().unwrap().run.id.clone();
+    engine.synced(Utc::now(), Ok(second)).await.unwrap();
+    let state = engine
+        .sync_request(engine.config.settings.worker.as_ref().unwrap(), Utc::now())
+        .unwrap();
+    assert_eq!(state.capacity, 0);
+    assert!(state.refused[&id].contains("at capacity"));
+    assert_eq!(engine.slots().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn checks_spent_on_the_origin_reduce_only_the_first_segment_on_the_worker() {
+    let (_root, mut engine, task) = worker();
+    let mut reply = handover(&task);
+    let run = &mut reply.assignment.as_mut().unwrap().run;
+    let id = run.id.clone();
+    let left = run_timeout(run).unwrap() - TimeDelta::milliseconds(12345);
+    run.started_at = Some(fixed_time());
+    run.deadline = Some(fixed_time() + left);
+    engine.synced(Utc::now(), Ok(reply)).await.unwrap();
+    let saved = engine.record(&id).unwrap();
+    assert_eq!(saved.deadline.unwrap() - saved.started_at.unwrap(), left);
+    assert_eq!(saved.timeout_secs, task.timeout_secs);
 }
 
 #[tokio::test]
@@ -1165,6 +1350,17 @@ async fn a_worker_stops_without_contact_and_forgets_a_revoked_run() {
     assert!(engine.record(&id).unwrap().released);
     assert!(!engine.config.tasks.contains_key(&task.id));
     assert!(engine.store.leases().unwrap().is_empty());
+    let error = engine
+        .command(Command::Resume {
+            run_id: id,
+            expected: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("confirmation from the origin"),
+        "{error}"
+    );
 }
 
 #[tokio::test]

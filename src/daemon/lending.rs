@@ -41,6 +41,8 @@ const MAX_LOG_BYTES: usize = 256 * 1024;
 pub(super) struct Lending {
     pub loans: HashMap<String, Loan>,
     peers: BTreeMap<String, Peer>,
+    /// Automatic placement stays local after a failed start, across all peers.
+    cooldown: HashMap<String, DateTime<Utc>>,
     /// Loans whose worker answers but no longer knows the run.
     lost: HashSet<String>,
     checked: HashMap<String, DateTime<Utc>>,
@@ -56,8 +58,7 @@ struct Peer {
     unavailable: Option<String>,
     low_providers: Vec<String>,
     load: Option<Load>,
-    /// Tasks the worker could not start, until when they stay here.
-    cooldown: HashMap<String, DateTime<Utc>>,
+    local_resources: BTreeMap<String, usize>,
 }
 
 impl Peer {
@@ -168,7 +169,9 @@ async fn remote_heads(git: &Path, repo: &Path, remote: &str) -> Result<String> {
 impl Engine {
     pub(super) fn recover_loans(&mut self) -> Result<()> {
         self.lending.loans = self.store.loans()?;
-        self.lending.since = Some(Utc::now());
+        let now = Utc::now();
+        self.lending.cooldown = self.store.delegation_cooldowns(now)?;
+        self.lending.since = Some(now);
         Ok(())
     }
 
@@ -189,48 +192,69 @@ impl Engine {
         task: &Task,
         now: DateTime<Utc>,
     ) -> Result<Option<String>> {
-        let own = self.config.settings.worker_id.as_deref();
-        if let Some(worker) = run.requested_worker.as_deref() {
-            return Ok((Some(worker) != own).then(|| worker.to_owned()));
-        }
         if !self.checks_done(run, task) {
             return Ok(None);
         }
-        self.willing_worker(task, now)
+        self.willing_worker(run, task, now)
     }
 
     /// The worker that would take a run of `task` now, once the checks here
     /// pass, or `None` when the run belongs here.
-    pub(super) fn willing_worker(&self, task: &Task, now: DateTime<Utc>) -> Result<Option<String>> {
-        if task.workers.is_empty() {
+    pub(super) fn willing_worker(
+        &self,
+        run: &RunRecord,
+        task: &Task,
+        now: DateTime<Utc>,
+    ) -> Result<Option<String>> {
+        let own = self.config.settings.worker_id.as_deref();
+        if let Some(worker) = run.requested_worker.as_deref() {
+            return Ok((Some(worker) != own).then(|| worker.to_owned()));
+        }
+        if task.workers.is_empty()
+            || self
+                .lending
+                .cooldown
+                .get(&task.id)
+                .is_some_and(|until| now < *until)
+        {
             return Ok(None);
         }
+        let settings = if run.manual {
+            self.store.manual_settings(&run.id)?
+        } else {
+            None
+        };
+        let provider = settings
+            .as_ref()
+            .map_or(task.model.as_deref(), |choice| choice.model.as_deref())
+            .and_then(usage::provider_of);
         if self.config.settings.delegation.placement == Placement::Load {
-            return self.least_busy_worker(task, now);
+            return self.least_busy_worker(run, task, provider, now);
         }
-        let own = self.config.settings.worker_id.as_deref();
         for worker in &task.workers {
             if Some(worker.as_str()) == own {
                 break;
             }
-            if self.is_willing(worker, task, now)? {
+            if self.is_willing(worker, task, provider, now)? {
                 return Ok(Some(worker.clone()));
             }
         }
         Ok(None)
     }
 
-    fn is_willing(&self, worker: &str, task: &Task, now: DateTime<Utc>) -> Result<bool> {
+    fn is_willing(
+        &self,
+        worker: &str,
+        task: &Task,
+        provider: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
         let Some(peer) = self.lending.peers.get(worker) else {
             return Ok(false);
         };
-        let provider = task.model.as_deref().and_then(usage::provider_of);
         Ok(peer.online(now)
             && peer.capacity > 0
-            && peer
-                .cooldown
-                .get(&task.id)
-                .is_none_or(|until| *until <= now)
+            && peer.unavailable.is_none()
             && !provider.is_some_and(|p| peer.low_providers.iter().any(|low| low == p))
             && self.lent_resources(worker)?.full(task).is_none())
     }
@@ -239,7 +263,13 @@ impl Engine {
     /// that can start the run, or when no machine can. This machine has its
     /// place in `workers`, or comes last. A machine whose load is unknown
     /// neither replaces an earlier one nor is replaced.
-    fn least_busy_worker(&self, task: &Task, now: DateTime<Utc>) -> Result<Option<String>> {
+    fn least_busy_worker(
+        &self,
+        run: &RunRecord,
+        task: &Task,
+        provider: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<String>> {
         let own = self
             .config
             .settings
@@ -251,9 +281,9 @@ impl Engine {
         let mut best: Option<(&str, Option<f64>)> = None;
         for machine in task.workers.iter().map(String::as_str).chain(last) {
             let able = if machine == own {
-                self.has_room(task, &tracked, now)
+                self.has_room(run, task, &tracked, now)?
             } else {
-                self.is_willing(machine, task, now)?
+                self.is_willing(machine, task, provider, now)?
             };
             if !able {
                 continue;
@@ -276,15 +306,21 @@ impl Engine {
     }
 
     /// Whether a run of `task` could start here now.
-    fn has_room(&self, task: &Task, tracked: &[RunRecord], now: DateTime<Utc>) -> bool {
+    fn has_room(
+        &self,
+        run: &RunRecord,
+        task: &Task,
+        tracked: &[RunRecord],
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
         let holders = || tracked.iter().filter(|run| self.occupies_slot(run));
-        !self.backend_uncertain()
+        Ok(!self.backend_uncertain()
             && holders().count() < self.config.settings.max_concurrent
             && self
                 .resource_use(&self.config, holders())
                 .full(task)
                 .is_none()
-            && !(task.usage_defer && self.usage_block(task, now).is_some())
+            && self.usage_admission(run, task, now)?.is_none())
     }
 
     /// The scarcer of CPU and memory on `machine`, in percent, with a share
@@ -356,17 +392,24 @@ impl Engine {
     /// The limits of `[settings.resource_limits]` apply to each machine alone.
     fn lent_resources(&self, worker: &str) -> Result<ResourceUse<'_>> {
         let tracked = self.store.tracked()?;
-        Ok(ResourceUse::new(
+        let mut used = ResourceUse::new(
             &self.config,
             tracked.iter().filter(|run| {
-                run.status.holds_slot()
+                (run.status.holds_slot() || run.awaiting_stop)
                     && self
                         .lending
                         .loans
                         .get(&run.id)
                         .is_some_and(|loan| loan.worker == worker)
             }),
-        ))
+        );
+        if let Some(peer) = self.lending.peers.get(worker) {
+            for (name, count) in &peer.local_resources {
+                let held = used.held.entry(name).or_default();
+                *held = held.saturating_add(*count);
+            }
+        }
+        Ok(used)
     }
 
     /// Why `run` still waits for `worker`, for `status`.
@@ -386,15 +429,20 @@ impl Engine {
     }
 
     /// The machines a manual run of `task` can name, this one first.
-    pub(super) fn worker_choices(&self, task: &Task, now: DateTime<Utc>) -> Vec<Value> {
-        let Some(own) = &self.config.settings.worker_id else {
+    pub(super) fn worker_choices(
+        &self,
+        config: &Config,
+        task: &Task,
+        now: DateTime<Utc>,
+    ) -> Vec<Value> {
+        let Some(own) = &config.settings.worker_id else {
             return Vec::new();
         };
         let mut choices = vec![json!({"id": own, "local": true, "online": true})];
-        if task.check_delegable().is_err() || self.checks_need_slot(task) {
+        if task.check_delegable().is_err() || Self::checks_need_slot(config, task) {
             return choices;
         }
-        let named = self.config.tasks.values().flat_map(|task| &task.workers);
+        let named = config.tasks.values().flat_map(|task| &task.workers);
         let ids: std::collections::BTreeSet<&String> =
             named.chain(self.lending.peers.keys()).collect();
         for id in ids.into_iter().filter(|id| *id != own) {
@@ -410,13 +458,13 @@ impl Engine {
     }
 
     /// Without screening slots a check runs only in an execution slot here.
-    fn checks_need_slot(&self, task: &Task) -> bool {
-        self.config.settings.max_preflight_concurrent == 0
+    fn checks_need_slot(config: &Config, task: &Task) -> bool {
+        config.settings.max_preflight_concurrent == 0
             && !(task.probe.is_empty() && task.preflight.is_empty())
     }
 
     pub(super) fn check_requested_worker(&self, task: &Task, worker: &str) -> Result<()> {
-        let choices = self.worker_choices(task, Utc::now());
+        let choices = self.worker_choices(&self.config, task, Utc::now());
         if choices.is_empty() {
             return Err(invalid("set settings.worker_id before naming a worker"));
         }
@@ -429,7 +477,7 @@ impl Engine {
                 task.id
             )));
         }
-        if self.checks_need_slot(task) {
+        if Self::checks_need_slot(&self.config, task) {
             return Err(invalid(format!(
                 "task {} cannot run on {worker}: its checks need max_preflight_concurrent >= 1",
                 task.id
@@ -485,12 +533,6 @@ impl Engine {
                 "'{worker}' cannot be a worker of {origin}"
             )));
         }
-        let cooldown = self
-            .lending
-            .peers
-            .remove(&worker)
-            .map(|peer| peer.cooldown)
-            .unwrap_or_default();
         self.lending.peers.insert(
             worker.clone(),
             Peer {
@@ -499,7 +541,7 @@ impl Engine {
                 unavailable: request.unavailable,
                 low_providers: request.low_providers,
                 load: request.load,
-                cooldown,
+                local_resources: request.local_resources,
             },
         );
         let mut orders = BTreeMap::new();
@@ -635,7 +677,7 @@ impl Engine {
             contact: now,
         };
         self.atomically(|engine| {
-            engine.reserve_slot(&mut run, task, screened.as_deref(), now)?;
+            engine.reserve_slot(&mut run, task, screened.as_ref().map(|s| s.elapsed), now)?;
             engine.store.put_loan(&run.id, &loan)
         })?;
         self.lending.loans.insert(run.id.clone(), loan);
@@ -741,6 +783,12 @@ impl Engine {
             },
             candidates: read(leasing::PENDING)?,
             logs,
+            resource_limits: task
+                .resources
+                .iter()
+                .filter_map(|name| self.config.settings.resource_limits.get_key_value(name))
+                .map(|(name, limit)| (name.clone(), *limit))
+                .collect(),
             shared_locks: self.config.settings.delegation.shared_locks.clone(),
             task: Task {
                 repo: portable(&task.repo),
@@ -914,11 +962,10 @@ impl Engine {
     /// The worker will not do this run. A run that named its worker fails;
     /// any other starts over on this machine.
     fn take_back(&mut self, mut run: RunRecord, why: &str, now: DateTime<Utc>) -> Result<()> {
-        let worker = run.worker_id.clone().unwrap_or_default();
-        if let Some(peer) = self.lending.peers.get_mut(&worker) {
-            peer.cooldown.insert(run.task_id.clone(), now + COOLDOWN);
-        }
         if run.requested_worker.is_none() {
+            let until = now + COOLDOWN;
+            self.store.keep_local_until(&run.task_id, until)?;
+            self.lending.cooldown.insert(run.task_id.clone(), until);
             return self.start_over(run, why, now);
         }
         self.revoke_loan(&run.id)?;

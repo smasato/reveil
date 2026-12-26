@@ -76,7 +76,9 @@ impl Engine {
             "max_preflight_concurrent": config.settings.max_preflight_concurrent,
             "backend_uncertain": self.backend_uncertain(),
             "worker_id": config.settings.worker_id,
-            "workers": self.worker_choices(task, Utc::now()),
+            "workers": self.worker_choices(&config, task, Utc::now()),
+            "placement": config.settings.delegation.placement,
+            "preferred_workers": task.workers,
             "guard": task.manual_guard(&config.settings),
         }))
     }

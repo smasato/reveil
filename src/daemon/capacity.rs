@@ -244,7 +244,9 @@ impl Engine {
                     }
                     let elsewhere = awaited.is_some()
                         || match config.tasks.get(&run.task_id) {
-                            Some(task) if screening => self.willing_worker(task, now)?.is_some(),
+                            Some(task) if screening => {
+                                self.willing_worker(run, task, now)?.is_some()
+                            }
                             _ => false,
                         };
                     let own = (!elsewhere).then_some(&resources);

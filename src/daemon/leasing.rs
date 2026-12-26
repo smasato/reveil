@@ -305,22 +305,21 @@ impl Engine {
         Ok(())
     }
 
-    pub(super) fn sync_request(&self, link: &Link, now: DateTime<Utc>) -> Result<Request> {
-        let mut runs = Vec::new();
-        let mut taken = 0;
-        for (id, lease) in &self.leasing.leases {
-            if lease.settled {
-                continue;
-            }
-            let run = self.record(id)?;
-            taken += usize::from(run.status.holds_slot() || run.awaiting_stop || lease.paused);
-            runs.push(progress(&run, lease)?);
-        }
-        let free = self
-            .config
-            .settings
-            .max_concurrent
-            .saturating_sub(self.slots()? + self.store.queued(false)?.len());
+    pub(super) fn active_assignments(&self, tracked: &[RunRecord], except: Option<&str>) -> usize {
+        tracked
+            .iter()
+            .filter(|run| {
+                Some(run.id.as_str()) != except
+                    && self.leasing.leases.get(&run.id).is_some_and(|lease| {
+                        !lease.settled && (lease.paused || self.occupies_slot(run))
+                    })
+            })
+            .count()
+    }
+
+    /// The offer is a snapshot, not a reservation. Check the same conditions
+    /// again when the reply arrives, after processing any resumes it orders.
+    fn worker_capacity(&self, link: &Link, tracked: &[RunRecord]) -> (usize, Option<String>) {
         let unavailable = if self.config_error.is_some() {
             Some(INVALID_CONFIG.to_owned())
         } else if let Some(stop) = self.global_stop() {
@@ -330,11 +329,42 @@ impl Engine {
         } else {
             None
         };
-        let capacity = if unavailable.is_some() {
-            0
-        } else {
-            free.min(link.max_runs.saturating_sub(taken))
-        };
+        if unavailable.is_some() {
+            return (0, unavailable);
+        }
+        let reserved = tracked
+            .iter()
+            .filter(|run| {
+                self.occupies_slot(run) || (run.status == RunStatus::Queued && !run.released)
+            })
+            .count();
+        let free = self.config.settings.max_concurrent.saturating_sub(reserved);
+        let remaining = link
+            .max_runs
+            .saturating_sub(self.active_assignments(tracked, None));
+        (free.min(remaining), None)
+    }
+
+    pub(super) fn sync_request(&self, link: &Link, now: DateTime<Utc>) -> Result<Request> {
+        let mut runs = Vec::new();
+        for (id, lease) in &self.leasing.leases {
+            if !lease.settled {
+                runs.push(progress(&self.record(id)?, lease)?);
+            }
+        }
+        let tracked = self.store.tracked()?;
+        let (capacity, unavailable) = self.worker_capacity(link, &tracked);
+        let local_resources = self
+            .resource_use(
+                &self.config,
+                tracked
+                    .iter()
+                    .filter(|run| self.occupies_slot(run) && self.leased(&run.id).is_none()),
+            )
+            .held
+            .into_iter()
+            .map(|(name, held)| (name.to_owned(), held))
+            .collect();
         let low_providers = self
             .usage_view(now)
             .map(|(config, snapshot)| {
@@ -360,6 +390,7 @@ impl Engine {
             capacity,
             unavailable,
             low_providers,
+            local_resources,
             load: self.load.current,
             runs,
             refused: self.leasing.refused.clone(),
@@ -517,6 +548,41 @@ impl Engine {
             bail!("task {} is configured on this machine too", task.id);
         }
         self.check_unlocked(&task.id, None)?;
+        let Some(link) = self.config.settings.worker.as_ref() else {
+            bail!("this machine is no longer a worker");
+        };
+        if origin.worker_id != self.config.settings.worker_id {
+            bail!("the assignment names a different machine");
+        }
+        let tracked = self.store.tracked()?;
+        let (capacity, unavailable) = self.worker_capacity(link, &tracked);
+        if capacity == 0 {
+            bail!("{}", unavailable.as_deref().unwrap_or("worker at capacity"));
+        }
+        let used = self.resource_use(
+            &self.config,
+            tracked.iter().filter(|run| self.occupies_slot(run)),
+        );
+        if let Some((name, limit)) = used
+            .full(&task)
+            .or_else(|| used.full_at(&task, &assignment.resource_limits))
+        {
+            bail!("resource '{name}' is at its limit of {limit}");
+        }
+        if link.require_ac && !on_ac_power().await {
+            bail!("{NOT_ON_AC}");
+        }
+        // Use the budget agreed on the origin, not its wall clock.
+        let (Some(start), Some(end)) = (origin.started_at, origin.deadline) else {
+            bail!("assignment has no execution deadline");
+        };
+        let remaining = end - start;
+        let timeout = run_timeout(origin)?;
+        if remaining <= TimeDelta::zero() || remaining > timeout {
+            bail!("invalid remaining execution time");
+        }
+        task.timeout_secs = origin.timeout_secs;
+        let elapsed = timeout - remaining;
         write_shared(&self.paths.config, files)?;
         let directory = self.paths.run_dir(&id);
         private_dir(&directory)?;
@@ -529,14 +595,12 @@ impl Engine {
         if let Some(candidates) = &assignment.candidates {
             std::fs::write(directory.join(PENDING), candidates)?;
         }
-        if let Some(link) = &self.config.settings.worker {
-            ssh::Origin {
-                destination: link.origin.clone(),
-                binary: link.binary.clone(),
-                shared_locks: assignment.shared_locks.clone(),
-            }
-            .write(&directory)?;
+        ssh::Origin {
+            destination: link.origin.clone(),
+            binary: link.binary.clone(),
+            shared_locks: assignment.shared_locks.clone(),
         }
+        .write(&directory)?;
         let mut run = new_record(&task, &self.paths, origin.scheduled_at, origin.manual);
         run.result_path = directory.join("result.json");
         run.id = id.clone();
@@ -556,7 +620,7 @@ impl Engine {
         self.atomically(|engine| {
             engine.persist(&mut run, "run taken from the origin")?;
             engine.store.put_lease(&id, &lease)?;
-            engine.reserve_slot(&mut run, &task, None, Utc::now())
+            engine.reserve_slot(&mut run, &task, Some(elapsed), Utc::now())
         })?;
         self.leasing.leases.insert(id, lease);
         add_leased(Arc::make_mut(&mut self.config), &self.leasing.leases);

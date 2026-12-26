@@ -89,6 +89,60 @@ async fn run_now_binds_the_reviewed_work_but_not_display_text_or_live_capacity()
     );
 }
 
+#[tokio::test]
+async fn a_manual_run_binds_the_reviewed_machines_and_placement_policy() {
+    let (_root, mut engine, task) = fixture();
+    let config = format!(
+        "[settings]\nworker_id = 'mini'\n[delegation]\nplacement = 'preferred'\n{}\nworkers = ['studio', 'laptop']\n",
+        manual_config(&task).replace("preflight = ['private command']", "probe = ['true']")
+    );
+    std::fs::write(&engine.paths.config, &config).unwrap();
+    let preview = engine
+        .query(Command::RunPreview {
+            task_id: task.id.clone(),
+        })
+        .unwrap();
+    assert_eq!(preview["worker_id"], "mini");
+    assert_eq!(preview["preferred_workers"], json!(["studio", "laptop"]));
+    assert_eq!(preview["workers"][0]["id"], "mini");
+    assert_eq!(preview["placement"], "preferred");
+    for (old, new, field) in [
+        ("'studio', 'laptop'", "'laptop', 'studio'", "workers"),
+        ("'preferred'", "'load'", "delegation.placement"),
+        ("'mini'", "'other'", "worker_id"),
+    ] {
+        std::fs::write(&engine.paths.config, config.replace(old, new)).unwrap();
+        let error = engine
+            .command(Command::RunIfCurrent {
+                task_id: task.id.clone(),
+                guard: serde_json::from_value(preview["guard"].clone()).unwrap(),
+            })
+            .await
+            .unwrap_err();
+        let cause = error.downcast_ref::<CommandError>().unwrap();
+        assert!(matches!(cause.code, ErrorCode::StateChanged), "{error:#}");
+        assert!(cause.message.contains(field), "{error:#}");
+    }
+    assert!(engine.store.history(None, 1).unwrap().is_empty());
+    std::fs::write(&engine.paths.config, &config).unwrap();
+    let queued = engine
+        .command(Command::RunIfCurrent {
+            task_id: task.id.clone(),
+            guard: serde_json::from_value(preview["guard"].clone()).unwrap(),
+        })
+        .await
+        .unwrap();
+    std::fs::write(
+        &engine.paths.config,
+        config.replace("'preferred'", "'load'"),
+    )
+    .unwrap();
+    engine.reload(true).unwrap();
+    let saved = engine.record(queued["id"].as_str().unwrap()).unwrap();
+    assert_eq!(saved.status, RunStatus::Cancelled);
+    assert!(saved.summary.unwrap().contains("delegation.placement"));
+}
+
 fn run_once(engine: &Engine, task: &Task, settings: ModelSettings) -> Command {
     let preview = engine
         .query(Command::RunPreview {
