@@ -849,6 +849,27 @@ async fn expired_startup_fence_never_authorizes_prompt_submission() {
 }
 
 #[tokio::test]
+async fn losing_an_agent_during_a_live_approval_interrupts_the_turn() {
+    for exit in [
+        Observation::Exited,
+        Observation::Gone,
+        Observation::IdentityChanged,
+    ] {
+        let (_root, mut engine, task) = fixture();
+        let run = active_run(&mut engine, &task);
+        engine
+            .apply_observation(&run.id, native("blocked"))
+            .await
+            .unwrap();
+        assert_eq!(status(&engine, &run), RunStatus::Attention);
+        engine.apply_observation(&run.id, exit).await.unwrap();
+        let interrupted = engine.record(&run.id).unwrap();
+        assert_eq!(interrupted.status, RunStatus::Interrupted);
+        assert!(interrupted.finished_at.is_some());
+    }
+}
+
+#[tokio::test]
 async fn exited_process_retains_terminal_while_lost_target_is_not_reused() {
     let (root, mut engine, task) = fixture();
     let run = active_run(&mut engine, &task);

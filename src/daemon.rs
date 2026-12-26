@@ -3163,10 +3163,7 @@ impl Engine {
                     self.signal_interrupt(&mut run).await?;
                     return Ok(());
                 }
-                if !matches!(
-                    run.status,
-                    RunStatus::Starting | RunStatus::Working | RunStatus::Attention
-                ) {
+                if !run.controls().has_live_turn() {
                     return Ok(());
                 }
                 let observation = if let Some(target) = &run.target {
@@ -3606,6 +3603,7 @@ impl Engine {
 
     async fn apply_observation(&mut self, id: &str, observation: Observation) -> Result<()> {
         let mut run = self.record(id)?;
+        let active = run.controls().has_live_turn();
         match observation {
             Observation::Gone
                 if run.segment == 0
@@ -3627,10 +3625,6 @@ impl Engine {
                 }
             }
             Observation::Exited => {
-                let active = matches!(
-                    run.status,
-                    RunStatus::Starting | RunStatus::Working | RunStatus::Attention
-                );
                 if active || run.awaiting_stop {
                     self.confirm_agent_stop(&mut run);
                     if active {
@@ -3649,10 +3643,6 @@ impl Engine {
             Observation::Gone | Observation::IdentityChanged => {
                 self.confirm_agent_stop(&mut run);
                 run.tab_closed = true;
-                let active = matches!(
-                    run.status,
-                    RunStatus::Starting | RunStatus::Working | RunStatus::Attention
-                );
                 if active {
                     run.status = RunStatus::Interrupted;
                     run.summary =
@@ -3724,16 +3714,9 @@ impl Engine {
                         run.saw_activity = true;
                         changed = true;
                     }
-                } else if observation.status == "blocked"
-                    && (run.status.holds_slot()
-                        || (run.status == RunStatus::Attention && run.finished_at.is_none()))
-                {
+                } else if observation.status == "blocked" && active {
                     return self.human_wait(&mut run, observation.approval);
-                } else if observation.status == "idle"
-                    && (run.status.holds_slot()
-                        || (run.status == RunStatus::Attention && run.finished_at.is_none()))
-                    && !self.workers.contains_key(id)
-                {
+                } else if observation.status == "idle" && active && !self.workers.contains_key(id) {
                     let fresh = file_stamp(&run.result_path)?;
                     if fresh.is_some() && fresh != run.report_stamp {
                         if run.native_session.is_none() {

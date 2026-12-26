@@ -891,9 +891,24 @@ fn has_result(run: &RunRecord) -> bool {
         )
 }
 
-fn progress(run: RunRecord, lease: &Lease, pending: Option<PendingReport>) -> Progress {
-    let omit_summary =
-        has_result(&run) && (pending.is_some() || lease.reported == Some(run.segment));
+fn progress(mut run: RunRecord, lease: &Lease, pending: Option<PendingReport>) -> Progress {
+    let report_pending = pending.is_some();
+    let previous = match pending.map(|item| item.header) {
+        Some(saved) if saved.segment == run.segment => {
+            // A refused resume can change the local status without starting
+            // a new segment. Send the outcome that belongs to the saved body.
+            run.status = saved.status;
+            run.started_at = saved.started_at;
+            run.finished_at = Some(saved.finished_at);
+            run.prompt_submitted = saved.prompt_submitted;
+            run.saw_activity = saved.saw_activity;
+            run.deadline = None;
+            run.approval = None;
+            None
+        }
+        previous => previous,
+    };
+    let omit_summary = has_result(&run) && (report_pending || lease.reported == Some(run.segment));
     Progress {
         id: run.id,
         paused: lease.paused,
@@ -911,10 +926,8 @@ fn progress(run: RunRecord, lease: &Lease, pending: Option<PendingReport>) -> Pr
         saw_activity: run.saw_activity,
         released: run.released,
         published: false,
-        report_pending: pending.is_some(),
-        previous: pending
-            .map(|item| item.header)
-            .filter(|header| header.segment < run.segment),
+        report_pending,
+        previous,
         report: None,
     }
 }

@@ -1756,6 +1756,67 @@ async fn accepted_reports_up_to_one_mib_keep_artifacts_and_context_on_the_origin
 }
 
 #[tokio::test]
+async fn a_finished_attention_report_survives_agent_exit_before_sync() {
+    for exit in [
+        Observation::Exited,
+        Observation::Gone,
+        Observation::IdentityChanged,
+    ] {
+        let (_root, mut origin, task) = origin();
+        let (_checkout, mut worker, local) = worker();
+        let run = origin.enqueue(&task, Utc::now(), false).unwrap();
+        let mut offer = sync(&mut origin, 1, vec![]);
+        offer.assignment.as_mut().unwrap().task.repo = local.repo;
+        worker
+            .synced(Utc::now(), Ok(Box::new(offer)))
+            .await
+            .unwrap();
+        worker.workers.remove(&run.id).unwrap().abort();
+        let copy = worker.record(&run.id).unwrap();
+        let copy = working_run(&mut worker, copy);
+        let text = r#"{"outcome":"needs_attention","summary":"review changes","artifacts":["https://example.org/pr/7"]}"#;
+        let saved = report(&mut worker, &copy, text).await;
+        let closed = !matches!(exit, Observation::Exited);
+        worker.apply_observation(&run.id, exit).await.unwrap();
+        let retained = worker.record(&run.id).unwrap();
+        assert_eq!(retained.status, RunStatus::Attention);
+        assert_eq!(retained.tab_closed, closed);
+        assert_eq!(retained.finished_at, saved.finished_at);
+        assert_eq!(retained.summary, saved.summary);
+
+        let link = worker.config.settings.worker.as_ref().unwrap();
+        let request = worker.sync_request(link, Utc::now()).unwrap();
+        let reply = origin.worker_sync(request, Utc::now()).unwrap();
+        assert_eq!(reply.orders[&run.id], Order::Reported(0));
+        let received = origin.record(&run.id).unwrap();
+        assert_eq!(received.status, RunStatus::Attention);
+        assert_eq!(received.finished_at, saved.finished_at);
+        assert_eq!(received.summary.as_deref(), Some("review changes"));
+        assert_eq!(received.artifacts, ["https://example.org/pr/7"]);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_resume_cannot_relabel_an_unsent_result() {
+    let (_root, mut worker, local) = worker();
+    let mut run = running_assignment(&mut worker, &local, "review").await;
+    run.worktree = Some(worker.paths.state_dir.join("removed-worktree"));
+    worker.persist(&mut run, "worktree removed").unwrap();
+    let text = r#"{"outcome":"needs_attention","summary":"review changes"}"#;
+    let saved = report(&mut worker, &run, text).await;
+    let error = worker.launch_resume(saved.clone(), None).await.unwrap_err();
+    assert!(error.to_string().contains("is missing"));
+    assert_eq!(status(&worker, &run), RunStatus::Failed);
+    worker.recover_leases().unwrap();
+    let link = worker.config.settings.worker.as_ref().unwrap();
+    let request = worker.sync_request(link, Utc::now()).unwrap();
+    let sent = &request.runs[0];
+    assert_eq!(sent.status, RunStatus::Attention);
+    assert_eq!(sent.finished_at, saved.finished_at);
+    assert_eq!(sent.report.as_deref(), Some(text));
+}
+
+#[tokio::test]
 async fn only_confirmed_segments_stop_sending_reports_even_after_restart() {
     let (_root, mut origin, task) = origin();
     let (_checkout, mut worker, local) = worker();

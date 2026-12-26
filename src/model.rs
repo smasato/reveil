@@ -620,6 +620,12 @@ pub(crate) struct RunControls {
 }
 
 impl RunControls {
+    /// A live approval waits for input; a completed needs_attention report
+    /// survives the agent and its terminal.
+    pub(crate) fn has_live_turn(&self) -> bool {
+        !self.finished && (self.status.holds_slot() || self.status == RunStatus::Attention)
+    }
+
     pub(crate) fn allows(&self, action: RunAction) -> bool {
         use RunStatus::*;
         if self.awaiting_stop {
@@ -627,10 +633,8 @@ impl RunControls {
         }
         match action {
             RunAction::Interrupt => {
-                !self.finished
-                    && (self.status == Queued
-                        || (!self.tab_closed
-                            && matches!(self.status, Starting | Working | Attention)))
+                (!self.finished && self.status == Queued)
+                    || (!self.tab_closed && self.has_live_turn())
             }
             RunAction::Resume => {
                 self.status.needs_recovery(self.finished) && self.has_conversation_and_worktree
