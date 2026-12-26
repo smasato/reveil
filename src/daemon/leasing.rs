@@ -11,7 +11,7 @@ use crate::model::delegation::{
     Request, SharedFile,
 };
 use crate::ssh;
-use crate::store::delegation::Lease;
+use crate::store::delegation::{Lease, PendingReport};
 use std::os::unix::fs::PermissionsExt;
 use std::process::Stdio;
 use tokio::io::AsyncReadExt;
@@ -34,6 +34,8 @@ pub(super) struct Leasing {
     contact: Option<DateTime<Utc>>,
     error: Option<String>,
     uploads: HashMap<String, Upload>,
+    /// A failed result must leave room for other runs in the next batch.
+    retry_after: HashMap<String, DateTime<Utc>>,
 }
 
 #[derive(Default)]
@@ -177,6 +179,37 @@ fn write_shared(config: &Path, files: &[SharedFile]) -> Result<()> {
 impl Engine {
     pub(super) fn recover_leases(&mut self) -> Result<()> {
         self.leasing.leases = self.store.leases()?;
+        for (id, lease) in &self.leasing.leases {
+            if lease.settled {
+                continue;
+            }
+            let run = self.record(id)?;
+            if !has_result(&run)
+                || lease.reported == Some(run.segment)
+                || self
+                    .store
+                    .pending_report(id)?
+                    .is_some_and(|pending| pending.available)
+            {
+                continue;
+            }
+            // Protocol 3 kept only a file stamp. Do not transfer a replacement
+            // file as the committed result, even if its JSON is valid.
+            let original = read_result(&run.result_path).ok().filter(|report| {
+                report.status() == run.status
+                    && run.summary.as_ref() == Some(&report.result.summary)
+                    && run.artifacts == report.result.artifacts
+                    && file_stamp(&run.result_path).ok().flatten() == run.report_stamp
+            });
+            if original.is_none() {
+                tracing::warn!(
+                    run = id,
+                    "original worker result unavailable; delivery remains pending"
+                );
+            }
+            self.store
+                .queue_report(&run, original.as_ref().map(|r| r.content.as_str()))?;
+        }
         let config = Arc::make_mut(&mut self.config);
         add_leased(config, &self.leasing.leases);
         Ok(())
@@ -246,6 +279,7 @@ impl Engine {
     fn drop_lease(&mut self, id: &str) -> Result<()> {
         self.store.delete_lease(id)?;
         self.leasing.uploads.remove(id);
+        self.leasing.retry_after.remove(id);
         if let Some(lease) = self.leasing.leases.remove(id) {
             Arc::make_mut(&mut self.config)
                 .tasks
@@ -385,11 +419,17 @@ impl Engine {
         let mut pending = Vec::new();
         for (id, lease) in &self.leasing.leases {
             if !lease.settled {
-                let (state, report) = progress(self.record(id)?, lease);
-                if let Some(path) = report {
-                    pending.push((runs.len(), path));
+                let report = self.store.pending_report(id)?;
+                if let Some(item) = report.as_ref().filter(|item| item.available)
+                    && self
+                        .leasing
+                        .retry_after
+                        .get(id)
+                        .is_none_or(|until| now >= *until)
+                {
+                    pending.push((runs.len(), item.header.finished_at, item.more));
                 }
-                runs.push(state);
+                runs.push(progress(self.record(id)?, lease, report));
             }
         }
         let tracked = self.store.tracked()?;
@@ -436,7 +476,7 @@ impl Engine {
             refused: self.leasing.refused.clone(),
         };
         if !pending.is_empty() {
-            attach_reports(&mut request, pending)?;
+            attach_reports(&self.store, &mut request, pending)?;
         }
         Ok(request)
     }
@@ -493,24 +533,54 @@ impl Engine {
     }
 
     async fn obey(&mut self, id: &str, order: Order) -> Result<()> {
-        let mut lease = self.leasing.leases[id].clone();
+        let lease = self.leasing.leases.get_mut(id).expect("known assignment");
         if lease.settled {
             return Ok(());
         }
         match order {
-            Order::Keep if lease.paused => self.continue_paused(id, lease).await,
+            Order::Keep if lease.paused => {
+                let lease = lease.clone();
+                self.continue_paused(id, lease).await
+            }
             Order::Keep => Ok(()),
+            Order::RetryReport => {
+                self.leasing
+                    .retry_after
+                    .insert(id.to_owned(), lease.contact + TimeDelta::seconds(SYNC_SECS));
+                Ok(())
+            }
             Order::SendReport => {
-                self.leasing.attempted = None;
+                if self
+                    .leasing
+                    .retry_after
+                    .get(id)
+                    .is_none_or(|until| lease.contact >= *until)
+                    && self
+                        .store
+                        .pending_report(id)?
+                        .is_some_and(|item| item.available)
+                {
+                    self.leasing.attempted = None;
+                }
                 Ok(())
             }
             Order::Reported(segment) => {
-                // The agent may already be working on the next segment.
-                lease.reported = Some(segment);
-                self.put_lease(id, lease)
+                // A reply in flight can only confirm the segment it saw.
+                if let Some(item) = self.store.pending_report(id)?
+                    && item.header.segment == segment
+                {
+                    self.store.acknowledge_report(id, segment)?;
+                    self.leasing.retry_after.remove(id);
+                    lease.reported = Some(segment);
+                    if item.more {
+                        self.leasing.attempted = None;
+                    }
+                }
+                Ok(())
             }
             Order::Stop => {
                 if lease.paused {
+                    let mut lease = lease.clone();
                     // It is stopped already; report that from now on.
                     lease.paused = false;
                     self.put_lease(id, lease)?;
@@ -524,6 +594,7 @@ impl Engine {
             Order::Settled | Order::Revoked => {
                 // Save the decision before touching Tern. A resume may have
                 // started in flight or the daemon may exit during the stop.
+                let mut lease = lease.clone();
                 lease.settled = true;
                 lease.revoked = order == Order::Revoked;
                 lease.paused = false;
@@ -811,19 +882,19 @@ pub(super) fn add_leased(config: &mut Config, leases: &HashMap<String, Lease>) {
     }
 }
 
-fn progress(run: RunRecord, lease: &Lease) -> (Progress, Option<PathBuf>) {
-    let accepted = run.finished_at.is_some()
+fn has_result(run: &RunRecord) -> bool {
+    run.finished_at.is_some()
         && run.report_stamp.is_some()
         && matches!(
             run.status,
             RunStatus::Success | RunStatus::NoChanges | RunStatus::Attention | RunStatus::Failed
-        );
-    let acknowledged = accepted && lease.reported == Some(run.segment);
-    let pending = accepted
-        && !acknowledged
-        && std::fs::metadata(&run.result_path)
-            .is_ok_and(|meta| meta.len() <= report::MAX_REPORT_BYTES);
-    let state = Progress {
+        )
+}
+
+fn progress(run: RunRecord, lease: &Lease, pending: Option<PendingReport>) -> Progress {
+    let omit_summary =
+        has_result(&run) && (pending.is_some() || lease.reported == Some(run.segment));
+    Progress {
         id: run.id,
         paused: lease.paused,
         awaiting_stop: run.awaiting_stop,
@@ -833,40 +904,46 @@ fn progress(run: RunRecord, lease: &Lease) -> (Progress, Option<PathBuf>) {
         deadline: run.deadline,
         finished_at: run.finished_at,
         // A report already includes its summary, which can itself approach 1 MiB.
-        summary: if pending || acknowledged {
-            None
-        } else {
-            run.summary
-        },
+        summary: if omit_summary { None } else { run.summary },
         approval: run.approval,
         segment: run.segment,
         prompt_submitted: run.prompt_submitted,
         saw_activity: run.saw_activity,
         released: run.released,
         published: false,
-        report_pending: pending,
+        report_pending: pending.is_some(),
+        previous: pending
+            .map(|item| item.header)
+            .filter(|header| header.segment < run.segment),
         report: None,
-    };
-    (state, pending.then_some(run.result_path))
+    }
 }
 
 /// The origin treats an omitted run as lost. Reserve space for every status,
 /// then fill the rest of the frame with the oldest unacknowledged results.
-fn attach_reports(request: &mut Request, mut pending: Vec<(usize, PathBuf)>) -> Result<()> {
+fn attach_reports(
+    store: &Store,
+    request: &mut Request,
+    mut pending: Vec<(usize, DateTime<Utc>, bool)>,
+) -> Result<()> {
     // Leave room for the RPC envelope, newline and a late AC-power update.
     const BUDGET: usize = MAX_REQUEST_BYTES as usize - 1024;
     let mut remaining = BUDGET.saturating_sub(json_len(request)?);
-    pending.sort_unstable_by_key(|(i, _)| request.runs[*i].finished_at);
-    for (index, path) in pending {
-        let text = std::fs::read_to_string(path)?;
+    pending.sort_unstable_by_key(|(_, at, _)| *at);
+    for (index, _, more) in pending {
+        let state = &mut request.runs[index];
+        let segment = state
+            .previous
+            .as_ref()
+            .map_or(state.segment, |previous| previous.segment);
+        let text = store.report_body(&state.id, segment)?;
         // The JSON string can be much larger than the file after escaping.
         let bytes = json_len(&text)?;
         if bytes > remaining {
             break;
         }
         remaining -= bytes;
-        let state = &mut request.runs[index];
-        state.report_pending = false;
+        state.report_pending = more;
         state.report = Some(text);
     }
     Ok(())

@@ -1,6 +1,6 @@
 //! Runs lent to a worker, and runs taken from an origin.
 use super::*;
-use crate::model::delegation::{Assignment, SharedFile};
+use crate::model::delegation::{Assignment, ReportSegment, SharedFile};
 
 /// The origin's record of a run it lent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,6 +12,10 @@ pub(crate) struct Loan {
     pub accepted: bool,
     /// After accepting the run the worker omitted it from a full exchange.
     pub lost: bool,
+    /// A result was announced but has not been committed. Never reclaim it.
+    pub report_pending: bool,
+    /// Last result committed here. The worker sends them in segment order.
+    pub reported: Option<u32>,
     /// Interrupt the agent at the next exchange.
     pub stop: bool,
     /// The work went to another run; the worker must stop.
@@ -42,6 +46,12 @@ pub(crate) struct Lease {
     pub revoked: bool,
 }
 
+pub(crate) struct PendingReport {
+    pub header: ReportSegment,
+    pub available: bool,
+    pub more: bool,
+}
+
 pub(super) fn initialize(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS loans (
@@ -50,6 +60,8 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
             grace_secs INTEGER NOT NULL,
             accepted INTEGER NOT NULL,
             lost INTEGER NOT NULL DEFAULT 0,
+            report_pending INTEGER NOT NULL DEFAULT 0,
+            reported INTEGER,
             stop INTEGER NOT NULL,
             revoked INTEGER NOT NULL,
             published INTEGER NOT NULL,
@@ -80,6 +92,13 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
             uploaded INTEGER,
             settled INTEGER NOT NULL,
             revoked INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS worker_reports (
+            run_id TEXT NOT NULL REFERENCES leases (run_id) ON DELETE CASCADE,
+            segment INTEGER NOT NULL,
+            header TEXT NOT NULL,
+            body TEXT,
+            PRIMARY KEY (run_id, segment)
         );",
     )
     .wrap_err("initialize delegation")?;
@@ -90,6 +109,8 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
         ("leases", "revoked", "INTEGER NOT NULL DEFAULT 0"),
         ("loans", "grace_secs", "INTEGER NOT NULL DEFAULT 604800"),
         ("loans", "lost", "INTEGER NOT NULL DEFAULT 0"),
+        ("loans", "report_pending", "INTEGER NOT NULL DEFAULT 0"),
+        ("loans", "reported", "INTEGER"),
     ] {
         if !conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
@@ -106,7 +127,8 @@ impl Store {
     pub(crate) fn loans(&self) -> Result<HashMap<String, Loan>> {
         self.conn
             .prepare(
-                "SELECT run_id, worker, accepted, stop, revoked, published, contact, grace_secs, lost FROM loans",
+                "SELECT run_id, worker, accepted, stop, revoked, published, contact, grace_secs, lost, \
+                 report_pending, reported FROM loans",
             )?
             .query_map([], |row| {
                 Ok((
@@ -119,10 +141,12 @@ impl Store {
                     row.get::<_, i64>(6)?,
                     row.get::<_, i64>(7)?,
                     row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
                 ))
             })?
             .map(|row| {
-                let (id, worker, accepted, stop, revoked, published, contact, grace_secs, lost) = row?;
+                let (id, worker, accepted, stop, revoked, published, contact, grace_secs, lost, report_pending, reported) = row?;
                 Ok((
                     id,
                     Loan {
@@ -130,6 +154,8 @@ impl Store {
                         grace_secs: u64::try_from(grace_secs)?,
                         accepted,
                         lost,
+                        report_pending,
+                        reported,
                         stop,
                         revoked,
                         published,
@@ -144,10 +170,11 @@ impl Store {
         self.conn
             .prepare_cached(
                 "INSERT INTO loans \
-                 (run_id, worker, accepted, stop, revoked, published, contact, grace_secs, lost) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+                 (run_id, worker, accepted, stop, revoked, published, contact, grace_secs, lost, report_pending, reported) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
                  ON CONFLICT(run_id) DO UPDATE SET accepted=excluded.accepted, stop=excluded.stop, \
-                 revoked=excluded.revoked, published=excluded.published, contact=excluded.contact, lost=excluded.lost",
+                 revoked=excluded.revoked, published=excluded.published, contact=excluded.contact, lost=excluded.lost, \
+                 report_pending=excluded.report_pending, reported=excluded.reported",
             )?
             .execute(params![
                 run_id,
@@ -158,7 +185,9 @@ impl Store {
                 loan.published,
                 encode_time(loan.contact),
                 i64::try_from(loan.grace_secs)?,
-                loan.lost
+                loan.lost,
+                loan.report_pending,
+                loan.reported
             ])
             .wrap_err("save loan")?;
         Ok(())
@@ -306,12 +335,83 @@ impl Store {
             .collect()
     }
 
+    /// Save the exact validated result with the local outcome. A missing
+    /// pre-upgrade file still needs a pending record, never a status-only ACK.
+    pub(crate) fn queue_report(&self, run: &RunRecord, body: Option<&str>) -> Result<()> {
+        let header = ReportSegment {
+            segment: run.segment,
+            status: run.status,
+            started_at: run.started_at,
+            finished_at: run
+                .finished_at
+                .expect("a committed result has a finish time"),
+            prompt_submitted: run.prompt_submitted,
+            saw_activity: run.saw_activity,
+        };
+        self.conn.execute(
+            "INSERT INTO worker_reports (run_id, segment, header, body) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(run_id, segment) DO UPDATE SET body=excluded.body WHERE worker_reports.body IS NULL",
+            params![run.id, run.segment, json_string(&header, "report segment")?, body],
+        )?;
+        Ok(())
+    }
+
+    /// Read just the head of the queue, not every 1 MiB body on every tick.
+    pub(crate) fn pending_report(&self, id: &str) -> Result<Option<PendingReport>> {
+        let row = self.conn.prepare_cached(
+            "SELECT header, body IS NOT NULL, EXISTS (
+                SELECT 1 FROM worker_reports next WHERE next.run_id = r.run_id AND next.segment > r.segment
+             ) FROM worker_reports r WHERE run_id = ?1 ORDER BY segment LIMIT 1"
+        )?.query_row([id], |row| Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))).optional()?;
+        row.map(|(header, available, more)| {
+            Ok(PendingReport {
+                header: decode_json(&header, "report segment")?,
+                available,
+                more,
+            })
+        })
+        .transpose()
+    }
+
+    pub(crate) fn report_body(&self, id: &str, segment: u32) -> Result<String> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT body FROM worker_reports WHERE run_id = ?1 AND segment = ?2")?
+            .query_row(params![id, segment], |row| row.get(0))?)
+    }
+
+    pub(crate) fn acknowledge_report(&mut self, id: &str, segment: u32) -> Result<()> {
+        let tx = self.conn.savepoint()?;
+        tx.execute(
+            "DELETE FROM worker_reports WHERE run_id = ?1 AND segment = ?2",
+            params![id, segment],
+        )?;
+        tx.execute(
+            "UPDATE leases SET reported = ?2 WHERE run_id = ?1",
+            params![id, segment],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn archive_report(&self, run: &RunRecord, event: RunEvent<'_>) -> Result<()> {
+        events::append_snapshot(
+            &self.conn,
+            run,
+            run.updated_at,
+            "worker result received after the next segment started",
+            event,
+        )
+    }
+
     pub(crate) fn put_lease(&self, run_id: &str, lease: &Lease) -> Result<()> {
         self.conn
             .prepare_cached(
-                "INSERT OR REPLACE INTO leases \
+                "INSERT INTO leases \
                  (run_id, assignment, grace_secs, contact, paused, uploaded, settled, reported, revoked) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+                 ON CONFLICT(run_id) DO UPDATE SET contact=excluded.contact, paused=excluded.paused, \
+                 uploaded=excluded.uploaded, settled=excluded.settled, reported=excluded.reported, revoked=excluded.revoked",
             )?
             .execute(params![
                 run_id,

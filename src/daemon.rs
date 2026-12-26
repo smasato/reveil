@@ -312,6 +312,8 @@ enum Reporter {
     Here,
     /// The run's worker, which already alerted the person beside it.
     Worker,
+    /// A result overtaken by a later turn belongs in history, not live state.
+    PreviousSegment,
 }
 
 struct SocketGuard {
@@ -3322,7 +3324,9 @@ impl Engine {
         finished_at: DateTime<Utc>,
         reporter: Reporter,
     ) -> Result<()> {
+        run.status = report.status();
         let Report {
+            content,
             result,
             next_run,
             memory,
@@ -3330,12 +3334,6 @@ impl Engine {
             hold,
             candidates,
         } = report;
-        run.status = match result.outcome {
-            Outcome::Success => RunStatus::Success,
-            Outcome::NoChanges => RunStatus::NoChanges,
-            Outcome::NeedsAttention => RunStatus::Attention,
-            Outcome::Failed => RunStatus::Failed,
-        };
         run.summary = Some(result.summary);
         run.artifacts = result.artifacts;
         run.report_stamp = stamp;
@@ -3348,6 +3346,15 @@ impl Engine {
                 RunStatus::Attention => RunEvent::HumanWait,
                 _ => RunEvent::AgentResult,
             };
+            if reporter == Reporter::PreviousSegment {
+                run.updated_at = finished_at;
+                engine.store.archive_report(run, event)?;
+                if run.status.is_success() {
+                    engine.apply_context(run, next_run, memory, follow_up, candidates)?;
+                    engine.apply_hold(run, hold)?;
+                }
+                return Ok(());
+            }
             let alert = reporter == Reporter::Here
                 && (matches!(event, RunEvent::HumanWait) || run.status == RunStatus::Failed);
             engine.persist_event(
@@ -3360,7 +3367,7 @@ impl Engine {
             }
             // Only the origin of a leased run keeps its task's context.
             if engine.leased(&run.id).is_some() {
-                return Ok(());
+                return engine.store.queue_report(run, Some(&content));
             }
             engine.apply_context(run, next_run, memory, follow_up, candidates)?;
             engine.apply_hold(run, hold)

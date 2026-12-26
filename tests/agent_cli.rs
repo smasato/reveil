@@ -451,7 +451,7 @@ async fn worker_sync_returns_a_refusal_when_shared_files_cannot_be_sent() {
 async fn worker_sync_batches_large_reports_without_losing_or_repeating_runs() {
     use model::delegation::{PROTOCOL, Request};
     use std::collections::HashSet;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let origin = Fixture::new();
     let worker = Fixture::new();
@@ -516,7 +516,16 @@ async fn worker_sync_batches_large_reports_without_losing_or_repeating_runs() {
             (1 << 20) - report.len(),
         ));
         std::fs::write(&run.result_path, report).unwrap();
-        run.report_stamp = Some(format!("accepted-{i}"));
+        // A pre-upgrade worker has a validated file stamp but no transfer queue.
+        let meta = std::fs::metadata(&run.result_path).unwrap();
+        run.report_stamp = Some(format!(
+            "{}:{}:{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.len()
+        ));
         saved.save(&run, "waiting for a reply").unwrap();
         db.execute(
             "INSERT INTO leases (run_id, assignment, grace_secs, contact, paused, settled)

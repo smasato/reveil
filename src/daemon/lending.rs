@@ -605,9 +605,9 @@ impl Engine {
             },
         );
         let mut orders = BTreeMap::new();
-        for progress in &request.runs {
-            let order = self.absorb(&worker, progress, now)?;
-            orders.insert(progress.id.clone(), order);
+        for mut progress in request.runs {
+            let order = self.absorb(&worker, &mut progress, now)?;
+            orders.insert(progress.id, order);
         }
         let mut redeliver = None;
         for (id, mut loan) in self.lending.loans.clone() {
@@ -618,7 +618,9 @@ impl Engine {
             if loan.revoked || run.released || run.status.is_success() {
                 // The worker has forgotten a run that is over here.
                 self.end_loan(&id)?;
-            } else if let Some(reason) = request.refused.get(&id) {
+            } else if !loan.accepted
+                && let Some(reason) = request.refused.get(&id)
+            {
                 self.take_back(
                     run,
                     &format!("worker {worker} could not start it: {reason}"),
@@ -760,6 +762,8 @@ impl Engine {
             grace_secs: self.config.settings.delegation.grace_secs,
             accepted: false,
             lost: false,
+            report_pending: false,
+            reported: None,
             stop: false,
             revoked: false,
             published: false,
@@ -898,7 +902,12 @@ impl Engine {
     }
 
     /// Record what the worker says about one run.
-    fn absorb(&mut self, worker: &str, progress: &Progress, now: DateTime<Utc>) -> Result<Order> {
+    fn absorb(
+        &mut self,
+        worker: &str,
+        progress: &mut Progress,
+        now: DateTime<Utc>,
+    ) -> Result<Order> {
         let Some(mut run) = self.store.get(&progress.id)? else {
             return Ok(Order::Revoked);
         };
@@ -907,6 +916,12 @@ impl Engine {
         let settled = if run.worker_id.as_deref() == Some(worker)
             && progress.finished_at.is_some()
             && !progress.awaiting_stop
+            && progress.segment == run.segment
+            && progress.previous.is_none()
+            && (run.report_stamp.is_some()
+                || (progress.report.is_none()
+                    && !progress.report_pending
+                    && !progress.status.is_success()))
         {
             Order::Settled
         } else {
@@ -918,6 +933,41 @@ impl Engine {
         if loan.worker != worker || loan.revoked {
             return Ok(Order::Revoked);
         }
+        if progress
+            .previous
+            .as_ref()
+            .is_some_and(|previous| previous.segment >= progress.segment)
+            || (progress.previous.is_none()
+                && progress.report.is_some()
+                && (!matches!(
+                    progress.status,
+                    RunStatus::Success
+                        | RunStatus::NoChanges
+                        | RunStatus::Failed
+                        | RunStatus::Attention
+                ) || progress.finished_at.is_none()
+                    || progress.awaiting_stop
+                    || progress.paused))
+        {
+            return Err(invalid("report does not describe a completed segment"));
+        }
+        let segment = progress
+            .previous
+            .as_ref()
+            .map_or(progress.segment, |previous| previous.segment);
+        let confirmed = loan.reported.is_some_and(|last| segment <= last)
+            || (run.report_stamp.is_some() && run.segment == segment && run.finished_at.is_some());
+        // Save the pending flag before touching the result file. A failed
+        // transfer or a crash in the next transaction must not invite reclaim.
+        loan.report_pending |= (progress.report_pending && progress.previous.is_some())
+            || (!confirmed
+                && (progress.report_pending
+                    || progress.report.is_some()
+                    || progress.previous.is_some()
+                    || progress.status.is_success()
+                    || (progress.status == RunStatus::Attention
+                        && progress.finished_at.is_some()
+                        && progress.summary.is_none())));
         loan.lost = false;
         self.lending.checked.remove(&run.id);
         self.lending.uncertain.remove(&run.id);
@@ -925,13 +975,59 @@ impl Engine {
         loan.published |= progress.published;
         loan.contact = now;
         let interrupted = loan.stop;
-        self.put_loan(&run.id, loan)?;
+        self.put_loan(&run.id, loan.clone())?;
         if run.released {
             self.end_loan(&run.id)?;
             return Ok(settled);
         }
-        if progress.report_pending {
-            return Ok(Order::SendReport);
+        let sent = progress.report.is_some();
+        if let Some(text) = progress.report.take()
+            && !confirmed
+        {
+            loan.reported = Some(segment);
+            loan.report_pending = progress.report_pending;
+            let saved = self.atomically(|engine| {
+                engine.receive_report(&mut run, progress, text)?;
+                engine.store.put_loan(&run.id, &loan)
+            });
+            if let Err(error) = saved {
+                tracing::warn!(run = %run.id, segment, %error, "cannot commit worker result; will retry");
+                return Ok(Order::RetryReport);
+            }
+            self.lending.loans.insert(run.id.clone(), loan);
+        }
+        if progress.previous.is_some() {
+            // Keep observing the current turn, without committing any later
+            // outcome until all earlier reports have been acknowledged.
+            if !progress.paused
+                && (progress.finished_at.is_none()
+                    || (!progress.report_pending && !progress.status.is_success()))
+                && progress.segment >= run.segment
+            {
+                self.mirror(&mut run, progress)?;
+            }
+            if interrupted && (progress.paused || progress.finished_at.is_none()) {
+                return Ok(Order::Stop);
+            }
+            return Ok(if sent || confirmed {
+                Order::Reported(segment)
+            } else {
+                Order::SendReport
+            });
+        }
+        if !sent && !confirmed && self.lending.loans[&run.id].report_pending {
+            return Ok(if progress.report_pending {
+                Order::SendReport
+            } else {
+                Order::RetryReport
+            });
+        }
+        if progress.segment < run.segment {
+            return Ok(if sent {
+                Order::Reported(segment)
+            } else {
+                Order::Keep
+            });
         }
         if progress.paused {
             return Ok(if interrupted {
@@ -947,6 +1043,7 @@ impl Engine {
         // A person who stopped the run does not want it to start over. Once
         // that is recorded here, a repeated report changes nothing.
         if ended
+            && !sent
             && !progress.awaiting_stop
             && !interrupted
             && (run.status.holds_slot() || run.awaiting_stop)
@@ -962,7 +1059,9 @@ impl Engine {
             )?;
             return Ok(Order::Revoked);
         }
-        self.mirror(&mut run, progress)?;
+        if !sent && !confirmed {
+            self.mirror(&mut run, progress)?;
+        }
         if progress.released && !run.released {
             run.released = true;
             self.persist(&mut run, &format!("task lock released on worker {worker}"))?;
@@ -980,13 +1079,80 @@ impl Engine {
             loan.stop = false;
             self.put_loan(&run.id, loan)?;
         }
-        Ok(
-            if progress.report.is_some() && progress.finished_at.is_some() {
-                Order::Reported(progress.segment)
-            } else {
-                Order::Keep
-            },
-        )
+        Ok(if sent || (confirmed && progress.report_pending) {
+            Order::Reported(segment)
+        } else {
+            Order::Keep
+        })
+    }
+
+    /// Validate before replacing any file. The caller commits the receipt
+    /// together with the result, its event and any task-level effects.
+    fn receive_report(
+        &mut self,
+        run: &mut RunRecord,
+        progress: &Progress,
+        text: String,
+    ) -> Result<()> {
+        let report = report::parse_result(text)?;
+        let mut earlier;
+        let (target, status, finished, reporter) = if let Some(previous) = &progress.previous {
+            earlier = run.clone();
+            earlier.branch.clone_from(&progress.branch);
+            earlier.segment = previous.segment;
+            earlier.started_at = previous.started_at;
+            earlier.prompt_submitted = previous.prompt_submitted;
+            earlier.saw_activity = previous.saw_activity;
+            earlier.awaiting_stop = false;
+            earlier.approval = None;
+            (
+                &mut earlier,
+                previous.status,
+                previous.finished_at,
+                Reporter::PreviousSegment,
+            )
+        } else {
+            self.copy_progress(run, progress)?;
+            (
+                run,
+                progress.status,
+                progress.finished_at.expect("validated completed result"),
+                Reporter::Worker,
+            )
+        };
+        if report.status() != status {
+            bail!("worker result does not match its reported status");
+        }
+        let mut directory = self.paths.run_dir(&target.id);
+        if target.segment > 0 {
+            directory.push(format!("segment-{}", target.segment));
+        }
+        private_dir(&directory)?;
+        target.result_path = directory.join("result.json");
+        std::fs::write(&target.result_path, &report.content)?;
+        let stamp =
+            file_stamp(&target.result_path)?.ok_or_else(|| eyre!("worker result disappeared"))?;
+        self.commit_report(target, report, Some(stamp), finished, reporter)
+    }
+
+    fn copy_progress(&mut self, run: &mut RunRecord, progress: &Progress) -> Result<()> {
+        let submitted = progress.prompt_submitted && !run.prompt_submitted;
+        run.branch.clone_from(&progress.branch);
+        run.started_at = progress.started_at;
+        run.deadline = progress.deadline;
+        run.segment = progress.segment;
+        run.prompt_submitted = progress.prompt_submitted;
+        run.saw_activity = progress.saw_activity;
+        run.awaiting_stop = progress.awaiting_stop;
+        run.approval.clone_from(&progress.approval);
+        if submitted {
+            self.persist_event(
+                run,
+                "prompt submission intent committed",
+                RunEvent::PromptSubmissionIntent,
+            )?;
+        }
+        Ok(())
     }
 
     /// Copy the worker's state into the run here. A repeated report changes
@@ -1002,41 +1168,11 @@ impl Engine {
         }
         let submitted = progress.prompt_submitted && !run.prompt_submitted;
         let before = run.clone();
-        run.branch.clone_from(&progress.branch);
-        run.started_at = progress.started_at;
-        run.deadline = progress.deadline;
-        run.segment = progress.segment;
-        run.prompt_submitted = progress.prompt_submitted;
-        run.saw_activity = progress.saw_activity;
-        run.awaiting_stop = progress.awaiting_stop;
-        if submitted {
-            // Statistics recognize a started agent by this event.
-            self.persist_event(
-                run,
-                "prompt submission intent committed",
-                RunEvent::PromptSubmissionIntent,
-            )?;
-        }
-        if let (Some(finished_at), Some(text)) = (progress.finished_at, &progress.report) {
-            if let Some(parent) = run.result_path.parent() {
-                private_dir(parent)?;
-            }
-            std::fs::write(&run.result_path, text)?;
-            match read_result(&run.result_path) {
-                Ok(report) => {
-                    let stamp = file_stamp(&run.result_path)?;
-                    return self.commit_report(run, report, stamp, finished_at, Reporter::Worker);
-                }
-                Err(error) => {
-                    tracing::warn!(run = %run.id, %error, "a worker's report cannot be read here");
-                }
-            }
-        }
+        self.copy_progress(run, progress)?;
         run.status = progress.status;
         run.finished_at = progress.finished_at;
         run.summary.clone_from(&progress.summary);
-        run.approval.clone_from(&progress.approval);
-        if progress.finished_at.is_none() {
+        if progress.finished_at.is_none() || before.segment != run.segment {
             run.artifacts.clear();
             run.report_stamp = None;
         }
@@ -1217,6 +1353,7 @@ impl Engine {
             .iter()
             .filter(|(id, loan)| {
                 !loan.revoked
+                    && !loan.report_pending
                     && (loan.lost || now - loan.contact.max(since) > loan_limit(loan))
                     && self
                         .lending
@@ -1297,7 +1434,7 @@ impl Engine {
             .lending
             .loans
             .get(id)
-            .filter(|loan| !loan.revoked)
+            .filter(|loan| !loan.revoked && !loan.report_pending)
             .cloned()
         else {
             return Ok(());

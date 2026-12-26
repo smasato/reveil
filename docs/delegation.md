@@ -6,7 +6,7 @@ The origin keeps everything that must stay in one place: schedules, configuratio
 
 ## Set up the machines
 
-Run the same version of reveil on both machines. Delegation requires protocol version 3. Before delegating new work, update the CLI and restart the daemon on both machines. Daemons with different protocol versions refuse to exchange runs.
+Run the same version of reveil on both machines. Delegation requires protocol version 4. Before delegating new work, update the CLI and restart the daemon on both machines. Daemons with different protocol versions refuse to exchange runs.
 
 Give each machine a different `worker_id` and its own checkout of the repository. A `repo` inside the origin's home directory is looked up at the same place in the worker's home directory.
 
@@ -108,7 +108,9 @@ If the worker misses the reply, the origin resends the same assignment, includin
 
 Within a delegated run, `reveil history`, `show`, `insights`, `report`, `task memory`, `task hold`, `task follow-up`, [`claim`](scheduling/concurrency.md#claims-on-work-items), and `lock` for a name in `shared_locks` go to the origin. They fail while it is unreachable.
 
-The same [1 MiB result limit](runs/recovery.md) applies as for local runs. If several results do not fit in one exchange, the worker sends them in batches. It keeps reporting the status of every run, but stops sending each result once the origin confirms receipt.
+The same [1 MiB result limit](runs/recovery.md) applies as for local runs. The worker saves each result when it accepts it. If several results do not fit in one exchange, the worker sends them in batches while reporting the current status of every run. Resuming a run does not discard an earlier result. The origin records earlier results in the run's history without replacing the current turn.
+
+The worker retries until the origin saves the result. The origin does not repeat work while waiting for a result, even if the worker goes offline. If you upgrade an older worker after its original `result.json` disappeared or changed, the result stays pending rather than sending a different file as the original.
 
 If a run needs a reply, answer in its Tern tab on the worker. Use `resume` on the worker as well. Use `interrupt` and `clear` on the origin. The worker receives the request at its next report, even if the run is waiting for approval. An interrupt request is not confirmation that the agent stopped. The origin does not restart work you interrupted.
 

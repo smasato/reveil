@@ -53,6 +53,7 @@ fn working(run: &RunRecord) -> Progress {
         saw_activity: true,
         released: false,
         published: false,
+        previous: None,
         report_pending: false,
         report: None,
     }
@@ -1718,6 +1719,19 @@ async fn accepted_reports_up_to_one_mib_keep_artifacts_and_context_on_the_origin
         worker
             .commit_report(&mut copy, report, stamp, Utc::now(), Reporter::Here)
             .unwrap();
+        if bytes == 1024 * 1024 {
+            std::fs::write(&copy.result_path, padded + " ").unwrap();
+            assert!(
+                read_result(&copy.result_path)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("exceeds 1 MiB")
+            );
+        } else {
+            std::fs::remove_file(&copy.result_path).unwrap();
+        }
+        worker.recover_leases().unwrap();
         let request = worker
             .sync_request(worker.config.settings.worker.as_ref().unwrap(), Utc::now())
             .unwrap();
@@ -1738,16 +1752,6 @@ async fn accepted_reports_up_to_one_mib_keep_artifacts_and_context_on_the_origin
                 .decision,
             "keep"
         );
-        if bytes == 1024 * 1024 {
-            std::fs::write(&copy.result_path, padded + " ").unwrap();
-            assert!(
-                read_result(&copy.result_path)
-                    .err()
-                    .unwrap()
-                    .to_string()
-                    .contains("exceeds 1 MiB")
-            );
-        }
     }
 }
 
@@ -1812,6 +1816,315 @@ async fn only_confirmed_segments_stop_sending_reports_even_after_restart() {
         origin.record(&run.id).unwrap().summary.as_deref(),
         Some("second")
     );
+}
+
+#[tokio::test]
+async fn a_pending_result_survives_silence_a_forgotten_run_and_a_late_branch_check() {
+    let (_root, mut engine, task) = origin();
+    let run = lent(&mut engine, &task);
+    let result = reported(
+        &run,
+        RunStatus::Attention,
+        r#"{"outcome":"needs_attention","summary":"review my changes","artifacts":[]}"#,
+    );
+    let deferred = Progress {
+        report_pending: true,
+        report: None,
+        summary: None,
+        ..result.clone()
+    };
+    let reply = sync(&mut engine, 0, vec![deferred]);
+    assert_eq!(reply.orders[&run.id], Order::SendReport);
+    let mut restarted = engine_for(engine.paths.clone(), (*engine.config).clone());
+    restarted.recover().await.unwrap();
+    for missing in [false, true] {
+        if missing {
+            sync(&mut restarted, 1, vec![]);
+        }
+        silence(&mut restarted, &run);
+        restarted.check_silent_workers(Utc::now()).unwrap();
+        restarted
+            .lent_branch(&run.id, Ok(false), Utc::now())
+            .unwrap();
+        assert_eq!(runs_of(&restarted, &task).len(), 1);
+        assert!(restarted.store.blocking(&task.id, None).unwrap().is_some());
+    }
+    let reply = sync(&mut restarted, 0, vec![result]);
+    assert_eq!(reply.orders[&run.id], Order::Reported(0));
+    assert_eq!(
+        restarted.record(&run.id).unwrap().summary.as_deref(),
+        Some("review my changes")
+    );
+    assert!(!restarted.store.loans().unwrap()[&run.id].report_pending);
+}
+
+#[tokio::test]
+async fn a_worker_resumes_before_delivery_and_reports_each_segment_once_in_order() {
+    let (_root, mut origin, task) = origin();
+    let (_checkout, mut worker, local) = worker();
+    let run = origin.enqueue(&task, Utc::now(), false).unwrap();
+    let mut offer = sync(&mut origin, 1, vec![]);
+    offer.assignment.as_mut().unwrap().task.repo = local.repo.clone();
+    worker
+        .synced(Utc::now(), Ok(Box::new(offer)))
+        .await
+        .unwrap();
+    worker.workers.remove(&run.id).unwrap().abort();
+    let mut copy = worker.record(&run.id).unwrap();
+    copy.worktree = Some(local.repo);
+    copy = working_run(&mut worker, copy);
+    let link = worker.config.settings.worker.clone().unwrap();
+    let save = |engine: &mut Engine, run: &mut RunRecord, summary: &str| {
+        let text = json!({"outcome":"needs_attention","summary":summary,
+            "artifacts":[format!("https://example.org/{summary}")]});
+        std::fs::write(&run.result_path, text.to_string()).unwrap();
+        let report = read_result(&run.result_path).unwrap();
+        let stamp = file_stamp(&run.result_path).unwrap();
+        engine
+            .commit_report(run, report, stamp, Utc::now(), Reporter::Here)
+            .unwrap();
+    };
+    save(&mut worker, &mut copy, "first");
+    let mut deferred = worker.sync_request(&link, Utc::now()).unwrap();
+    deferred.runs[0].report = None;
+    deferred.runs[0].report_pending = true;
+    assert_eq!(
+        origin.worker_sync(deferred, Utc::now()).unwrap().orders[&run.id],
+        Order::SendReport
+    );
+    let resume = Command::Resume {
+        run_id: run.id.clone(),
+        expected: None,
+    };
+    worker.command(resume).await.unwrap();
+    worker.workers.remove(&run.id).unwrap().abort();
+    std::fs::remove_file(&copy.result_path).unwrap();
+    let next = worker.record(&run.id).unwrap();
+    copy = working_run(&mut worker, next);
+    worker.recover_leases().unwrap();
+    let live = worker.sync_request(&link, Utc::now()).unwrap();
+    let state = &live.runs[0];
+    assert_eq!(state.status, RunStatus::Working);
+    assert_eq!(state.segment, 1);
+    assert_eq!(state.previous.as_ref().unwrap().segment, 0);
+    assert!(state.report.as_ref().unwrap().contains("first"));
+    let ack = origin.worker_sync(live, Utc::now()).unwrap();
+    assert_eq!(ack.orders[&run.id], Order::Reported(0));
+    let current = origin.record(&run.id).unwrap();
+    assert_eq!((current.status, current.segment), (RunStatus::Working, 1));
+    assert!(current.finished_at.is_none() && current.artifacts.is_empty());
+
+    // Lose the receipt. A native turn reuses the same result path before
+    // either earlier result was acknowledged on the worker.
+    save(&mut worker, &mut copy, "second");
+    worker
+        .apply_observation(&run.id, native("working"))
+        .await
+        .unwrap();
+    copy = worker.record(&run.id).unwrap();
+    assert_eq!(copy.segment, 2);
+    copy.native_session = None;
+    save(&mut worker, &mut copy, "third");
+    std::fs::write(&copy.result_path, "corrupt after commit").unwrap();
+    worker.recover_leases().unwrap();
+    origin.recover_loans().unwrap();
+    for (segment, summary) in [(0, "first"), (1, "second"), (2, "third")] {
+        let request = worker.sync_request(&link, Utc::now()).unwrap();
+        assert_eq!(request.runs[0].segment, 2);
+        assert!(request.runs[0].report.as_ref().unwrap().contains(summary));
+        assert_eq!(request.runs[0].report_pending, segment != 2);
+        let ack = origin.worker_sync(request, Utc::now()).unwrap();
+        assert_eq!(ack.orders[&run.id], Order::Reported(segment));
+        assert_eq!(
+            origin.store.loans().unwrap()[&run.id].report_pending,
+            segment != 2
+        );
+        worker.synced(Utc::now(), Ok(Box::new(ack))).await.unwrap();
+        worker.recover_leases().unwrap();
+    }
+    let events = origin.store.events(&run.id).unwrap();
+    let results: Vec<_> = events
+        .iter()
+        .filter(|event| event["kind"] == "human_wait")
+        .map(|event| {
+            (
+                event["run"]["segment"].as_u64().unwrap(),
+                event["run"]["summary"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(results, [(0, "first"), (1, "second"), (2, "third")]);
+    let current = origin.record(&run.id).unwrap();
+    assert_eq!(current.segment, 2);
+    assert_eq!(current.artifacts, ["https://example.org/third"]);
+    assert!(
+        worker.sync_request(&link, Utc::now()).unwrap().runs[0]
+            .report
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn only_a_valid_durable_result_can_release_a_claim_and_apply_context() {
+    let (_root, mut engine, mut task) = origin();
+    task.follow_up = true;
+    task.enabled = true;
+    Arc::make_mut(&mut engine.config)
+        .tasks
+        .insert(task.id.clone(), task.clone());
+    let run = lent(&mut engine, &task);
+    engine
+        .command(Command::ClaimAcquire {
+            key: "issue:1".into(),
+            run_id: run.id.clone(),
+            note: None,
+            take_over: None,
+        })
+        .await
+        .unwrap();
+    let mut done = reported(
+        &run,
+        RunStatus::Success,
+        r#"{"outcome":"success","summary":"done",
+        "artifacts":["https://example.org/pr/7"],"memory":{"decision":"kept"},
+        "follow_up":{"key":"ci","after":"20m","reason":"check CI"}}"#,
+    );
+    done.finished_at = Some(Utc::now());
+    done.released = true;
+    let retry = |engine: &mut Engine, progress: Progress| {
+        let reply = sync(engine, 0, vec![progress]);
+        assert_eq!(reply.orders[&run.id], Order::RetryReport);
+        assert_eq!(status(engine, &run), RunStatus::Working);
+        assert!(engine.store.has_claims(&run.id).unwrap());
+        assert!(engine.store.task_memory(&task).unwrap().is_none());
+        assert!(engine.store.follow_ups(&task).unwrap().is_empty());
+        let loan = &engine.store.loans().unwrap()[&run.id];
+        assert!(loan.report_pending && loan.reported.is_none());
+    };
+    for report in [
+        None,
+        Some("{".into()),
+        Some(r#"{"outcome":"failed","summary":"wrong status"}"#.into()),
+    ] {
+        retry(
+            &mut engine,
+            Progress {
+                report,
+                ..done.clone()
+            },
+        );
+    }
+    std::fs::create_dir_all(&run.result_path).unwrap();
+    retry(&mut engine, done.clone());
+    std::fs::remove_dir(&run.result_path).unwrap();
+    let db = rusqlite::Connection::open(&engine.paths.database).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_receipt BEFORE UPDATE OF reported ON loans
+        WHEN NEW.reported IS NOT NULL BEGIN SELECT RAISE(ABORT, 'cannot save receipt'); END;",
+    )
+    .unwrap();
+    retry(&mut engine, done.clone());
+    db.execute_batch("DROP TRIGGER fail_receipt").unwrap();
+    engine.recover_loans().unwrap();
+    silence(&mut engine, &run);
+    engine.lent_branch(&run.id, Ok(false), Utc::now()).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            sync(&mut engine, 0, vec![done.clone()]).orders[&run.id],
+            Order::Settled
+        );
+    }
+    assert!(!engine.store.has_claims(&run.id).unwrap());
+    assert_eq!(
+        engine.record(&run.id).unwrap().artifacts,
+        ["https://example.org/pr/7"]
+    );
+    assert_eq!(
+        engine
+            .store
+            .task_memory(&task)
+            .unwrap()
+            .unwrap()
+            .memory
+            .decision,
+        "kept"
+    );
+    assert_eq!(engine.store.follow_ups(&task).unwrap()[0].key, "ci");
+    assert_eq!(
+        engine
+            .store
+            .events(&run.id)
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "agent_result")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_failed_receipt_retries_after_a_heartbeat_not_in_every_batch() {
+    let (_checkout, mut worker, task) = worker();
+    let mut run = running_assignment(&mut worker, &task, "review").await;
+    run.native_session = None;
+    let link = worker.config.settings.worker.clone().unwrap();
+    let text = r#"{"outcome":"needs_attention","summary":"review"}"#;
+    std::fs::write(&run.result_path, text).unwrap();
+    let report = read_result(&run.result_path).unwrap();
+    let stamp = file_stamp(&run.result_path).unwrap();
+    let now = Utc::now();
+    worker
+        .commit_report(&mut run, report, stamp, now, Reporter::Here)
+        .unwrap();
+    worker
+        .synced(now, Ok(answer(&run.id, Order::RetryReport)))
+        .await
+        .unwrap();
+    let batch = worker.sync_request(&link, now).unwrap();
+    assert!(batch.runs[0].report_pending && batch.runs[0].report.is_none());
+    let retry = worker
+        .sync_request(&link, now + TimeDelta::seconds(leasing::SYNC_SECS))
+        .unwrap();
+    assert_eq!(retry.runs[0].report.as_deref(), Some(text));
+}
+
+#[tokio::test]
+async fn a_pre_upgrade_worker_never_sends_a_replaced_result_as_the_original() {
+    let (_checkout, mut worker, task) = worker();
+    let mut run = running_assignment(&mut worker, &task, "review").await;
+    let link = worker.config.settings.worker.clone().unwrap();
+    std::fs::write(
+        &run.result_path,
+        r#"{"outcome":"success","summary":"done"}"#,
+    )
+    .unwrap();
+    run.status = RunStatus::Success;
+    run.summary = Some("done".into());
+    run.report_stamp = file_stamp(&run.result_path).unwrap();
+    run.finished_at = Some(Utc::now());
+    worker
+        .persist(&mut run, "worker result before upgrade")
+        .unwrap();
+    std::fs::write(
+        &run.result_path,
+        r#"{"outcome":"success","summary":"done","memory":{"decision":"changed"}}"#,
+    )
+    .unwrap();
+    worker.recover_leases().unwrap();
+    let request = worker.sync_request(&link, Utc::now()).unwrap();
+    assert!(request.runs[0].report_pending && request.runs[0].report.is_none());
+    assert!(request.runs[0].summary.is_none());
+}
+
+#[tokio::test]
+async fn an_older_worker_cannot_lose_segment_information_during_an_exchange() {
+    let (_root, mut origin, task) = origin();
+    let run = origin.enqueue(&task, Utc::now(), false).unwrap();
+    let mut old = request(1, vec![]);
+    old.protocol = 3;
+    let error = origin.worker_sync(old, Utc::now()).unwrap_err();
+    assert!(error.to_string().contains("update reveil on both machines"));
+    assert_eq!(status(&origin, &run), RunStatus::Queued);
 }
 
 #[tokio::test]

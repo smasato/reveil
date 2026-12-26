@@ -1,4 +1,4 @@
-use crate::model::{FOLLOW_UP_LIFETIME, Memory, NextRun, RunResult};
+use crate::model::{FOLLOW_UP_LIFETIME, Memory, NextRun, Outcome, RunResult, RunStatus};
 use chrono::TimeDelta;
 use eyre::{Result, bail};
 use serde::de::DeserializeOwned;
@@ -70,6 +70,8 @@ struct HoldField {
 }
 
 pub(super) struct Report {
+    /// The bytes that passed validation, not a later read of result.json.
+    pub(super) content: String,
     pub(super) result: RunResult,
     pub(super) next_run: Option<Result<NextRun, String>>,
     pub(super) memory: Option<Result<Memory, String>>,
@@ -78,7 +80,17 @@ pub(super) struct Report {
     pub(super) candidates: Option<Result<Vec<crate::preflight::candidates::Decision>, String>>,
 }
 
-/// An invalid optional field cannot discard the business result or another field.
+impl Report {
+    pub(super) fn status(&self) -> RunStatus {
+        match self.result.outcome {
+            Outcome::Success => RunStatus::Success,
+            Outcome::NoChanges => RunStatus::NoChanges,
+            Outcome::NeedsAttention => RunStatus::Attention,
+            Outcome::Failed => RunStatus::Failed,
+        }
+    }
+}
+
 pub(super) fn read_result(path: &Path) -> Result<Report> {
     let file = File::open(path)?;
     if file.metadata()?.len() > MAX_REPORT_BYTES {
@@ -87,6 +99,11 @@ pub(super) fn read_result(path: &Path) -> Result<Report> {
     let mut content = String::new();
     file.take(MAX_REPORT_BYTES + 1)
         .read_to_string(&mut content)?;
+    parse_result(content)
+}
+
+/// An invalid optional field cannot discard the business result or another field.
+pub(super) fn parse_result(content: String) -> Result<Report> {
     if content.len() as u64 > MAX_REPORT_BYTES {
         bail!("result.json exceeds 1 MiB");
     }
@@ -119,6 +136,7 @@ pub(super) fn read_result(path: &Path) -> Result<Report> {
         }
     }
     Ok(Report {
+        content,
         result,
         next_run: optional(next_run),
         memory: optional(memory).map(|field| field.and_then(validate_memory)),

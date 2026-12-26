@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Rejected by the other side when it differs; bump on incompatible changes.
-pub const PROTOCOL: u32 = 3;
+pub const PROTOCOL: u32 = 4;
 
 /// Why a worker takes no runs. A stop set by the user sends its own text
 /// instead, which may be private.
@@ -145,6 +145,18 @@ pub struct Request {
     pub refused: BTreeMap<String, String>,
 }
 
+/// A result can still be in transit after the next segment starts. The
+/// current state always travels alongside it, even when the body does not fit.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReportSegment {
+    pub segment: u32,
+    pub status: RunStatus,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: DateTime<Utc>,
+    pub prompt_submitted: bool,
+    pub saw_activity: bool,
+}
+
 /// The state of a lent run as its worker sees it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Progress {
@@ -170,11 +182,13 @@ pub struct Progress {
     pub released: bool,
     /// The run's branch was pushed, whether or not the remote still has it.
     pub published: bool,
-    /// The report did not fit this exchange. Renew the assignment without
-    /// committing a partial outcome, even for a successful run.
+    /// The oldest unconfirmed result belongs to a previous segment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<ReportSegment>,
+    /// At least one result still awaits transfer after this exchange.
     #[serde(default)]
     pub report_pending: bool,
-    /// `result.json` as the agent wrote it, until the origin acknowledges it.
+    /// The oldest unconfirmed `result.json`, for `previous` or the current segment.
     pub report: Option<String>,
 }
 
@@ -186,6 +200,8 @@ pub enum Order {
     Keep,
     /// A report is still pending. Send the next batch without waiting a full interval.
     SendReport,
+    /// The origin could not commit a result. Retry at the normal interval.
+    RetryReport,
     /// This segment's result is committed. Keep sending progress, not the report.
     Reported(u32),
     /// Interrupt the agent, then go on reporting.
