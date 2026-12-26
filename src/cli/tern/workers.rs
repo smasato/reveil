@@ -197,7 +197,7 @@ pub(super) fn card(
     if rows.is_empty() && !origin.is_object() {
         return None;
     }
-    let mut card = layout::card("Workers", Icon::Server)
+    let mut card = layout::card("Machines", Icon::Server)
         .key("overview-workers")
         .children(load_text(&status["load"]).map(|load| {
             ui::text(format!("CPU / memory of this machine: {load}")).tone(Tone::Muted)
@@ -315,6 +315,7 @@ mod tests {
         });
         let text = render(&status, &[]).unwrap();
         for expected in [
+            "Machines",
             "Origin: mini",
             "2m ago",
             "Connection refused",

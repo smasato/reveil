@@ -152,7 +152,7 @@ pub(super) enum Origin {
     Regular,
     /// A person replaced the next run.
     Manual,
-    /// The daemon moved the next run past a low usage window.
+    /// The daemon moved the next run past a window with low remaining quota.
     Usage,
     /// The task's last run asked for it.
     Agent,

@@ -83,7 +83,9 @@ guard=$(printf '%s\n' "$preview" | jq -ce '.guard') &&
 - If the configuration differs when the daemon receives the request, it returns `state_changed` and the changed fields without adding the run to the queue. **Run now** in `reveil ui` checks against the configuration in effect when you opened the confirmation dialog.
 - After accepting a manual run, the daemon checks again before launch, even if you omitted `--if-guard`. If the configuration changes while the run is queued, the daemon marks it `cancelled`, releases the lock, and sends a notification. Check `summary` in `show RUN_ID` for the changed fields before running it again.
 
-The check compares effective values such as the expanded prompt, checks before launch, base branch, `timeout`, resources, and Tern session. It excludes the description and slot availability. It does not pin the commit at the tip of the branch or the contents of files listed in `inputs`.
+The check compares effective values such as the expanded prompt, checks before launch, base branch, `timeout`, resources, Tern session, the origin's `worker_id`, the ordered `workers` list, and `[delegation]` `placement`. It excludes the description, live machine load, and slot availability. It does not pin the commit at the tip of the branch or the contents of files listed in `inputs`.
+
+In the preview, `preferred_workers` gives the configured order, `placement` gives the selection rule, and `workers` lists the machines you can choose. To require a particular machine, pass the same [`--worker`](../delegation.md#choose-the-machine-for-a-manual-run) when previewing and running the task.
 
 To safely retry a `run` request that did not get a response, include `--idempotency-key` starting with the first request.
 
@@ -117,7 +119,7 @@ reveil run readme-check --thinking high
 ```
 
 - If you omit an option, reveil uses the task's effective value. Pass `""` to unset that value for the run and let omp use its own configuration.
-- The `model` and `thinking` in `--dry-run` output reflect the overrides. A field left to omp appears as `omp default`, or `null` in `--json` output. The `guard` checks only the task's configuration. Pass the same `--model` and `--thinking` options when you run with `--if-guard`.
+- The `model` and `thinking` in `--dry-run` output reflect the overrides. A field left to omp appears as `omp default`, or `null` in `--json` output. The `guard` does not save these overrides. Pass the same `--model` and `--thinking` options when you run with `--if-guard`.
 - The result affects task memory, the next scheduled run, and follow-ups just as it does for a normal manual run. reveil does not save decisions about `candidates`.
 - The task's `fallback_chains` also apply to an overridden model. omp may switch to another model.
 - `resume` continues the saved conversation without passing `--model` or `--thinking` to omp again.

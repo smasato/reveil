@@ -23,7 +23,7 @@ The guides under `docs/` are organized by topic.
 - [Task memory and follow-ups](scheduling/continuity.md): How to use `memory`, `hold`, and `follow_up`.
 - [Concurrency and locks](scheduling/concurrency.md): Overall concurrency limits, `resource_limits`, and named locks.
 - [Cost budgets and usage adjustments](scheduling/budgets-and-usage.md): Daily and weekly budgets per task and how `[usage]` defers runs or pulls them forward.
-- [Run tasks on another machine](delegation.md): Lend runs to a worker with `workers` and `[worker]`, choose the machine for a manual run, and what happens when a worker goes offline.
+- [Run tasks on another machine](delegation.md): Delegate runs by preference or load, choose the machine for a manual run, and recover when a worker goes offline.
 
 ### Runs and recovery
 
@@ -33,7 +33,7 @@ The guides under `docs/` are organized by topic.
 ### Dashboard and Fleet
 
 - [Tern dashboard](dashboard.md): `reveil ui` tabs, Insights, Timeline, pending approvals, and keyboard shortcuts.
-- [Tern workers and Fleet](fleet.md): Individual worker widgets, aggregation with `fleet.json`, CLI monitoring, and load forecasts.
+- [Tern widgets and Fleet](fleet.md): Widgets for individual machines, aggregation with `fleet.json`, CLI monitoring, and load forecasts.
 
 ### CLI and automation
 

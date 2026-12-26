@@ -118,7 +118,7 @@ See the [Quickstart](docs/getting-started.md) for a walkthrough. To start the da
 | `reveil resume RUN_ID` | Resume work in the same worktree and conversation. |
 | `reveil clear RUN_ID` | Allow the next run of the same task without resuming this one. |
 | `reveil ui` | Open the [Tern dashboard](docs/dashboard.md). |
-| `reveil fleet dashboard` | [Monitor multiple workers](docs/fleet.md#monitor-fleet-from-the-cli) in the terminal. |
+| `reveil fleet dashboard` | [Monitor multiple machines](docs/fleet.md#monitor-fleet-from-the-cli) in the terminal. |
 | `reveil doctor` | [Diagnose problems](docs/troubleshooting.md) with the configuration, service environment, tools, and Tern connection. |
 | `reveil cleanup list` | Inspect [remaining worktrees](docs/runs/recovery.md#inspect-leftover-worktrees), their age, why they remain, and related PRs. |
 
@@ -132,7 +132,7 @@ See the [CLI reference](docs/cli/index.md) for common commands, daemon requireme
 | Configuration | [Configuration](docs/configuration.md) · [Configuration reference](docs/configuration/reference.md) · [Task files and snippets](docs/configuration/tasks-and-snippets.md) |
 | Scheduling and run controls | [Scheduling](docs/scheduling/index.md) · [Preflight checks and change detection](docs/scheduling/preflight.md) · [Task memory and follow-ups](docs/scheduling/continuity.md) · [Concurrency and locks](docs/scheduling/concurrency.md) · [Cost budgets and usage adjustments](docs/scheduling/budgets-and-usage.md) · [Run tasks on another machine](docs/delegation.md) |
 | Runs and recovery | [Running tasks in Tern](docs/runs/index.md) · [Results, recovery, and cleanup](docs/runs/recovery.md) |
-| Dashboard and Fleet | [Tern dashboard](docs/dashboard.md) · [Tern workers and Fleet](docs/fleet.md) |
+| Dashboard and Fleet | [Tern dashboard](docs/dashboard.md) · [Tern widgets and Fleet](docs/fleet.md) |
 | CLI and automation | [CLI reference](docs/cli/index.md) · [Scripting and conditional operations](docs/cli/automation.md) · [Run analytics, forecasts, and reports](docs/cli/analytics.md) |
 | Operations and support | [Run the daemon with launchd](docs/daemon.md) · [Storage paths and data compatibility](docs/directories.md) · [Notifications](docs/notifications.md) · [Troubleshooting](docs/troubleshooting.md) |
 | Development | [Development](docs/development.md) · [Documentation index](docs/README.md) |

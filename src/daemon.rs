@@ -1533,7 +1533,7 @@ impl Engine {
         run.finished_at = Some(now);
         if let Some(due) = self.manual_due(&task.id) {
             run.summary = Some(format!(
-                "skipped for usage ({}); manual override for {due} kept",
+                "skipped due to low remaining quota ({}); manual override for {due} kept",
                 block.why
             ));
             return self.persist(
@@ -1555,12 +1555,12 @@ impl Engine {
             .unwrap_or(block.until);
         self.atomically(|engine| {
             run.summary = Some(format!(
-                "deferred for usage ({}); the task runs next at {due_at}",
+                "deferred due to low remaining quota ({}); the task runs next at {due_at}",
                 block.why
             ));
             engine.persist_event(
                 &mut run,
-                "occurrence deferred for usage",
+                "occurrence deferred due to low remaining quota",
                 RunEvent::UsageDeferred { due_at },
             )?;
             engine.set_override(Override {
@@ -1573,7 +1573,7 @@ impl Engine {
                 schedule: task.schedule_fingerprint(),
             })
         })?;
-        tracing::info!(task = %task.id, due = %due_at, why = %block.why, "run deferred for usage");
+        tracing::info!(task = %task.id, due = %due_at, why = %block.why, "run deferred due to low remaining quota");
         Ok(())
     }
 
@@ -1972,8 +1972,8 @@ impl Engine {
                         run,
                         RunStatus::Skipped,
                         now,
-                        format!("early run dropped: usage is low ({})", block.why),
-                        "early run dropped for usage",
+                        format!("early run dropped: low remaining quota ({})", block.why),
+                        "early run dropped due to low remaining quota",
                         RunEvent::State,
                     )?;
                     continue;
@@ -4419,9 +4419,9 @@ enum Admission<'a> {
     Budget(budget::Block),
     /// This resource of its task is at its limit: the run stays queued.
     Full(&'a str, usize),
-    /// An early run while usage is low: skipped.
+    /// An early run with low remaining quota: skipped.
     Dropped(usage::Block),
-    /// A scheduled run while usage is low: its task runs after the block.
+    /// A scheduled run with low remaining quota: its task runs after the block.
     Deferred(&'a Task, usage::Block),
     /// It starts.
     Start(&'a Task),

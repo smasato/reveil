@@ -25,7 +25,7 @@ In Insights, you can switch between the past 7, 14, or 30 days. For `no_changes`
 | The preflight check returned exit code 10, or there were no [uninvestigated candidates](scheduling/preflight.md#record-findings-for-each-candidate) | `preflight_empty` | `no_changes` |
 | The preflight key and the work to run matched the previous run | `preflight_unchanged` | `no_changes` |
 | No changes matched `sources` | `sources_unchanged` | `no_changes` |
-| Deferred because remaining usage was low | `usage_deferred` | `skipped` |
+| Low remaining quota | `usage_deferred` | `skipped` |
 | Skipped the regular occurrence because it had already been pulled forward | `early_covered` | `skipped` |
 | Skipped because the same task was locked | `task_locked` | `skipped` |
 | The task reached its daily or weekly budget | `budget_exceeded` | `skipped` |
@@ -44,18 +44,20 @@ After three or more consecutive no-change reports, **Recommendations** suggests 
 When runs execute on [more than one machine](delegation.md), **Schedule › Calendar** tells the machines apart:
 
 - **Day** and **3 Days** give each machine its own column if the window is wide enough. **Week** does not.
-- **Color › Worker** colors entries by machine and shows how the time divides between them. A strip under each group shows the machines in it.
-- **Worker** filters by machine. **Not recorded** covers runs from before the machine had a `worker_id`.
+- **Color › Machine** colors entries by machine and shows how the time divides between them. A strip under each group shows the machines in it.
+- **Machine** filters by machine. **Not recorded** covers runs from before the machine had a `worker_id`.
 
-A scheduled occurrence appears under the first machine in the task's `workers`. The machine is chosen when the run starts, so it can still run elsewhere. Skipped and missed occurrences appear under the machine that scheduled them.
+A scheduled occurrence appears under the first machine in the task's `workers`, or the scheduling machine if the list is empty. This is a preview, not a reservation. [Automatic placement](delegation.md#where-a-run-executes) can choose another machine at launch. Skipped and missed occurrences appear under the machine that scheduled them.
 
 Schedule calculates upcoming occurrences from the RRULE and any change to the next occurrence. Overrides whose scheduled time has passed no longer count as upcoming. Scheduled follow-ups appear under **Pending follow-ups** in task details. They do not count toward the launch rate or average duration of recurring runs.
 
-In Overview, **Running & queued** shows each run's machine under **Worker**. During preflight checks that run before a slot is reserved, it shows the machine running the checks, marked `(checks)` if the run was requested on another one, which follows as `(requested)`. While a run waits to start, including after those checks pass, it shows the machine chosen for the run, marked `(requested)`, or nothing if none was chosen.
+In Overview, **Running & queued** shows each run's **Machine**. If you chose a machine for a manual run, it appears as `(requested)` while the run waits. When early checks run elsewhere, the machine doing the checks appears as `(checks)` beside the requested machine. Run details show your choice as **Requested machine**.
 
-Runs and History can filter by **Worker** once there is more than one machine. **Not assigned** in Runs and **Not recorded** in History select runs without a machine. Search in Overview, Runs, and History also finds machine names.
+Runs and History can filter by **Machine** once there is more than one machine. **Not assigned** in Runs and **Not recorded** in History select runs without a machine. Search in Overview, Runs, and History also finds machine names.
 
-If you use delegation, the **Workers** card in Overview shows, on the origin, whether each worker is available, its free slots, lent runs, providers with low usage, and last report. If a worker takes no runs, **Status** says why. **Not reported** marks a worker that an enabled task names but that has not contacted the daemon since it started. On a worker, the card shows the origin, the last contact with it, any connection error, and the runs taken from it. The card is hidden while the daemon is offline.
+If you use delegation, the **Machines** card in Overview shows the origin's record of each worker's status, delegated runs, and last report. **Can accept** counts additional delegated runs, subject to both run slots and `max_runs`. **At capacity** means one of those limits has been reached. **Low remaining quota** lists affected model providers. Offline workers do not show stale capacity or quota. **Not reported** marks a worker named by an enabled task that has not contacted the daemon since it started.
+
+On a worker, the card shows the origin, the last contact with it, any connection error, and the runs the worker executes for it. The card is hidden while the daemon is offline.
 
 Queued runs appear in Runs. In a run's **Execution details**, **Trigger** distinguishes recurring runs, runs pulled forward, follow-ups, and other triggers. Select **Needs action** in Runs or History to see only runs that need your attention.
 

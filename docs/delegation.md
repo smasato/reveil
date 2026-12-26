@@ -1,12 +1,14 @@
 # Run tasks on another machine
 
-One machine, the **origin**, can lend runs to other machines, its **workers**. Use this to keep schedules on a machine that is always on while a laptop takes part of the work whenever it is available.
+The **Origin** is the machine that schedules a run. It can delegate the run to a **Worker**, the machine that executes it. For example, keep your schedules on a Mac mini and let a laptop run tasks when it's available.
 
 The origin keeps everything that must stay in one place: schedules, configuration, history, task memory, held PRs, and follow-ups. A worker asks the origin for a run, executes it under the same run ID in its own worktree and Tern tab, and sends back the result and the conversation. The worker always opens the connection, so it can be on another network, asleep, or offline.
 
 ## Set up the machines
 
-Install the same version of reveil on both machines. Each needs a daemon, a different `worker_id`, and its own checkout of the repository. A `repo` inside the origin's home directory is looked up at the same place in the worker's home directory.
+Run the same version of reveil on both machines. Delegation requires protocol version 2. Before delegating new work, update the CLI and restart the daemon on both machines. Daemons with different protocol versions refuse to exchange runs.
+
+Give each machine a different `worker_id` and its own checkout of the repository. A `repo` inside the origin's home directory is looked up at the same place in the worker's home directory.
 
 On the origin, list the workers that a task prefers:
 
@@ -36,7 +38,7 @@ ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes mini.example \
   '"$HOME/.local/bin/reveil" --json status --worker'
 ```
 
-`reveil worker status` and the **Workers** card in [`reveil ui`](dashboard.md) show the connection on either machine.
+`reveil worker status` and the **Machines** card in [`reveil ui`](dashboard.md) show the connection on either machine.
 
 ### Settings on the worker
 
@@ -44,28 +46,44 @@ ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes mini.example \
 | --- | --- | --- |
 | `origin` | Required | SSH host alias or `user@host` of the origin |
 | `binary` | `~/.local/bin/reveil` | Absolute path of reveil on the origin |
-| `require_ac` | `true` | Take new runs only on AC power. A run that has started continues on battery |
-| `max_runs` | `max_concurrent` | Maximum lent runs at once. They also count against the worker's own `max_concurrent` |
+| `require_ac` | `true` | Accept new runs only on AC power. A run that has started continues on battery |
+| `max_runs` | `max_concurrent` | Maximum number of delegated runs at once. They also count against the worker's own `max_concurrent` |
+
+**Can accept** shows how many more delegated runs the worker can execute. It is the smaller of the unused run slots and the remaining allowance under `max_runs`. With five unused slots and one delegated run under `max_runs = 1`, the worker is **At capacity**. Other conditions, such as battery power, can also prevent new runs. An offline worker's last capacity and quota report no longer apply.
 
 ### Settings on the origin
 
 | `[delegation]` key | Default | Description |
 | --- | --- | --- |
-| `grace` | `"1h"` | How long a worker can keep working without reaching the origin. From `1m` to `7d` |
-| `shared_locks` | `[]` | [Named locks](scheduling/concurrency.md#named-locks) that lent runs take on the origin. Other locks apply only to the machine that executes the run |
+| `placement` | `"preferred"` | Choose a machine [by preference or load](#where-a-run-executes). Set to `"load"` to compare the origin with the workers |
+| `grace` | `"1h"` | How long a worker can keep working without reaching the origin. From `1m` to `7d`. Both daemons keep the value set at assignment for that run, even after a restart |
+| `shared_locks` | `[]` | [Named locks](scheduling/concurrency.md#named-locks) that delegated runs acquire on the origin. Other locks apply only to the machine that executes the run |
 
 `workers` can also go in `[defaults]`. A task with `workers` cannot use `worktree_preflight`, `sources`, or `preflight` together with `resources`, because those checks need the machine that executes the run. Use `probe` instead.
 
 ## Where a run executes
 
-The origin runs `probe` and `preflight` first. If there is work to do, the first worker in `workers` that can take the run gets it. If none can, the run starts on the origin right away. A worker can take a run when all of these are true:
+The origin runs `probe` and `preflight` first. Time spent on these checks counts against the task's `timeout` even when a worker executes the run. Tasks with these checks need `max_preflight_concurrent` of at least 1 for delegation. Follow-ups without either check always run on the origin.
+
+For automatic placement, the origin considers a worker only when all of these are true:
 
 - It reported to the origin within the last 45 seconds. Workers report every 10 seconds.
-- It has a free slot, its Tern responds, and it meets `require_ac`.
-- Its own [`[usage]`](scheduling/budgets-and-usage.md) settings do not show low usage for the task's model provider. Usage on the origin does not matter for a run that a worker takes, except that follow-ups wait for it.
-- Every resource in `resources` has room. `resource_limits` on the origin applies to each machine separately.
+- It can accept another run, its Tern responds, and it meets `require_ac`.
+- Its own [`[usage]`](scheduling/budgets-and-usage.md) settings do not flag the task's model provider for low remaining quota. Low remaining quota on the origin does not prevent delegation, except that follow-ups wait for it to reset.
+- Every resource in `resources` has room. The origin applies its `resource_limits` separately to each machine, counting both local and delegated runs on that machine. Before starting the run, the worker rechecks capacity and enforces both machines' limits.
 
-Follow-ups of a task without `probe` or `preflight` always run on the origin.
+With `placement = "preferred"`, the default, the origin delegates to the first eligible worker in `workers`. If it reaches its own ID or the end of the list first, it runs the task locally as soon as it can. An empty list means local execution.
+
+To compare load instead, set this on the origin:
+
+```toml
+[delegation]
+placement = "load"
+```
+
+The origin considers machines that can start the run in `workers` order, including itself at its listed position or last if omitted. It starts with the first eligible machine. A later machine replaces the current choice only if its expected load is **more than 10 percentage points lower**. If either load is unknown, the current choice stands. If no machine can start, the run waits in the queue.
+
+Expected load is the higher of CPU use across all cores and memory use, in percent. The origin adds 10 points per active run it started on that machine less than five minutes ago, since new runs may not yet show up in the measurements. After five minutes only the measured load counts for that run. For example, a machine at 50% with one new run scores 60. A later machine scoring 50 does not replace it, but one scoring 49 does.
 
 ### Choose the machine for a manual run
 
@@ -73,20 +91,22 @@ Follow-ups of a task without `probe` or `preflight` always run on the origin.
 reveil run docs-review --worker studio
 ```
 
-`--worker` takes the `worker_id` of any known worker or of the origin itself. The run executes only there: it waits while the machine is unavailable and never moves. You can use it for tasks without `workers` too. In `reveil ui`, select the machine under **Run on** in the confirmation. **Automatic** follows the task's `workers`.
+Set `--worker` to the `worker_id` of a known worker or the origin itself, even for a task without `workers`. The run waits for that machine and never falls back to another. If the worker rejects the assignment because it cannot start the run, the run fails. Without `--worker`, manual runs use the same automatic placement as scheduled runs. In `reveil ui`, choose a machine or **Automatic** under **Run on** in the confirmation.
 
 ### See where a run executed
 
-`worker_id` on a run is the machine that executed it, and `requested_worker` is the one named with `--worker`. Both appear in `status`, `history`, and `show`, including `--json` and `history --fields`, and in the run lists and details of `reveil ui`. `worker_id` is `null` until a run starts, for runs recorded before this feature, and on a machine without a `worker_id`.
+**Machine** identifies where the run executes. **Requested machine** identifies the machine named with `--worker`. While a run waits, the lists mark that choice as `(requested)`. If checks run elsewhere, the lists also show the machine doing the checks as `(checks)`.
+
+Use `status`, `history`, `show`, or the run lists and details in `reveil ui`. In `--json` and `history --fields`, the fields are `worker_id` and `requested_worker`. `worker_id` is `null` before assignment, for runs recorded before this feature, and on a machine without a `worker_id`.
 
 ## What travels with a run
 
 - The expanded prompt, model settings, task memory, held PR, follow-up request, uninvestigated candidates, and check logs.
 - The text files in `bin/` next to the origin's `config.toml`. They replace files with the same name on the worker, so prompts can call them by the same path. Other files on the worker stay.
 
-Within a lent run, `reveil history`, `show`, `insights`, `report`, `task memory`, `task hold`, `task follow-up`, [`claim`](scheduling/concurrency.md#claims-on-work-items), and `lock` for a name in `shared_locks` go to the origin. They fail while it is unreachable.
+Within a delegated run, `reveil history`, `show`, `insights`, `report`, `task memory`, `task hold`, `task follow-up`, [`claim`](scheduling/concurrency.md#claims-on-work-items), and `lock` for a name in `shared_locks` go to the origin. They fail while it is unreachable. The same [1 MiB result limit](runs/recovery.md) applies as for local runs.
 
-If a run needs a reply, answer in its Tern tab on the worker. Use `resume` on the worker as well. `interrupt` and `clear` work on the origin; the worker applies them at its next report. An interrupted run never starts over, even if its worker stays offline.
+If a run needs a reply, answer in its Tern tab on the worker. Use `resume` on the worker as well. Use `interrupt` and `clear` on the origin. The worker receives the request at its next report, even if the run is waiting for approval. An interrupt request is not confirmation that the agent stopped. The origin does not restart work you interrupted.
 
 ## When a worker goes offline
 
@@ -104,13 +124,15 @@ If the run has [claimed a work item](scheduling/concurrency.md#claims-on-work-it
 
 Once the origin has found published work, or the worker has reported pushing its branch, the run counts as published for good. Deleting the branch after a merge does not make the origin repeat the work.
 
-To run the task again without waiting for the worker, use `reveil interrupt RUN` on the origin, check with `reveil show RUN` that the run is `interrupted`, and then use `reveil clear RUN`. The origin then no longer accepts the worker's result or memory for that run.
+To stop the run, use `reveil interrupt RUN_ID` on the origin. Check `reveil --json show RUN_ID` before using `reveil clear RUN_ID`. A run with `awaiting_stop: true` still holds its locks and cannot be cleared.
 
-When the worker returns, it resumes the agent if the run is still its own. Otherwise it stops and leaves the worktree for inspection. The origin does not start over runs requested with `--worker` or runs that wait for a person.
+If the worker is still offline five minutes after `grace`, the origin can mark the run `interrupted` without confirmation. In that case the summary says `stop not confirmed`. Check on the worker that the agent has stopped before clearing the run, even if `awaiting_stop` is `false`. After `clear`, the origin no longer accepts the worker's result or memory for that run.
+
+You cannot manually resume a run paused for lack of contact. When the worker reconnects, it resumes the agent only if the origin confirms the assignment. Otherwise it stops and leaves the worktree for inspection. The origin does not start over runs requested with `--worker` or runs that wait for a person.
 
 A worker that wakes from sleep after `grace` stops its agent within a second or so. An agent could still push in that moment, so tasks that open PRs should check for an open PR of the same task before they start.
 
-If a worker cannot start a run, for example because the checkout is missing, the origin takes the run back and keeps that task for 30 minutes.
+If a worker cannot start a run, for example because the checkout is missing, the origin queues automatically placed work again under a new run ID. For 30 minutes after the failure, automatic placement keeps that task on the origin instead of trying any worker. This applies across daemon restarts. An explicit `--worker` still selects the requested machine.
 
 ### Check for published work
 

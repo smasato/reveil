@@ -94,7 +94,10 @@ impl From<Policy<'_>> for Wait {
             },
             Policy::Usage(block) => Self {
                 until: Some(block.until),
-                ..Self::new(WaitKind::Usage, format!("Usage is low ({})", block.why))
+                ..Self::new(
+                    WaitKind::Usage,
+                    format!("Low remaining quota ({})", block.why),
+                )
             },
             Policy::Locked(run) => {
                 let reason = format!("Run {run} holds the task lock");

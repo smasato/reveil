@@ -335,18 +335,18 @@ impl Engine {
                         Admission::Dropped(block) => waits.push(Wait::new(
                             "usage",
                             format!(
-                                "usage is low ({}); this early run is dropped at dispatch",
+                                "low remaining quota ({}); this early run is dropped at dispatch",
                                 block.why
                             ),
                         )),
                         Admission::Deferred(task, block) => {
                             let reason = match self.manual_due(&task.id) {
                                 Some(due) => format!(
-                                    "usage is low ({}); the run is skipped and the manual override for {due} kept",
+                                    "low remaining quota ({}); the run is skipped and the manual override for {due} kept",
                                     block.why
                                 ),
                                 None => format!(
-                                    "usage is low ({}); the run is deferred at dispatch until after {}",
+                                    "low remaining quota ({}); the run is deferred at dispatch until after {}",
                                     block.why, block.until
                                 ),
                             };

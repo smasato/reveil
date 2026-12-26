@@ -13,8 +13,8 @@ See [Scripting and conditional operations](automation.md) for conditional operat
 | `reveil run TASK --dry-run` | Check whether a run can be queued without launching it, and get the information you need to [run with the configuration you reviewed](automation.md#preview-runs-and-apply-conditions). |
 | `reveil run TASK` | Run a task once, whether or not scheduled runs are enabled. |
 | `reveil run TASK --model MODEL --thinking LEVEL` | [Override the model and thinking level for one run](automation.md#override-the-model-and-thinking-level-for-one-run). You can specify either option on its own. |
-| `reveil run TASK --worker WORKER` | [Run only on the machine with this `worker_id`](../delegation.md#choose-the-machine-for-a-manual-run). |
-| `reveil worker status` | Show the [workers that take runs](../delegation.md) from this machine, and the machine this one takes runs from. |
+| `reveil run TASK --worker MACHINE` | [Run only on the machine with this `worker_id`](../delegation.md#choose-the-machine-for-a-manual-run). |
+| `reveil worker status` | Show [delegation](../delegation.md) status, including the workers this machine delegates to and the origin it executes runs for. |
 | `reveil status` | Check run slots, the queue, tracked runs, and configuration errors. |
 | `reveil attention` | Find runs that need human attention and see what actions you can take. |
 | `reveil history [TASK] [--limit N]` | Show run history, newest first. The default is 20 entries. |
@@ -23,7 +23,7 @@ See [Scripting and conditional operations](automation.md) for conditional operat
 | `reveil resume RUN_ID` | Resume work in the same worktree and conversation. Pass [additional instructions](../runs/recovery.md#resume-work-or-allow-the-next-run) with `--message TEXT`. |
 | `reveil clear RUN_ID` | Allow the task's next run without resuming this one. |
 | `reveil ui` | Open the [Tern dashboard](../dashboard.md). |
-| `reveil fleet dashboard` | [Monitor multiple workers](../fleet.md#monitor-fleet-from-the-cli) from the terminal. |
+| `reveil fleet dashboard` | [Monitor multiple machines](../fleet.md#monitor-fleet-from-the-cli) from the terminal. |
 | `reveil doctor` | [Diagnose](../troubleshooting.md) the configuration, daemon environment, tools, and connection to Tern. |
 | `reveil doctor --test-notification` | Send one [test notification](../notifications.md) to macOS from the running daemon. |
 | `reveil cleanup list` | List [leftover worktrees](../runs/recovery.md#inspect-leftover-worktrees), including their location, age, reason for retention, and related PRs. |
@@ -71,9 +71,9 @@ Use `--json` in scripts. This gives you full run IDs even when a table omits the
 | `reveil --json doctor` | Each entry in `checks` has `name`, `status`, and `message`, with `path` and `hint` where applicable. |
 | `reveil --json run TASK --dry-run` | `would_enqueue`, run destination and model, slot usage, and the [`guard` for checking the configuration](automation.md#preview-runs-and-apply-conditions). |
 | `reveil --json status` | `worker_id`, `worker_name`, `runs`, `occupied_slots`, `max_concurrent`, `occupied_preflight_slots`, `max_preflight_concurrent`, `resources`, `overrides`, [`follow_ups`](../scheduling/continuity.md#schedule-a-follow-up), [`freshness`](../scheduling/index.md#when-a-task-was-last-checked), `usage`, `budgets`, [`outbox`](../notifications.md), `config_error`, `task_config_errors`, `dispatch_suspensions`, `dispatch_suspended`, `backend_uncertain`, `observing_since`, and `last_observed_at`. |
-| `reveil --json status --worker` | [Worker](../fleet.md) identity, run slots, counts, and whether any problems are present. With `--watch`, the command writes one line of JSON at startup and every 5 seconds thereafter. With `--tasks`, it also includes the names and running times of the tasks that are running. |
-| `reveil --json fleet status` | `summary` contains totals for workers that responded, and `workers` contains machine status in configuration order. Machines that could not be queried return `online: false` and `problem`. |
-| `reveil --json fleet doctor` | Each worker's `checks` lists the diagnostic `name`, `result`, and `detail`. |
+| `reveil --json status --worker` | [Machine](../fleet.md) identity, run slots, counts, and whether any problems are present. With `--watch`, the command writes one line of JSON at startup and every 5 seconds thereafter. With `--tasks`, it also includes the names and running times of the tasks that are running. |
+| `reveil --json fleet status` | `summary` contains totals for machines that responded, and `workers` contains machine status in configuration order. Machines that could not be queried return `online: false` and `problem`. |
+| `reveil --json fleet doctor` | Each machine's `checks` lists the diagnostic `name`, `result`, and `detail`. |
 | `reveil --json fleet schedule --next 12h` | `workers` contains a forecast for each machine. Each machine's `hours` shows slot usage, wait times, and counts of runs that could not be estimated, by hour. |
 | `reveil --json show RUN_ID` | `run.status`, `run.summary`, `run.approval`, `run.pr_check`, `run.artifacts`, `run.cleanup`, `run.rescheduled`, and `events`. |
 | `reveil --json claim list` | `claims`, each with `key`, `run_id`, `task_id`, `note`, `claimed_at`, and `abandoned`. |

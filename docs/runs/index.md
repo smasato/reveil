@@ -20,7 +20,7 @@ In a run tab, you cannot replace the conversation with `/new`, `/resume`, or `/b
 
 ## Timeout
 
-The `timeout` starts when reveil reserves a run slot. It includes preflight checks, fetches, `wt` hooks, and time spent waiting for CI or tools. Time in the queue or waiting for human action does not count. Restarting the daemon does not extend the deadline.
+The `timeout` covers preflight checks, fetches, `wt` hooks, and time spent waiting for CI or tools. When reveil reserves a run slot, it subtracts time already spent on checks in a dedicated preflight slot, even if a worker executes the run on another machine. Time waiting in the queue or for human action does not count. Restarting the daemon does not extend the deadline.
 
 The initial and `resume` prompts include the start time and deadline of the current run segment, plus the time remaining when the prompt was written. With `timeout = "30m"`, if setup takes 8 minutes, 22 minutes remain. Rereading the saved initial prompt does not extend the deadline. Run details show the time remaining and whether the deadline has passed.
 

@@ -171,8 +171,8 @@ enum Commands {
     Lock(LockCmd),
     /// Claim work items outside reveil, such as issues, for one run at a time.
     ///
-    /// Unlike a lock, a claim stays when its run stops before finishing the
-    /// item, until the run or a later one deals with it.
+    /// Only a `success` result releases claims automatically. A `no_changes`
+    /// result leaves any remaining claims abandoned and still blocking the items.
     Claim(ClaimCmd),
     /// Print a shell completion script.
     Completion(CompletionCmd),
@@ -533,7 +533,7 @@ struct RunCmd {
     idempotency_key: Option<String>,
     /// Run only on the machine with this worker_id, waiting while it is unavailable. Omit to
     /// follow the task's `workers`.
-    #[usage(long, value_name = "WORKER")]
+    #[usage(long, value_name = "MACHINE")]
     worker: Option<String>,
 }
 
@@ -901,13 +901,13 @@ struct ClaimCmd {
 
 #[derive(Debug, Subcommands)]
 enum ClaimSub {
-    /// Claim an item for a running run before changing it. Never waits.
+    /// Claim an item for an active run before changing it. Never waits.
     ///
     /// Exits 0 once the run has the claim (also when it already did) and 3
     /// when another run has it or there is nothing to take over.
     Acquire(ClaimAcquire),
-    /// Give an item back after undoing the changes to it. Success does this
-    /// by itself.
+    /// Give an item back after undoing the changes to it. Only `success`
+    /// releases it automatically, not `no_changes`.
     Release(ClaimRelease),
     /// List claims, also those of runs that are over.
     List(ClaimList),

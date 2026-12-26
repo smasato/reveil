@@ -139,7 +139,7 @@ async fn an_available_worker_gets_the_run_and_a_lost_reply_is_repeated() {
     assert_eq!(runs_of(&engine, &task).len(), 1);
     let launches = event_reasons(&engine, &run)
         .iter()
-        .filter(|reason| reason.contains("lent to worker"))
+        .filter(|reason| reason.contains("delegated to worker"))
         .count();
     assert_eq!(launches, 1);
 }
@@ -640,6 +640,13 @@ async fn an_interrupted_run_never_starts_over() {
         }
         let stopped = engine.record(&run.id).unwrap();
         assert_eq!(stopped.status, RunStatus::Interrupted, "asking: {asking}");
+        assert!(
+            stopped
+                .summary
+                .as_deref()
+                .unwrap()
+                .contains("stop not confirmed")
+        );
         assert!(!stopped.released, "cleared by a person, as anywhere");
         assert_eq!(runs_of(&engine, &task).len(), 1);
         let reply = sync(&mut engine, 0, vec![working(&run)]);
@@ -1050,7 +1057,7 @@ async fn a_run_follows_the_load_from_queue_to_start() {
     let reply = report_load(&mut engine, load(10., 12.));
     assert_eq!(reply.assignment.unwrap().run.id, run.id);
     let reasons = event_reasons(&engine, &run);
-    let expected = "run lent to worker studio (load: mini 50%, studio 12%)";
+    let expected = "run delegated to worker studio (load: mini 50%, studio 12%)";
     assert!(reasons.iter().any(|r| r == expected), "{reasons:?}");
     let status = engine.status().unwrap();
     assert_eq!(status["load"]["cpu"], 50.);

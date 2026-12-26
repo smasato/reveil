@@ -31,7 +31,7 @@ reveil --json history readme-check --reason start_deadline_exceeded --since 7d -
 
 The deadline is the scheduled time plus `max_start_delay`. If you change just the next run time, the deadline uses the new time. If a run reaches its deadline while waiting for a run slot, resources, or a Tern connection, reveil marks it `skipped` without starting omp and releases the task lock. It does not retry the run later.
 
-In `reveil ui`, Runs shows **Start deadline** and the time remaining. Insights shows the number of runs skipped. For example, if the run gets a slot at 9:25, it can continue past 9:30. Once it has a slot, the separate [`timeout`](../runs/index.md#timeout) applies.
+In `reveil ui`, Runs shows **Start deadline** and the time remaining. Insights shows the number of runs skipped. For example, if the run gets a slot at 9:25, it can continue past 9:30. The separate [`timeout`](../runs/index.md#timeout) includes time already spent on early checks, even if another machine executes the run.
 
 If `max_start_delay` is unset, there is no limit on queue time. It does not apply to manual `run` or `resume` commands. Each [follow-up check](continuity.md#schedule-a-follow-up) has its own expiration deadline.
 

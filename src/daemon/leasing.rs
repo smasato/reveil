@@ -618,7 +618,7 @@ impl Engine {
             settled: false,
         };
         self.atomically(|engine| {
-            engine.persist(&mut run, "run taken from the origin")?;
+            engine.persist(&mut run, "accepted a run delegated by the origin")?;
             engine.store.put_lease(&id, &lease)?;
             engine.reserve_slot(&mut run, &task, Some(elapsed), Utc::now())
         })?;

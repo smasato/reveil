@@ -57,7 +57,7 @@ pub(super) fn reason_label(reason: OutcomeReason) -> &'static str {
         OutcomeReason::PreflightEmpty => "Preflight found nothing",
         OutcomeReason::PreflightUnchanged => "Preflight key unchanged",
         OutcomeReason::SourcesUnchanged => "Sources unchanged",
-        OutcomeReason::UsageDeferred => "Deferred for usage",
+        OutcomeReason::UsageDeferred => "Low remaining quota",
         OutcomeReason::EarlyCovered => "Covered by an early run",
         OutcomeReason::TaskLocked => "Skipped because the task was locked",
         OutcomeReason::BudgetExceeded => "Task budget reached",
@@ -1797,7 +1797,7 @@ mod tests {
             "Preflight found nothing: 1",
             "Preflight key unchanged: 1",
             "Sources unchanged: 1",
-            "Deferred for usage: 1",
+            "Low remaining quota: 1",
             "Covered by an early run: 1",
             "Agent reported no changes: 1",
         ] {
@@ -1806,7 +1806,7 @@ mod tests {
 
         insights.change("period", "14");
         let text = shown(&insights, &f);
-        assert!(text.contains("Deferred for usage: 2"), "{text}");
+        assert!(text.contains("Low remaining quota: 2"), "{text}");
     }
 
     #[test]

@@ -843,7 +843,12 @@ fn interrupt_result(run: &Value) -> Outcome {
     if run["target"].is_null() {
         let id = super::field(run, "id");
         let message = if run["status"] == "interrupted" && run["awaiting_stop"] != true {
-            format!("Interrupted run {id}")
+            // The origin can close a run after the offline grace period
+            // without hearing back from the worker. Show its explanation.
+            match run["summary"].as_str() {
+                Some(summary) => format!("Run {id} marked interrupted: {summary}"),
+                None => format!("Run {id} marked interrupted"),
+            }
         } else {
             format!("Interrupt requested for run {id}; waiting for it to stop")
         };
@@ -918,7 +923,9 @@ mod tests {
             assert!(message(&run).contains("Interrupt requested for run r1"));
         }
         let mut run = json!({"id":"r2", "target":null, "status":"interrupted"});
-        assert_eq!(message(&run), "Interrupted run r2");
+        assert_eq!(message(&run), "Run r2 marked interrupted");
+        run["summary"] = json!("worker studio is offline; stop not confirmed");
+        assert!(message(&run).contains("stop not confirmed"));
         run["awaiting_stop"] = json!(true);
         assert!(message(&run).contains("waiting"));
         run["target"] = json!("tab");

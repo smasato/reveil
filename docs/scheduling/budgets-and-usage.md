@@ -20,7 +20,7 @@ In `reveil --json status`, check `budgets.<task key>` for `limits`, `spent`, and
 
 ## Defer or pull runs forward based on usage
 
-Add `[usage]` to `config.toml` to let the daemon adjust run times using the remaining capacity and reset times reported by `omp usage --json`. Without this section, the daemon leaves run times unchanged.
+Add `[usage]` to `config.toml` to let the daemon adjust run times using the remaining quota and reset times reported by `omp usage --json`. Without this section, the daemon leaves run times unchanged.
 
 ```toml
 [usage]
@@ -54,7 +54,7 @@ When a scheduled run is about to start, reveil marks it `skipped` if every accou
 
 If you set the next run time with `reveil task reschedule` while a run is queued, reveil still marks the queued run `skipped` if it meets the deferral conditions. It leaves the manually selected next run time unchanged.
 
-Low advisor capacity alone does not trigger deferral. reveil also does not defer manual `run` requests or tasks with `usage_defer = false`.
+Low remaining quota for the advisor alone does not trigger deferral. reveil also does not defer manual `run` requests or tasks with `usage_defer = false`.
 
 ### Pull runs forward
 
@@ -63,7 +63,7 @@ If a window resets within `pull_within` and has at least `pull_min_remaining` pe
 - For each provider used by the main model or advisor that appears in the report, reveil needs an account where no window is below `defer_below` and every `pull_floor` is met. If a provider is missing from the report, reveil excludes it from the check if it has no `pull_floor`; otherwise it does not pull the run forward.
 - reveil also does not pull a run forward if a window with a configured `pull_floor` is missing from the report. In the example above, a run won't start early if the five-hour window has less than 50% remaining, even if the seven-day window has room.
 - reveil considers enabled tasks in order of their next scheduled time. It starts a run early only if there is room under both the global limit and the required resource limits after accounting for active and queued runs. It pulls each task forward at most once per window and reset time.
-- If the main model has too little capacity before the run starts, reveil marks only the early run `skipped`. The next scheduled time stays unchanged.
+- If the main model has low remaining quota before the run starts, reveil marks only the early run `skipped`. The next scheduled time stays unchanged.
 
 If the early run **reaches the stage where reveil sends instructions to omp**, reveil marks the first regular occurrence within `pull_lookahead` as `skipped`. The event says `occurrence covered by an early run`, and the summary includes the early run's ID. If the early run ends during preflight, reveil keeps the regular occurrence. If that occurrence comes due while the early run is still being prepared, reveil treats it as an overlapping run of the same task.
 

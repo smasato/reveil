@@ -28,7 +28,7 @@ A busy schedule does not necessarily mean the slots will be full at the same tim
 
 For tasks that do work before launch, `load.tasks` also shows `expected_probe_secs` for the check stage, `expected_stopped_secs` for runs that acquire a run slot but finish without launching omp, and `expected_worktree_secs` for worktree preparation. These measurements overlap. Use `expected_secs` for the total. Time spent waiting for slots or resources does not count as usage.
 
-The forecast uses estimated launch rates and does not guarantee start times. `forecast.unknown` shows how many runs were left out of the estimates. `forecast.not_projected` lists factors the forecast cannot account for, such as future usage or someone releasing a lock.
+The forecast uses estimated launch rates and does not guarantee start times. It assumes runs execute on the scheduling machine. It does not predict which machine [automatic placement](../delegation.md#where-a-run-executes) will choose. `forecast.unknown` shows how many runs were left out of the estimates. `forecast.not_projected` lists factors the forecast cannot account for, such as future usage or someone releasing a lock.
 
 ## Estimate the impact of configuration changes
 

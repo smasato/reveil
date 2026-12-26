@@ -136,7 +136,7 @@ impl Engine {
                     return Err(CommandError::new(
                         ErrorCode::InvalidArguments,
                         format!(
-                            "idempotency key {key} belongs to run {run_id}, which was requested with another task, model, thinking level or worker; use a new key"
+                            "idempotency key {key} belongs to run {run_id}, which was requested with another task, model, thinking level or machine; use a new key"
                         ),
                     )
                     .into());

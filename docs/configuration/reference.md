@@ -9,7 +9,7 @@ Put these settings in `config.toml`. They apply to all tasks.
 | Key | Default | Description |
 | --- | --- | --- |
 | `tern_session` | `"reveil"` | Tern session for run tabs. reveil creates it if needed |
-| `worker_id` | None | [Worker](../fleet.md) identifier. Up to 32 characters, starting with a lowercase ASCII letter and using only lowercase ASCII letters, digits, and `-`. `status` and `fleet` are reserved |
+| `worker_id` | None | [Machine](../fleet.md) identifier. Up to 32 characters, starting with a lowercase ASCII letter and using only lowercase ASCII letters, digits, and `-`. `status` and `fleet` are reserved |
 | `worker_name` | None | Display name in the Widget Bar. Up to 64 characters, with no control characters and at least one non-whitespace character. Defaults to `worker_id`, or `Reveil` if neither is set |
 | `max_concurrent` | `2` | Maximum concurrent runs across all tasks. At least 1 |
 | `max_preflight_concurrent` | `2` | Maximum concurrent preflight checks that can run ahead of and separately from run slots. At least 0. Set to `0` to disable |
@@ -38,7 +38,7 @@ You can set these fields in either `[defaults]` or `[tasks.<key>]`. Specify dura
 | `base_remote` | `"origin"` | Remote to fetch from |
 | `timezone` | `"Asia/Tokyo"` | IANA time zone for the [schedule](../scheduling/index.md) |
 | `max_start_delay` | None | [How long a run can wait in the queue](../scheduling/index.md#queue-start-deadline) after its scheduled or overridden start time |
-| `timeout` | `"2h"` | [Time limit](../runs/index.md#timeout) from the moment the run acquires a slot, including setup |
+| `timeout` | `"2h"` | [Time limit](../runs/index.md#timeout) for early checks, setup, and execution, excluding queue waits |
 | `max_unchecked` | None | How long to wait after the [last successful task check](../scheduling/index.md#when-a-task-was-last-checked) before notifying |
 | `model` | omp configuration | Main model. Use `provider/model` format for usage-based decisions |
 | `thinking` | omp configuration | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `auto` |
@@ -56,8 +56,8 @@ You can set these fields in either `[defaults]` or `[tasks.<key>]`. Specify dura
 | `follow_up` | `false` | Allow omp to [schedule a follow-up](../scheduling/continuity.md#schedule-a-follow-up) without changing the regular schedule |
 | `usage_defer` / `pull` | Both `true` | Independently allow `[usage]` to [defer runs or pull them forward](../scheduling/budgets-and-usage.md#defer-or-pull-runs-forward-based-on-usage) |
 | `auto_clear_merged_pr` | `false` | [Unlock the task after its PR merges](../runs/recovery.md#automatically-release-the-lock-after-a-merge) |
-| `workers` | `[]` | `worker_id`s of machines that [take the task's runs](../delegation.md) before this one, in order of preference |
-| `reclaim_checks` | `[]` | Commands that [look for work a lent run left behind](../delegation.md#check-for-published-work) before this machine starts it over |
+| `workers` | `[]` | Ordered machine IDs for [automatic placement](../delegation.md#where-a-run-executes). An empty list runs the task locally |
+| `reclaim_checks` | `[]` | Commands that [look for work a delegated run published](../delegation.md#check-for-published-work) before the origin starts it over |
 
 ## `[usage]`
 
@@ -65,7 +65,7 @@ To defer or pull forward runs based on `omp usage --json`, set `[usage]` and `[u
 
 ## `[worker]` and `[delegation]`
 
-To execute runs that another machine schedules, set `[worker]` in this machine's `config.toml`. `[delegation]` on the scheduling machine controls how it lends runs. See [Run tasks on another machine](../delegation.md) for all fields.
+To execute runs that another machine schedules, set `[worker]` in this machine's `config.toml`. On the origin, set `placement` under `[delegation]` to `"preferred"` (the default) for list order or `"load"` to compare machine load. See [Run tasks on another machine](../delegation.md) for all fields.
 
 ## Unsupported options and precautions
 

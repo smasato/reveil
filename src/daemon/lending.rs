@@ -416,12 +416,12 @@ impl Engine {
     pub(super) fn worker_wait(&self, worker: &str, now: DateTime<Utc>) -> String {
         match self.lending.peers.get(worker) {
             Some(peer) if peer.online(now) => match &peer.unavailable {
-                Some(why) => format!("worker {worker} takes no runs now: {why}"),
-                None if peer.capacity == 0 => format!("worker {worker} has no free slot"),
-                None => format!("worker {worker} takes the run at its next report"),
+                Some(why) => format!("worker {worker} is unavailable: {why}"),
+                None if peer.capacity == 0 => format!("worker {worker} is at capacity"),
+                None => format!("waiting for worker {worker} to accept the run at its next report"),
             },
             Some(peer) => format!(
-                "worker {worker} is offline since {}",
+                "worker {worker} is offline; last report: {}",
                 peer.seen.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
             ),
             None => format!("worker {worker} has not reported yet"),
@@ -467,7 +467,7 @@ impl Engine {
     pub(super) fn check_requested_worker(&self, task: &Task, worker: &str) -> Result<()> {
         let choices = self.worker_choices(&self.config, task, Utc::now());
         if choices.is_empty() {
-            return Err(invalid("set settings.worker_id before naming a worker"));
+            return Err(invalid("set settings.worker_id before choosing a machine"));
         }
         if choices.iter().any(|choice| choice["id"] == worker) {
             return Ok(());
@@ -486,7 +486,7 @@ impl Engine {
         }
         let known: Vec<_> = choices.iter().filter_map(|c| c["id"].as_str()).collect();
         Err(invalid(format!(
-            "unknown worker {worker}; known workers: {}",
+            "unknown machine {worker}; known machines: {}",
             known.join(", ")
         )))
     }
@@ -575,7 +575,7 @@ impl Engine {
                     RunStatus::Cancelled,
                     now,
                     format!("cancelled before worker {worker} started it"),
-                    "lent run cancelled before its worker accepted it",
+                    "delegated run cancelled before the worker accepted it",
                     RunEvent::State,
                 )?;
             } else {
@@ -691,7 +691,10 @@ impl Engine {
             return Ok(None);
         }
         let mut run = self.record(&run.id)?;
-        self.persist(&mut run, &format!("run lent to worker {worker}{loads}"))?;
+        self.persist(
+            &mut run,
+            &format!("run delegated to worker {worker}{loads}"),
+        )?;
         if let Some(peer) = self.lending.peers.get_mut(worker) {
             peer.capacity = peer.capacity.saturating_sub(1);
         }
@@ -978,7 +981,7 @@ impl Engine {
         run.summary = Some(why.to_owned());
         self.persist_alert(
             &mut run,
-            "the requested worker could not start the run",
+            "the requested machine could not start the run",
             RunEvent::State,
         )
     }
@@ -1022,7 +1025,7 @@ impl Engine {
             run.finished_at = Some(now);
             run.deadline = None;
             run.summary = Some(format!("{why}; the task starts over"));
-            engine.persist(&mut run, "lent run withdrawn from its worker")?;
+            engine.persist(&mut run, "delegated run withdrawn from the worker")?;
             engine.queue_again(&run, now)
         })?;
         if let Some(loan) = self.lending.loans.get_mut(&run.id) {
@@ -1057,10 +1060,13 @@ impl Engine {
         run.finished_at = Some(now);
         run.deadline = None;
         run.summary = Some(format!(
-            "interrupted while worker {} is offline; it stops the agent when it returns",
+            "worker {} is offline; stop not confirmed. Check the worker before clearing the run",
             run.worker_id.as_deref().unwrap_or_default()
         ));
-        self.persist(&mut run, "lent run interrupted without its worker")?;
+        self.persist(
+            &mut run,
+            "delegated run interrupted without confirmation from the worker",
+        )?;
         Ok(run)
     }
 
