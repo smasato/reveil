@@ -671,6 +671,86 @@ async fn interrupting_an_approval_waits_for_the_worker_to_confirm_the_stop() {
 }
 
 #[tokio::test]
+async fn a_lost_manual_assignment_keeps_its_reviewed_inputs_after_reload_and_restart() {
+    let (_root, mut engine, mut task) = origin();
+    task.prompt = "review the release".into();
+    task.resources = vec!["tests".into()];
+    let config = Arc::make_mut(&mut engine.config);
+    config.settings.resource_limits.insert("tests".into(), 2);
+    config.settings.delegation.shared_locks = vec!["deploy".into()];
+    config.tasks.insert(task.id.clone(), task.clone());
+    let run = engine
+        .queue(
+            &task,
+            Utc::now(),
+            queue::Source::Manual {
+                guard: task.manual_guard(&engine.config.settings),
+                settings: None,
+                worker: Some("studio".into()),
+            },
+        )
+        .unwrap();
+    let dir = engine.paths.run_dir(&run.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("probe.log"), "original log").unwrap();
+    std::fs::write(dir.join(leasing::PENDING), "[]").unwrap();
+    let first = sync(&mut engine, 1, vec![]).assignment.unwrap();
+    assert_eq!(first.task.prompt, "review the release");
+    assert_eq!(first.logs["probe.log"], "original log");
+    assert_eq!(first.resource_limits["tests"], 2);
+    let config = Arc::make_mut(&mut engine.config);
+    config.settings.delegation.placement = Placement::Load;
+    config.settings.delegation.shared_locks.clear();
+    config.settings.resource_limits.insert("tests".into(), 1);
+    let edited = config.tasks.get_mut(&task.id).unwrap();
+    edited.workers.clear();
+    edited.prompt = "unreviewed instructions".into();
+    edited.timeout_secs += 60;
+    std::fs::write(dir.join("probe.log"), "new log").unwrap();
+    std::fs::remove_file(dir.join(leasing::PENDING)).unwrap();
+    let original = serde_json::to_value(first).unwrap();
+    assert_eq!(
+        serde_json::to_value(sync(&mut engine, 1, vec![]).assignment).unwrap(),
+        original
+    );
+    let mut config = (*engine.config).clone();
+    config.tasks.clear();
+    let mut restarted = engine_for(engine.paths.clone(), config);
+    restarted.recover().await.unwrap();
+    let repeated = sync(&mut restarted, 1, vec![]).assignment.unwrap();
+    assert_eq!(serde_json::to_value(repeated).unwrap(), original);
+    let accepted = sync(&mut restarted, 1, vec![working(&run)]);
+    assert!(accepted.assignment.is_none());
+    assert!(
+        restarted
+            .store
+            .offered_assignment(&run.id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(runs_of(&restarted, &task).len(), 1);
+}
+
+#[tokio::test]
+async fn an_old_unconfirmed_loan_without_a_snapshot_requires_review_instead_of_redelivery() {
+    let (_root, mut engine, task) = origin();
+    let run = engine.enqueue(&task, Utc::now(), false).unwrap();
+    sync(&mut engine, 1, vec![]).assignment.unwrap();
+    let db = rusqlite::Connection::open(&engine.paths.database).unwrap();
+    db.execute("DELETE FROM loan_offers WHERE run_id=?1", [&run.id])
+        .unwrap();
+    assert!(sync(&mut engine, 1, vec![]).assignment.is_none());
+    let stopped = engine.record(&run.id).unwrap();
+    assert_eq!(stopped.status, RunStatus::Interrupted);
+    assert!(stopped.summary.unwrap().contains("check worker studio"));
+    assert!(engine.store.blocking(&task.id, None).unwrap().is_some());
+    assert_eq!(
+        sync(&mut engine, 1, vec![working(&run)]).orders[&run.id],
+        Order::Revoked
+    );
+}
+
+#[tokio::test]
 async fn an_assignment_keeps_its_grace_across_reload_redelivery_and_restart() {
     let (_root, mut engine, task) = origin();
     let run = engine.enqueue(&task, Utc::now(), false).unwrap();

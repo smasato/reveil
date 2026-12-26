@@ -104,6 +104,8 @@ Use `status`, `history`, `show`, or the run lists and details in `reveil ui`. In
 - The expanded prompt, model settings, task memory, held PR, follow-up request, uninvestigated candidates, and check logs.
 - The text files in `bin/` next to the origin's `config.toml`. They replace files with the same name on the worker, so prompts can call them by the same path. Other files on the worker stay.
 
+If the worker misses the reply, the origin resends the same assignment, including the original prompt, settings, check results and `bin/` files. Editing or removing the task affects future assignments, not the one already sent.
+
 Within a delegated run, `reveil history`, `show`, `insights`, `report`, `task memory`, `task hold`, `task follow-up`, [`claim`](scheduling/concurrency.md#claims-on-work-items), and `lock` for a name in `shared_locks` go to the origin. They fail while it is unreachable.
 
 The same [1 MiB result limit](runs/recovery.md) applies as for local runs. If several results do not fit in one exchange, the worker sends them in batches. It keeps reporting the status of every run, but stops sending each result once the origin confirms receipt.

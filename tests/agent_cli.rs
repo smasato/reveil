@@ -366,9 +366,66 @@ async fn worker_sessions_replace_the_previous_copy_only_after_adoption() {
     );
 }
 
+fn offer_from_cli(f: &Fixture) -> Value {
+    use std::io::Write;
+    let mut child = f
+        .cli()
+        .args(["worker", "sync"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let request = json!({"protocol": model::delegation::PROTOCOL, "worker":"studio", "capacity":1, "runs":[]});
+    write!(child.stdin.take().unwrap(), "{request}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn worker_sync_redelivers_the_original_files_and_one_run_model() {
+    let f = Fixture::new();
+    let config = std::fs::read_to_string(&f.paths.config).unwrap();
+    let config = format!("[settings]\nworker_id='mini'\n{config}\nworkers=['studio']\n");
+    std::fs::write(&f.paths.config, &config).unwrap();
+    let bin = f._root.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(bin.join("review"), "original instructions").unwrap();
+    let _daemon = f.start().await;
+    let run = f.json(
+        &[
+            "run",
+            "review",
+            "--worker",
+            "studio",
+            "--model",
+            "provider/once",
+        ],
+        0,
+    );
+    let first = offer_from_cli(&f);
+    assert_eq!(first["assignment"]["run"]["id"], run["id"]);
+    assert_eq!(first["files"][0]["text"], "original instructions");
+    std::fs::write(bin.join("review"), "different instructions").unwrap();
+    std::fs::write(bin.join("extra"), "not in the original assignment").unwrap();
+    std::fs::write(
+        &f.paths.config,
+        config.replace("Prompt must not appear in a summary", "changed prompt"),
+    )
+    .unwrap();
+    ipc::call(&f.paths, model::Command::Reload).await.unwrap();
+    let repeated = offer_from_cli(&f);
+    assert_eq!(repeated["files"], first["files"]);
+    assert_eq!(repeated["assignment"], first["assignment"]);
+    assert!(
+        repeated["assignment"]["settings"]
+            .to_string()
+            .contains("provider/once")
+    );
+}
+
 #[tokio::test]
 async fn worker_sync_returns_a_refusal_when_shared_files_cannot_be_sent() {
-    use std::io::Write;
     let f = Fixture::new();
     let config = std::fs::read_to_string(&f.paths.config).unwrap();
     std::fs::write(
@@ -384,18 +441,7 @@ async fn worker_sync_returns_a_refusal_when_shared_files_cannot_be_sent() {
         .unwrap();
     let _daemon = f.start().await;
     let run = f.json(&["run", "review", "--worker", "studio"], 0);
-    let mut child = f
-        .cli()
-        .args(["worker", "sync"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let request = json!({"protocol": model::delegation::PROTOCOL, "worker":"studio", "capacity":1, "runs":[]});
-    write!(child.stdin.take().unwrap(), "{request}").unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let reply = offer_from_cli(&f);
     assert!(reply["assignment"].is_null(), "{reply}");
     assert_eq!(reply["refusal"][0], run["id"], "{reply}");
     assert!(reply["refusal"][1].as_str().unwrap().contains("exceeds"));

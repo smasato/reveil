@@ -3,17 +3,13 @@
 
 use super::{emit, print_table, scalar_text, write_stdout};
 use crate::ipc::{self, MAX_REQUEST_BYTES};
-use crate::model::delegation::{Reply, Request, SharedFile};
+use crate::model::delegation::{Reply, Request};
 use crate::model::{Command, CommandError, ErrorCode};
 use crate::paths::{Paths, private_dir};
 use eyre::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-
-/// Most of `bin/` that travels with one run.
-const MAX_SHARED_BYTES: usize = 8 << 20;
+use std::path::PathBuf;
 
 /// Pass one exchange from standard input to the daemon. The files a run
 /// needs are added here: they would not fit into one daemon reply.
@@ -35,7 +31,9 @@ pub(super) async fn sync(paths: &Paths) -> Result<()> {
     let value = ipc::call(paths, Command::WorkerSync(Box::new(request))).await?;
     let mut reply: Reply = serde_json::from_value(value).wrap_err("unexpected daemon reply")?;
     if let Some(assignment) = &reply.assignment {
-        match shared_files(&paths.config) {
+        match crate::store::Store::open_readonly(&paths.database)
+            .and_then(|store| store.offered_files(&assignment.run.id))
+        {
             Ok(files) => reply.files = files,
             Err(error) => {
                 // Preserve acknowledgements for other runs. The worker returns
@@ -50,44 +48,6 @@ pub(super) async fn sync(paths: &Paths) -> Result<()> {
     }
     outln!("{}", serde_json::to_string(&reply)?);
     Ok(())
-}
-
-/// The visible files of `bin/` beside the configuration file: scripts that
-/// prompts and checks call by their path. Files that are not text stay here.
-fn shared_files(config: &Path) -> Result<Vec<SharedFile>> {
-    let dir = config.parent().unwrap_or(Path::new(".")).join("bin");
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error).wrap_err_with(|| format!("read {}", dir.display())),
-    };
-    let mut files = Vec::new();
-    let mut size = 0;
-    for entry in entries {
-        let entry = entry?;
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        let metadata = std::fs::metadata(entry.path())
-            .wrap_err_with(|| format!("read {}", entry.path().display()))?;
-        if name.starts_with('.') || !metadata.is_file() {
-            continue;
-        }
-        let Ok(text) = String::from_utf8(std::fs::read(entry.path())?) else {
-            continue;
-        };
-        size += text.len();
-        if size > MAX_SHARED_BYTES {
-            bail!("{} exceeds {MAX_SHARED_BYTES} bytes", dir.display());
-        }
-        files.push(SharedFile {
-            path: format!("bin/{name}"),
-            executable: metadata.permissions().mode() & 0o100 != 0,
-            text,
-        });
-    }
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(files)
 }
 
 /// Unpack a conversation from standard input into the run's directory.

@@ -7,9 +7,10 @@
 
 use super::*;
 use crate::model::delegation::{
-    Assignment, Load, Order, PROTOCOL, Placement, Progress, Reply, Request,
+    Assignment, Load, Order, PROTOCOL, Placement, Progress, Reply, Request, SharedFile,
 };
 use crate::store::delegation::Loan;
+use std::os::unix::fs::PermissionsExt;
 use std::process::Stdio;
 
 /// A worker reports every [`leasing::SYNC_SECS`]; allow a few misses.
@@ -36,6 +37,48 @@ const CLAIMED: &str = "it has claimed work that it may have changed";
 const UNCERTAIN: &str = "cannot tell whether its work is published";
 /// Most of one check log that travels with an assignment.
 const MAX_LOG_BYTES: usize = 256 * 1024;
+/// Most of `bin/` that travels with one run.
+const MAX_SHARED_BYTES: usize = 8 << 20;
+
+/// Freeze the text files that the task's prompt and checks can call.
+fn shared_files(config: &Path) -> Result<Vec<SharedFile>> {
+    let dir = config.parent().unwrap_or(Path::new(".")).join("bin");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).wrap_err_with(|| format!("read {}", dir.display())),
+    };
+    let mut files = Vec::new();
+    let mut size = 0;
+    for entry in entries {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let metadata = std::fs::metadata(entry.path())
+            .wrap_err_with(|| format!("read {}", entry.path().display()))?;
+        if !metadata.is_file() {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(std::fs::read(entry.path())?) else {
+            continue;
+        };
+        size += text.len();
+        if size > MAX_SHARED_BYTES {
+            bail!("{} exceeds {MAX_SHARED_BYTES} bytes", dir.display());
+        }
+        files.push(SharedFile {
+            path: format!("bin/{name}"),
+            executable: metadata.permissions().mode() & 0o100 != 0,
+            text,
+        });
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
 
 #[derive(Default)]
 pub(super) struct Lending {
@@ -596,15 +639,37 @@ impl Engine {
                     "delegated run cancelled before the worker accepted it",
                     RunEvent::State,
                 )?;
-            } else {
-                // The reply that carried it was lost, or is still on its way.
+            } else if redeliver.is_none() {
+                // A lost reply must never pick up new instructions or settings.
+                let Some(offer) = self.store.offered_assignment(&id)? else {
+                    // An older daemon may already have sent an offer that we
+                    // cannot reconstruct. Do not start a second copy.
+                    let mut run = run;
+                    loan.revoked = true;
+                    run.status = RunStatus::Interrupted;
+                    run.finished_at = Some(now);
+                    run.deadline = None;
+                    run.summary = Some(format!(
+                        "the original assignment is unavailable; check worker {worker} before clearing the run"
+                    ));
+                    self.atomically(|engine| {
+                        engine.store.put_loan(&id, &loan)?;
+                        engine.persist_alert(
+                            &mut run,
+                            "could not repeat the original assignment",
+                            RunEvent::State,
+                        )
+                    })?;
+                    self.lending.loans.insert(id, loan);
+                    continue;
+                };
                 loan.contact = now;
                 self.put_loan(&id, loan)?;
-                redeliver.get_or_insert(run);
+                redeliver = Some(offer);
             }
         }
         let assignment = match redeliver {
-            Some(run) => Some(self.assignment(&run)?),
+            Some(offer) => Some(offer),
             None if request.capacity > 0 => self.lend_next(&worker, now)?,
             None => None,
         };
@@ -665,8 +730,8 @@ impl Engine {
                 self.admission(&run, &config, None, now)?,
                 Admission::Start(_)
             );
-            if start && let Some(run) = self.lend(run, task, worker, now)? {
-                return self.assignment(&run).map(Some);
+            if start && let Some(offer) = self.lend(run, task, worker, now)? {
+                return Ok(Some(offer));
             }
         }
         Ok(None)
@@ -680,7 +745,7 @@ impl Engine {
         task: &Task,
         worker: &str,
         now: DateTime<Utc>,
-    ) -> Result<Option<RunRecord>> {
+    ) -> Result<Option<Assignment>> {
         let loads = self
             .describe_loads(now)?
             .map(|loads| format!(" (load: {loads})"))
@@ -700,27 +765,32 @@ impl Engine {
             published: false,
             contact: now,
         };
-        self.atomically(|engine| {
+        let offer = self.atomically(|engine| {
             engine.reserve_slot(&mut run, task, screened.as_ref().map(|s| s.elapsed), now)?;
-            engine.store.put_loan(&run.id, &loan)
+            let stop = engine.settle_checks(&run, task, screened)?;
+            let mut run = engine.record(&run.id)?;
+            if let Some(stop) = stop {
+                run.worker_id = engine.config.settings.worker_id.clone();
+                engine.apply_preflight_stop(&mut run, stop, now)?;
+                return Ok(None);
+            }
+            engine.persist(
+                &mut run,
+                &format!("run delegated to worker {worker}{loads}"),
+            )?;
+            let offer = engine.assignment(run, task)?;
+            let files = shared_files(&engine.paths.config).map_err(|error| format!("{error:#}"));
+            engine.store.put_loan(&offer.run.id, &loan)?;
+            engine.store.save_offer(&offer, files)?;
+            Ok(Some(offer))
         })?;
-        self.lending.loans.insert(run.id.clone(), loan);
-        if let Some(stop) = self.settle_checks(&run, task, screened)? {
-            self.end_loan(&run.id)?;
-            let mut run = self.record(&run.id)?;
-            run.worker_id = self.config.settings.worker_id.clone();
-            self.apply_preflight_stop(&mut run, stop, now)?;
-            return Ok(None);
+        if let Some(offer) = &offer {
+            self.lending.loans.insert(offer.run.id.clone(), loan);
+            if let Some(peer) = self.lending.peers.get_mut(worker) {
+                peer.capacity = peer.capacity.saturating_sub(1);
+            }
         }
-        let mut run = self.record(&run.id)?;
-        self.persist(
-            &mut run,
-            &format!("run delegated to worker {worker}{loads}"),
-        )?;
-        if let Some(peer) = self.lending.peers.get_mut(worker) {
-            peer.capacity = peer.capacity.saturating_sub(1);
-        }
-        Ok(Some(run))
+        Ok(offer)
     }
 
     /// Commit what the screening saw, as a launch here does before it creates
@@ -773,14 +843,8 @@ impl Engine {
         })
     }
 
-    /// Everything the worker needs, read from durable state so that a lost
-    /// reply can be repeated.
-    fn assignment(&self, run: &RunRecord) -> Result<Assignment> {
-        let task = self
-            .config
-            .tasks
-            .get(&run.task_id)
-            .ok_or_else(|| CommandError::task_not_found(&run.task_id))?;
+    /// Capture all execution inputs once, after the checks have settled.
+    fn assignment(&self, run: RunRecord, task: &Task) -> Result<Assignment> {
         let directory = self.paths.run_dir(&run.id);
         let read = |name: &str| -> Result<Option<String>> {
             match std::fs::read(directory.join(name)) {
@@ -798,7 +862,6 @@ impl Engine {
             }
         }
         Ok(Assignment {
-            run: run.clone(),
             memory: self.store.task_memory(task)?,
             hold: self.store.task_hold(task)?,
             follow_up: self.store.run_follow_up(&run.id)?,
@@ -810,6 +873,7 @@ impl Engine {
             },
             candidates: read(leasing::PENDING)?,
             logs,
+            run,
             resource_limits: task
                 .resources
                 .iter()

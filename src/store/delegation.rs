@@ -1,6 +1,6 @@
 //! Runs lent to a worker, and runs taken from an origin.
 use super::*;
-use crate::model::delegation::Assignment;
+use crate::model::delegation::{Assignment, SharedFile};
 
 /// The origin's record of a run it lent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +55,17 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
             published INTEGER NOT NULL,
             contact INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS loan_offers (
+            run_id TEXT PRIMARY KEY REFERENCES loans (run_id) ON DELETE CASCADE,
+            assignment TEXT NOT NULL,
+            files TEXT NOT NULL
+        );
+        CREATE TRIGGER IF NOT EXISTS forget_accepted_offer
+        AFTER UPDATE OF accepted, revoked ON loans
+        WHEN OLD.accepted = 0 AND OLD.revoked = 0 AND (NEW.accepted OR NEW.revoked)
+        BEGIN
+            DELETE FROM loan_offers WHERE run_id = NEW.run_id;
+        END;
         CREATE TABLE IF NOT EXISTS delegation_cooldowns (
             task_id TEXT PRIMARY KEY,
             until INTEGER NOT NULL
@@ -132,9 +143,11 @@ impl Store {
     pub(crate) fn put_loan(&self, run_id: &str, loan: &Loan) -> Result<()> {
         self.conn
             .prepare_cached(
-                "INSERT OR REPLACE INTO loans \
+                "INSERT INTO loans \
                  (run_id, worker, accepted, stop, revoked, published, contact, grace_secs, lost) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+                 ON CONFLICT(run_id) DO UPDATE SET accepted=excluded.accepted, stop=excluded.stop, \
+                 revoked=excluded.revoked, published=excluded.published, contact=excluded.contact, lost=excluded.lost",
             )?
             .execute(params![
                 run_id,
@@ -149,6 +162,47 @@ impl Store {
             ])
             .wrap_err("save loan")?;
         Ok(())
+    }
+
+    /// Keep large payloads off the heartbeat path. The CLI reads the files
+    /// separately because they can exceed the daemon's reply limit.
+    pub(crate) fn save_offer(
+        &self,
+        assignment: &Assignment,
+        files: Result<Vec<SharedFile>, String>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO loan_offers (run_id, assignment, files) VALUES (?1, ?2, ?3)",
+            params![
+                assignment.run.id,
+                json_string(assignment, "offered assignment")?,
+                json_string(&files, "offered files")?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn offered_assignment(&self, id: &str) -> Result<Option<Assignment>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT assignment FROM loan_offers WHERE run_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.map(|text| decode_json(&text, "offered assignment"))
+            .transpose()
+    }
+
+    pub(crate) fn offered_files(&self, id: &str) -> Result<Vec<SharedFile>> {
+        let raw: String = self.conn.query_row(
+            "SELECT files FROM loan_offers WHERE run_id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        decode_json::<Result<Vec<SharedFile>, String>>(&raw, "offered files")?
+            .map_err(|message| eyre!(message))
     }
 
     pub(crate) fn delete_loan(&self, run_id: &str) -> Result<()> {
