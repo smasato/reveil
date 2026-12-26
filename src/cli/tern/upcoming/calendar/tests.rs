@@ -312,7 +312,7 @@ fn the_worker_filter_covers_unrecorded_runs_and_counts_skips_where_they_were_dec
     let text = View::new()
         .main(calendar.view(ui::col(), 160, week.end))
         .plain(160);
-    assert!(text.contains("Worker: Not recorded"), "{text}");
+    assert!(text.contains("Machine: Not recorded"), "{text}");
     assert!(calendar.has_filters());
     calendar.event(&button_click("cal-chip-worker"));
     assert!(!calendar.has_filters());

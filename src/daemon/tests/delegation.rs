@@ -1058,6 +1058,28 @@ async fn a_run_follows_the_load_from_queue_to_start() {
 }
 
 #[test]
+fn offline_machines_do_not_advertise_stale_capacity_quota_or_load() {
+    let (_root, mut engine, task) = origin();
+    let now = Utc::now();
+    let mut state = request(3, vec![]);
+    state.low_providers.push("openai".into());
+    state.load = load(70., 30.);
+    engine.worker_sync(state, now).unwrap();
+    let online = &engine.worker_status(now)[0];
+    assert_eq!(online["capacity"], 3);
+    assert_eq!(online["low_providers"][0], "openai");
+    let later = now + TimeDelta::seconds(46);
+    let offline = &engine.worker_status(later)[0];
+    assert_eq!(offline["online"], false);
+    assert_eq!(offline["capacity"], 0);
+    assert!(offline["load"].is_null());
+    assert_eq!(offline["low_providers"], json!([]));
+    let choice = &engine.worker_choices(&engine.config, &task, later)[1];
+    assert_eq!(choice["online"], false);
+    assert!(choice["capacity"].is_null());
+}
+
+#[test]
 fn a_worker_that_does_not_report_its_load_is_understood() {
     let mut old = serde_json::to_value(request(1, Vec::new())).unwrap();
     old.as_object_mut().unwrap().remove("load");

@@ -6,7 +6,9 @@ use crate::cli::tern::{
     display::{Display, Editor},
     facets::StatusFilter,
     filters::LineInput,
-    layout, save_state,
+    layout,
+    resources::Constraint,
+    save_state,
 };
 use eyre::{Result, WrapErr, eyre};
 use serde::{Deserialize, Serialize};
@@ -241,7 +243,13 @@ impl Dashboard {
         view
     }
 
-    fn apply_view(&mut self, screen: &str, view: SavedView) -> Result<()> {
+    fn apply_view(&mut self, screen: &str, mut view: SavedView) -> Result<()> {
+        // Saved constraint filters use their display label as the key.
+        for filter in [&mut view.status, &mut view.constraint] {
+            if filter == "Usage low" {
+                Constraint::UsageLow.label().clone_into(filter);
+            }
+        }
         let action =
             ActionFilter::from_key(&view.action).ok_or_else(|| eyre!("Unknown action filter"))?;
         match self.tab {
@@ -482,4 +490,20 @@ impl Dashboard {
         }
         Ok(())
     }
+}
+
+#[test]
+fn saved_low_usage_filters_still_find_quota_constraints() {
+    let mut app = Dashboard {
+        tab: Tab::Overview,
+        ..Default::default()
+    };
+    let saved =
+        |key: &str| serde_json::from_value(serde_json::json!({(key): "Usage low"})).unwrap();
+    app.apply_view("overview", saved("status")).unwrap();
+    assert_eq!(app.filter().status, "Low remaining quota");
+
+    app.tab = Tab::Tasks;
+    app.apply_view("tasks", saved("constraint")).unwrap();
+    assert_eq!(app.tasks.constraint_filter(), "Low remaining quota");
 }

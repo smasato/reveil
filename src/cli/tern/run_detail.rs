@@ -42,8 +42,8 @@ const LOG_PREVIEW_BYTES: u64 = 32 * 1024;
 const LOG_PREVIEW_LINES: usize = 200;
 
 const RUN_DETAILS: &[(&str, &str)] = &[
-    ("worker_id", "Worker"),
-    ("requested_worker", "Requested worker"),
+    ("worker_id", "Machine"),
+    ("requested_worker", "Requested machine"),
     ("scheduled_at", "Scheduled"),
     ("started_at", "Started"),
     ("finished_at", "Finished"),
@@ -1331,10 +1331,10 @@ mod tests {
             "id":"run", "task_id":"nightly", "status":"attention", "worker_id":"studio",
             "requested_worker":"studio", "target":null, "finished_at":"2026-01-01T00:00:00Z",
         }));
-        assert!(waiting.contains("Worker") && waiting.contains("Requested worker"));
+        assert!(waiting.contains("Machine") && waiting.contains("Requested machine"));
         assert!(waiting.contains("Tern tab on studio"), "{waiting}");
         let plain = render(json!({"id":"run", "task_id":"nightly", "status":"success"}));
-        assert!(!plain.contains("Worker"));
+        assert!(!plain.contains("Machine"));
     }
 
     #[test]

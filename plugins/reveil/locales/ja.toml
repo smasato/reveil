@@ -29,10 +29,10 @@ preflight = "事前チェック"
 needs_action = "要対応 {count}"
 last_sample = "最終取得 {age}前"
 reconnected = "再接続 {count} 回"
-takes_from = "{id} から"
-lends_to = "{id} へ"
+origin = "委譲元: {id}"
+worker = "実行先: {id}"
 runs = "{count} 件"
-low_usage = "{id} の残量が少ない"
+low_quota = "{id} の利用枠の残りが少ない"
 more = "ほか {count} 行"
 
 [room]

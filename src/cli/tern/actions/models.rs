@@ -8,6 +8,7 @@ use crate::{
     cli::{
         self,
         tern::{OMP_DEFAULT, detail::effort_label, filters::LineInput, layout, model_name},
+        worker::{Availability, availability},
     },
     config::{self, THINKING_VALUES, TaskModelSettings},
     model::ModelSettings,
@@ -62,27 +63,30 @@ fn worker_controls(
     let bar = layout::toolbar()
         .key("workers")
         .gap("xs")
-        .aria("Worker")
+        .aria("Machine")
         .child(ui::text("Run on"))
         .child(option(ANY_WORKER, "Automatic".into()))
         .children(choices.iter().filter_map(|worker| {
             let id = worker["id"].as_str()?;
-            let label = match (worker["local"] == true, worker["online"] == true) {
+            let label = match (worker["local"] == true, availability(worker)) {
                 (true, _) => format!("{id} (this machine)"),
-                (false, true) => id.to_owned(),
-                (false, false) => format!("{id} (offline)"),
+                (_, Availability::Available) => id.to_owned(),
+                (_, Availability::Offline) => format!("{id} (offline)"),
+                (_, Availability::Unavailable(_)) => format!("{id} (unavailable)"),
+                (_, Availability::AtCapacity) => format!("{id} (at capacity)"),
             };
             Some(option(id, label))
         }));
     let waits = choices.iter().find(|worker| {
         chosen.is_some_and(|id| worker["id"] == id)
-            && (worker["online"] != true || worker["unavailable"].is_string())
+            && worker["local"] != true
+            && availability(worker) != Availability::Available
     });
     let sheet = sheet.child(bar);
     match waits {
         Some(worker) => sheet.child(
             ui::text(format!(
-                "{} takes no runs now. The run waits for it and starts nowhere else.",
+                "{} cannot accept runs now. The run waits for it and starts nowhere else.",
                 worker["id"].as_str().unwrap_or_default()
             ))
             .tone(Tone::Warning),
@@ -732,15 +736,19 @@ mod tests {
             .unwrap();
         assert!(!text(&alone).contains("Run on"));
 
+        let busy = serde_json::json!({"id":"laptop", "local":false, "online":true, "capacity":0});
         let mut action = Action::manual_run("nightly".into())
-            .reviewed(preview(serde_json::json!([mini, studio])))
+            .reviewed(preview(serde_json::json!([mini, studio, busy])))
             .unwrap();
         let shown = text(&action);
         assert!(shown.contains("Automatic") && shown.contains("studio (offline)"));
+        assert!(shown.contains("laptop (at capacity)"), "{shown}");
         action.model_input(&paths, &click("unknown")).unwrap();
         assert_eq!(chosen(&action), None);
         action.model_input(&paths, &click("studio")).unwrap();
         assert_eq!(chosen(&action).as_deref(), Some("studio"));
+        assert!(text(&action).contains("starts nowhere else"));
+        action.model_input(&paths, &click("laptop")).unwrap();
         assert!(text(&action).contains("starts nowhere else"));
         action.model_input(&paths, &click(ANY_WORKER)).unwrap();
         assert_eq!(chosen(&action), None);

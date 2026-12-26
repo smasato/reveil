@@ -148,6 +148,40 @@ pub(super) async fn status(paths: &Paths, json: bool) -> Result<()> {
     emit(json, &value, || print_status(&value))
 }
 
+/// What the worker can accept from this origin, not its total free slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Availability<'a> {
+    Offline,
+    Unavailable(&'a str),
+    AtCapacity,
+    Available,
+}
+
+pub(super) fn availability(worker: &Value) -> Availability<'_> {
+    if worker["online"] != true {
+        Availability::Offline
+    } else if let Some(reason) = worker["unavailable"].as_str() {
+        Availability::Unavailable(reason)
+    } else if worker["capacity"] == 0 {
+        Availability::AtCapacity
+    } else {
+        Availability::Available
+    }
+}
+
+/// The machine doing the checks need not be the one requested for execution.
+pub(super) fn run_machine_text(run: &Value) -> Option<String> {
+    let id = |key: &str| run[key].as_str().filter(|id| !id.is_empty());
+    match (id("worker_id"), id("requested_worker")) {
+        (Some(here), Some(there)) if here != there && run["status"] == "queued" => {
+            Some(format!("{here} (checks) · {there} (requested)"))
+        }
+        (Some(machine), _) => Some(machine.to_owned()),
+        (None, Some(machine)) => Some(format!("{machine} (requested)")),
+        (None, None) => None,
+    }
+}
+
 /// `load` of a machine as `CPU / memory`, unless it is unknown.
 pub(super) fn load_text(load: &Value) -> Option<String> {
     let (cpu, memory) = (load["cpu"].as_f64()?, load["memory"].as_f64()?);
@@ -162,9 +196,9 @@ fn print_status(value: &Value) {
     let runs = |row: &Value| row["runs"].as_array().map_or(0, Vec::len).to_string();
     let origin = &value["origin"];
     if origin.is_object() {
-        outln!("takes runs from: {}", text(origin, "origin"));
+        outln!("origin: {}", text(origin, "origin"));
         outln!("last contact: {}", text(origin, "last_contact_at"));
-        outln!("runs taken: {}", runs(origin));
+        outln!("runs from origin: {}", runs(origin));
         if let Some(error) = origin["error"].as_str() {
             outln!("error: {error}");
         }
@@ -174,28 +208,54 @@ fn print_status(value: &Value) {
         .into_iter()
         .flatten()
         .map(|worker| {
-            let state = if worker["online"] == true {
-                worker["unavailable"].as_str().unwrap_or("available")
-            } else {
-                "offline"
+            let availability = availability(worker);
+            let state = match availability {
+                Availability::Offline => "offline".to_owned(),
+                Availability::Unavailable(reason) => format!("unavailable: {reason}"),
+                Availability::AtCapacity => "at capacity".to_owned(),
+                Availability::Available => "available".to_owned(),
             };
+            let capacity = match availability {
+                Availability::Offline | Availability::Unavailable(_) => "-".into(),
+                _ => text(worker, "capacity"),
+            };
+            let load = (availability != Availability::Offline)
+                .then(|| load_text(&worker["load"]))
+                .flatten();
+            let low = worker["low_providers"]
+                .as_array()
+                .filter(|_| availability != Availability::Offline)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
             vec![
                 text(worker, "id"),
-                state.to_owned(),
-                text(worker, "capacity"),
-                load_text(&worker["load"]).unwrap_or_else(|| "-".into()),
+                state,
+                capacity,
+                load.unwrap_or_else(|| "-".into()),
                 runs(worker),
+                if low.is_empty() { "-".into() } else { low },
                 text(worker, "last_seen_at"),
             ]
         })
         .collect();
     if !rows.is_empty() {
         print_table(
-            &["WORKER", "STATE", "FREE", "CPU / MEM", "RUNS", "LAST SEEN"],
+            &[
+                "MACHINE",
+                "STATUS",
+                "CAN ACCEPT",
+                "CPU / MEM",
+                "RUNS",
+                "LOW REMAINING QUOTA",
+                "LAST REPORT",
+            ],
             &rows,
             "",
         );
     } else if !origin.is_object() {
-        outln!("no worker has reported, and this machine takes no runs from another");
+        outln!("no worker has reported, and this machine has no origin");
     }
 }

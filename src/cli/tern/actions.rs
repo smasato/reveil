@@ -828,22 +828,36 @@ impl Action {
             ),
             Kind::Resume => format!("Started resume for run {}", super::field(&result, "id")),
             Kind::Cancel => format!("Cancelled queued run {}", super::field(&result, "id")),
-            Kind::Interrupt if result["target"].is_null() => {
-                format!("Interrupted run {}", super::field(&result, "id"))
-            }
-            Kind::Interrupt if result["interrupt_sent"] == true => {
-                "Interrupt sent; waiting for the run to stop".into()
-            }
-            Kind::Interrupt => {
-                return Ok(Done(
-                    Warning,
-                    "Interrupt recorded, but delivery is uncertain; check the Tern tab".into(),
-                ));
-            }
+            Kind::Interrupt => return Ok(interrupt_result(&result)),
             Kind::Unblock => format!("Unblocked task {}", super::field(&result, "task_id")),
             Kind::Enable | Kind::Disable => unreachable!("schedule changes return after reload"),
         };
         Ok(Done(Success, message))
+    }
+}
+
+fn interrupt_result(run: &Value) -> Outcome {
+    use ui::Tone::{Success, Warning};
+
+    // The origin has no Tern tab for a delegated run, even while it is running.
+    if run["target"].is_null() {
+        let id = super::field(run, "id");
+        let message = if run["status"] == "interrupted" && run["awaiting_stop"] != true {
+            format!("Interrupted run {id}")
+        } else {
+            format!("Interrupt requested for run {id}; waiting for it to stop")
+        };
+        Outcome::Done(Success, message)
+    } else if run["interrupt_sent"] == true {
+        Outcome::Done(
+            Success,
+            "Interrupt sent; waiting for the run to stop".into(),
+        )
+    } else {
+        Outcome::Done(
+            Warning,
+            "Interrupt recorded, but delivery is uncertain; check the Tern tab".into(),
+        )
     }
 }
 
@@ -891,6 +905,29 @@ mod tests {
         assert!(run_kinds(&run) == [Kind::Resume]);
         run["awaiting_stop"] = json!(true);
         assert!(run_kinds(&run).is_empty());
+    }
+
+    #[test]
+    fn an_interrupt_request_is_not_confirmation_that_the_run_stopped() {
+        let message = |run: &Value| match interrupt_result(run) {
+            Outcome::Done(ui::Tone::Success, message) => message,
+            _ => panic!("expected a successful interrupt request"),
+        };
+        for status in ["working", "attention"] {
+            let run = json!({"id":"r1", "target":null, "worker_id":"studio", "status":status});
+            assert!(message(&run).contains("Interrupt requested for run r1"));
+        }
+        let mut run = json!({"id":"r2", "target":null, "status":"interrupted"});
+        assert_eq!(message(&run), "Interrupted run r2");
+        run["awaiting_stop"] = json!(true);
+        assert!(message(&run).contains("waiting"));
+        run["target"] = json!("tab");
+        assert!(matches!(
+            interrupt_result(&run),
+            Outcome::Done(ui::Tone::Warning, _)
+        ));
+        run["interrupt_sent"] = json!(true);
+        assert!(message(&run).contains("Interrupt sent"));
     }
 
     #[test]

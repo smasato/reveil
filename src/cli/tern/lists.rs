@@ -247,7 +247,7 @@ fn build_run_table<'a>(
             .col(Column::new("deadline", "Execution deadline").priority(1.));
     // Without a worker_id there is only one machine to speak of.
     let table = if has_worker {
-        table.col(Column::new("worker", "Worker").priority(6.7))
+        table.col(Column::new("worker", "Machine").priority(6.7))
     } else {
         table
     };
@@ -351,9 +351,9 @@ fn filtered_runs(
     }
     let shown = visible.len();
     let placeholder = if active {
-        "Search tasks, run IDs, branches, repos, workers, results, PRs"
+        "Search tasks, run IDs, branches, repos, machines, results, PRs"
     } else {
-        "Search loaded tasks, run IDs, branches, repos, workers, results, PRs"
+        "Search loaded tasks, run IDs, branches, repos, machines, results, PRs"
     };
     let unrecorded = if active {
         "Not assigned"
@@ -1133,11 +1133,11 @@ mod tests {
                 .plain(240)
         };
         let executed = row(json!({"worker_id":"studio", "requested_worker":"studio"}));
-        assert!(executed.contains("Worker") && executed.contains("studio"));
+        assert!(executed.contains("Machine") && executed.contains("studio"));
         assert!(!executed.contains("requested"));
         let waiting = row(json!({"worker_id":null, "requested_worker":"studio"}));
         assert!(waiting.contains("studio (requested)"));
-        assert!(!row(json!({"worker_id":null})).contains("Worker"));
+        assert!(!row(json!({"worker_id":null})).contains("Machine"));
     }
 
     #[test]
@@ -1167,9 +1167,9 @@ mod tests {
                 .main(runs(ui::col(), status, Some(f), Utc::now(), true))
                 .plain(200)
         };
-        assert!(render(&status, &f).contains("Worker: Not assigned"));
+        assert!(render(&status, &f).contains("Machine: Not assigned"));
         let single = json!({"worker_id": "mini", "workers": [], "runs": []});
-        assert!(!render(&single, &Filters::default()).contains("Worker"));
+        assert!(!render(&single, &Filters::default()).contains("Machine"));
     }
 
     #[test]

@@ -1571,7 +1571,7 @@ mod tests {
         let browser = child(main.child_nodes(), "browser");
         let inspector = child(browser.child_nodes(), "inspector");
         let text = inspector.to_json().to_string();
-        assert!(text.contains(reason) && text.contains("Usage low"));
+        assert!(text.contains(reason) && text.contains("Low remaining quota"));
         assert!(
             inspector
                 .child_nodes()

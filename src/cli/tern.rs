@@ -44,10 +44,8 @@ fn save_state(path: &std::path::Path, text: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&partial, path)
 }
 
-/// Allow-list the only fields sent over a fleet connection. Never forward run
-/// contents, task names, config paths or the text of a suspension or error.
-/// A run appears only in the counts and as a token that does not name it.
-pub(super) fn worker_snapshot(status: &Value) -> Result<Value> {
+#[cfg(test)]
+fn worker_snapshot(status: &Value) -> Result<Value> {
     worker_snapshot_at(status, Utc::now())
 }
 
@@ -68,7 +66,7 @@ fn blocked_kind(category: attention::Category) -> Option<&'static str> {
     })
 }
 
-/// The machines this one lends runs to, without the text of a stop.
+/// The workers this machine delegates to, without the text of a stop.
 fn lent_workers(status: &Value) -> Vec<Value> {
     use crate::model::delegation::{INVALID_CONFIG, NO_TERN, NOT_ON_AC};
     items(&status["workers"])
@@ -92,7 +90,10 @@ fn lent_workers(status: &Value) -> Vec<Value> {
         .collect()
 }
 
-fn worker_snapshot_at(status: &Value, now: DateTime<Utc>) -> Result<Value> {
+/// Allow-list the only fields sent over a fleet connection. Never forward run
+/// contents, task names, config paths or the text of a suspension or error.
+/// Runs are identified only by opaque tokens.
+pub(super) fn worker_snapshot_at(status: &Value, now: DateTime<Utc>) -> Result<Value> {
     use attention::Category;
     let runs = status["runs"]
         .as_array()
@@ -111,7 +112,8 @@ fn worker_snapshot_at(status: &Value, now: DateTime<Utc>) -> Result<Value> {
         .map(|kind| (kind, 0u64)),
     );
     let (mut lent, mut borrowed) = (Vec::new(), Vec::new());
-    let mut oldest: Option<DateTime<Utc>> = None;
+    let mut oldest = None;
+    let mut oldest_non_borrowed = None;
     let mut action_tokens = Vec::new();
     for run in runs {
         if run["status"] == "queued" {
@@ -124,17 +126,25 @@ fn worker_snapshot_at(status: &Value, now: DateTime<Utc>) -> Result<Value> {
             continue;
         };
         *kinds.get_mut(kind).expect("every kind has a count") += 1;
+        let age = if category == Category::WaitingForMerge {
+            None
+        } else {
+            action_tokens.push(action_token(run, category));
+            // The daemon's clock may run ahead of this one.
+            action_since(run).map(|since| (now - since).num_seconds().max(0) as u64)
+        };
+        oldest = oldest.max(age);
         if items(&status["origin"]["runs"]).contains(&run["id"]) {
-            borrowed.push(serde_json::json!({"run": run_token(run), "kind": kind}));
-        } else if !run["worker_id"].is_null() && run["worker_id"] != status["worker_id"] {
-            lent.push(run_token(run));
-        }
-        if category == Category::WaitingForMerge {
-            continue;
-        }
-        action_tokens.push(action_token(run, category));
-        if let Some(since) = action_since(run) {
-            oldest = Some(oldest.map_or(since, |at| at.min(since)));
+            let mut entry = serde_json::json!({"run": run_token(run), "kind": kind});
+            if let Some(age) = age {
+                entry["age_secs"] = age.into();
+            }
+            borrowed.push(entry);
+        } else {
+            oldest_non_borrowed = oldest_non_borrowed.max(age);
+            if !run["worker_id"].is_null() && run["worker_id"] != status["worker_id"] {
+                lent.push(run_token(run));
+            }
         }
     }
     // The order of the runs says nothing a reader needs.
@@ -143,9 +153,6 @@ fn worker_snapshot_at(status: &Value, now: DateTime<Utc>) -> Result<Value> {
     // Fleet readers reject a worker whose totals disagree:
     // needs_action = blocked - merging = recovery + the five other kinds.
     let blocked: u64 = kinds.values().sum();
-    // The daemon's clock may run ahead of this one; a wait is never negative.
-    let oldest_action_secs =
-        oldest.map(|since| u64::try_from((now - since).num_seconds()).unwrap_or(0));
     let mut snapshot = serde_json::json!({
         "online": true,
         "worker_id": status["worker_id"],
@@ -155,7 +162,7 @@ fn worker_snapshot_at(status: &Value, now: DateTime<Utc>) -> Result<Value> {
         "queued": queued,
         "blocked": blocked,
         "needs_action": blocked - kinds["merging"],
-        "oldest_action_secs": oldest_action_secs,
+        "oldest_action_secs": oldest,
         "action_tokens": action_tokens,
         "config_error": !status["config_error"].is_null()
             || status["task_config_errors"].as_object().is_some_and(|errors| !errors.is_empty()),
@@ -164,11 +171,15 @@ fn worker_snapshot_at(status: &Value, now: DateTime<Utc>) -> Result<Value> {
         "backend_uncertain": status["backend_uncertain"] == true,
         "retrying": status["outbox"]["retrying"].as_u64().unwrap_or(0) > 0,
         "workers": lent_workers(status),
-        // A lent run can block its task on both machines. A reader counts it
+        // A delegated run can block its task on both machines. A reader counts it
         // once when both report it; either may learn of it first.
         "lent": lent,
         "borrowed": borrowed,
     });
+    // A reader may discard any subset of the worker's copies of delegated waits.
+    if !borrowed.is_empty() {
+        snapshot["oldest_non_borrowed_action_secs"] = oldest_non_borrowed.into();
+    }
     for (kind, count) in kinds {
         snapshot[kind] = count.into();
     }
@@ -337,8 +348,9 @@ fn worker_snapshot_separates_borrowed_runs_and_hides_why_a_worker_is_paused() {
 #[test]
 fn running_tasks_are_named_only_on_request_and_only_where_they_run() {
     use serde_json::json;
+    let long_id = "a".repeat(201);
     let status = json!({"runs": [
-        {"id": "a", "task_id": "docs-review", "status": "working", "holds_slot": true,
+        {"id": "a", "task_id": long_id, "status": "working", "holds_slot": true,
             "started_at": "2030-04-07T09:00:00Z", "summary": "private"},
         {"id": "b", "task_id": "lent", "status": "working", "holds_slot": false,
             "started_at": "2030-04-07T09:00:00Z"},
@@ -349,10 +361,10 @@ fn running_tasks_are_named_only_on_request_and_only_where_they_run() {
     let now = "2030-04-07T09:05:00Z".parse().unwrap();
     assert_eq!(
         json!(running_tasks(&status, now)),
-        json!([{"task": "docs-review", "secs": 300}, {"task": "ahead", "secs": 0}])
+        json!([{"task": long_id, "secs": 300}, {"task": "ahead", "secs": 0}])
     );
     let plain = worker_snapshot(&status).unwrap().to_string();
-    assert!(!plain.contains("docs-review"));
+    assert!(!plain.contains(&long_id));
 }
 
 #[test]

@@ -89,7 +89,7 @@ fn parse(text: &str) -> Result<Vec<Worker>> {
     let entries: Vec<Entry> = serde_json::from_str(text)?;
     ensure!(
         (1..=MAX_WORKERS).contains(&entries.len()),
-        "expected 1–{MAX_WORKERS} workers, found {}",
+        "expected 1–{MAX_WORKERS} machines, found {}",
         entries.len()
     );
     let mut workers: Vec<Worker> = Vec::with_capacity(entries.len());
@@ -103,37 +103,37 @@ fn parse(text: &str) -> Result<Vec<Worker>> {
         } = entry;
         ensure!(
             valid_id(&id),
-            "worker {}: id must match [a-z][a-z0-9-]{{0,31}} and cannot be status or fleet",
+            "machine {}: id must match [a-z][a-z0-9-]{{0,31}} and cannot be status or fleet",
             index + 1
         );
         ensure!(
             workers.iter().all(|worker| worker.id != id),
-            "worker {id}: duplicate id"
+            "machine {id}: duplicate id"
         );
         ensure!(
             local != ssh.is_some(),
-            "worker {id}: specify either \"local\": true or \"ssh\""
+            "machine {id}: specify either \"local\": true or \"ssh\""
         );
         match &ssh {
             Some(destination) => {
                 // The destination and path become ssh and remote shell words.
                 ensure!(
                     valid_destination(destination),
-                    "worker {id}: ssh must be a host alias or user@host without spaces or options"
+                    "machine {id}: ssh must be a host alias or user@host without spaces or options"
                 );
                 ensure!(
                     binary.as_deref().is_none_or(valid_binary),
-                    "worker {id}: binary must be an absolute path of letters, digits and _ . / -"
+                    "machine {id}: binary must be an absolute path of letters, digits and _ . / -"
                 );
             }
             None => ensure!(
                 binary.is_none(),
-                "worker {id}: binary applies only to ssh workers"
+                "machine {id}: binary applies only to SSH destinations"
             ),
         }
         ensure!(
             workers.iter().all(|worker| worker.ssh != ssh),
-            "worker {id}: duplicate destination"
+            "machine {id}: duplicate destination"
         );
         workers.push(Worker { id, ssh, binary });
     }
@@ -358,7 +358,7 @@ mod tests {
 
     #[test]
     fn worker_count_is_bounded() {
-        assert!(rejected("[]").contains("expected 1–27 workers, found 0"));
+        assert!(rejected("[]").contains("expected 1–27 machines, found 0"));
         let fleet = |count: usize| {
             let entries: Vec<_> = (0..count)
                 .map(|n| json!({"id": format!("w{n}"), "ssh": format!("host{n}")}))
@@ -387,7 +387,7 @@ mod tests {
             too_long.as_str(),
         ] {
             let text = serde_json::to_string(&json!([{"id": id, "local": true}])).unwrap();
-            assert!(rejected(&text).contains("worker 1: id must match"), "{id}");
+            assert!(rejected(&text).contains("machine 1: id must match"), "{id}");
         }
     }
 
@@ -396,25 +396,25 @@ mod tests {
         for (text, reason) in [
             (
                 r#"[{"id":"a","local":true},{"id":"a","ssh":"h"}]"#,
-                "worker a: duplicate id",
+                "machine a: duplicate id",
             ),
             (
                 r#"[{"id":"a","ssh":"h"},{"id":"b","ssh":"h"}]"#,
-                "worker b: duplicate destination",
+                "machine b: duplicate destination",
             ),
             (
                 r#"[{"id":"a","local":true},{"id":"b","local":true}]"#,
-                "worker b: duplicate destination",
+                "machine b: duplicate destination",
             ),
-            (r#"[{"id":"a"}]"#, "worker a: specify either"),
-            (r#"[{"id":"a","local":false}]"#, "worker a: specify either"),
+            (r#"[{"id":"a"}]"#, "machine a: specify either"),
+            (r#"[{"id":"a","local":false}]"#, "machine a: specify either"),
             (
                 r#"[{"id":"a","local":true,"ssh":"h"}]"#,
-                "worker a: specify either",
+                "machine a: specify either",
             ),
             (
                 r#"[{"id":"a","local":true,"binary":"/bin/reveil"}]"#,
-                "binary applies only to ssh workers",
+                "binary applies only to SSH destinations",
             ),
         ] {
             assert!(rejected(text).contains(reason), "{text}");
@@ -439,7 +439,7 @@ mod tests {
             "ホスト",
         ] {
             let text = serde_json::to_string(&json!([{"id": "a", "ssh": ssh}])).unwrap();
-            assert!(rejected(&text).contains("worker a: ssh must be"), "{ssh}");
+            assert!(rejected(&text).contains("machine a: ssh must be"), "{ssh}");
         }
         for binary in [
             "",
@@ -455,7 +455,7 @@ mod tests {
             let text =
                 serde_json::to_string(&json!([{"id": "a", "ssh": "h", "binary": binary}])).unwrap();
             assert!(
-                rejected(&text).contains("worker a: binary must be"),
+                rejected(&text).contains("machine a: binary must be"),
                 "{binary}"
             );
         }

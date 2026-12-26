@@ -1,6 +1,6 @@
 //! Which machine a run belongs to, and how the machines are doing.
 use super::{EMPTY, items, layout, operations, time_cell, timestamp};
-use crate::cli::worker::load_text;
+use crate::cli::worker::{Availability, availability, load_text, run_machine_text};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -30,23 +30,18 @@ pub(super) fn matches(run: &Value, pick: &str) -> bool {
 }
 
 pub(super) fn cell(run: &Value) -> Option<TextCell> {
-    match (name(run, "worker_id"), name(run, "requested_worker")) {
-        (Some(worker), Some(requested)) if worker != requested && run["status"] == "queued" => {
-            Some(
-                TextCell::new(format!("{worker} (checks) · {requested} (requested)")).title(
-                    format!(
-                        "{worker} runs the preflight checks. Only {requested} may execute the run."
-                    ),
-                ),
-            )
-        }
-        (Some(worker), _) => Some(TextCell::new(worker)),
-        (None, Some(requested)) => Some(
-            TextCell::new(format!("{requested} (requested)"))
-                .title("Not started. Only this worker may execute the run."),
-        ),
-        (None, None) => None,
-    }
+    let cell = TextCell::new(run_machine_text(run)?);
+    Some(
+        match (name(run, "worker_id"), name(run, "requested_worker")) {
+            (Some(worker), Some(requested)) if worker != requested && run["status"] == "queued" => {
+                cell.title(format!(
+                    "{worker} runs the preflight checks. Only {requested} may execute the run."
+                ))
+            }
+            (None, Some(_)) => cell.title("Not started. Only this machine may execute the run."),
+            _ => cell,
+        },
+    )
 }
 
 /// The machines the daemon knows, whether or not a loaded run names them.
@@ -83,7 +78,7 @@ impl<'a> Workers<'a> {
         Some(
             ui::select()
                 .key("worker")
-                .label("Worker")
+                .label("Machine")
                 .size(ui::Size::Sm)
                 .value(selected)
                 .options(options),
@@ -97,22 +92,20 @@ pub(super) fn chip(selected: &str, unrecorded: &str) -> Option<ui::Button<()>> {
         UNRECORDED => unrecorded,
         name => name,
     };
-    Some(layout::chip("clear-worker", &format!("Worker: {label}")))
+    Some(layout::chip("clear-worker", &format!("Machine: {label}")))
 }
 
-fn state(worker: &Value) -> TextCell {
-    if worker["online"] != true {
-        return TextCell::new("Offline")
+fn state(availability: Availability<'_>) -> TextCell {
+    match availability {
+        Availability::Offline => TextCell::new("Offline")
             .dot(Tone::Warning)
-            .title("New runs start elsewhere. Runs requested on this worker wait for it.");
+            .title("New runs start elsewhere. Runs requested on this machine wait for it."),
+        Availability::Unavailable(why) => {
+            TextCell::new(format!("Unavailable · {why}")).dot(Tone::Warning)
+        }
+        Availability::AtCapacity => TextCell::new("At capacity").dot(Tone::Neutral),
+        Availability::Available => TextCell::new("Available").dot(Tone::Success),
     }
-    if let Some(why) = name(worker, "unavailable") {
-        return TextCell::new(format!("Unavailable · {why}")).dot(Tone::Warning);
-    }
-    if worker["capacity"].as_u64() == Some(0) {
-        return TextCell::new("No free slot").dot(Tone::Neutral);
-    }
-    TextCell::new("Available").dot(Tone::Success)
 }
 
 /// The tasks of `ids`, or the ID of a run this machine no longer tracks.
@@ -131,7 +124,7 @@ fn tasks(status: &Value, ids: &Value) -> String {
         .join(", ")
 }
 
-/// The machines this one lends runs to, and the one it takes runs from.
+/// The workers this machine delegates to and the origin it executes runs for.
 /// `configured` holds the workers that tasks name; one that never reported is
 /// missing from `status`.
 pub(super) fn card(
@@ -142,30 +135,35 @@ pub(super) fn card(
     let workers = items(&status["workers"]);
     let origin = &status["origin"];
     let or_empty = |text: String| if text.is_empty() { EMPTY.into() } else { text };
-    let (mut low_usage, mut loads) = (false, false);
+    let (mut low_quota, mut loads) = (false, false);
     let mut rows: Vec<_> = workers
         .iter()
         .map(|worker| {
             let id = name(worker, "id").unwrap_or(EMPTY);
-            // The last report of a worker that takes no runs says nothing
-            // about its free slots.
-            let open = worker["online"] == true && worker["unavailable"].is_null();
-            let free = worker["capacity"]
-                .as_u64()
-                .filter(|_| open)
-                .map_or_else(|| EMPTY.into(), |free| free.to_string());
-            let low = items(&worker["low_providers"])
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", ");
-            low_usage |= !low.is_empty();
-            let load = load_text(&worker["load"]).filter(|_| worker["online"] == true);
+            let availability = availability(worker);
+            let capacity = match availability {
+                Availability::Available | Availability::AtCapacity => worker["capacity"].as_u64(),
+                Availability::Offline | Availability::Unavailable(_) => None,
+            };
+            let (low, load) = if matches!(availability, Availability::Offline) {
+                (String::new(), None)
+            } else {
+                let low = items(&worker["low_providers"])
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (low, load_text(&worker["load"]))
+            };
+            low_quota |= !low.is_empty();
             loads |= load.is_some();
             TableRow::new(id)
                 .cell("worker", id)
-                .cell("state", state(worker))
-                .cell("free", free)
+                .cell("state", state(availability))
+                .cell(
+                    "free",
+                    capacity.map_or_else(|| EMPTY.into(), |n| n.to_string()),
+                )
                 .cell("load", load.unwrap_or_else(|| EMPTY.into()))
                 .cell("runs", or_empty(tasks(status, &worker["runs"])))
                 .cell("low", or_empty(low))
@@ -205,9 +203,9 @@ pub(super) fn card(
             ui::text(format!("CPU / memory of this machine: {load}")).tone(Tone::Muted)
         }));
     if let Some(from) = name(origin, "origin") {
-        let taken = tasks(status, &origin["runs"]);
+        let delegated = tasks(status, &origin["runs"]);
         card = card
-            .child(ui::text(format!("Takes runs from {from}")))
+            .child(ui::text(format!("Origin: {from}")))
             .child(match timestamp(&origin["last_contact_at"]) {
                 Some(at) => operations::when("Last contact", at, now).tone(Tone::Muted),
                 None => ui::text("No contact since the daemon started").tone(Tone::Warning),
@@ -216,17 +214,17 @@ pub(super) fn card(
                 name(origin, "error").map(|error| ui::text(error.to_owned()).tone(Tone::Error)),
             )
             .children(
-                (!taken.is_empty()).then(|| ui::text(format!("Runs taken from {from}: {taken}"))),
+                (!delegated.is_empty()).then(|| ui::text(format!("Delegated runs: {delegated}"))),
             );
     }
     if !rows.is_empty() {
         let mut table = ui::table()
             .key("workers")
-            .col(Column::new("worker", "Worker").priority(6.))
+            .col(Column::new("worker", "Machine").priority(6.))
             .col(Column::new("state", "Status").priority(5.))
-            .col(Column::new("free", "Free slots").priority(4.))
+            .col(Column::new("free", "Can accept").priority(4.))
             .col(
-                Column::new("runs", "Lent runs")
+                Column::new("runs", "Delegated runs")
                     .grow(1.)
                     .priority(3.)
                     .truncate(ui::Truncate::End),
@@ -234,8 +232,8 @@ pub(super) fn card(
         if loads {
             table = table.col(Column::new("load", "CPU / memory").priority(3.7));
         }
-        if low_usage {
-            table = table.col(Column::new("low", "Low usage").priority(3.5));
+        if low_quota {
+            table = table.col(Column::new("low", "Low remaining quota").priority(3.5));
         }
         card = card.child(
             table
@@ -259,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn the_card_tells_why_each_worker_takes_no_runs() {
+    fn the_card_tells_why_each_worker_cannot_accept_runs() {
         let status = json!({
             "runs": [{"id": "run-1", "task_id": "nightly"}],
             "workers": [
@@ -272,17 +270,30 @@ mod tests {
                     "load": {"cpu": 12.4, "memory": 55.5},
                     "low_providers": ["anthropic"], "runs": []},
                 {"id": "remote", "online": false, "capacity": 8, "unavailable": null,
-                    "low_providers": [], "runs": []},
+                    "load": {"cpu": 67, "memory": 44},
+                    "low_providers": ["stale"], "runs": []},
             ]
         });
         let text = render(&status, &["open", "unseen"]).unwrap();
         let row = |id: &str| text.lines().find(|line| line.contains(id)).unwrap();
-        assert!(row("busy").contains("No free slot") && row("busy").contains("nightly, gone"));
+        assert!(
+            text.contains("Can accept") && text.contains("Low remaining quota"),
+            "{text}"
+        );
+        assert!(row("busy").contains("At capacity") && row("busy").contains("nightly, gone"));
+        assert!(
+            row("busy").split_whitespace().any(|word| word == "0"),
+            "{text}"
+        );
         assert!(row("laptop").contains("not on AC power") && !row("laptop").contains('7'));
         assert!(row("open").contains("Available") && row("open").contains("anthropic"));
         assert!(row("open").contains('3'), "{text}");
         assert!(row("open").contains("12% / 56%"), "{text}");
         assert!(row("remote").contains("Offline") && !row("remote").contains('8'));
+        assert!(
+            !row("remote").contains('%') && !text.contains("stale"),
+            "{text}"
+        );
         assert!(row("unseen").contains("Not reported"));
         assert_eq!(text.matches("open").count(), 1, "{text}");
     }
@@ -304,14 +315,14 @@ mod tests {
         });
         let text = render(&status, &[]).unwrap();
         for expected in [
-            "Takes runs from mini",
+            "Origin: mini",
             "2m ago",
             "Connection refused",
-            "nightly",
+            "Delegated runs: nightly",
         ] {
             assert!(text.contains(expected), "{expected}: {text}");
         }
-        assert!(!text.contains("Free slots"), "{text}");
+        assert!(!text.contains("Can accept"), "{text}");
         status["origin"]["last_contact_at"] = Value::Null;
         assert!(render(&status, &[]).unwrap().contains("No contact"));
     }
@@ -322,7 +333,7 @@ mod tests {
         assert!(matches(&run, "mini") && matches(&run, "studio") && matches(&run, ""));
         assert!(!matches(&run, "other") && !matches(&run, UNRECORDED));
         assert!(matches(&json!({"worker_id": null}), UNRECORDED));
-        let table: ui::Table<()> = ui::table().col(Column::new("worker", "Worker")).rows(vec![
+        let table: ui::Table<()> = ui::table().col(Column::new("worker", "Machine")).rows(vec![
             TableRow::new("run").cell("worker", cell(&run).unwrap()),
         ]);
         let text = View::new().main(table).plain(120);

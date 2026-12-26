@@ -584,7 +584,7 @@ impl Overview {
                         .collect::<Vec<_>>(),
                 );
             if runs.iter().any(|run| workers::names(run).next().is_some()) {
-                table.col(Column::new("worker", "Worker").priority(3.7))
+                table.col(Column::new("worker", "Machine").priority(3.7))
             } else {
                 table
             }
@@ -785,7 +785,7 @@ impl Overview {
         });
         page = f.toolbar(
             page.child(layout::summary(summary.chain(enabled))),
-            "Search runs, tasks and constraints",
+            "Search runs, tasks, machines and constraints",
             shown,
             total,
             controls,
@@ -1164,7 +1164,7 @@ rrule = "FREQ=DAILY;COUNT=1"
             {"id": "d", "task_id": "open", "status": "queued"},
         ]));
         let row = |task: &str| text.lines().find(|line| line.contains(task)).unwrap();
-        assert!(text.contains("Worker"), "{text}");
+        assert!(text.contains("Machine"), "{text}");
         assert!(row("lent").contains("studio"), "{text}");
         assert!(row("local").contains("mini"), "{text}");
         assert!(row("pinned").contains("studio (requested)"), "{text}");
@@ -1187,7 +1187,7 @@ rrule = "FREQ=DAILY;COUNT=1"
 
         let single = render(json!([{"id": "a", "task_id": "local", "status": "working"}]));
         assert!(
-            single.contains("local") && !single.contains("Worker"),
+            single.contains("local") && !single.contains("Machine"),
             "{single}"
         );
     }

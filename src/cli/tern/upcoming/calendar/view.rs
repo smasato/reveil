@@ -428,7 +428,7 @@ impl Calendar {
         let controls = self.options(controls);
         let chips = self.chips(&names);
         let placeholder = if self.multi() {
-            "Search task, repository, worker or status"
+            "Search task, repository, machine or status"
         } else {
             "Search task, repository or status"
         };
@@ -988,7 +988,7 @@ impl Calendar {
             .col(Column::new("task", "Task").grow(1.).priority(6.))
             .col(Column::new("status", "Status").priority(4.));
         if self.multi() {
-            table = table.col(Column::new("worker", "Worker").priority(3.5));
+            table = table.col(Column::new("worker", "Machine").priority(3.5));
         }
         let table = table
             .col(Column::new("segment", "Segment").priority(3.))

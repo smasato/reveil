@@ -93,8 +93,9 @@ local function running(rows, tasks, named)
 	heading(rows, "running", tostring(#tasks))
 	for _, run in tasks do
 		local age = duration(run.secs)
-		-- Tern cuts a long label short, but never the text.
-		table.insert(rows, { label = if named then `{run.on} · {age}` else age, text = run.task })
+		-- Task IDs are ASCII and have no length limit. Only shorten the card text.
+		local task = if #run.task > 200 then string.sub(run.task, 1, 197) .. "..." else run.task
+		table.insert(rows, { label = if named then `{run.on} · {age}` else age, text = task })
 	end
 end
 
@@ -107,9 +108,8 @@ local function finish(rows)
 	return rows
 end
 
--- What a machine that lends its runs to `id` says about it, with that machine.
--- Only an online machine's own report counts: it decides where a run goes.
-local function lender(workers, id)
+-- Only the online origin decides whether it can delegate to this worker.
+local function originFor(workers, id)
 	if not id then return nil, nil end
 	for _, worker in workers do
 		for _, lent in (if worker.snapshot then worker.snapshot.workers or {} else {}) do
@@ -119,7 +119,7 @@ local function lender(workers, id)
 	return nil, nil
 end
 
--- How many more runs the machine takes, or why it takes none.
+-- How many runs the worker can accept, or why it is unavailable.
 local function room(lent)
 	if not lent.online then return t("room.offline") end
 	if lent.unavailable then
@@ -130,16 +130,16 @@ local function room(lent)
 	return t("room.more", { count = lent.capacity })
 end
 
--- Tasks whose model provider is low on usage there stay with the lender,
--- however much room there is.
 local function delegation(rows, label, lent)
+	local text = room(lent)
+	if lent.online then text = `{t("card.runs", { count = lent.runs })} · {text}` end
 	table.insert(rows, {
-		label = label, text = `{t("card.runs", { count = lent.runs })} · {room(lent)}`,
-		tone = if lent.online and not lent.unavailable then nil else "muted",
+		label = label, text = text,
+		tone = if not lent.online or lent.unavailable then "muted" else nil,
 	})
 	if lent.online and lent.low_providers and #lent.low_providers > 0 then
 		table.insert(rows, {
-			label = t("card.low_usage", { id = lent.id }), text = table.concat(lent.low_providers, ", "), tone = "warn",
+			label = t("card.low_quota", { id = lent.id }), text = table.concat(lent.low_providers, ", "), tone = "warn",
 		})
 	end
 end
@@ -168,7 +168,7 @@ local function load(s)
 end
 
 -- One machine: what waits for a person there, its slots and tasks, and the
--- runs it lends or takes.
+-- runs it delegates or executes.
 function views.worker(worker, workers, now)
 	local name = worker.name or worker.id
 	local s = worker.snapshot
@@ -186,13 +186,13 @@ function views.worker(worker, workers, now)
 	attention(rows, s)
 	slots(rows, s)
 	running(rows, s.running or {}, false)
-	local origin, lent = lender(workers, worker.id)
+	local origin, lent = originFor(workers, worker.id)
 	if lent or #(s.workers or {}) > 0 then heading(rows, "delegation") end
 	if origin and lent then
 		if lent.online and not lent.unavailable and lent.capacity > 0 then text ..= ` · +{lent.capacity}` end
-		delegation(rows, t("card.takes_from", { id = origin.name or origin.id }), lent)
+		delegation(rows, t("card.origin", { id = origin.name or origin.id }), lent)
 	end
-	for _, other in s.workers or {} do delegation(rows, t("card.lends_to", { id = other.id }), other) end
+	for _, other in s.workers or {} do delegation(rows, t("card.worker", { id = other.id }), other) end
 	return { text = text, icon = icon(s, lent, worker.icon), tone = severity(s), value = load(s), card = finish(rows) }
 end
 
@@ -221,16 +221,22 @@ function views.fleet(workers, now)
 			end
 			-- A run that its origin reports too counts there. Until the origin
 			-- has learned of the wait, it counts here.
+			local excluded, age = 0, s.oldest_non_borrowed_action_secs
 			for _, run in s.borrowed or {} do
 				if reported[run.run] then
 					all[run.kind] -= 1
-					if run.kind ~= "merging" then all.needs_action -= 1 end
+					if run.kind ~= "merging" then excluded += 1 end
+				elseif run.kind ~= "merging" and run.age_secs then
+					age = math.max(age or 0, run.age_secs)
 				end
 			end
-			if s.oldest_action_secs then
-				wait = s.oldest_action_secs
-				all.oldest_action_secs = math.max(all.oldest_action_secs or 0, wait)
+			all.needs_action -= excluded
+			-- The machine-wide age (all older snapshots have) may include an excluded wait.
+			if excluded == 0 then age = s.oldest_action_secs end
+			if s.needs_action > excluded and age then
+				all.oldest_action_secs = math.max(all.oldest_action_secs or 0, age)
 			end
+			wait = s.oldest_action_secs or 0
 			for _, run in s.running or {} do table.insert(tasks, { task = run.task, secs = run.secs, on = name }) end
 			local parts = { `{s.occupied_slots} / {s.max_concurrent}` }
 			local problem = issue(s)
@@ -238,7 +244,7 @@ function views.fleet(workers, now)
 			if s.needs_action > 0 then
 				table.insert(parts, t("card.needs_action", { count = s.needs_action }))
 			end
-			local _, lent = lender(workers, worker.id)
+			local _, lent = originFor(workers, worker.id)
 			if lent then table.insert(parts, room(lent)) end
 			text, level, meter = table.concat(parts, " · "), severity(s), load(s)
 			rank = if s.recovery > 0 then 1 elseif s.needs_action > 0 then 2 elseif problem then 3 else 4

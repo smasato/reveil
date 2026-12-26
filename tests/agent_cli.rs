@@ -108,6 +108,61 @@ dtstart = "2026-01-01T00:00:00"
 }
 
 #[tokio::test]
+async fn human_run_lists_distinguish_checks_from_requested_machines_and_show_capacity() {
+    let f = Fixture::new();
+    let config = std::fs::read_to_string(&f.paths.config).unwrap();
+    std::fs::write(
+        &f.paths.config,
+        format!("[settings]\nworker_id = 'mini'\n{config}"),
+    )
+    .unwrap();
+    let mut queued = Fixture::run("waiting", "queued", false);
+    queued.started_at = None;
+    queued.finished_at = None;
+    queued.requested_worker = Some("studio".into());
+    let mut store = Store::open(&f.paths.database).unwrap();
+    let text = |args: &[&str]| {
+        let output = f.cli().args(args).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    store.save(&queued, "waiting for machine").unwrap();
+    let history = text(&["history"]);
+    assert!(
+        history.contains("MACHINE") && history.contains("studio (requested)"),
+        "{history}"
+    );
+    queued.worker_id = Some("mini".into());
+    store.save(&queued, "checking").unwrap();
+    let history = text(&["history"]);
+    assert!(
+        history.contains("mini (checks) · studio (requested)"),
+        "{history}"
+    );
+    drop(store);
+    let _daemon = f.start().await;
+    let request = serde_json::from_value(json!({
+        "protocol": model::delegation::PROTOCOL, "worker":"studio", "capacity":0, "runs":[],
+        "low_providers":["anthropic"], "load":{"cpu":22.1,"memory":44.2}
+    }))
+    .unwrap();
+    ipc::call(&f.paths, model::Command::WorkerSync(Box::new(request)))
+        .await
+        .unwrap();
+    let output = text(&["worker", "status"]);
+    for label in [
+        "MACHINE",
+        "CAN ACCEPT",
+        "at capacity",
+        "LOW REMAINING QUOTA",
+        "anthropic",
+        "22% / 44%",
+    ] {
+        assert!(output.contains(label), "{output}");
+    }
+}
+
+#[tokio::test]
 async fn fleet_reports_unavailable_workers_and_keeps_run_details_local() {
     let f = Fixture::new();
     let fleet = f.paths.config.with_file_name("fleet.json");
@@ -145,7 +200,7 @@ async fn fleet_reports_unavailable_workers_and_keeps_run_details_local() {
     assert!(f.json(&["fleet", "schedule", "--next", "0s"], 1)["error"].is_object());
     std::fs::write(&fleet, r#"[{"id":"wrong","local":true}]"#).unwrap();
     let wrong = f.json(&["fleet", "doctor"], 1);
-    assert_eq!(wrong["workers"][0]["problem"], "Worker ID mismatch");
+    assert_eq!(wrong["workers"][0]["problem"], "Machine ID mismatch");
     assert_eq!(wrong["summary"]["recovery"], 0);
 }
 

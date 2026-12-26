@@ -65,7 +65,7 @@ impl Constraint {
             Self::BudgetReached => "Budget reached",
             Self::BudgetChecking => "Checking budget",
             Self::Deferred => "Usage deferred",
-            Self::UsageLow => "Usage low",
+            Self::UsageLow => "Low remaining quota",
             Self::Stopping => "Waiting for stop",
             Self::PreflightRunning => "Preflight running",
             Self::QueueBlocked => "Queued with blockers",
@@ -495,7 +495,7 @@ fn wait_label(wait: &Value, preflight_running: bool) -> (String, Tone) {
         }
         "task_lock" => ("Task lock", Tone::Warning),
         "task" => ("Task unavailable", Tone::Error),
-        "usage" => ("Usage low", Tone::Warning),
+        "usage" => (Constraint::UsageLow.label(), Constraint::UsageLow.tone()),
         "budget" => ("Task budget", Tone::Warning),
         "start_deadline_exceeded" => ("Start deadline exceeded", Tone::Warning),
         // A newer daemon may know more kinds.

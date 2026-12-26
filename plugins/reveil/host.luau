@@ -49,16 +49,16 @@ end
 
 if configured then
 	local entries = tern.json.decode(tern.fs.read(fleetPath, 65536))
-	assert(type(entries) == "table" and #entries >= 1 and #entries <= 27, "Expected 1–27 workers in fleet.json")
+	assert(type(entries) == "table" and #entries >= 1 and #entries <= 27, "Expected 1–27 machines in fleet.json")
 	local ids, destinations = {}, {}
 	for _, entry in ipairs(entries) do
-		assert(validId(entry.id) and not ids[entry.id], "Invalid or duplicate worker id")
+		assert(validId(entry.id) and not ids[entry.id], "Invalid or duplicate machine ID")
 		local localWorker = entry["local"] == true
-		assert(localWorker ~= (entry.ssh ~= nil), "Specify either local or ssh for each worker")
+		assert(localWorker ~= (entry.ssh ~= nil), "Specify either local or ssh for each machine")
 		assert(entry.icon == nil or table.find(ICONS, entry.icon), "Expected icon server, monitor or laptop")
 		assert(entry.tasks == nil or type(entry.tasks) == "boolean", "Expected true or false for tasks")
 		local destination = entry.ssh or true
-		assert(not destinations[destination], "Duplicate worker destination")
+		assert(not destinations[destination], "Duplicate machine destination")
 		ids[entry.id], destinations[destination] = true, true
 		table.insert(workers, {
 			id = entry.id, icon = entry.icon or "server", problem = "connecting", reconnects = 0,
@@ -144,14 +144,14 @@ local function named(s)
 	if s.running == nil then return true end
 	if type(s.running) ~= "table" then return false end
 	for _, run in s.running do
-		if type(run) ~= "table" or type(run.task) ~= "string" or #run.task > 200 or not count(run.secs) then
+		if type(run) ~= "table" or type(run.task) ~= "string" or not count(run.secs) then
 			return false
 		end
 	end
 	return true
 end
 
--- The machines this one lends to, and the blocked runs it shares with another
+-- The workers this machine delegates to, and the blocked runs it shares with another
 -- machine. An older worker sends none of them.
 local function delegated(s)
 	if s.workers ~= nil then
@@ -176,11 +176,13 @@ local function delegated(s)
 			if type(token) ~= "string" then return false end
 		end
 	end
+	if s.oldest_non_borrowed_action_secs ~= nil and not count(s.oldest_non_borrowed_action_secs) then return false end
 	if s.borrowed ~= nil then
 		if type(s.borrowed) ~= "table" then return false end
 		local kinds = {}
 		for _, run in s.borrowed do
 			if type(run) ~= "table" or type(run.run) ~= "string" then return false end
+			if run.age_secs ~= nil and not count(run.age_secs) then return false end
 			local kind = run.kind
 			if kind ~= "merging" and kind ~= "recovery" and not table.find(ACTIONS, kind) then return false end
 			kinds[kind] = (kinds[kind] or 0) + 1
@@ -191,7 +193,7 @@ local function delegated(s)
 	return true
 end
 
--- Whether another machine already showed this wait: a lent run reports it from
+-- Whether another machine already showed this wait: a delegated run reports it from
 -- its origin and from the machine that executes it.
 local function knownElsewhere(worker, token)
 	for _, other in workers do

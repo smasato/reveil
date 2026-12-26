@@ -108,8 +108,8 @@ impl Facets {
         }
         if let Some(worker) = &self.worker {
             chips.push(
-                layout::chip(WORKER_CHIP, &format!("Worker: {}", worker_name(worker)))
-                    .title("Remove worker filter"),
+                layout::chip(WORKER_CHIP, &format!("Machine: {}", worker_name(worker)))
+                    .title("Remove machine filter"),
             );
         }
         chips
@@ -161,8 +161,8 @@ impl Facets {
             row = row.child(
                 ui::select()
                     .key(WORKER)
-                    .label("Worker")
-                    .aria("Calendar worker")
+                    .label("Machine")
+                    .aria("Calendar machine")
                     .size(ui::Size::Sm)
                     .value(self.worker.as_deref().unwrap_or_default())
                     .options(options),

@@ -446,11 +446,12 @@ impl Engine {
         let ids: std::collections::BTreeSet<&String> =
             named.chain(self.lending.peers.keys()).collect();
         for id in ids.into_iter().filter(|id| *id != own) {
-            let peer = self.lending.peers.get(id);
+            let peer = self.lending.peers.get(id).filter(|peer| peer.online(now));
             choices.push(json!({
                 "id": id,
                 "local": false,
-                "online": peer.is_some_and(|peer| peer.online(now)),
+                "online": peer.is_some(),
+                "capacity": peer.map(|peer| peer.capacity),
                 "unavailable": peer.and_then(|peer| peer.unavailable.as_ref()),
             }));
         }
@@ -503,14 +504,15 @@ impl Engine {
                     .map(|(run, _)| run.as_str())
                     .collect();
                 runs.sort_unstable();
+                let online = peer.online(now);
                 json!({
                     "id": id,
-                    "online": peer.online(now),
+                    "online": online,
                     "last_seen_at": peer.seen,
-                    "capacity": peer.capacity,
-                    "unavailable": peer.unavailable,
-                    "low_providers": peer.low_providers,
-                    "load": peer.load,
+                    "capacity": if online { peer.capacity } else { 0 },
+                    "unavailable": peer.unavailable.as_ref().filter(|_| online),
+                    "low_providers": if online { peer.low_providers.as_slice() } else { &[] },
+                    "load": peer.load.filter(|_| online),
                     "runs": runs,
                 })
             })

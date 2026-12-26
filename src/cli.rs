@@ -137,9 +137,9 @@ enum Commands {
     Clear(RunRef),
     /// Show scheduler status: tracked runs, occupancy and config health.
     Status(StatusCmd),
-    /// Monitor workers listed in fleet.json beside the configuration file.
+    /// Monitor machines listed in fleet.json beside the configuration file.
     Fleet(FleetCmd),
-    /// Inspect delegation: runs lent to other machines or taken from one.
+    /// Inspect runs delegated to workers or executed for an origin.
     Worker(WorkerCmd),
     /// List tracked runs that need a reply or recovery, with possible actions.
     Attention(AttentionCmd),
@@ -704,7 +704,7 @@ struct WorkerCmd {
 
 #[derive(Debug, Subcommands)]
 enum WorkerSub {
-    /// Show the workers that take runs from this machine, and this machine's own origin.
+    /// Show the workers that execute runs for this machine, and this machine's own origin.
     Status,
     /// Exchange run states with a worker over standard input and output. Workers call this
     /// over SSH.
@@ -725,7 +725,7 @@ struct WorkerSessions {
 
 #[derive(Debug, Subcommands)]
 enum FleetSub {
-    /// Show worker health, capacity and outstanding actions.
+    /// Show machine health, capacity and outstanding actions.
     Status(FleetWatch),
     /// Keep the fleet dashboard open (Ctrl-C to exit).
     Dashboard,
@@ -733,7 +733,7 @@ enum FleetSub {
     Attention(FleetWatch),
     /// Diagnose SSH, CLI, daemon and identity. Exit 1 on failure.
     Doctor(FleetWatch),
-    /// Compare hourly slot forecasts and expected waits per worker.
+    /// Compare hourly slot forecasts and expected waits per machine.
     Schedule(FleetSchedule),
 }
 
@@ -762,14 +762,14 @@ struct ScheduleCmd {
     /// Estimate slot and resource use, including checks that stopped before omp.
     #[usage(long)]
     estimate_load: bool,
-    /// With --json, emit only the worker identity and hourly forecast totals.
+    /// With --json, emit only the machine identity and hourly forecast totals.
     #[usage(long)]
     worker: bool,
 }
 
 #[derive(Debug, Args)]
 struct StatusCmd {
-    /// With --json, emit only worker identity, aggregate counts and health flags.
+    /// With --json, emit only machine identity, aggregate counts and health flags.
     #[usage(long)]
     worker: bool,
     /// With --json --worker, stream one JSON line every five seconds.
@@ -1609,7 +1609,7 @@ async fn run_command(command: RunCmd, paths: &Paths, json: bool) -> Result<()> {
             if !known {
                 return Err(CommandError::new(
                     ErrorCode::InvalidArguments,
-                    format!("this task cannot run on worker {worker}"),
+                    format!("this task cannot run on machine {worker}"),
                 )
                 .into());
             }
@@ -2852,7 +2852,7 @@ fn print_run_array(items: &[Value]) {
     }
     if items.iter().all(looks_like_run) {
         let show_start_deadline = items.iter().any(|run| !run["start_deadline"].is_null());
-        let mut columns = vec!["ID", "TASK", "STATUS", "WORKER", "BRANCH", "SCHEDULED"];
+        let mut columns = vec!["ID", "TASK", "STATUS", "MACHINE", "BRANCH", "SCHEDULED"];
         if show_start_deadline {
             columns.push("START DEADLINE");
         }
@@ -2870,10 +2870,11 @@ fn print_run_array(items: &[Value]) {
 }
 
 fn run_row(run: &Value, show_start_deadline: bool) -> Vec<String> {
-    let mut row = ["id", "task_id", "status", "worker_id"]
+    let mut row = ["id", "task_id", "status"]
         .iter()
         .map(|key| truncate(&field(run, key), 30))
         .collect::<Vec<_>>();
+    row.push(worker::run_machine_text(run).unwrap_or_else(|| "-".into()));
     // Branch names are copied into git/gh commands, so they are never cut.
     let branch = field(run, "branch");
     row.push(if branch.is_empty() {

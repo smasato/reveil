@@ -1,13 +1,13 @@
 [widget]
-fleet = "All workers: runs that need action, execution slots and running tasks"
-worker = "One worker: runs that need action, slots, running tasks and lent runs on {id}"
+fleet = "All machines: runs that need action, execution slots and running tasks"
+worker = "Machine {id}: runs that need action, slots, running tasks and delegated runs"
 
 [section]
 attention = "Needs action"
 slots = "Slots"
-workers = "Workers"
+workers = "Machines"
 running = "Running"
-delegation = "Lent runs"
+delegation = "Delegation"
 
 [kind]
 recovery = "Recovery"
@@ -26,20 +26,20 @@ online = "{online} / {total} online"
 status = "Status"
 queued = "Queued"
 preflight = "Preflight"
-needs_action = "{count} needs action"
+needs_action = { one = "# needs action", other = "# need action" }
 last_sample = "last sample {age} ago"
 reconnected = "reconnected {count}×"
-takes_from = "From {id}"
-lends_to = "To {id}"
+origin = "Origin: {id}"
+worker = "Worker: {id}"
 runs = { one = "# run", other = "# runs" }
-low_usage = "Low usage on {id}"
+low_quota = "Low remaining quota on {id}"
 more = "{count} more"
 
 [room]
-offline = "offline"
-full = "takes no more"
-more = "takes {count} more"
-paused = "takes no runs: {reason}"
+offline = "Offline"
+full = "At capacity"
+more = "Can accept {count}"
+paused = "Unavailable: {reason}"
 
 [reason]
 on_battery = "on battery"
@@ -58,7 +58,7 @@ retrying = "Notification retry"
 connecting = "Connecting"
 invalid_response = "Invalid response"
 daemon_offline = "Daemon offline"
-worker_id_mismatch = "Worker ID mismatch"
+worker_id_mismatch = "Machine ID mismatch"
 invalid_identity = "Invalid identity"
 invalid_counts = "Invalid counts"
 disconnected = "Disconnected"
@@ -68,5 +68,5 @@ stale = "Stale"
 
 [notice]
 new = { one = "# new run needs action", other = "# new runs need action" }
-worker = "Worker {id}: {text}"
-workers = "{text} on {count} workers"
+worker = "Machine {id}: {text}"
+workers = "{text} on {count} machines"

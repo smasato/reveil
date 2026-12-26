@@ -58,7 +58,7 @@ impl Colour {
         match self {
             Self::Repo => "Repository",
             Self::Status => "Status",
-            Self::Worker => "Worker",
+            Self::Worker => "Machine",
         }
     }
 }

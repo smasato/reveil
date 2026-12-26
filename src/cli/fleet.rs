@@ -7,7 +7,7 @@ use crate::{ipc, model::Command, paths::Paths};
 use chrono::{DateTime, Utc};
 use eyre::{Result, bail};
 use serde_json::{Value, json};
-use std::{io::IsTerminal, sync::atomic::Ordering, time::Duration};
+use std::{collections::HashSet, io::IsTerminal, sync::atomic::Ordering, time::Duration};
 use tokio::task::JoinSet;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -27,9 +27,10 @@ pub(super) async fn local_snapshot(
         snapshot["worker_id"] = status["worker_id"].clone();
         return Ok(snapshot);
     }
-    let mut snapshot = tern::worker_snapshot(&status)?;
+    let now = Utc::now();
+    let mut snapshot = tern::worker_snapshot_at(&status, now)?;
     if tasks {
-        snapshot["running"] = tern::running_tasks(&status, Utc::now()).into();
+        snapshot["running"] = tern::running_tasks(&status, now).into();
     }
     snapshot["cli_version"] = VERSION.into();
     snapshot["daemon_version"] = status["daemon_version"].clone();
@@ -95,7 +96,11 @@ fn status_row(v: &Value) -> Option<Value> {
         if actions != total || actions != count(v, "needs_action")? {
             return None;
         }
-        row["oldest_action_secs"] = v["oldest_action_secs"].as_u64().into();
+        row["oldest_action_secs"] = if actions > 0 {
+            v["oldest_action_secs"].as_u64().into()
+        } else {
+            Value::Null
+        };
     }
     if v.get("occupied_preflight_slots").is_some() || v.get("max_preflight_concurrent").is_some() {
         row["occupied_preflight_slots"] = count(v, "occupied_preflight_slots")?.into();
@@ -111,19 +116,29 @@ fn status_row(v: &Value) -> Option<Value> {
     }
     if let Some(borrowed) = v.get("borrowed") {
         let mut runs = Vec::new();
+        let mut kinds = std::collections::BTreeMap::new();
         for run in borrowed.as_array()? {
             let kind = run["kind"].as_str()?;
             if kind != "merging" && kind != "recovery" && !CATEGORIES.contains(&kind) {
                 return None;
             }
-            runs.push(json!({"run": run["run"].as_str()?, "kind": kind}));
             // Each one is among the counts above, so a total never drops below 0.
-            let same = runs.iter().filter(|other| other["kind"] == kind).count();
-            if same as u64 > row[kind].as_u64()? {
+            let same = kinds.entry(kind).or_insert(0u64);
+            *same += 1;
+            if *same > row[kind].as_u64()? {
                 return None;
             }
+            let mut entry = json!({"run": run["run"].as_str()?, "kind": kind});
+            if !run["age_secs"].is_null() {
+                entry["age_secs"] = run["age_secs"].as_u64()?.into();
+            }
+            runs.push(entry);
         }
         row["borrowed"] = runs.into();
+        if !v["oldest_non_borrowed_action_secs"].is_null() {
+            row["oldest_non_borrowed_action_secs"] =
+                v["oldest_non_borrowed_action_secs"].as_u64()?.into();
+        }
     }
     Some(row)
 }
@@ -133,6 +148,7 @@ fn report(mut rows: Vec<Value>, totals: Value) -> Value {
     for row in rows.iter_mut().filter_map(Value::as_object_mut) {
         row.remove("lent");
         row.remove("borrowed");
+        row.remove("oldest_non_borrowed_action_secs");
     }
     json!({"summary":totals,"workers":rows})
 }
@@ -175,7 +191,7 @@ fn checked(id: &str, result: Result<Value, &'static str>, schedule: bool) -> Val
         return failed("Invalid response");
     }
     if v["worker_id"] != id {
-        let mut row = failed("Worker ID mismatch");
+        let mut row = failed("Machine ID mismatch");
         row["cli_version"] = json!(version(&v["cli_version"]));
         row["daemon_version"] = json!(version(&v["daemon_version"]));
         return row;
@@ -202,7 +218,9 @@ fn diagnose(row: &mut Value, remote: bool) {
     match problem {
         Some("Timed out") if remote => check("SSH / CLI", "FAIL", "Timed out"),
         Some(p) if p.starts_with("SSH") => check("SSH", "FAIL", p),
-        Some(p) if !matches!(p, "Daemon offline" | "Worker ID mismatch") => check("CLI", "FAIL", p),
+        Some(p) if !matches!(p, "Daemon offline" | "Machine ID mismatch") => {
+            check("CLI", "FAIL", p)
+        }
         _ => {
             let cli = version(&row["cli_version"]);
             let daemon = version(&row["daemon_version"]);
@@ -239,39 +257,55 @@ fn diagnose(row: &mut Value, remote: bool) {
 fn summary(rows: &[Value]) -> Value {
     let online = rows.iter().filter(|r| r["online"] == true);
     // A run that both its origin and its worker report counts at the origin.
-    let lent: Vec<&Value> = online
+    let lent: HashSet<&str> = online
         .clone()
         .filter_map(|r| r["lent"].as_array())
         .flatten()
+        .filter_map(Value::as_str)
         .collect();
-    let shared: Vec<&str> = online
-        .clone()
-        .filter_map(|r| r["borrowed"].as_array())
-        .flatten()
-        .filter(|run| lent.contains(&&run["run"]))
-        .filter_map(|run| run["kind"].as_str())
-        .collect();
+    let (mut shared_actions, mut shared_merges, mut shared_recovery) = (0u64, 0u64, 0u64);
+    let mut oldest = None;
+    for row in online.clone() {
+        let mut age = row["oldest_non_borrowed_action_secs"].as_u64();
+        let mut excluded = 0;
+        for run in row["borrowed"].as_array().into_iter().flatten() {
+            let shared = run["run"].as_str().is_some_and(|id| lent.contains(id));
+            if run["kind"] == "merging" {
+                shared_merges += u64::from(shared);
+            } else if shared {
+                excluded += 1;
+                shared_recovery += u64::from(run["kind"] == "recovery");
+            } else {
+                age = age.max(run["age_secs"].as_u64());
+            }
+        }
+        shared_actions += excluded;
+        // Older snapshots only have a machine-wide age. It is safe to use
+        // exactly when we kept every action on this machine.
+        if excluded == 0 {
+            age = row["oldest_action_secs"].as_u64();
+        }
+        if row["needs_action"].as_u64().is_some_and(|n| n > excluded) {
+            oldest = oldest.max(age);
+        }
+    }
     let mut totals = json!({"workers":rows.len(),"online":online.clone().count()});
     for key in COUNTS.into_iter().chain([
         "needs_action",
         "occupied_preflight_slots",
         "max_preflight_concurrent",
     ]) {
-        let twice = shared
-            .iter()
-            .filter(|kind| match key {
-                "blocked" => true,
-                "needs_action" => **kind != "merging",
-                _ => **kind == key,
-            })
-            .count() as u64;
+        let twice = match key {
+            "blocked" => shared_actions + shared_merges,
+            "needs_action" => shared_actions,
+            "merging" => shared_merges,
+            "recovery" => shared_recovery,
+            _ => 0,
+        };
         let sum: u64 = online.clone().filter_map(|r| r[key].as_u64()).sum();
         totals[key] = (sum - twice).into();
     }
-    totals["oldest_action_secs"] = online
-        .filter_map(|r| r["oldest_action_secs"].as_u64())
-        .max()
-        .into();
+    totals["oldest_action_secs"] = oldest.into();
     totals
 }
 
@@ -369,10 +403,10 @@ fn render(rows: &[Value], totals: &Value, command: &FleetSub) {
                 );
             }
         } else {
-            outln!("\nNo worker data available");
+            outln!("\nNo machine data available");
         }
         print_table(
-            &["WORKER", "STATUS", "SLOTS", "QUEUE", "ACTION", "LAST SEEN"],
+            &["MACHINE", "STATUS", "SLOTS", "QUEUE", "ACTION", "LAST SEEN"],
             &entries,
             "",
         );
@@ -410,7 +444,7 @@ fn render(rows: &[Value], totals: &Value, command: &FleetSub) {
     if !entries.is_empty() {
         print_table(
             &[
-                "WORKER", "REPLY", "RECOVERY", "REVIEW", "CHECK", "CLOSED", "UNKNOWN", "MERGE",
+                "MACHINE", "REPLY", "RECOVERY", "REVIEW", "CHECK", "CLOSED", "UNKNOWN", "MERGE",
                 "OLDEST",
             ],
             &entries,
@@ -556,7 +590,13 @@ mod tests {
             checked(id, Ok(value), false)
         };
         let reply = |run: &str| json!({"run":run, "kind":"needs_reply"});
-        let studio = worker("studio", 1, 0, json!({"borrowed":[reply("a")]}));
+        // Older workers report a machine-wide age but no per-run age.
+        let studio = worker(
+            "studio",
+            1,
+            0,
+            json!({"borrowed":[reply("a")], "oldest_action_secs":600}),
+        );
 
         let knows = worker("mini", 1, 0, json!({"lent":["a"]}));
         assert_eq!(summary(&[knows, studio.clone()])["needs_action"], 1);
@@ -580,11 +620,84 @@ mod tests {
         assert_eq!(totals["needs_action"], 0);
         assert_eq!(totals["merging"], 1);
         assert_eq!(totals["blocked"], 1);
+        assert_eq!(totals["oldest_action_secs"], Value::Null);
 
         let gone = checked("mini", Err("SSH connection failed"), false);
-        assert_eq!(summary(&[gone, studio])["needs_action"], 1);
+        let totals = summary(&[gone, studio]);
+        assert_eq!(totals["needs_action"], 1);
+        assert_eq!(totals["oldest_action_secs"], 600);
         let impossible = worker("studio", 1, 0, json!({"borrowed":[reply("a"), reply("b")]}));
         assert_eq!(impossible["problem"], "Invalid response");
+    }
+
+    #[test]
+    fn oldest_action_follows_the_runs_counted_even_when_their_kinds_disagree() {
+        let mut origin = json!({
+            "worker_id":"mini", "occupied_slots":0, "max_concurrent":2,
+            "runs":[{"id":"private-long", "worker_id":"studio", "status":"attention",
+                "auto_clear_candidate":true}]
+        });
+        let mut worker = json!({
+            "worker_id":"studio", "occupied_slots":0, "max_concurrent":2,
+            "origin":{"runs":["private-long", "private-short"]},
+            "runs":[
+                {"id":"private-long", "status":"attention", "updated_at":"2030-01-01T00:00:00Z"},
+                {"id":"private-short", "status":"attention", "updated_at":"2030-01-01T01:00:00Z"},
+                {"id":"private-own", "status":"attention", "updated_at":"2030-01-01T01:01:00Z"}
+            ]
+        });
+        let snapshot = |status: &Value| {
+            let now = "2030-01-01T01:01:30Z".parse().unwrap();
+            let value = tern::worker_snapshot_at(status, now).unwrap();
+            assert!(!value.to_string().contains("private"));
+            checked(status["worker_id"].as_str().unwrap(), Ok(value), false)
+        };
+        let offline = checked("mini", Err("SSH connection failed"), false);
+        let machine = snapshot(&worker);
+        assert_eq!(
+            summary(&[offline, machine.clone()])["oldest_action_secs"],
+            3690
+        );
+        let offline = checked("studio", Err("SSH connection failed"), false);
+        assert_eq!(
+            summary(&[snapshot(&origin), offline])["oldest_action_secs"],
+            Value::Null
+        );
+
+        let rows = vec![snapshot(&origin), machine];
+        let totals = summary(&rows);
+        assert_eq!(totals["needs_action"], 2);
+        assert_eq!(totals["oldest_action_secs"], 90);
+        let output = report(rows, totals);
+        assert_eq!(output["workers"][1]["oldest_action_secs"], 3690);
+        for row in output["workers"].as_array().unwrap() {
+            for key in [
+                "action_tokens",
+                "lent",
+                "borrowed",
+                "oldest_non_borrowed_action_secs",
+            ] {
+                assert!(row.get(key).is_none(), "{key}");
+            }
+        }
+
+        worker["runs"].as_array_mut().unwrap().remove(1);
+        let totals = summary(&[snapshot(&origin), snapshot(&worker)]);
+        assert_eq!(totals["needs_action"], 1);
+        assert_eq!(totals["oldest_action_secs"], 30);
+
+        worker["runs"].as_array_mut().unwrap().pop();
+        let totals = summary(&[snapshot(&origin), snapshot(&worker)]);
+        assert_eq!(totals["needs_action"], 0);
+        assert_eq!(totals["oldest_action_secs"], Value::Null);
+
+        origin["runs"][0]["auto_clear_candidate"] = false.into();
+        origin["runs"][0]["updated_at"] = "2030-01-01T01:01:25Z".into();
+        worker["runs"][0]["status"] = "failed".into();
+        let totals = summary(&[snapshot(&origin), snapshot(&worker)]);
+        assert_eq!(totals["needs_action"], 1);
+        assert_eq!(totals["recovery"], 0);
+        assert_eq!(totals["oldest_action_secs"], 5);
     }
 
     #[test]
