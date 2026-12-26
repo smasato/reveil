@@ -239,17 +239,19 @@ impl Action {
                         *updated = editor.map(|form| form.rebase_run(&a, b));
                         *kept = worker.filter(|worker| models::offers_worker(b, worker));
                         for (name, first, last) in old.changes(new) {
-                            let key = if name == "timeout" {
-                                "timeout_secs"
-                            } else {
-                                name
+                            let (label, key) = match name {
+                                "timeout" => (name, "timeout_secs"),
+                                // `workers` in the preview is a live list of candidates.
+                                "workers" => ("Preferred workers", "preferred_workers"),
+                                "delegation.placement" => ("Placement", "placement"),
+                                _ => (name, name),
                             };
                             if a.get(key) != b.get(key) {
-                                let value = |row: &Value| match (key, row[key].as_u64()) {
-                                    ("timeout_secs", Some(seconds)) => format_duration(seconds),
-                                    _ => field(row, key),
-                                };
-                                changes.push(Change::new(name, value(&a), value(b)));
+                                changes.push(Change::new(
+                                    label,
+                                    preview_value(&a, key),
+                                    preview_value(b, key),
+                                ));
                             } else {
                                 // Prompts and shell commands never travel with a preview.
                                 let version =
@@ -439,6 +441,20 @@ impl Action {
             }
             Operation::Control { .. } | Operation::TestNotification => Ok(None),
         }
+    }
+}
+
+fn preview_value(row: &Value, key: &str) -> String {
+    match (key, &row[key]) {
+        ("preferred_workers", Value::Array(names)) => names
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", "),
+        ("timeout_secs", value) => value
+            .as_u64()
+            .map_or_else(|| field(row, key), format_duration),
+        _ => field(row, key),
     }
 }
 

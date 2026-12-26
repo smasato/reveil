@@ -143,6 +143,173 @@ async fn a_manual_run_binds_the_reviewed_machines_and_placement_policy() {
     assert!(saved.summary.unwrap().contains("delegation.placement"));
 }
 
+#[tokio::test]
+async fn disabling_screening_cancels_only_unchecked_remote_pins_on_reload() {
+    for (check, worker) in [
+        ("probe", "studio"),
+        ("preflight", "studio"),
+        ("probe", "mini"),
+    ] {
+        let (_root, mut engine, task) = fixture();
+        let config = format!(
+            "[settings]\nworker_id = 'mini'\nmax_preflight_concurrent = 1\n{}",
+            manual_config(&task)
+                .replace(
+                    "preflight = ['private command']",
+                    &format!("{check} = ['true']")
+                )
+                .replace("resources = ['web']", "workers = ['studio']")
+        );
+        std::fs::write(&engine.paths.config, &config).unwrap();
+        let queued = engine
+            .request_on(worker, &task.id, ModelSettings::default(), None, None)
+            .unwrap();
+        let id = queued["id"].as_str().unwrap();
+        std::fs::write(
+            &engine.paths.config,
+            config.replace(
+                "max_preflight_concurrent = 1",
+                "max_preflight_concurrent = 0",
+            ),
+        )
+        .unwrap();
+        engine.observation_failed = true;
+        engine.reload(true).unwrap();
+        let run = engine.record(id).unwrap();
+        if worker == "mini" {
+            assert_eq!(run.status, RunStatus::Queued);
+            engine.observation_failed = false;
+            engine.dispatch().await.unwrap();
+            let local = engine.record(id).unwrap();
+            assert_eq!(local.status, RunStatus::Starting);
+            assert_eq!(local.worker_id.as_deref(), Some("mini"));
+        } else {
+            assert_eq!(run.status, RunStatus::Cancelled);
+            assert!(run.released && run.started_at.is_none());
+            assert_eq!(run.requested_worker.as_deref(), Some(worker));
+            let summary = run.summary.unwrap();
+            assert!(summary.contains(worker) && summary.contains("max_preflight_concurrent"));
+            assert!(engine.store.blocking(&task.id, None).unwrap().is_none());
+            assert!(!engine.paths.run_dir(id).exists());
+        }
+    }
+}
+
+fn offer_studio(engine: &mut Engine) -> crate::model::delegation::Reply {
+    use crate::model::delegation::{PROTOCOL, Request};
+    let request = Request {
+        protocol: PROTOCOL,
+        worker: "studio".into(),
+        capacity: 1,
+        unavailable: None,
+        low_providers: Vec::new(),
+        local_resources: BTreeMap::new(),
+        load: None,
+        runs: Vec::new(),
+        refused: BTreeMap::new(),
+    };
+    engine.worker_sync(request, Utc::now()).unwrap()
+}
+
+#[tokio::test]
+async fn pinned_work_reserves_screening_before_a_follow_up_and_lends_only_after_checks() {
+    let (_root, mut engine, mut task) = fixture();
+    let config = Arc::make_mut(&mut engine.config);
+    config.settings.worker_id = Some("mini".into());
+    config.settings.max_preflight_concurrent = 1;
+    task.probe = vec!["true".into()];
+    task.workers = vec!["studio".into()];
+    config.tasks.insert(task.id.clone(), task.clone());
+    let mut follow = task.clone();
+    follow.id = "follow".into();
+    follow.follow_up = true;
+    follow.workers.clear();
+    config.tasks.insert(follow.id.clone(), follow.clone());
+    let source = active_run(&mut engine, &follow);
+    finish(
+        &mut engine,
+        &source,
+        RunStatus::Success,
+        "requested a check",
+    );
+    let now = Utc::now();
+    let check = FollowUp {
+        task_id: follow.id.clone(),
+        key: "ci".into(),
+        source_run: source.id,
+        reason: "Check CI".into(),
+        reference: None,
+        due_at: now,
+        expires_at: now + TimeDelta::hours(1),
+        attempt: 1,
+    };
+    engine.store.put_follow_up(&follow, &check, now).unwrap();
+    let run = engine
+        .queue(
+            &task,
+            now,
+            queue::Source::Manual {
+                guard: task.manual_guard(&engine.config.settings),
+                settings: None,
+                worker: Some("studio".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        engine.awaited_worker(&run, &task, now).unwrap().as_deref(),
+        Some("studio")
+    );
+    assert!(offer_studio(&mut engine).assignment.is_none());
+    let status = engine.status().unwrap();
+    assert_eq!(status["runs"][0]["waiting"], json!([]));
+    assert_eq!(status["follow_ups"][0]["wait"]["kind"], "preflight");
+    assert_eq!(status["follow_ups"][0]["wait"]["blockers"], json!([run.id]));
+
+    let (tx, mut rx) = mpsc::channel(8);
+    engine.worker_tx = tx;
+    engine.dispatch().await.unwrap();
+    assert!(offer_studio(&mut engine).assignment.is_none());
+    let status = engine.status().unwrap();
+    assert_eq!(status["runs"][0]["preflight"], "running");
+    assert_eq!(status["follow_ups"][0]["wait"]["blockers"], json!([run.id]));
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !engine.screen_workers.is_empty() {
+            engine.worker_event(rx.recv().await.unwrap()).await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let status = engine.status().unwrap();
+    assert_eq!(status["runs"][0]["waiting"][0]["kind"], "worker");
+    assert_eq!(status["follow_ups"][0]["wait"]["kind"], "ready");
+    Arc::make_mut(&mut engine.config)
+        .settings
+        .max_preflight_concurrent = 0;
+    engine.recheck_manual_queue(Utc::now()).unwrap();
+    let assignment = offer_studio(&mut engine).assignment.unwrap();
+    assert_eq!(assignment.run.id, run.id);
+    assert_eq!(assignment.run.worker_id.as_deref(), Some("studio"));
+}
+
+#[tokio::test]
+async fn automatic_work_without_screening_slots_obeys_local_quota_despite_a_willing_worker() {
+    let (_root, mut engine, mut task) = fixture();
+    let config = Arc::make_mut(&mut engine.config);
+    config.settings.worker_id = Some("mini".into());
+    config.settings.max_preflight_concurrent = 0;
+    task.preflight = vec!["true".into()];
+    task.workers = vec!["studio".into()];
+    task.model = Some("anthropic/claude-opus-5-5".into());
+    with_usage(&mut engine, &[&task], 0.0, Utc::now() + TimeDelta::hours(1));
+    let run = engine.enqueue(&task, Utc::now(), false).unwrap();
+    assert!(offer_studio(&mut engine).assignment.is_none());
+    let view = engine.status().unwrap();
+    assert_eq!(view["runs"][0]["waiting"][0]["kind"], "usage");
+    engine.dispatch().await.unwrap();
+    assert_eq!(status(&engine, &run), RunStatus::Skipped);
+    assert!(engine.overrides[&task.id].usage_deferred);
+}
+
 fn run_once(engine: &Engine, task: &Task, settings: ModelSettings) -> Command {
     let preview = engine
         .query(Command::RunPreview {

@@ -1,6 +1,6 @@
 //! Which machine a run belongs to, and how the machines are doing.
 use super::{EMPTY, items, layout, operations, time_cell, timestamp};
-use crate::cli::worker::{Availability, availability, load_text, run_machine_text};
+use crate::cli::worker::{Availability, RunMachine, availability, load_text, run_machine};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -30,18 +30,17 @@ pub(super) fn matches(run: &Value, pick: &str) -> bool {
 }
 
 pub(super) fn cell(run: &Value) -> Option<TextCell> {
-    let cell = TextCell::new(run_machine_text(run)?);
-    Some(
-        match (name(run, "worker_id"), name(run, "requested_worker")) {
-            (Some(worker), Some(requested)) if worker != requested && run["status"] == "queued" => {
-                cell.title(format!(
-                    "{worker} runs the preflight checks. Only {requested} may execute the run."
-                ))
-            }
-            (None, Some(_)) => cell.title("Not started. Only this machine may execute the run."),
-            _ => cell,
-        },
-    )
+    let machine = run_machine(run)?;
+    let cell = TextCell::new(machine.text());
+    Some(match machine {
+        RunMachine::Checking { checker, requested } => cell.title(format!(
+            "{checker} runs the preflight checks. Only {requested} may execute the run."
+        )),
+        RunMachine::Requested(_) => {
+            cell.title("Not started. Only this machine may execute the run.")
+        }
+        RunMachine::Assigned(_) => cell,
+    })
 }
 
 /// The machines the daemon knows, whether or not a loaded run names them.
@@ -97,6 +96,9 @@ pub(super) fn chip(selected: &str, unrecorded: &str) -> Option<ui::Button<()>> {
 
 fn state(availability: Availability<'_>) -> TextCell {
     match availability {
+        Availability::NotReported => TextCell::new("Not reported")
+            .dot(Tone::Warning)
+            .title("No contact since the daemon started."),
         Availability::Offline => TextCell::new("Offline")
             .dot(Tone::Warning)
             .title("New runs start elsewhere. Runs requested on this machine wait for it."),
@@ -143,9 +145,9 @@ pub(super) fn card(
             let availability = availability(worker);
             let capacity = match availability {
                 Availability::Available | Availability::AtCapacity => worker["capacity"].as_u64(),
-                Availability::Offline | Availability::Unavailable(_) => None,
+                _ => None,
             };
-            let (low, load) = if matches!(availability, Availability::Offline) {
+            let (low, load) = if !availability.online() {
                 (String::new(), None)
             } else {
                 let low = items(&worker["low_providers"])
@@ -181,12 +183,7 @@ pub(super) fn card(
             .map(|id| {
                 TableRow::new(id)
                     .cell("worker", id.as_str())
-                    .cell(
-                        "state",
-                        TextCell::new("Not reported")
-                            .dot(Tone::Warning)
-                            .title("No contact since the daemon started."),
-                    )
+                    .cell("state", state(Availability::NotReported))
                     .cell("free", EMPTY)
                     .cell("load", EMPTY)
                     .cell("runs", EMPTY)
@@ -330,17 +327,49 @@ mod tests {
 
     #[test]
     fn a_run_under_checks_belongs_to_both_machines() {
-        let run = json!({"status": "queued", "worker_id": "mini", "requested_worker": "studio"});
+        let mut run =
+            json!({"status": "queued", "worker_id": "mini", "requested_worker": "studio"});
         assert!(matches(&run, "mini") && matches(&run, "studio") && matches(&run, ""));
         assert!(!matches(&run, "other") && !matches(&run, UNRECORDED));
         assert!(matches(&json!({"worker_id": null}), UNRECORDED));
-        let table: ui::Table<()> = ui::table().col(Column::new("worker", "Machine")).rows(vec![
-            TableRow::new("run").cell("worker", cell(&run).unwrap()),
-        ]);
-        let text = View::new().main(table).plain(120);
+        let show = |run: &Value| {
+            let table: ui::Table<()> =
+                ui::table().col(Column::new("worker", "Machine")).rows(vec![
+                    TableRow::new("run").cell("worker", cell(run).unwrap()),
+                ]);
+            let view = View::new().main(table);
+            (
+                view.plain(120),
+                view.regions()[0].unwrap().to_json().to_string(),
+            )
+        };
+        let (text, wire) = show(&run);
         assert!(
             text.contains("mini (checks) · studio (requested)"),
             "{text}"
         );
+        assert!(
+            wire.contains("mini runs the preflight checks. Only studio"),
+            "{wire}"
+        );
+
+        run["requested_worker"] = json!("mini");
+        let (text, wire) = show(&run);
+        assert!(
+            text.contains("mini (requested)") && !text.contains("(checks)"),
+            "{text}"
+        );
+        assert!(
+            wire.contains("Only this machine may execute the run."),
+            "{wire}"
+        );
+
+        run["status"] = json!("working");
+        let (text, wire) = show(&run);
+        assert!(
+            text.contains("mini") && !text.contains("(requested)"),
+            "{text}"
+        );
+        assert!(!wire.contains("may execute the run."), "{wire}");
     }
 }

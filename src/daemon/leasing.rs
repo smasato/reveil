@@ -305,18 +305,6 @@ impl Engine {
         Ok(())
     }
 
-    pub(super) fn active_assignments(&self, tracked: &[RunRecord], except: Option<&str>) -> usize {
-        tracked
-            .iter()
-            .filter(|run| {
-                Some(run.id.as_str()) != except
-                    && self.leasing.leases.get(&run.id).is_some_and(|lease| {
-                        !lease.settled && (lease.paused || self.occupies_slot(run))
-                    })
-            })
-            .count()
-    }
-
     /// The offer is a snapshot, not a reservation. Check the same conditions
     /// again when the reply arrives, after processing any resumes it orders.
     fn worker_capacity(&self, link: &Link, tracked: &[RunRecord]) -> (usize, Option<String>) {
@@ -332,16 +320,29 @@ impl Engine {
         if unavailable.is_some() {
             return (0, unavailable);
         }
-        let reserved = tracked
-            .iter()
-            .filter(|run| {
-                self.occupies_slot(run) || (run.status == RunStatus::Queued && !run.released)
-            })
-            .count();
+        let mut reserved = 0;
+        let mut assigned = 0;
+        for run in tracked {
+            let active = self.occupies_slot(run);
+            if active
+                || (run.status == RunStatus::Queued
+                    && !run.released
+                    && (run.requested_worker.is_none()
+                        || run.requested_worker == self.config.settings.worker_id))
+            {
+                reserved += 1;
+            }
+            // Give paused assignments priority over new offers. When resuming,
+            // only agents actually using a slot compete with one another.
+            if let Some(lease) = self.leasing.leases.get(&run.id)
+                && !lease.settled
+                && (active || lease.paused)
+            {
+                assigned += 1;
+            }
+        }
         let free = self.config.settings.max_concurrent.saturating_sub(reserved);
-        let remaining = link
-            .max_runs
-            .saturating_sub(self.active_assignments(tracked, None));
+        let remaining = link.max_runs.saturating_sub(assigned);
         (free.min(remaining), None)
     }
 
@@ -581,10 +582,7 @@ impl Engine {
             &self.config,
             tracked.iter().filter(|run| self.occupies_slot(run)),
         );
-        if let Some((name, limit)) = used
-            .full(&task)
-            .or_else(|| used.full_at(&task, &assignment.resource_limits))
-        {
+        if let Some((name, limit)) = used.full_for(&task, Some(&assignment.resource_limits)) {
             bail!("resource '{name}' is at its limit of {limit}");
         }
         if link.require_ac && !on_ac_power().await {

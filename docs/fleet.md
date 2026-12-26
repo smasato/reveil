@@ -84,8 +84,8 @@ Hover over a widget to see what needs attention with the longest wait, one bar f
 
 If a machine [delegates runs](delegation.md), its card shows the origin's latest information about each worker:
 
-- **Can accept** is the number of additional delegated runs the worker can execute now. It cannot exceed either the unused run slots or the remaining allowance under `max_runs`.
-- **At capacity** means that one of those limits has been reached. The card also reports other reasons a worker is unavailable, such as battery power or a problem with Tern.
+- **Can accept** is the number of additional delegated runs the worker can execute after [reserving room for queued and paused runs](delegation.md#settings-on-the-worker).
+- **At capacity** means no room remains under the run slot limit or `max_runs`. The card also reports other reasons a worker is unavailable, such as battery power or a problem with Tern.
 - **Low remaining quota** lists model providers for which the origin avoids that worker during automatic placement.
 
 When a worker goes offline, its last capacity and quota readings no longer apply. A delegated run uses a slot only on the worker. If it needs attention, both machines' widgets show it. Reply on the worker. When both machines report the same run, Fleet uses the origin's status for the attention count and longest wait.

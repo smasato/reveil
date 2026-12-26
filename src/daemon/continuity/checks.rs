@@ -2,6 +2,7 @@
 //! policy drives dispatch, status and expiry warnings.
 
 use super::*;
+use crate::daemon::capacity::{Capacity, Slot};
 use serde::Serialize;
 use std::borrow::Cow;
 
@@ -110,24 +111,11 @@ impl From<Policy<'_>> for Wait {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Slot<'a> {
-    Run(&'a RunRecord),
-    Check(&'a FollowUp),
-}
-
 impl<'a> Slot<'a> {
     fn task(self) -> &'a str {
         match self {
             Self::Run(run) => &run.task_id,
             Self::Check(check) => &check.task_id,
-        }
-    }
-
-    fn run(self) -> Option<&'a str> {
-        match self {
-            Self::Run(run) => Some(&run.id),
-            Self::Check(_) => None,
         }
     }
 
@@ -139,99 +127,7 @@ impl<'a> Slot<'a> {
     }
 }
 
-struct Capacity<'a> {
-    resources: ResourceUse<'a>,
-    slots: Vec<Slot<'a>>,
-    occupied: usize,
-    ordinary: usize,
-    preflight_slots: Vec<Slot<'a>>,
-    preflight_occupied: usize,
-    preflight_ordinary: usize,
-    config: &'a Config,
-}
-
 impl<'a> Capacity<'a> {
-    fn after_queue(
-        engine: &'a Engine,
-        tracked: &'a [RunRecord],
-        now: DateTime<Utc>,
-    ) -> Result<Self> {
-        let config = &*engine.config;
-        let slots: Vec<_> = tracked
-            .iter()
-            .filter(|run| engine.occupies_slot(run))
-            .map(Slot::Run)
-            .collect();
-        let occupied = slots.len();
-        let preflight_slots: Vec<_> = tracked
-            .iter()
-            .filter(|run| engine.is_screening_running(run))
-            .map(Slot::Run)
-            .collect();
-        let preflight_occupied = preflight_slots.len();
-        let resources = engine.resource_use(
-            config,
-            tracked.iter().filter(|run| engine.occupies_slot(run)),
-        );
-        let mut result = Self {
-            resources,
-            slots,
-            occupied,
-            ordinary: 0,
-            preflight_slots,
-            preflight_occupied,
-            preflight_ordinary: 0,
-            config,
-        };
-        let mut queued: Vec<&RunRecord> = tracked
-            .iter()
-            .filter(|run| run.status == RunStatus::Queued && !run.released)
-            .collect();
-        queued.sort_by_key(|run| engine.is_queued_follow_up(run));
-        for run in queued {
-            if engine.is_screening_running(run) {
-                continue;
-            }
-            let exec_full = result.slots.len() >= config.settings.max_concurrent;
-            let preflight_full =
-                result.preflight_slots.len() >= config.settings.max_preflight_concurrent;
-            if exec_full && preflight_full {
-                break;
-            }
-            let screening = config
-                .tasks
-                .get(&run.task_id)
-                .is_some_and(|task| engine.needs_screening(run, task));
-            if exec_full && !screening {
-                continue;
-            }
-            if let Some(task) = config.tasks.get(&run.task_id)
-                && !screening
-                && engine.awaited_worker(run, task, now)?.is_some()
-            {
-                continue;
-            }
-            let elsewhere = match config.tasks.get(&run.task_id) {
-                Some(task) if screening => engine.willing_worker(run, task, now)?.is_some(),
-                _ => false,
-            };
-            let own = (!elsewhere).then_some(&result.resources);
-            if let Admission::Start(task) = engine.admission(run, config, own, now)? {
-                if screening {
-                    if !preflight_full {
-                        result.preflight_slots.push(Slot::Run(run));
-                        result.preflight_ordinary += 1;
-                    }
-                } else if !exec_full {
-                    result.resources.hold(task);
-                    result.slots.push(Slot::Run(run));
-                    result.ordinary += 1;
-                }
-            }
-        }
-        Ok(result)
-    }
-
     fn hold(&mut self, task: &'a Task, slot: Slot<'a>) {
         if ScreenPlan::for_task(task, self.config.settings.max_preflight_concurrent).needed() {
             self.preflight_slots.push(slot);
@@ -442,7 +338,7 @@ impl Engine {
         &self,
         checks: impl Iterator<Item = &'c FollowUp> + Clone,
         now: DateTime<Utc>,
-        tracked: Option<&[RunRecord]>,
+        capacity: Option<Capacity<'_>>,
     ) -> Result<Vec<Wait>> {
         let mut waits = Vec::new();
         for check in checks.clone() {
@@ -472,14 +368,13 @@ impl Engine {
             .iter()
             .any(|wait| matches!(wait.kind, WaitKind::Ready))
         {
-            let snapshot;
-            let tracked = if let Some(tracked) = tracked {
-                tracked
+            let mut snapshot;
+            let mut capacity = if let Some(capacity) = capacity {
+                capacity
             } else {
                 snapshot = self.store.tracked()?;
-                &snapshot
+                Capacity::after_queue(self, &mut snapshot, now)?
             };
-            let mut capacity = Capacity::after_queue(self, tracked, now)?;
             for (check, wait) in checks.zip(&mut waits) {
                 if matches!(wait.kind, WaitKind::Ready) {
                     let task = &self.config.tasks[&check.task_id];
@@ -500,11 +395,10 @@ impl Engine {
     pub(in crate::daemon) fn check_status(
         &self,
         now: DateTime<Utc>,
-        tracked: &[RunRecord],
+        capacity: Option<Capacity<'_>>,
     ) -> Result<Value> {
         let checks = self.store.pending_follow_ups(now)?;
-        let decisions =
-            self.check_plan(checks.iter().map(|saved| &saved.check), now, Some(tracked))?;
+        let decisions = self.check_plan(checks.iter().map(|saved| &saved.check), now, capacity)?;
         let mut ranked = checks.iter().zip(decisions).collect::<Vec<_>>();
         ranked.sort_by_key(|(saved, _)| saved.check.expires_at);
         Ok(Value::Array(ranked.into_iter().map(|(saved, decision)| {

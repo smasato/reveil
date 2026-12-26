@@ -55,7 +55,7 @@ In Overview, **Running & queued** shows each run's **Machine**. If you chose a m
 
 Runs and History can filter by **Machine** once there is more than one machine. **Not assigned** in Runs and **Not recorded** in History select runs without a machine. Search in Overview, Runs, and History also finds machine names.
 
-If you use delegation, the **Machines** card in Overview shows the origin's record of each worker's status, delegated runs, and last report. **Can accept** counts additional delegated runs, subject to both run slots and `max_runs`. **At capacity** means one of those limits has been reached. **Low remaining quota** lists affected model providers. Offline workers do not show stale capacity or quota. **Not reported** marks a worker named by an enabled task that has not contacted the daemon since it started.
+If you use delegation, the **Machines** card in Overview shows the origin's record of each worker's status, delegated runs, and last report. **Can accept** counts additional delegated runs after [reserving room for queued and paused runs](delegation.md#settings-on-the-worker). **At capacity** means no room remains under the run slot limit or `max_runs`. **Low remaining quota** lists affected model providers. Offline workers do not show stale capacity or quota. **Not reported** marks a worker named by an enabled task that has not contacted the daemon since it started. The **Run on** selector also distinguishes these machines from ones that went offline.
 
 On a worker, the card shows the origin, the last contact with it, any connection error, and the runs the worker executes for it. The card is hidden while the daemon is offline.
 

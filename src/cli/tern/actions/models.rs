@@ -71,6 +71,7 @@ fn worker_controls(
             let label = match (worker["local"] == true, availability(worker)) {
                 (true, _) => format!("{id} (this machine)"),
                 (_, Availability::Available) => id.to_owned(),
+                (_, Availability::NotReported) => format!("{id} (not reported)"),
                 (_, Availability::Offline) => format!("{id} (offline)"),
                 (_, Availability::Unavailable(_)) => format!("{id} (unavailable)"),
                 (_, Availability::AtCapacity) => format!("{id} (at capacity)"),
@@ -737,14 +738,20 @@ mod tests {
         assert!(!text(&alone).contains("Run on"));
 
         let busy = serde_json::json!({"id":"laptop", "local":false, "online":true, "capacity":0});
+        let unseen =
+            serde_json::json!({"id":"new", "local":false, "online":false, "reported":false});
         let mut action = Action::manual_run("nightly".into())
-            .reviewed(preview(serde_json::json!([mini, studio, busy])))
+            .reviewed(preview(serde_json::json!([mini, studio, busy, unseen])))
             .unwrap();
         let shown = text(&action);
         assert!(shown.contains("Automatic") && shown.contains("studio (offline)"));
         assert!(shown.contains("laptop (at capacity)"), "{shown}");
         action.model_input(&paths, &click("unknown")).unwrap();
         assert_eq!(chosen(&action), None);
+        assert!(shown.contains("new (not reported)"), "{shown}");
+        action.model_input(&paths, &click("new")).unwrap();
+        assert_eq!(chosen(&action).as_deref(), Some("new"));
+        assert!(text(&action).contains("starts nowhere else"));
         action.model_input(&paths, &click("studio")).unwrap();
         assert_eq!(chosen(&action).as_deref(), Some("studio"));
         assert!(text(&action).contains("starts nowhere else"));

@@ -268,6 +268,67 @@ async fn one_run_edits_keep_the_latest_untouched_effort_and_never_write_config()
 }
 
 #[tokio::test]
+async fn a_run_conflict_shows_the_reviewed_and_latest_worker_order_and_placement() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = dashboard_paths(&dir);
+    let listener = UnixListener::bind(&paths.socket).unwrap();
+    let preview = |order: [&str; 2], policy: &str, version: &str| {
+        json!({
+            "would_enqueue": true,
+            "guard": {"workers": version, "delegation.placement": version},
+            "preferred_workers": order, "placement": policy,
+            "workers": [{"id":"mini","local":true}, {"id":"studio"}, {"id":"laptop"}],
+        })
+    };
+    let old = preview(["studio", "laptop"], "preferred", "old-digest");
+    let mut app = Dashboard {
+        pending: Some(
+            Action::manual_run("daily".into())
+                .reviewed(old.clone())
+                .unwrap(),
+        ),
+        status: json!({"runs":[]}),
+        ..Default::default()
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        app.handle(&paths, confirm()).await.unwrap();
+        reply(
+            &listener,
+            json!({"method":"run_if_current", "task_id":"daily", "guard":old["guard"]}),
+            json!({"error":"Task changed", "error_code":"state_changed"}),
+        )
+        .await;
+        let latest = preview(["laptop", "studio"], "load", "new-digest");
+        reply(
+            &listener,
+            json!({"method":"run_preview", "task_id":"daily"}),
+            json!({"result":latest}),
+        )
+        .await;
+        app.finish_write(&paths).await;
+        let text = app.view(180).plain(180);
+        assert!(
+            text.contains("State changed") && !text.contains("-digest"),
+            "{text}"
+        );
+        for (label, before, after) in [
+            ("Preferred workers", "studio, laptop", "laptop, studio"),
+            ("Placement", "preferred", "load"),
+        ] {
+            let mut rest = text.as_str();
+            for value in [label, "Reviewed", before, "Latest", after] {
+                rest = rest
+                    .split_once(value)
+                    .unwrap_or_else(|| panic!("missing {value} in {text}"))
+                    .1;
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn clearing_a_one_run_model_does_not_restore_the_saved_model() {
     let dir = tempfile::tempdir().unwrap();
     let paths = dashboard_paths(&dir);

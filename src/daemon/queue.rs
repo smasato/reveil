@@ -12,6 +12,14 @@ pub(super) enum Source {
     },
 }
 
+/// What an admitted run needs next. Screening always takes place here,
+/// even when the worker's quota will govern execution.
+pub(super) enum Next {
+    Screen,
+    Local,
+    Worker(String),
+}
+
 pub(super) struct Batch {
     pub queue: Vec<RunRecord>,
     pub holders: Vec<RunRecord>,
@@ -56,6 +64,41 @@ impl Engine {
             holders,
             checks: self.ready_checks(now)?,
         })
+    }
+
+    /// Dispatch and capacity projections use the same destination and quota.
+    /// Skip runs already screening and, when only screening slots are free,
+    /// avoid evaluating placement for runs that cannot enter that pool.
+    pub(super) fn queued_admission<'a>(
+        &self,
+        run: &RunRecord,
+        config: &'a Config,
+        resources: &ResourceUse<'a>,
+        now: DateTime<Utc>,
+        screening_only: bool,
+    ) -> Result<Option<(Next, Admission<'a>)>> {
+        if self.is_screening_running(run) {
+            return Ok(None);
+        }
+        let task = config.tasks.get(&run.task_id);
+        let screening = task.is_some_and(|task| self.needs_screening(run, task));
+        if screening_only && !screening {
+            return Ok(None);
+        }
+        let worker = match task {
+            Some(task) if screening => self.willing_worker(run, task, now)?,
+            Some(task) => self.awaited_worker(run, task, now)?,
+            None => None,
+        };
+        let own = worker.is_none().then_some(resources);
+        let next = if screening {
+            Next::Screen
+        } else if let Some(worker) = worker {
+            Next::Worker(worker)
+        } else {
+            Next::Local
+        };
+        Ok(Some((next, self.admission(run, config, own, now)?)))
     }
 
     pub(super) fn request_manual(
@@ -270,7 +313,8 @@ impl Engine {
         Ok(guard
             .check(&task.manual_guard(&self.config.settings))
             .err()
-            .map(|error| error.message))
+            .map(|error| error.message)
+            .or_else(|| self.invalid_worker_pin(run, task)))
     }
 
     /// A changed request should release its task lock even while the backend

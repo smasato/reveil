@@ -1874,34 +1874,13 @@ impl Engine {
             if (available == 0 && preflight_available == 0) || self.global_stop().is_some() {
                 break;
             }
-            if self.is_screening_running(&run) {
-                continue;
-            }
-            let wants_screening = config
-                .tasks
-                .get(&run.task_id)
-                .is_some_and(|task| self.needs_screening(&run, task));
-            // When execution slots are full, inspect only runs eligible to
-            // enter the screening pool so non-screening waiters keep their
-            // queue state untouched until an execution slot frees up.
-            if available == 0 && !wants_screening {
-                continue;
-            }
             let now = Utc::now();
-            let awaited = match config.tasks.get(&run.task_id) {
-                Some(task) if !wants_screening => self.awaited_worker(&run, task, now)?,
-                _ => None,
+            let Some((next, admission)) =
+                self.queued_admission(&run, &config, &resources, now, available == 0)?
+            else {
+                continue;
             };
-            // Usage here must not defer checks for a run that a worker takes.
-            let elsewhere = awaited.is_some()
-                || match config.tasks.get(&run.task_id) {
-                    Some(task) if wants_screening => {
-                        self.willing_worker(&run, task, now)?.is_some()
-                    }
-                    _ => false,
-                };
-            let own = (!elsewhere).then_some(&resources);
-            let task = match self.admission(&run, &config, own, now)? {
+            let task = match admission {
                 Admission::Start(task) => task,
                 Admission::Expired(deadline) => {
                     self.expire_run(run, deadline, now)?;
@@ -1982,7 +1961,7 @@ impl Engine {
                     continue;
                 }
             };
-            if self.needs_screening(&run, task) {
+            if matches!(next, queue::Next::Screen) {
                 if preflight_available == 0 {
                     continue;
                 }
@@ -2000,7 +1979,7 @@ impl Engine {
                 continue;
             }
             // Its worker takes the run at the next exchange.
-            if available == 0 || awaited.is_some() {
+            if matches!(next, queue::Next::Worker(_)) {
                 continue;
             }
             run.repo = task.repo.clone();
@@ -2705,7 +2684,11 @@ impl Engine {
         let assignment = self.leased(&run.id);
         if assignment.is_some()
             && self.config.settings.worker.as_ref().is_none_or(|link| {
-                self.active_assignments(&tracked, Some(&run.id)) >= link.max_runs
+                holders
+                    .clone()
+                    .filter(|other| self.leased(&other.id).is_some())
+                    .count()
+                    >= link.max_runs
             })
         {
             return Err(CommandError::new(
@@ -2717,9 +2700,7 @@ impl Engine {
         // The run holds no slot now, so it is not among the holders.
         if let Some(task) = self.config.tasks.get(&run.task_id) {
             let used = self.resource_use(&self.config, holders);
-            if let Some((name, limit)) = used
-                .full(task)
-                .or_else(|| assignment.and_then(|a| used.full_at(task, &a.resource_limits)))
+            if let Some((name, limit)) = used.full_for(task, assignment.map(|a| &a.resource_limits))
             {
                 return Err(CommandError::new(
                     ErrorCode::ResourceExhausted,
@@ -4460,16 +4441,22 @@ impl<'a> ResourceUse<'a> {
     /// The first of `task`'s resources without room for another run, with
     /// its limit.
     fn full<'t>(&self, task: &'t Task) -> Option<(&'t str, usize)> {
-        self.full_at(task, self.limits)
+        self.full_for(task, None)
     }
 
-    fn full_at<'t>(
+    /// A delegated run must fit both the local and the origin's limits.
+    fn full_for<'t>(
         &self,
         task: &'t Task,
-        limits: &BTreeMap<String, usize>,
+        origin: Option<&BTreeMap<String, usize>>,
     ) -> Option<(&'t str, usize)> {
         task.resources.iter().find_map(|name| {
-            let limit = *limits.get(name)?;
+            let limit = *self
+                .limits
+                .get(name)
+                .into_iter()
+                .chain(origin.and_then(|limits| limits.get(name)))
+                .min()?;
             let held = self.held.get(name.as_str()).copied().unwrap_or(0);
             (held >= limit).then_some((name.as_str(), limit))
         })

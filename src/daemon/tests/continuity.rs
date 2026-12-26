@@ -1100,9 +1100,7 @@ fn check_request(
 }
 
 fn check_status(engine: &Engine, at: DateTime<Utc>) -> Value {
-    engine
-        .check_status(at, &engine.store.tracked().unwrap())
-        .unwrap()
+    engine.check_status(at, None).unwrap()
 }
 
 fn check_notice(engine: &Engine) -> Option<crate::store::outbox::Pending> {

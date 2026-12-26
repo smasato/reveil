@@ -1069,6 +1069,9 @@ async fn a_run_follows_the_load_from_queue_to_start() {
 fn offline_machines_do_not_advertise_stale_capacity_quota_or_load() {
     let (_root, mut engine, task) = origin();
     let now = Utc::now();
+    let unseen = &engine.worker_choices(&engine.config, &task, now)[1];
+    assert_eq!(unseen["reported"], false);
+    assert_eq!(unseen["online"], false);
     let mut state = request(3, vec![]);
     state.low_providers.push("openai".into());
     state.load = load(70., 30.);
@@ -1083,6 +1086,7 @@ fn offline_machines_do_not_advertise_stale_capacity_quota_or_load() {
     assert!(offline["load"].is_null());
     assert_eq!(offline["low_providers"], json!([]));
     let choice = &engine.worker_choices(&engine.config, &task, later)[1];
+    assert_eq!(choice["reported"], true);
     assert_eq!(choice["online"], false);
     assert!(choice["capacity"].is_null());
 }
@@ -1197,6 +1201,125 @@ async fn the_origin_accounts_for_the_workers_own_resource_holders() {
     let assignment = reply.assignment.unwrap();
     assert_eq!(assignment.run.id, run.id);
     assert_eq!(assignment.resource_limits["tests"], 1);
+}
+
+#[tokio::test]
+async fn two_machines_can_exchange_explicit_requests_with_one_slot_each() {
+    fn waiting(here: &str, there: &str) -> (tempfile::TempDir, Engine, RunRecord) {
+        let (root, mut engine, mut task) = worker();
+        task.id = format!("from-{here}");
+        task.workers = vec![there.into()];
+        let config = Arc::make_mut(&mut engine.config);
+        config.settings.max_concurrent = 1;
+        config.settings.worker_id = Some(here.into());
+        config.settings.worker.as_mut().unwrap().origin = there.into();
+        config.tasks.insert(task.id.clone(), task.clone());
+        let run = engine
+            .queue(
+                &task,
+                Utc::now(),
+                queue::Source::Manual {
+                    guard: task.manual_guard(&engine.config.settings),
+                    settings: None,
+                    worker: Some(there.into()),
+                },
+            )
+            .unwrap();
+        (root, engine, run)
+    }
+    let (_mini, mut mini, to_studio) = waiting("mini", "studio");
+    let (_studio, mut studio, to_mini) = waiting("studio", "mini");
+    let offer = |engine: &Engine| {
+        engine
+            .sync_request(engine.config.settings.worker.as_ref().unwrap(), Utc::now())
+            .unwrap()
+    };
+    let from_studio = offer(&studio);
+    let from_mini = offer(&mini);
+    let now = Utc::now();
+    let mut for_studio = mini.worker_sync(from_studio, now).unwrap();
+    let mut for_mini = studio.worker_sync(from_mini, now).unwrap();
+    for_studio.assignment.as_mut().unwrap().task.repo = to_mini.repo.clone();
+    for_mini.assignment.as_mut().unwrap().task.repo = to_studio.repo.clone();
+    studio.synced(now, Ok(Box::new(for_studio))).await.unwrap();
+    mini.synced(now, Ok(Box::new(for_mini))).await.unwrap();
+    assert_eq!(status(&studio, &to_studio), RunStatus::Starting);
+    assert_eq!(status(&mini, &to_mini), RunStatus::Starting);
+    assert_eq!(offer(&mini).capacity, 0);
+    assert_eq!(offer(&studio).capacity, 0);
+}
+
+async fn running_assignment(engine: &mut Engine, task: &Task, name: &str) -> RunRecord {
+    let mut reply = handover(task);
+    let assignment = reply.assignment.as_mut().unwrap();
+    assignment.task.id = name.into();
+    assignment.run.task_id = name.into();
+    let id = assignment.run.id.clone();
+    engine.synced(Utc::now(), Ok(reply)).await.unwrap();
+    engine.workers.remove(&id).unwrap().abort();
+    let mut run = engine.record(&id).unwrap();
+    run.worktree = Some(task.repo.clone());
+    working_run(engine, run)
+}
+
+#[tokio::test]
+async fn an_approval_and_a_busy_run_resume_in_turn_after_losing_contact() {
+    let (_root, mut engine, task) = worker();
+    let a = running_assignment(&mut engine, &task, "approval").await;
+    engine
+        .apply_observation(&a.id, native("blocked"))
+        .await
+        .unwrap();
+    let b = running_assignment(&mut engine, &task, "busy").await;
+    let link = Arc::make_mut(&mut engine.config)
+        .settings
+        .worker
+        .take()
+        .unwrap();
+    let now = Utc::now() + TimeDelta::seconds(GRACE + 1);
+    engine.link_tick(now).await.unwrap();
+    Arc::make_mut(&mut engine.config).settings.worker = Some(link.clone());
+    assert_eq!(engine.slots().unwrap(), 0);
+    assert_eq!(engine.sync_request(&link, now).unwrap().capacity, 0);
+    let mut keep = answer(&a.id, Order::Keep);
+    keep.orders.insert(b.id.clone(), Order::Keep);
+    engine.synced(now, Ok(keep)).await.unwrap();
+    let (first, second) = if a.id < b.id { (a, b) } else { (b, a) };
+    assert_eq!(status(&engine, &first), RunStatus::Starting);
+    assert_eq!(status(&engine, &second), RunStatus::Interrupted);
+    assert!(engine.leasing.leases[&second.id].paused);
+    engine.workers.remove(&first.id).unwrap().abort();
+    let started = engine.record(&first.id).unwrap();
+    finish(&mut engine, &started, RunStatus::Success, "done");
+    engine
+        .synced(now, Ok(answer(&second.id, Order::Keep)))
+        .await
+        .unwrap();
+    assert_eq!(status(&engine, &second), RunStatus::Starting);
+    assert_eq!(engine.slots().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_resume_checks_the_assigned_resource_limit_even_if_local_limits_allow_it() {
+    let (_root, mut engine, task) = worker();
+    limit_resources(&mut engine, 3, &[("tests", 2)]);
+    let mut reply = handover(&task);
+    let assignment = reply.assignment.as_mut().unwrap();
+    assignment.task.resources = vec!["tests".into()];
+    assignment.resource_limits.insert("tests".into(), 1);
+    let id = assignment.run.id.clone();
+    engine.synced(Utc::now(), Ok(reply)).await.unwrap();
+    let mut run = engine.record(&id).unwrap();
+    run = working_run(&mut engine, run);
+    let stopped = engine.interrupt_run(run, false).await.unwrap();
+    let local = holding(&mut engine, &task, "local", &["tests"]);
+    active_run(&mut engine, &local);
+    let error = engine.launch_resume(stopped, None).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("resource 'tests' is at its limit of 1")
+    );
 }
 
 #[tokio::test]

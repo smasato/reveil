@@ -150,14 +150,23 @@ pub(super) async fn status(paths: &Paths, json: bool) -> Result<()> {
 /// What the worker can accept from this origin, not its total free slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Availability<'a> {
+    NotReported,
     Offline,
     Unavailable(&'a str),
     AtCapacity,
     Available,
 }
 
+impl Availability<'_> {
+    pub(super) fn online(self) -> bool {
+        !matches!(self, Self::NotReported | Self::Offline)
+    }
+}
+
 pub(super) fn availability(worker: &Value) -> Availability<'_> {
-    if worker["online"] != true {
+    if worker["reported"] == false {
+        Availability::NotReported
+    } else if worker["online"] != true {
         Availability::Offline
     } else if let Some(reason) = worker["unavailable"].as_str() {
         Availability::Unavailable(reason)
@@ -168,17 +177,46 @@ pub(super) fn availability(worker: &Value) -> Availability<'_> {
     }
 }
 
-/// The machine doing the checks need not be the one requested for execution.
-pub(super) fn run_machine_text(run: &Value) -> Option<String> {
+/// While queued, `worker_id` can be the checker, not an execution assignment.
+pub(super) enum RunMachine<'a> {
+    Assigned(&'a str),
+    Requested(&'a str),
+    Checking {
+        checker: &'a str,
+        requested: &'a str,
+    },
+}
+
+impl RunMachine<'_> {
+    pub(super) fn text(&self) -> String {
+        match *self {
+            Self::Assigned(id) => id.to_owned(),
+            Self::Requested(id) => format!("{id} (requested)"),
+            Self::Checking { checker, requested } => {
+                format!("{checker} (checks) · {requested} (requested)")
+            }
+        }
+    }
+}
+
+pub(super) fn run_machine(run: &Value) -> Option<RunMachine<'_>> {
     let id = |key: &str| run[key].as_str().filter(|id| !id.is_empty());
     match (id("worker_id"), id("requested_worker")) {
-        (Some(here), Some(there)) if here != there && run["status"] == "queued" => {
-            Some(format!("{here} (checks) · {there} (requested)"))
+        (Some(checker), Some(requested)) if run["status"] == "queued" => {
+            Some(if checker == requested {
+                RunMachine::Requested(requested)
+            } else {
+                RunMachine::Checking { checker, requested }
+            })
         }
-        (Some(machine), _) => Some(machine.to_owned()),
-        (None, Some(machine)) => Some(format!("{machine} (requested)")),
+        (Some(machine), _) => Some(RunMachine::Assigned(machine)),
+        (None, Some(requested)) => Some(RunMachine::Requested(requested)),
         (None, None) => None,
     }
+}
+
+pub(super) fn run_machine_text(run: &Value) -> Option<String> {
+    run_machine(run).map(|machine| machine.text())
 }
 
 /// `load` of a machine as `CPU / memory`, unless it is unknown.
@@ -209,21 +247,23 @@ fn print_status(value: &Value) {
         .map(|worker| {
             let availability = availability(worker);
             let state = match availability {
+                Availability::NotReported => "not reported".to_owned(),
                 Availability::Offline => "offline".to_owned(),
                 Availability::Unavailable(reason) => format!("unavailable: {reason}"),
                 Availability::AtCapacity => "at capacity".to_owned(),
                 Availability::Available => "available".to_owned(),
             };
             let capacity = match availability {
-                Availability::Offline | Availability::Unavailable(_) => "-".into(),
-                _ => text(worker, "capacity"),
+                Availability::Available | Availability::AtCapacity => text(worker, "capacity"),
+                _ => "-".into(),
             };
-            let load = (availability != Availability::Offline)
+            let load = availability
+                .online()
                 .then(|| load_text(&worker["load"]))
                 .flatten();
             let low = worker["low_providers"]
                 .as_array()
-                .filter(|_| availability != Availability::Offline)
+                .filter(|_| availability.online())
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
@@ -256,5 +296,26 @@ fn print_status(value: &Value) {
         );
     } else if !origin.is_object() {
         outln!("no worker has reported, and this machine has no origin");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_queued_request_stays_visible_until_execution_is_assigned() {
+        let mut run = json!({"status": "queued", "requested_worker": "mini"});
+        for (checker, expected) in [
+            (None, "mini (requested)"),
+            (Some("mini"), "mini (requested)"),
+            (Some("studio"), "studio (checks) · mini (requested)"),
+        ] {
+            run["worker_id"] = json!(checker);
+            assert_eq!(run_machine_text(&run).as_deref(), Some(expected));
+        }
+        run["status"] = json!("working");
+        run["worker_id"] = json!("mini");
+        assert_eq!(run_machine_text(&run).as_deref(), Some("mini"));
     }
 }

@@ -90,6 +90,137 @@ fn resources_of<'a>(
         .flat_map(|task| task.resources.iter().map(String::as_str))
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Slot<'a> {
+    Run(&'a RunRecord),
+    Check(&'a FollowUp),
+}
+
+impl<'a> Slot<'a> {
+    fn record(self) -> Option<&'a RunRecord> {
+        match self {
+            Self::Run(run) => Some(run),
+            Self::Check(_) => None,
+        }
+    }
+
+    pub(super) fn run(self) -> Option<&'a str> {
+        match self {
+            Self::Run(run) => Some(&run.id),
+            Self::Check(_) => None,
+        }
+    }
+}
+
+/// The same projection supplies both ordinary queue waits and the room left
+/// for follow-ups. In particular, don't choose a worker twice for `status`.
+pub(super) struct Capacity<'a> {
+    pub resources: ResourceUse<'a>,
+    pub slots: Vec<Slot<'a>>,
+    pub occupied: usize,
+    pub ordinary: usize,
+    pub preflight_slots: Vec<Slot<'a>>,
+    pub preflight_occupied: usize,
+    pub preflight_ordinary: usize,
+    pub config: &'a Config,
+}
+
+struct Projection<'a> {
+    next: queue::Next,
+    admission: Admission<'a>,
+    room: bool,
+}
+
+impl<'a> Capacity<'a> {
+    pub(super) fn new(engine: &'a Engine, tracked: &'a [RunRecord]) -> Self {
+        let config = &*engine.config;
+        let slots: Vec<_> = tracked
+            .iter()
+            .filter(|run| engine.occupies_slot(run))
+            .map(Slot::Run)
+            .collect();
+        let preflight_slots: Vec<_> = tracked
+            .iter()
+            .filter(|run| engine.is_screening_running(run))
+            .map(Slot::Run)
+            .collect();
+        Self {
+            resources: engine.resource_use(config, slots.iter().filter_map(|slot| slot.record())),
+            occupied: slots.len(),
+            slots,
+            ordinary: 0,
+            preflight_occupied: preflight_slots.len(),
+            preflight_slots,
+            preflight_ordinary: 0,
+            config,
+        }
+    }
+
+    fn project(
+        &mut self,
+        engine: &Engine,
+        run: &'a RunRecord,
+        now: DateTime<Utc>,
+        screening_only: bool,
+    ) -> Result<Option<Projection<'a>>> {
+        let Some((next, admission)) =
+            engine.queued_admission(run, self.config, &self.resources, now, screening_only)?
+        else {
+            return Ok(None);
+        };
+        let room = match next {
+            queue::Next::Screen => {
+                self.preflight_slots.len() < self.config.settings.max_preflight_concurrent
+            }
+            queue::Next::Local => self.slots.len() < self.config.settings.max_concurrent,
+            queue::Next::Worker(_) => true,
+        };
+        if room && let Admission::Start(task) = admission {
+            match next {
+                queue::Next::Screen => {
+                    self.preflight_slots.push(Slot::Run(run));
+                    self.preflight_ordinary += 1;
+                }
+                queue::Next::Local => {
+                    self.resources.hold(task);
+                    self.slots.push(Slot::Run(run));
+                    self.ordinary += 1;
+                }
+                queue::Next::Worker(_) => {}
+            }
+        }
+        Ok(Some(Projection {
+            next,
+            admission,
+            room,
+        }))
+    }
+
+    /// Warnings also need a projection when there is no `status` request.
+    pub(super) fn after_queue(
+        engine: &'a Engine,
+        tracked: &'a mut [RunRecord],
+        now: DateTime<Utc>,
+    ) -> Result<Self> {
+        tracked.sort_by_key(|run| engine.is_queued_follow_up(run));
+        let mut capacity = Self::new(engine, tracked);
+        for run in tracked
+            .iter()
+            .filter(|run| run.status == RunStatus::Queued && !run.released)
+        {
+            let exec_full = capacity.slots.len() >= capacity.config.settings.max_concurrent;
+            if exec_full
+                && capacity.preflight_slots.len()
+                    >= capacity.config.settings.max_preflight_concurrent
+            {
+                break;
+            }
+            capacity.project(engine, run, now, exec_full)?;
+        }
+        Ok(capacity)
+    }
+}
+
 impl Engine {
     /// Keep watching a closed PR for a reopen, but ask the user to act.
     pub(super) fn flagged<'a>(&self, run: &'a RunRecord) -> Result<Flagged<'a>> {
@@ -159,11 +290,8 @@ impl Engine {
                 (name.as_str(), pool)
             })
             .collect();
-        // The runs that hold an execution slot, then the queued runs that take
-        // the free ones. Screening slots are tracked separately.
-        let mut slots = Vec::new();
-        for run in tracked.iter().filter(|run| self.occupies_slot(run)) {
-            slots.push(run.id.as_str());
+        let mut capacity = Capacity::new(self, &tracked);
+        for run in capacity.slots.iter().filter_map(|slot| slot.record()) {
             if !self.claims_resources(run) {
                 continue;
             }
@@ -176,47 +304,25 @@ impl Engine {
                 }
             }
         }
-        let occupied = slots.len();
-        let mut preflight_slots: Vec<&str> = tracked
-            .iter()
-            .filter(|run| self.is_screening_running(run))
-            .map(|run| run.id.as_str())
-            .collect();
-        let occupied_preflight = preflight_slots.len();
-        let mut resources =
-            self.resource_use(config, tracked.iter().filter(|run| self.occupies_slot(run)));
+        let occupied = capacity.occupied;
+        let occupied_preflight = capacity.preflight_occupied;
         let gates = self.gates();
         let mut runs = Vec::with_capacity(tracked.len());
         for run in &tracked {
             let queued = run.status == RunStatus::Queued && !run.released;
             let waiting = if queued {
                 let mut waits = gates.clone();
-                if self.is_screening_running(run) {
-                    waits.push(Wait::new(
-                        "preflight",
-                        "running preflight screening checks".into(),
-                    ));
-                } else {
-                    let screening = config
-                        .tasks
-                        .get(&run.task_id)
-                        .is_some_and(|task| self.needs_screening(run, task));
-                    let awaited = match config.tasks.get(&run.task_id) {
-                        Some(task) if !screening => self.awaited_worker(run, task, now)?,
-                        _ => None,
-                    };
-                    if let Some(worker) = &awaited {
+                if let Some(Projection {
+                    next,
+                    admission,
+                    room,
+                }) = capacity.project(self, run, now, false)?
+                {
+                    if let queue::Next::Worker(worker) = &next {
                         waits.push(Wait::new("worker", self.worker_wait(worker, now)));
                     }
-                    let room = if awaited.is_some() {
-                        true
-                    } else if screening {
-                        preflight_slots.len() < max_preflight
-                    } else {
-                        slots.len() < max
-                    };
                     if !room {
-                        if screening {
+                        if matches!(next, queue::Next::Screen) {
                             let reason = if occupied_preflight >= max_preflight {
                                 format!("all {max_preflight} preflight slots are in use")
                             } else {
@@ -225,7 +331,11 @@ impl Engine {
                                 )
                             };
                             waits.push(Wait {
-                                blockers: preflight_slots.clone(),
+                                blockers: capacity
+                                    .preflight_slots
+                                    .iter()
+                                    .filter_map(|s| s.run())
+                                    .collect(),
                                 ..Wait::new("preflight", reason)
                             });
                         } else {
@@ -237,29 +347,14 @@ impl Engine {
                                 )
                             };
                             waits.push(Wait {
-                                blockers: slots.clone(),
+                                blockers: capacity.slots.iter().filter_map(|s| s.run()).collect(),
                                 ..Wait::new("global", reason)
                             });
                         }
                     }
-                    let elsewhere = awaited.is_some()
-                        || match config.tasks.get(&run.task_id) {
-                            Some(task) if screening => {
-                                self.willing_worker(run, task, now)?.is_some()
-                            }
-                            _ => false,
-                        };
-                    let own = (!elsewhere).then_some(&resources);
-                    match self.admission(run, config, own, now)? {
-                        Admission::Start(_) if awaited.is_some() => {}
+                    match admission {
                         Admission::Start(task) => {
-                            if screening {
-                                if room {
-                                    preflight_slots.push(run.id.as_str());
-                                }
-                            } else if room {
-                                slots.push(run.id.as_str());
-                                resources.hold(task);
+                            if room && matches!(next, queue::Next::Local) {
                                 for name in &task.resources {
                                     if let Some(pool) = pools.get_mut(name.as_str()) {
                                         pool.ahead.push(&run.id);
@@ -353,6 +448,11 @@ impl Engine {
                             waits.push(Wait::new("usage", reason));
                         }
                     }
+                } else {
+                    waits.push(Wait::new(
+                        "preflight",
+                        "running preflight screening checks".into(),
+                    ));
                 }
                 Some(waits)
             } else {
@@ -400,7 +500,7 @@ impl Engine {
             "last_observed_at": self.last_observed_at,
             "usage": self.usage_status(),
             "budgets": self.budgets.status(config, now),
-            "follow_ups": self.check_status(now, &tracked)?,
+            "follow_ups": self.check_status(now, Some(capacity))?,
             "freshness": self.task_freshness(now)?,
             "outbox": self.store.outbox_status(now)?,
             "overrides": self.store.overrides()?,

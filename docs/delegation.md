@@ -49,7 +49,7 @@ ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes mini.example \
 | `require_ac` | `true` | Accept new runs only on AC power. A run that has started continues on battery |
 | `max_runs` | `max_concurrent` | Maximum number of delegated runs at once. They also count against the worker's own `max_concurrent` |
 
-**Can accept** shows how many more delegated runs the worker can execute. It is the smaller of the unused run slots and the remaining allowance under `max_runs`. With five unused slots and one delegated run under `max_runs = 1`, the worker is **At capacity**. Other conditions, such as battery power, can also prevent new runs. An offline worker's last capacity and quota report no longer apply.
+**Can accept** shows how many more delegated runs the worker can execute. The worker reserves a run slot for each queued run that could execute locally. Runs explicitly assigned to another machine do not reserve local slots. The worker also reserves room under `max_runs` for delegated runs paused after losing contact. It offers the smaller of the remaining slot count and the remaining allowance under `max_runs`. With five unused slots and one delegated run under `max_runs = 1`, the worker is **At capacity**. Other conditions, such as battery power, can also prevent new runs. An offline worker's last capacity and quota report no longer apply.
 
 ### Settings on the origin
 
@@ -97,7 +97,7 @@ Set `--worker` to the `worker_id` of a known worker or the origin itself, even f
 
 **Machine** identifies where the run executes. **Requested machine** identifies the machine named with `--worker`. While a run waits, the lists mark that choice as `(requested)`. If checks run elsewhere, the lists also show the machine doing the checks as `(checks)`.
 
-Use `status`, `history`, `show`, or the run lists and details in `reveil ui`. In `--json` and `history --fields`, the fields are `worker_id` and `requested_worker`. `worker_id` is `null` before assignment, for runs recorded before this feature, and on a machine without a `worker_id`.
+Use `status`, `history`, `show`, or the run lists and details in `reveil ui`. In `--json` and `history --fields`, the fields are `worker_id` and `requested_worker`. Before assignment, `worker_id` identifies the machine running early checks, or is `null` if checks have not started. It is also `null` for runs recorded before this feature and on a machine without a `worker_id`.
 
 ## What travels with a run
 

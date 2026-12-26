@@ -185,17 +185,32 @@ impl Engine {
         (run.status.holds_slot() || run.awaiting_stop) && !self.is_lent(run)
     }
 
-    /// The worker the queued `run` waits for, or `None` when it runs here.
+    /// A pin decides the destination even before checks pass. It does not
+    /// authorize a loan: `lend_next` separately requires completed checks.
     pub(super) fn awaited_worker(
         &self,
         run: &RunRecord,
         task: &Task,
         now: DateTime<Utc>,
     ) -> Result<Option<String>> {
-        if !self.checks_done(run, task) {
+        if run.requested_worker.is_none() && !self.checks_done(run, task) {
             return Ok(None);
         }
         self.willing_worker(run, task, now)
+    }
+
+    /// A pin may outlive the screening pool that made it possible. A passed
+    /// screening is still usable; it needs no further slot here.
+    pub(super) fn invalid_worker_pin(&self, run: &RunRecord, task: &Task) -> Option<String> {
+        let worker = run.requested_worker.as_deref()?;
+        (Some(worker) != self.config.settings.worker_id.as_deref()
+            && Self::checks_need_slot(&self.config, task)
+            && !self.checks_done(run, task))
+        .then(|| {
+            format!(
+                "Manual run not started. Checks for worker {worker} need max_preflight_concurrent >= 1. Review the task and run again."
+            )
+        })
     }
 
     /// The worker that would take a run of `task` now, once the checks here
@@ -446,10 +461,12 @@ impl Engine {
         let ids: std::collections::BTreeSet<&String> =
             named.chain(self.lending.peers.keys()).collect();
         for id in ids.into_iter().filter(|id| *id != own) {
-            let peer = self.lending.peers.get(id).filter(|peer| peer.online(now));
+            let last = self.lending.peers.get(id);
+            let peer = last.filter(|peer| peer.online(now));
             choices.push(json!({
                 "id": id,
                 "local": false,
+                "reported": last.is_some(),
                 "online": peer.is_some(),
                 "capacity": peer.map(|peer| peer.capacity),
                 "unavailable": peer.and_then(|peer| peer.unavailable.as_ref()),

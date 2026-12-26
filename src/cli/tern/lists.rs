@@ -1132,7 +1132,10 @@ mod tests {
                 .main(run_table([run].iter(), "none", false, now))
                 .plain(240)
         };
-        let executed = row(json!({"worker_id":"studio", "requested_worker":"studio"}));
+        let checking = row(json!({"worker_id":"studio", "requested_worker":"studio"}));
+        assert!(checking.contains("studio (requested)"));
+        let executed =
+            row(json!({"status":"working", "worker_id":"studio", "requested_worker":"studio"}));
         assert!(executed.contains("Machine") && executed.contains("studio"));
         assert!(!executed.contains("requested"));
         let waiting = row(json!({"worker_id":null, "requested_worker":"studio"}));
