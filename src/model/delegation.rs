@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Rejected by the other side when it differs; bump on incompatible changes.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 /// Why a worker takes no runs. A stop set by the user sends its own text
 /// instead, which may be private.
@@ -149,6 +149,9 @@ pub struct Progress {
     /// and resumes it as soon as the origin confirms the run. The remaining
     /// fields then describe the interruption, not an outcome.
     pub paused: bool,
+    /// The agent has not yet confirmed an interruption. Its task stays locked.
+    #[serde(default)]
+    pub awaiting_stop: bool,
     pub status: RunStatus,
     pub branch: String,
     pub started_at: Option<DateTime<Utc>>,
@@ -186,6 +189,7 @@ pub enum Order {
 pub struct Reply {
     pub protocol: u32,
     pub origin: String,
+    /// Agreed for this assignment only. Renewals never shorten existing leases.
     pub grace_secs: u64,
     pub orders: BTreeMap<String, Order>,
     pub assignment: Option<Box<Assignment>>,

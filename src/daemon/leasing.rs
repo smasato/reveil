@@ -291,8 +291,8 @@ impl Engine {
             .collect();
         for id in overdue {
             let run = self.record(&id)?;
-            // A run that waits for a person has no agent to stop.
-            if !run.status.holds_slot() {
+            // An open approval is still a live agent, unlike a final report.
+            if !run.controls().allows(RunAction::Interrupt) {
                 continue;
             }
             let mut lease = self.leasing.leases[&id].clone();
@@ -394,7 +394,6 @@ impl Engine {
         self.store.touch_leases(sent_at)?;
         for lease in self.leasing.leases.values_mut() {
             lease.contact = sent_at;
-            lease.grace_secs = reply.grace_secs;
         }
         for (id, order) in &reply.orders {
             if self.leasing.leases.contains_key(id) {
@@ -428,24 +427,29 @@ impl Engine {
                     self.put_lease(id, lease)?;
                 }
                 let run = self.record(id)?;
-                if run.status.holds_slot() {
+                if run.controls().allows(RunAction::Interrupt) {
                     self.interrupt_run(run, false).await?;
                 }
                 Ok(())
             }
-            Order::Settled => {
-                self.release_leased(id, "the origin settled the run")?;
-                lease.settled = true;
-                lease.paused = false;
-                self.put_lease(id, lease)
-            }
-            Order::Revoked => {
-                let run = self.record(id)?;
-                if run.status.holds_slot() {
-                    self.stop_run(run, false, false).await?;
+            Order::Settled | Order::Revoked => {
+                // A resume may have started while the reply was in flight.
+                let mut run = self.record(id)?;
+                if run.controls().allows(RunAction::Interrupt) {
+                    run = self.stop_run(run, false, false).await?;
                 }
-                self.release_leased(id, "the origin gave the work to another run")?;
-                self.drop_lease(id)
+                if run.awaiting_stop {
+                    return Ok(());
+                }
+                if order == Order::Revoked {
+                    self.release_leased(id, "the origin withdrew the run")?;
+                    self.drop_lease(id)
+                } else {
+                    self.release_leased(id, "the origin settled the run")?;
+                    lease.settled = true;
+                    lease.paused = false;
+                    self.put_lease(id, lease)
+                }
             }
         }
     }
@@ -687,6 +691,7 @@ fn progress(run: &RunRecord, lease: &Lease) -> Result<Progress> {
     Ok(Progress {
         id: run.id.clone(),
         paused: lease.paused,
+        awaiting_stop: run.awaiting_stop,
         status: run.status,
         branch: run.branch.clone(),
         started_at: run.started_at,

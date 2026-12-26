@@ -39,6 +39,7 @@ fn working(run: &RunRecord) -> Progress {
     Progress {
         id: run.id.clone(),
         paused: false,
+        awaiting_stop: false,
         status: RunStatus::Working,
         branch: "omp/1-review".into(),
         started_at: Some(fixed_time()),
@@ -472,6 +473,127 @@ async fn an_interruption_reaches_the_agent_through_its_worker() {
 }
 
 #[tokio::test]
+async fn interrupting_an_approval_waits_for_the_worker_to_confirm_the_stop() {
+    let (_root, mut engine, task) = origin();
+    let run = lent(&mut engine, &task);
+    let approval = Progress {
+        status: RunStatus::Attention,
+        ..working(&run)
+    };
+    sync(&mut engine, 0, vec![approval.clone()]);
+    engine
+        .command(Command::Interrupt {
+            run_id: run.id.clone(),
+            expected: None,
+        })
+        .await
+        .unwrap();
+    let reply = sync(&mut engine, 0, vec![approval]);
+    assert_eq!(reply.orders[&run.id], Order::Stop);
+
+    let mut stopped = Progress {
+        status: RunStatus::Interrupted,
+        finished_at: Some(Utc::now()),
+        awaiting_stop: true,
+        ..working(&run)
+    };
+    let clear = Command::Clear {
+        run_id: run.id.clone(),
+        expected: None,
+    };
+    sync(&mut engine, 0, vec![stopped.clone()]);
+    engine.recover().await.unwrap();
+    assert!(engine.command(clear.clone()).await.is_err());
+    assert!(engine.record(&run.id).unwrap().awaiting_stop);
+    stopped.awaiting_stop = false;
+    sync(&mut engine, 0, vec![stopped]);
+    engine.command(clear).await.unwrap();
+    assert!(engine.store.blocking(&task.id, None).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn an_assignment_keeps_its_grace_across_reload_redelivery_and_restart() {
+    let (_root, mut engine, task) = origin();
+    let run = engine.enqueue(&task, Utc::now(), false).unwrap();
+    let mut reply = sync(&mut engine, 1, vec![]);
+    assert_eq!(reply.grace_secs, GRACE as u64);
+    Arc::make_mut(&mut engine.config)
+        .settings
+        .delegation
+        .grace_secs = 60;
+    engine.recover_loans().unwrap();
+    let resent = sync(&mut engine, 1, vec![]);
+    assert_eq!(resent.grace_secs, GRACE as u64);
+    assert_eq!(resent.assignment.unwrap().run.id, run.id);
+    sync(&mut engine, 0, vec![working(&run)]);
+    let later = Utc::now() + TimeDelta::minutes(7);
+    engine.lent_branch(&run.id, Ok(false), later).unwrap();
+    assert_eq!(runs_of(&engine, &task).len(), 1);
+    assert_eq!(engine.record(&run.id).unwrap().status, RunStatus::Working);
+
+    let (_worker_root, mut worker, local) = worker();
+    reply.assignment.as_mut().unwrap().task.repo = local.repo;
+    worker
+        .synced(Utc::now(), Ok(Box::new(reply)))
+        .await
+        .unwrap();
+    let mut renewal = answer(&run.id, Order::Keep);
+    renewal.grace_secs = 60;
+    worker.synced(Utc::now(), Ok(renewal)).await.unwrap();
+    assert_eq!(worker.leasing.leases[&run.id].grace_secs, GRACE as u64);
+    worker.recover_leases().unwrap();
+    assert_eq!(worker.leasing.leases[&run.id].grace_secs, GRACE as u64);
+}
+
+#[tokio::test]
+async fn a_clear_racing_with_resume_stops_the_new_segment_even_on_a_repeated_reply() {
+    let (_root, mut engine, task) = origin();
+    let run = lent(&mut engine, &task);
+    let failed = reported(
+        &run,
+        RunStatus::Failed,
+        r#"{"outcome":"failed","summary":"failed","artifacts":[]}"#,
+    );
+    sync(&mut engine, 0, vec![failed]);
+    engine
+        .command(Command::Clear {
+            run_id: run.id.clone(),
+            expected: None,
+        })
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let resumed = Progress {
+            segment: 1,
+            ..working(&run)
+        };
+        assert_eq!(
+            sync(&mut engine, 0, vec![resumed]).orders[&run.id],
+            Order::Revoked
+        );
+    }
+    for order in [Order::Revoked, Order::Settled, Order::Stop] {
+        let (_root, mut worker, task) = worker();
+        let offer = handover(&task);
+        let id = offer.assignment.as_ref().unwrap().run.id.clone();
+        worker.synced(Utc::now(), Ok(offer)).await.unwrap();
+        let mut live = worker.record(&id).unwrap();
+        live.segment = 1;
+        live.status = RunStatus::Attention;
+        worker.persist(&mut live, "waiting for approval").unwrap();
+        worker
+            .synced(Utc::now(), Ok(answer(&id, order)))
+            .await
+            .unwrap();
+        assert_eq!(
+            worker.record(&id).unwrap().status,
+            RunStatus::Interrupted,
+            "{order:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_interrupted_run_never_starts_over() {
     let interrupt = |run: &RunRecord| Command::Interrupt {
         run_id: run.id.clone(),
@@ -894,6 +1016,17 @@ async fn a_worker_stops_without_contact_and_forgets_a_revoked_run() {
     engine.link_tick(now).await.unwrap();
     assert!(engine.leasing.leases[&id].paused);
     assert!(!engine.record(&id).unwrap().status.holds_slot());
+    let error = engine
+        .command(Command::Resume {
+            run_id: id.clone(),
+            expected: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("confirmation from the origin"),
+        "{error}"
+    );
 
     engine
         .synced(now, Ok(answer(&id, Order::Revoked)))

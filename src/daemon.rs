@@ -1049,6 +1049,19 @@ impl Engine {
             self.record(id)?
         };
         if action == RunAction::Resume
+            && self
+                .leasing
+                .leases
+                .get(id)
+                .is_some_and(|lease| lease.paused || lease.settled)
+        {
+            return Err(CommandError::new(
+                ErrorCode::DaemonRejected,
+                format!("cannot resume run {id} without confirmation from the origin"),
+            )
+            .into());
+        }
+        if action == RunAction::Resume
             && run.worker_id.is_some()
             && run.worker_id != self.config.settings.worker_id
         {

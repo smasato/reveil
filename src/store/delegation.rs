@@ -6,6 +6,8 @@ use crate::model::delegation::Assignment;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Loan {
     pub worker: String,
+    /// The grace offered to this worker, including on redelivery.
+    pub grace_secs: u64,
     /// The worker reported the run at least once.
     pub accepted: bool,
     /// Interrupt the agent at the next exchange.
@@ -39,6 +41,7 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS loans (
             run_id TEXT PRIMARY KEY REFERENCES runs (id),
             worker TEXT NOT NULL,
+            grace_secs INTEGER NOT NULL,
             accepted INTEGER NOT NULL,
             stop INTEGER NOT NULL,
             revoked INTEGER NOT NULL,
@@ -55,14 +58,26 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
             settled INTEGER NOT NULL
         );",
     )
-    .wrap_err("initialize delegation")
+    .wrap_err("initialize delegation")?;
+    // Older origins did not store the agreed grace. Allow the longest valid
+    // interval (seven days) rather than risk repeating a live run.
+    if !conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('loans') WHERE name='grace_secs')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        conn.execute_batch(
+            "ALTER TABLE loans ADD COLUMN grace_secs INTEGER NOT NULL DEFAULT 604800",
+        )?;
+    }
+    Ok(())
 }
 
 impl Store {
     pub(crate) fn loans(&self) -> Result<HashMap<String, Loan>> {
         self.conn
             .prepare(
-                "SELECT run_id, worker, accepted, stop, revoked, published, contact FROM loans",
+                "SELECT run_id, worker, accepted, stop, revoked, published, contact, grace_secs FROM loans",
             )?
             .query_map([], |row| {
                 Ok((
@@ -73,14 +88,16 @@ impl Store {
                     row.get(4)?,
                     row.get(5)?,
                     row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
                 ))
             })?
             .map(|row| {
-                let (id, worker, accepted, stop, revoked, published, contact) = row?;
+                let (id, worker, accepted, stop, revoked, published, contact, grace_secs) = row?;
                 Ok((
                     id,
                     Loan {
                         worker,
+                        grace_secs: u64::try_from(grace_secs)?,
                         accepted,
                         stop,
                         revoked,
@@ -96,8 +113,8 @@ impl Store {
         self.conn
             .prepare_cached(
                 "INSERT OR REPLACE INTO loans \
-                 (run_id, worker, accepted, stop, revoked, published, contact) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 (run_id, worker, accepted, stop, revoked, published, contact, grace_secs) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?
             .execute(params![
                 run_id,
@@ -106,7 +123,8 @@ impl Store {
                 loan.stop,
                 loan.revoked,
                 loan.published,
-                encode_time(loan.contact)
+                encode_time(loan.contact),
+                i64::try_from(loan.grace_secs)?
             ])
             .wrap_err("save loan")?;
         Ok(())
@@ -187,5 +205,30 @@ impl Store {
             .execute("DELETE FROM leases WHERE run_id = ?1", [run_id])
             .wrap_err("delete lease")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_old_loan_allows_the_longest_grace_before_reclaim() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE loans (run_id TEXT PRIMARY KEY);
+             INSERT INTO loans VALUES ('old');",
+        )
+        .unwrap();
+        initialize(&conn).unwrap();
+        initialize(&conn).unwrap();
+        let grace: i64 = conn
+            .query_row(
+                "SELECT grace_secs FROM loans WHERE run_id='old'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(grace, 7 * 24 * 60 * 60);
     }
 }

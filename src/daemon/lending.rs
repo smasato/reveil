@@ -66,6 +66,12 @@ impl Peer {
     }
 }
 
+fn loan_limit(loan: &Loan) -> TimeDelta {
+    seconds(loan.grace_secs)
+        .checked_add(&RECLAIM_MARGIN)
+        .unwrap_or(TimeDelta::MAX)
+}
+
 fn seconds(value: u64) -> TimeDelta {
     i64::try_from(value)
         .ok()
@@ -540,10 +546,15 @@ impl Engine {
             None if request.capacity > 0 => self.lend_next(&worker, now)?,
             None => None,
         };
+        let grace_secs = assignment
+            .as_ref()
+            .map_or(self.config.settings.delegation.grace_secs, |a| {
+                self.lending.loans[&a.run.id].grace_secs
+            });
         Ok(Reply {
             protocol: PROTOCOL,
             origin,
-            grace_secs: self.config.settings.delegation.grace_secs,
+            grace_secs,
             orders,
             assignment: assignment.map(Box::new),
             files: Vec::new(),
@@ -615,6 +626,7 @@ impl Engine {
         run.worker_id = Some(worker.to_owned());
         let loan = Loan {
             worker: worker.to_owned(),
+            grace_secs: self.config.settings.delegation.grace_secs,
             accepted: false,
             stop: false,
             revoked: false,
@@ -750,13 +762,18 @@ impl Engine {
         let Some(mut run) = self.store.get(&progress.id)? else {
             return Ok(Order::Revoked);
         };
+        // A clear can race a resume which the worker has not reported yet.
+        // Do not acknowledge that live segment as a completed run.
+        let settled = if run.worker_id.as_deref() == Some(worker)
+            && progress.finished_at.is_some()
+            && !progress.awaiting_stop
+        {
+            Order::Settled
+        } else {
+            Order::Revoked
+        };
         let Some(mut loan) = self.lending.loans.get(&run.id).cloned() else {
-            // Settled already; the reply that said so was lost.
-            return Ok(if run.worker_id.as_deref() == Some(worker) {
-                Order::Settled
-            } else {
-                Order::Revoked
-            });
+            return Ok(settled);
         };
         if loan.worker != worker || loan.revoked {
             return Ok(Order::Revoked);
@@ -771,7 +788,7 @@ impl Engine {
         self.put_loan(&run.id, loan)?;
         if run.released {
             self.end_loan(&run.id)?;
-            return Ok(Order::Settled);
+            return Ok(settled);
         }
         if progress.paused {
             return Ok(if interrupted {
@@ -787,6 +804,7 @@ impl Engine {
         // A person who stopped the run does not want it to start over. Once
         // that is recorded here, a repeated report changes nothing.
         if ended
+            && !progress.awaiting_stop
             && !interrupted
             && run.status.holds_slot()
             && !progress.prompt_submitted
@@ -809,7 +827,7 @@ impl Engine {
             self.end_loan(&run.id)?;
             return Ok(Order::Settled);
         }
-        if interrupted && progress.status.holds_slot() {
+        if interrupted && (run.awaiting_stop || run.controls().allows(RunAction::Interrupt)) {
             return Ok(Order::Stop);
         }
         if interrupted && let Some(mut loan) = self.lending.loans.get(&run.id).cloned() {
@@ -826,6 +844,7 @@ impl Engine {
     fn mirror(&mut self, run: &mut RunRecord, progress: &Progress) -> Result<()> {
         let outcome_known = run.status == progress.status
             && run.segment == progress.segment
+            && run.awaiting_stop == progress.awaiting_stop
             && run.finished_at == progress.finished_at;
         if progress.finished_at.is_some() && outcome_known {
             return Ok(());
@@ -838,6 +857,7 @@ impl Engine {
         run.segment = progress.segment;
         run.prompt_submitted = progress.prompt_submitted;
         run.saw_activity = progress.saw_activity;
+        run.awaiting_stop = progress.awaiting_stop;
         if submitted {
             // Statistics recognize a started agent by this event.
             self.persist_event(
@@ -875,6 +895,7 @@ impl Engine {
             && before.branch == run.branch
             && before.deadline == run.deadline
             && before.saw_activity == run.saw_activity
+            && before.awaiting_stop == run.awaiting_stop
             && before.summary == run.summary
             && before.approval == run.approval
             && before.finished_at == run.finished_at;
@@ -965,7 +986,7 @@ impl Engine {
     pub(super) fn stop_lent(&mut self, mut run: RunRecord) -> Result<RunRecord> {
         let now = Utc::now();
         let mut loan = self.lending.loans[&run.id].clone();
-        if now - loan.contact > self.loan_limit() {
+        if now - loan.contact > loan_limit(&loan) {
             return self.close_stopped(run, now);
         }
         loan.stop = true;
@@ -993,16 +1014,9 @@ impl Engine {
         Ok(run)
     }
 
-    fn loan_limit(&self) -> TimeDelta {
-        seconds(self.config.settings.delegation.grace_secs)
-            .checked_add(&RECLAIM_MARGIN)
-            .unwrap_or(TimeDelta::MAX)
-    }
-
     /// Find lent runs whose worker has been silent for so long that it must
     /// have stopped the agent, and look for work it already published.
     pub(super) fn check_silent_workers(&mut self, now: DateTime<Utc>) -> Result<()> {
-        let limit = self.loan_limit();
         let since = self.lending.since.unwrap_or(now);
         let silent: Vec<String> = self
             .lending
@@ -1010,7 +1024,8 @@ impl Engine {
             .iter()
             .filter(|(id, loan)| {
                 !loan.revoked
-                    && (self.lending.lost.contains(*id) || now - loan.contact.max(since) > limit)
+                    && (self.lending.lost.contains(*id)
+                        || now - loan.contact.max(since) > loan_limit(loan))
                     && self
                         .lending
                         .checked
@@ -1022,12 +1037,12 @@ impl Engine {
         for id in silent {
             let run = self.record(&id)?;
             let lost = self.lending.lost.contains(&id);
-            // A run that waits for a person has nothing to repeat.
-            if !run.status.holds_slot() && !lost {
+            if self.lending.loans[&id].stop && run.controls().allows(RunAction::Interrupt) {
+                self.close_stopped(run, now)?;
                 continue;
             }
-            if self.lending.loans[&id].stop && run.status.holds_slot() {
-                self.close_stopped(run, now)?;
+            // A run that waits for a person has nothing to repeat.
+            if !run.status.holds_slot() && !lost {
                 continue;
             }
             self.lending.checked.insert(id.clone(), now);
@@ -1086,7 +1101,7 @@ impl Engine {
             self.put_loan(id, loan.clone())?;
         }
         let lost = self.lending.lost.contains(id);
-        if !lost && now - loan.contact <= self.loan_limit() {
+        if !lost && now - loan.contact <= loan_limit(&loan) {
             return Ok(());
         }
         let run = self.record(id)?;
