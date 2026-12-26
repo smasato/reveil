@@ -402,6 +402,156 @@ async fn worker_sync_returns_a_refusal_when_shared_files_cannot_be_sent() {
 }
 
 #[tokio::test]
+async fn worker_sync_batches_large_reports_without_losing_or_repeating_runs() {
+    use model::delegation::{PROTOCOL, Request};
+    use std::collections::HashSet;
+    use std::os::unix::fs::PermissionsExt;
+
+    let origin = Fixture::new();
+    let worker = Fixture::new();
+    let mut config = String::from(
+        "[settings]\nworker_id='mini'\n[defaults]\nrepo='/tmp'\nbase_branch='main'\nworkers=['studio']\n",
+    );
+    const COUNT: usize = 9;
+    for i in 0..COUNT {
+        writeln!(
+            config,
+            "[tasks.job{i}]\nprompt='review'\nrrule='FREQ=DAILY'\ndtstart='2026-01-01T00:00:00'"
+        )
+        .unwrap();
+    }
+    std::fs::write(&origin.paths.config, config).unwrap();
+    std::fs::write(
+        &worker.paths.config,
+        "[settings]\nworker_id='studio'\n[worker]\norigin='mini'\nrequire_ac=false\n",
+    )
+    .unwrap();
+    let _origin = origin.start().await;
+    let mut saved = Store::open(&worker.paths.database).unwrap();
+    let db = rusqlite::Connection::open(&worker.paths.database).unwrap();
+    let mut active = Vec::new();
+    // Start the worker with a backlog of completed, unresolved runs. A
+    // needs_attention report stays on the worker after delivery.
+    for i in 0..COUNT {
+        let task = format!("job{i}");
+        let queued = origin.json(&["run", &task, "--worker", "studio"], 0);
+        let offer = serde_json::from_value(json!({
+            "protocol":PROTOCOL, "worker":"studio", "capacity":1, "runs":active
+        }))
+        .unwrap();
+        let reply = ipc::call(&origin.paths, model::Command::WorkerSync(Box::new(offer)))
+            .await
+            .unwrap();
+        let assignment = &reply["assignment"];
+        let mut run: model::RunRecord = serde_json::from_value(assignment["run"].clone()).unwrap();
+        assert_eq!(run.id, queued["id"]);
+        active.push(json!({
+            "id":run.id, "status":"working", "branch":"", "segment":run.segment,
+            "paused":false, "released":false, "published":false,
+            "prompt_submitted":true, "saw_activity":true
+        }));
+        let directory = worker.paths.run_dir(&run.id);
+        std::fs::create_dir_all(&directory).unwrap();
+        run.result_path = directory.join("result.json");
+        run.status = model::RunStatus::Attention;
+        run.prompt_submitted = true;
+        run.saw_activity = true;
+        run.finished_at = Some(chrono::Utc::now());
+        run.deadline = None;
+        run.summary = Some(format!("review {task}"));
+        run.artifacts = vec![format!("https://example.org/{task}")];
+        let mut report = json!({
+            "outcome":"needs_attention", "summary":run.summary, "artifacts":run.artifacts
+        })
+        .to_string();
+        // Tabs are legal JSON whitespace but take twice as many bytes in the RPC.
+        report.extend(std::iter::repeat_n(
+            if i < 5 { '\t' } else { ' ' },
+            (1 << 20) - report.len(),
+        ));
+        std::fs::write(&run.result_path, report).unwrap();
+        run.report_stamp = Some(format!("accepted-{i}"));
+        saved.save(&run, "waiting for a reply").unwrap();
+        db.execute(
+            "INSERT INTO leases (run_id, assignment, grace_secs, contact, paused, settled)
+             VALUES (?1, ?2, 3600, ?3, 0, 0)",
+            rusqlite::params![
+                run.id,
+                assignment.to_string(),
+                chrono::Utc::now().timestamp_micros()
+            ],
+        )
+        .unwrap();
+    }
+
+    // Route the worker's SSH stdin through the actual CLI and the origin's socket.
+    let transport = worker._root.path().join("local-ssh");
+    std::fs::write(
+        &transport,
+        r#"#!/bin/sh
+set -eu
+packet=$(/usr/bin/mktemp "$HOME/packet.XXXXXX")
+/bin/cat >"$packet"
+exec "$CLI" --config "$CONFIG" --state-dir "$STATE" --json worker sync <"$packet"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&transport, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _worker = Daemon(
+        worker
+            .cli()
+            .env("REVEIL_SSH", transport)
+            .env("CLI", env!("CARGO_BIN_EXE_reveil"))
+            .env("CONFIG", &origin.paths.config)
+            .env("STATE", &origin.paths.state_dir)
+            .args(["daemon", "run"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let received = Store::open(&origin.paths.database).unwrap();
+    let runs = tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let runs = received.history(None, COUNT).unwrap();
+            if runs.len() == COUNT && runs.iter().all(|r| r.status == model::RunStatus::Attention) {
+                break runs;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("all nine reports should arrive without waiting for a normal heartbeat");
+    for run in &runs {
+        assert_eq!(
+            run.artifacts,
+            [format!("https://example.org/{}", run.task_id)]
+        );
+        assert_eq!(run.summary, Some(format!("review {}", run.task_id)));
+    }
+    let mut sent = HashSet::new();
+    for packet in std::fs::read_dir(worker._root.path()).unwrap() {
+        let packet = packet.unwrap();
+        if !packet.file_name().to_string_lossy().starts_with("packet.") {
+            continue;
+        }
+        let request: Request =
+            serde_json::from_slice(&std::fs::read(packet.path()).unwrap()).unwrap();
+        assert_eq!(request.runs.len(), COUNT);
+        for run in request.runs {
+            assert!(
+                run.summary.is_none(),
+                "the report already carries its summary"
+            );
+            if let Some(text) = run.report {
+                assert_eq!(text.len(), 1 << 20);
+                assert!(sent.insert(run.id), "resent a confirmed report");
+            }
+        }
+    }
+    assert_eq!(sent.len(), COUNT);
+}
+
+#[tokio::test]
 async fn retained_work_is_inspectable_offline_but_never_removed_for_a_failed_run() {
     let fixture = Fixture::new();
     assert_eq!(fixture.json(&["cleanup", "list"], 0), json!([]));

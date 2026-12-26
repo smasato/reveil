@@ -6,7 +6,7 @@ The origin keeps everything that must stay in one place: schedules, configuratio
 
 ## Set up the machines
 
-Run the same version of reveil on both machines. Delegation requires protocol version 2. Before delegating new work, update the CLI and restart the daemon on both machines. Daemons with different protocol versions refuse to exchange runs.
+Run the same version of reveil on both machines. Delegation requires protocol version 3. Before delegating new work, update the CLI and restart the daemon on both machines. Daemons with different protocol versions refuse to exchange runs.
 
 Give each machine a different `worker_id` and its own checkout of the repository. A `repo` inside the origin's home directory is looked up at the same place in the worker's home directory.
 
@@ -104,7 +104,9 @@ Use `status`, `history`, `show`, or the run lists and details in `reveil ui`. In
 - The expanded prompt, model settings, task memory, held PR, follow-up request, uninvestigated candidates, and check logs.
 - The text files in `bin/` next to the origin's `config.toml`. They replace files with the same name on the worker, so prompts can call them by the same path. Other files on the worker stay.
 
-Within a delegated run, `reveil history`, `show`, `insights`, `report`, `task memory`, `task hold`, `task follow-up`, [`claim`](scheduling/concurrency.md#claims-on-work-items), and `lock` for a name in `shared_locks` go to the origin. They fail while it is unreachable. The same [1 MiB result limit](runs/recovery.md) applies as for local runs.
+Within a delegated run, `reveil history`, `show`, `insights`, `report`, `task memory`, `task hold`, `task follow-up`, [`claim`](scheduling/concurrency.md#claims-on-work-items), and `lock` for a name in `shared_locks` go to the origin. They fail while it is unreachable.
+
+The same [1 MiB result limit](runs/recovery.md) applies as for local runs. If several results do not fit in one exchange, the worker sends them in batches. It keeps reporting the status of every run, but stops sending each result once the origin confirms receipt.
 
 If a run needs a reply, answer in its Tern tab on the worker. Use `resume` on the worker as well. Use `interrupt` and `clear` on the origin. The worker receives the request at its next report, even if the run is waiting for approval. An interrupt request is not confirmation that the agent stopped. The origin does not restart work you interrupted.
 

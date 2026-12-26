@@ -53,6 +53,7 @@ fn working(run: &RunRecord) -> Progress {
         saw_activity: true,
         released: false,
         published: false,
+        report_pending: false,
         report: None,
     }
 }
@@ -183,7 +184,7 @@ async fn a_wait_for_a_person_keeps_the_task_locked_until_it_is_cleared() {
     );
     for _ in 0..2 {
         let reply = sync(&mut engine, 0, vec![asks.clone()]);
-        assert_eq!(reply.orders[&run.id], Order::Keep);
+        assert_eq!(reply.orders[&run.id], Order::Reported(asks.segment));
     }
     assert!(engine.store.blocking(&task.id, None).unwrap().is_some());
 
@@ -1310,6 +1311,106 @@ async fn accepted_reports_up_to_one_mib_keep_artifacts_and_context_on_the_origin
             );
         }
     }
+}
+
+#[tokio::test]
+async fn only_confirmed_segments_stop_sending_reports_even_after_restart() {
+    let (_root, mut origin, task) = origin();
+    let (_checkout, mut worker, local) = worker();
+    let run = origin.enqueue(&task, Utc::now(), false).unwrap();
+    let mut reply = sync(&mut origin, 1, vec![]);
+    reply.assignment.as_mut().unwrap().task.repo = local.repo;
+    worker
+        .synced(Utc::now(), Ok(Box::new(reply)))
+        .await
+        .unwrap();
+    let link = worker.config.settings.worker.clone().unwrap();
+    let mut copy = worker.record(&run.id).unwrap();
+    copy.prompt_submitted = true;
+    let save = |worker: &mut Engine, copy: &mut RunRecord, summary: &str| {
+        let text = json!({"outcome":"needs_attention","summary":summary,"artifacts":[]});
+        std::fs::write(&copy.result_path, text.to_string()).unwrap();
+        let report = read_result(&copy.result_path).unwrap();
+        let stamp = file_stamp(&copy.result_path).unwrap();
+        worker
+            .commit_report(copy, report, stamp, Utc::now(), Reporter::Here)
+            .unwrap();
+    };
+    save(&mut worker, &mut copy, "first");
+    let first = worker.sync_request(&link, Utc::now()).unwrap();
+    origin.worker_sync(first, Utc::now()).unwrap();
+    worker
+        .synced(Utc::now(), Err("lost reply".into()))
+        .await
+        .unwrap();
+    let retry = worker.sync_request(&link, Utc::now()).unwrap();
+    assert!(retry.runs[0].report.is_some());
+    let events = event_reasons(&origin, &run).len();
+    let reply = origin.worker_sync(retry, Utc::now()).unwrap();
+    assert_eq!(event_reasons(&origin, &run).len(), events);
+
+    // A reply in flight can only acknowledge the segment it saw.
+    copy.segment += 1;
+    save(&mut worker, &mut copy, "second");
+    worker
+        .synced(Utc::now(), Ok(Box::new(reply)))
+        .await
+        .unwrap();
+    let second = worker.sync_request(&link, Utc::now()).unwrap();
+    assert!(second.runs[0].report.as_deref().unwrap().contains("second"));
+    let reply = origin.worker_sync(second, Utc::now()).unwrap();
+    worker
+        .synced(Utc::now(), Ok(Box::new(reply)))
+        .await
+        .unwrap();
+    worker.recover_leases().unwrap();
+    let next = worker.sync_request(&link, Utc::now()).unwrap();
+    assert_eq!(next.runs[0].id, run.id);
+    assert!(!next.runs[0].report_pending && next.runs[0].report.is_none());
+    assert!(next.runs[0].summary.is_none());
+    let reply = origin.worker_sync(next, Utc::now()).unwrap();
+    assert_eq!(reply.orders[&run.id], Order::Keep);
+    assert_eq!(
+        origin.record(&run.id).unwrap().summary.as_deref(),
+        Some("second")
+    );
+}
+
+#[tokio::test]
+async fn a_deferred_success_does_not_settle_or_release_claims_before_its_report() {
+    let (_root, mut engine, task) = origin();
+    let run = lent(&mut engine, &task);
+    let result = reported(
+        &run,
+        RunStatus::Success,
+        r#"{"outcome":"success","summary":"done","artifacts":["https://example.org/pr/7"]}"#,
+    );
+    engine
+        .command(Command::ClaimAcquire {
+            key: "issue:7".into(),
+            run_id: run.id.clone(),
+            note: None,
+            take_over: None,
+        })
+        .await
+        .unwrap();
+    let pending = Progress {
+        report_pending: true,
+        report: None,
+        summary: None,
+        ..result.clone()
+    };
+    let reply = sync(&mut engine, 0, vec![pending]);
+    assert_eq!(reply.orders[&run.id], Order::SendReport);
+    assert!(engine.store.has_claims(&run.id).unwrap());
+    assert_eq!(engine.record(&run.id).unwrap().status, RunStatus::Working);
+    let reply = sync(&mut engine, 0, vec![result]);
+    assert_eq!(reply.orders[&run.id], Order::Settled);
+    assert!(!engine.store.has_claims(&run.id).unwrap());
+    assert_eq!(
+        engine.record(&run.id).unwrap().artifacts,
+        ["https://example.org/pr/7"]
+    );
 }
 
 #[tokio::test]

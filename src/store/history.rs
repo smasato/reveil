@@ -17,7 +17,9 @@ use super::{
     AGENT_STARTED, RUN_COLUMNS, Store, decode_json, decode_opt_time, decode_status,
     encode_opt_time, json_string, run_from_row,
 };
-use crate::model::{CommandError, ErrorCode, NativeSession, RunRecord, RunStatus, TernTarget};
+use crate::model::{
+    CommandError, ErrorCode, NativeSession, RunRecord, RunStatus, TernTarget, json_len,
+};
 
 /// Most runs, or events of one run, in one page.
 const PAGE_ROWS: usize = 2_000;
@@ -224,23 +226,6 @@ fn cut(mut run: Value, fields: &[&'static str]) -> Value {
         kept.insert(name.to_owned(), value);
     }
     Value::Object(kept)
-}
-
-/// The length of `value` as compact JSON, without building the text.
-fn json_len(value: &Value) -> Result<usize> {
-    struct Length(usize);
-    impl std::io::Write for Length {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0 += buf.len();
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut length = Length(0);
-    serde_json::to_writer(&mut length, value).wrap_err("measure run")?;
-    Ok(length.0)
 }
 
 impl Store {

@@ -2,7 +2,7 @@
 //! on its origin over ssh.
 
 use super::{emit, print_table, scalar_text, write_stdout};
-use crate::ipc;
+use crate::ipc::{self, MAX_REQUEST_BYTES};
 use crate::model::delegation::{Reply, Request, SharedFile};
 use crate::model::{Command, CommandError, ErrorCode};
 use crate::paths::{Paths, private_dir};
@@ -12,7 +12,6 @@ use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-const MAX_REQUEST_BYTES: u64 = 8 << 20;
 /// Most of `bin/` that travels with one run.
 const MAX_SHARED_BYTES: usize = 8 << 20;
 

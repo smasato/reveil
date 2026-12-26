@@ -30,6 +30,8 @@ pub(crate) struct Lease {
     pub contact: DateTime<Utc>,
     /// Stopped for lack of contact; resume once the origin confirms the run.
     pub paused: bool,
+    /// The segment whose result the origin has committed.
+    pub reported: Option<u32>,
     /// The segment whose conversation files the origin has.
     pub uploaded: Option<u32>,
     /// The origin settled the run; only the upload is left.
@@ -58,11 +60,19 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
             grace_secs INTEGER NOT NULL,
             contact INTEGER NOT NULL,
             paused INTEGER NOT NULL,
+            reported INTEGER,
             uploaded INTEGER,
             settled INTEGER NOT NULL
         );",
     )
     .wrap_err("initialize delegation")?;
+    if !conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('leases') WHERE name='reported')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        conn.execute_batch("ALTER TABLE leases ADD COLUMN reported INTEGER")?;
+    }
     // Older origins did not store the agreed grace. Allow the longest valid
     // interval (seven days) rather than risk repeating a live run.
     if !conn.query_row(
@@ -171,7 +181,7 @@ impl Store {
     pub(crate) fn leases(&self) -> Result<HashMap<String, Lease>> {
         self.conn
             .prepare(
-                "SELECT run_id, assignment, grace_secs, contact, paused, uploaded, settled \
+                "SELECT run_id, assignment, grace_secs, contact, paused, uploaded, settled, reported \
                  FROM leases",
             )?
             .query_map([], |row| {
@@ -183,10 +193,11 @@ impl Store {
                     row.get(4)?,
                     row.get::<_, Option<i64>>(5)?,
                     row.get(6)?,
+                    row.get(7)?,
                 ))
             })?
             .map(|row| {
-                let (id, assignment, grace, contact, paused, uploaded, settled) = row?;
+                let (id, assignment, grace, contact, paused, uploaded, settled, reported) = row?;
                 Ok((
                     id,
                     Lease {
@@ -194,6 +205,7 @@ impl Store {
                         grace_secs: grace as u64,
                         contact: decode_time(contact)?,
                         paused,
+                        reported,
                         uploaded: uploaded.map(|segment| segment as u32),
                         settled,
                     },
@@ -206,8 +218,8 @@ impl Store {
         self.conn
             .prepare_cached(
                 "INSERT OR REPLACE INTO leases \
-                 (run_id, assignment, grace_secs, contact, paused, uploaded, settled) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 (run_id, assignment, grace_secs, contact, paused, uploaded, settled, reported) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?
             .execute(params![
                 run_id,
@@ -216,7 +228,8 @@ impl Store {
                 encode_time(lease.contact),
                 lease.paused,
                 lease.uploaded.map(i64::from),
-                lease.settled
+                lease.settled,
+                lease.reported
             ])
             .wrap_err("save lease")?;
         Ok(())
@@ -242,6 +255,26 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_lease_has_no_confirmed_report() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE leases (run_id TEXT PRIMARY KEY, uploaded INTEGER);
+             INSERT INTO leases VALUES ('old', 2);",
+        )
+        .unwrap();
+        initialize(&conn).unwrap();
+        initialize(&conn).unwrap();
+        let receipt: (u32, Option<u32>) = conn
+            .query_row(
+                "SELECT uploaded, reported FROM leases WHERE run_id = 'old'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(receipt, (2, None));
+    }
 
     #[test]
     fn an_old_loan_allows_the_longest_grace_before_reclaim() {

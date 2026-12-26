@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Rejected by the other side when it differs; bump on incompatible changes.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 
 /// Why a worker takes no runs. A stop set by the user sends its own text
 /// instead, which may be private.
@@ -170,7 +170,11 @@ pub struct Progress {
     pub released: bool,
     /// The run's branch was pushed, whether or not the remote still has it.
     pub published: bool,
-    /// `result.json` as the agent wrote it, once the worker accepted it.
+    /// The report did not fit this exchange. Renew the assignment without
+    /// committing a partial outcome, even for a successful run.
+    #[serde(default)]
+    pub report_pending: bool,
+    /// `result.json` as the agent wrote it, until the origin acknowledges it.
     pub report: Option<String>,
 }
 
@@ -180,6 +184,10 @@ pub struct Progress {
 pub enum Order {
     /// Go on; the origin recorded the reported state.
     Keep,
+    /// A report is still pending. Send the next batch without waiting a full interval.
+    SendReport,
+    /// This segment's result is committed. Keep sending progress, not the report.
+    Reported(u32),
     /// Interrupt the agent, then go on reporting.
     Stop,
     /// The origin needs nothing more from this run.

@@ -1,5 +1,6 @@
 use crate::{
     config::{self, Config},
+    ipc::MAX_REQUEST_BYTES,
     model::*,
     paths::{Paths, private_dir},
     preflight, prompt, schedule,
@@ -48,8 +49,6 @@ mod schedule_review;
 mod suspension;
 use report::{Report, read_result};
 
-// A worker's exchange carries the reports of all its finished runs.
-const MAX_FRAME: u64 = 8 * 1024 * 1024;
 /// What a stopping daemon answers to requests it accepted but will not handle.
 const STOPPING: &str = "daemon is stopping";
 /// How long a stopping daemon waits for those answers to be written.
@@ -606,10 +605,10 @@ async fn serve_connection(
     queries: mpsc::Sender<Incoming>,
 ) -> Result<()> {
     let (read, mut write) = stream.into_split();
-    let mut reader = BufReader::new(read).take(MAX_FRAME + 1);
+    let mut reader = BufReader::new(read).take(MAX_REQUEST_BYTES + 1);
     let mut line = String::new();
     tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line)).await??;
-    if line.len() as u64 > MAX_FRAME || !line.ends_with('\n') {
+    if line.len() as u64 > MAX_REQUEST_BYTES || !line.ends_with('\n') {
         bail!("invalid or oversized RPC frame");
     }
     let request: RpcRequest = serde_json::from_str(&line)?;

@@ -13,6 +13,8 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
+/// Largest request accepted by the daemon, including the RPC envelope and newline.
+pub(crate) const MAX_REQUEST_BYTES: u64 = 8 << 20;
 /// Largest reply the daemon may send before it is cut off.
 const MAX_REPLY_BYTES: u64 = 4 * 1024 * 1024;
 /// How long to wait for each socket step before giving up.

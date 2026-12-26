@@ -10,6 +10,23 @@ pub(crate) use error::CommandError;
 pub use error::ErrorCode;
 pub use manual::{ManualGuard, ModelSettings};
 
+/// Size of compact JSON on the wire without allocating another encoded copy.
+pub(crate) fn json_len(value: &(impl Serialize + ?Sized)) -> serde_json::Result<usize> {
+    struct Length(usize);
+    impl std::io::Write for Length {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut length = Length(0);
+    serde_json::to_writer(&mut length, value)?;
+    Ok(length.0)
+}
+
 struct HashWriter(Sha256);
 
 impl std::io::Write for HashWriter {

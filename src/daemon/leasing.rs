@@ -346,10 +346,15 @@ impl Engine {
     }
 
     pub(super) fn sync_request(&self, link: &Link, now: DateTime<Utc>) -> Result<Request> {
-        let mut runs = Vec::new();
+        let mut runs = Vec::with_capacity(self.leasing.leases.len());
+        let mut pending = Vec::new();
         for (id, lease) in &self.leasing.leases {
             if !lease.settled {
-                runs.push(progress(&self.record(id)?, lease)?);
+                let (state, report) = progress(self.record(id)?, lease);
+                if let Some(path) = report {
+                    pending.push((runs.len(), path));
+                }
+                runs.push(state);
             }
         }
         let tracked = self.store.tracked()?;
@@ -379,7 +384,7 @@ impl Engine {
                     .collect()
             })
             .unwrap_or_default();
-        Ok(Request {
+        let mut request = Request {
             protocol: PROTOCOL,
             worker: self
                 .config
@@ -394,7 +399,11 @@ impl Engine {
             load: self.load.current,
             runs,
             refused: self.leasing.refused.clone(),
-        })
+        };
+        if !pending.is_empty() {
+            attach_reports(&mut request, pending)?;
+        }
+        Ok(request)
     }
 
     pub(super) async fn synced(
@@ -453,6 +462,15 @@ impl Engine {
         match order {
             Order::Keep if lease.paused => self.continue_paused(id, lease).await,
             Order::Keep => Ok(()),
+            Order::SendReport => {
+                self.leasing.attempted = None;
+                Ok(())
+            }
+            Order::Reported(segment) => {
+                // The agent may already be working on the next segment.
+                lease.reported = Some(segment);
+                self.put_lease(id, lease)
+            }
             Order::Stop => {
                 if lease.paused {
                     // It is stopped already; report that from now on.
@@ -614,6 +632,7 @@ impl Engine {
             grace_secs,
             contact,
             paused: false,
+            reported: None,
             uploaded: None,
             settled: false,
         };
@@ -740,39 +759,65 @@ pub(super) fn add_leased(config: &mut Config, leases: &HashMap<String, Lease>) {
     }
 }
 
-fn progress(run: &RunRecord, lease: &Lease) -> Result<Progress> {
-    let reported = run.finished_at.is_some()
+fn progress(run: RunRecord, lease: &Lease) -> (Progress, Option<PathBuf>) {
+    let accepted = run.finished_at.is_some()
         && run.report_stamp.is_some()
         && matches!(
             run.status,
             RunStatus::Success | RunStatus::NoChanges | RunStatus::Attention | RunStatus::Failed
         );
-    let report = if reported
+    let acknowledged = accepted && lease.reported == Some(run.segment);
+    let pending = accepted
+        && !acknowledged
         && std::fs::metadata(&run.result_path)
-            .is_ok_and(|meta| meta.len() <= report::MAX_REPORT_BYTES)
-    {
-        Some(std::fs::read_to_string(&run.result_path)?)
-    } else {
-        None
-    };
-    Ok(Progress {
-        id: run.id.clone(),
+            .is_ok_and(|meta| meta.len() <= report::MAX_REPORT_BYTES);
+    let state = Progress {
+        id: run.id,
         paused: lease.paused,
         awaiting_stop: run.awaiting_stop,
         status: run.status,
-        branch: run.branch.clone(),
+        branch: run.branch,
         started_at: run.started_at,
         deadline: run.deadline,
         finished_at: run.finished_at,
-        summary: run.summary.clone(),
-        approval: run.approval.clone(),
+        // A report already includes its summary, which can itself approach 1 MiB.
+        summary: if pending || acknowledged {
+            None
+        } else {
+            run.summary
+        },
+        approval: run.approval,
         segment: run.segment,
         prompt_submitted: run.prompt_submitted,
         saw_activity: run.saw_activity,
         released: run.released,
         published: false,
-        report,
-    })
+        report_pending: pending,
+        report: None,
+    };
+    (state, pending.then_some(run.result_path))
+}
+
+/// The origin treats an omitted run as lost. Reserve space for every status,
+/// then fill the rest of the frame with the oldest unacknowledged results.
+fn attach_reports(request: &mut Request, mut pending: Vec<(usize, PathBuf)>) -> Result<()> {
+    // Leave room for the RPC envelope, newline and a late AC-power update.
+    const BUDGET: usize = MAX_REQUEST_BYTES as usize - 1024;
+    let mut remaining = BUDGET.saturating_sub(json_len(request)?);
+    pending.sort_unstable_by_key(|(i, _)| request.runs[*i].finished_at);
+    for (index, path) in pending {
+        let text = std::fs::read_to_string(path)?;
+        // The JSON string can be much larger than the file after escaping.
+        let bytes = json_len(&text)?;
+        if bytes > remaining {
+            break;
+        }
+        remaining -= bytes;
+        let state = &mut request.runs[index];
+        state.report_pending = false;
+        state.report = Some(text);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

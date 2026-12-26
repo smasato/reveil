@@ -844,6 +844,9 @@ impl Engine {
             self.end_loan(&run.id)?;
             return Ok(settled);
         }
+        if progress.report_pending {
+            return Ok(Order::SendReport);
+        }
         if progress.paused {
             return Ok(if interrupted {
                 Order::Stop
@@ -890,7 +893,13 @@ impl Engine {
             loan.stop = false;
             self.put_loan(&run.id, loan)?;
         }
-        Ok(Order::Keep)
+        Ok(
+            if progress.report.is_some() && progress.finished_at.is_some() {
+                Order::Reported(progress.segment)
+            } else {
+                Order::Keep
+            },
+        )
     }
 
     /// Copy the worker's state into the run here. A repeated report changes
