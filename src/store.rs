@@ -47,6 +47,9 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// same criterion for history filters and scheduled launch estimates.
 const AGENT_STARTED: &str = "(prompt_submitted = 1 OR segment > 0)";
 
+const LOCK_HELD: &str = "EXISTS (SELECT 1 FROM runs WHERE id = locks.run_id
+                          AND (status IN ('starting', 'working') OR awaiting_stop = 1))";
+
 /// The fields Tasks displays from the head of a task's history.
 pub(crate) struct LatestRun {
     pub created_at: DateTime<Utc>,
@@ -656,6 +659,7 @@ impl Store {
         &self,
         selection: RunSelection,
         prefix: &str,
+        can_resume: impl Fn(&str, Option<&str>) -> Result<bool>,
     ) -> Result<Vec<(String, String, RunStatus)>> {
         let order = match selection {
             RunSelection::History => "created_at DESC, rowid DESC",
@@ -670,8 +674,17 @@ impl Store {
             ),
             RunSelection::Running => ("status IN ('starting','working')", ""),
         };
+        let worker = if matches!(selection, RunSelection::Action(RunAction::Resume, _)) {
+            if self.missing_columns.contains(&"worker_id") {
+                ", NULL"
+            } else {
+                ", worker_id"
+            }
+        } else {
+            ""
+        };
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT id, task_id, status{fields} FROM runs WHERE ({condition})
+            "SELECT id, task_id, status{fields}{worker} FROM runs WHERE ({condition})
              AND (?1 = '' OR instr(id, ?1) = 1) ORDER BY {order}"
         ))?;
         let mut rows = stmt.query([prefix])?;
@@ -688,6 +701,11 @@ impl Store {
                     has_conversation_and_worktree: row.get(8)?,
                 };
                 if !guard.matches(status, row.get(3)?) || !controls.allows(action) {
+                    continue;
+                }
+                if action == RunAction::Resume
+                    && !can_resume(row.get_ref(0)?.as_str()?, row.get_ref(9)?.as_str_or_null()?)?
+                {
                     continue;
                 }
             }
@@ -956,12 +974,9 @@ impl Store {
 
     pub fn locks(&self) -> Result<Vec<LockRecord>> {
         self.conn
-            .prepare_cached(
-                "SELECT name, run_id, acquired_at FROM locks
-                             WHERE EXISTS (SELECT 1 FROM runs WHERE id = locks.run_id
-                                           AND status IN ('starting', 'working'))
-                             ORDER BY name",
-            )
+            .prepare_cached(&format!(
+                "SELECT name, run_id, acquired_at FROM locks WHERE {LOCK_HELD} ORDER BY name"
+            ))
             .wrap_err("prepare locks query")?
             .query_map([], lock_from_row)
             .wrap_err("run locks query")?
@@ -994,11 +1009,7 @@ impl Store {
     /// Release every lock whose run no longer holds an execution slot.
     pub fn release_inactive_locks(&mut self) -> Result<usize> {
         self.conn
-            .execute(
-                "DELETE FROM locks WHERE NOT EXISTS (SELECT 1 FROM runs WHERE id = locks.run_id
-                                                      AND (status IN ('starting', 'working') OR awaiting_stop = 1))",
-                [],
-            )
+            .execute(&format!("DELETE FROM locks WHERE NOT {LOCK_HELD}"), [])
             .wrap_err("release inactive locks")
     }
 }

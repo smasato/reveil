@@ -100,6 +100,7 @@ struct Input<'a> {
     run: Option<&'a str>,
     guard: RunGuard,
     clear: bool,
+    confirm_stopped: bool,
 }
 
 impl<'a> Input<'a> {
@@ -126,6 +127,7 @@ impl<'a> Input<'a> {
                         }
                         Some("if-segment") => input.guard.1 = value.and_then(|s| s.parse().ok()),
                         Some("clear") => input.clear = true,
+                        Some("confirm-stopped") => input.confirm_stopped = true,
                         _ => {}
                     }
                 }
@@ -317,7 +319,32 @@ pub(super) fn runs<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
         _ => return Vec::new(),
     };
     Store::open_readonly(&paths.database)
-        .and_then(|store| store.run_choices(selection, ctx.prefix))
+        .and_then(|store| {
+            let here = std::cell::LazyCell::new(|| {
+                config::load_for_scheduler(&paths.config)
+                    .ok()
+                    .and_then(|(config, _)| config.settings.worker_id)
+            });
+            if input.confirm_stopped {
+                let mut choices = Vec::new();
+                for run in store.tracked()? {
+                    if run.id.starts_with(ctx.prefix)
+                        && input.guard.matches(run.status, run.segment)
+                        && store.lost_stop(&run, here.as_deref())?
+                    {
+                        choices.push((run.id, run.task_id, run.status));
+                    }
+                }
+                return Ok(choices);
+            }
+            store.run_choices(selection, ctx.prefix, |id, worker| {
+                if worker.is_some() && worker != here.as_deref() {
+                    return Ok(false);
+                }
+                Ok(!crate::ssh::Origin::recorded(&paths.run_dir(id))
+                    || store.lease_confirmed(id)?)
+            })
+        })
         .unwrap_or_default()
         .into_iter()
         .map(|(id, task, status)| Candidate::described(id, format!("{task} ({status:?})")))

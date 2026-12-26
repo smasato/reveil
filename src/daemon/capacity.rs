@@ -55,6 +55,8 @@ pub(super) struct Flagged<'a> {
     run: &'a RunRecord,
     #[serde(skip_serializing_if = "Option::is_none")]
     start_deadline: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    resume_blocked: bool,
     /// The daemon releases the run once it verifies that its pull request
     /// was merged.
     auto_clear_candidate: bool,
@@ -229,6 +231,8 @@ impl Engine {
         Ok(Flagged {
             run,
             start_deadline: self.start_deadline(run),
+            resume_blocked: run.controls().allows(RunAction::Resume)
+                && (self.origin_blocks_resume(&run.id) || self.executed_elsewhere(run)),
             auto_clear_candidate: watching && !pr_closed_unmerged,
             pr_closed_unmerged,
             pr_check: if watching { self.pr_check(run)? } else { None },

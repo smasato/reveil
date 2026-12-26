@@ -22,6 +22,7 @@ See [Scripting and conditional operations](automation.md) for conditional operat
 | `reveil interrupt RUN_ID` | Cancel a run that has not started or interrupt one that has. |
 | `reveil resume RUN_ID` | Resume work in the same worktree and conversation. Pass [additional instructions](../runs/recovery.md#resume-work-or-allow-the-next-run) with `--message TEXT`. |
 | `reveil clear RUN_ID` | Allow the task's next run without resuming this one. |
+| `reveil clear RUN_ID --confirm-stopped` | [Release a pending stop that a worker lost](../delegation.md#when-a-worker-goes-offline) only after you verify the agent stopped on that worker. |
 | `reveil ui` | Open the [Tern dashboard](../dashboard.md). |
 | `reveil fleet dashboard` | [Monitor multiple machines](../fleet.md#monitor-fleet-from-the-cli) from the terminal. |
 | `reveil doctor` | [Diagnose](../troubleshooting.md) the configuration, daemon environment, tools, and connection to Tern. |

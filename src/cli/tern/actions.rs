@@ -167,7 +167,7 @@ fn run_kinds(run: &Value) -> &'static [Kind] {
         };
     }
     match (
-        controls.allows(RunAction::Resume),
+        controls.allows(RunAction::Resume) && run["resume_blocked"] != true,
         controls.allows(RunAction::Clear),
     ) {
         (true, true) => &[Kind::Resume, Kind::Unblock],
@@ -910,6 +910,17 @@ mod tests {
         assert!(run_kinds(&run) == [Kind::Resume]);
         run["awaiting_stop"] = json!(true);
         assert!(run_kinds(&run).is_empty());
+    }
+
+    #[test]
+    fn an_unconfirmed_assignment_never_offers_resume_in_the_dashboard_or_attention() {
+        let mut run = json!({"status":"interrupted", "worktree":"/tmp/run",
+            "native_session":{"value":"session"}, "resume_blocked":true});
+        assert_eq!(commands(&run, true), ["clear"]);
+        assert!(run_kinds(&run) == [Kind::Unblock]);
+        run["released"] = json!(true);
+        assert!(commands(&run, true).is_empty());
+        assert!(run_commands(&run).next().is_none());
     }
 
     #[test]

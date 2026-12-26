@@ -1047,22 +1047,14 @@ impl Engine {
             }
             self.record(id)?
         };
-        if action == RunAction::Resume
-            && self.leasing.leases.get(id).map_or_else(
-                || crate::ssh::Origin::recorded(&self.paths.run_dir(id)),
-                |lease| lease.paused || lease.settled,
-            )
-        {
+        if action == RunAction::Resume && self.origin_blocks_resume(id) {
             return Err(CommandError::new(
                 ErrorCode::DaemonRejected,
                 format!("cannot resume run {id} without confirmation from the origin"),
             )
             .into());
         }
-        if action == RunAction::Resume
-            && run.worker_id.is_some()
-            && run.worker_id != self.config.settings.worker_id
-        {
+        if action == RunAction::Resume && self.executed_elsewhere(&run) {
             return Err(CommandError::new(
                 ErrorCode::DaemonRejected,
                 format!(
@@ -1174,6 +1166,15 @@ impl Engine {
         self.store.release_inactive_locks()?;
         self.cancel_queue("pending queue discarded after scheduler restart")?;
         for mut run in self.store.tracked()? {
+            if self
+                .leasing
+                .leases
+                .get(&run.id)
+                .is_some_and(|lease| lease.paused || lease.settled)
+            {
+                self.enforce_worker_stop(run).await?;
+                continue;
+            }
             if run.target.is_none()
                 && matches!(run.status, RunStatus::Starting | RunStatus::Working)
                 && !self.is_lent(&run)
@@ -3624,7 +3625,7 @@ impl Engine {
                     RunStatus::Starting | RunStatus::Working | RunStatus::Attention
                 );
                 if active || run.awaiting_stop {
-                    run.awaiting_stop = false;
+                    self.confirm_agent_stop(&mut run);
                     if active {
                         run.status = RunStatus::Interrupted;
                         run.finished_at = Some(Utc::now());
@@ -3639,7 +3640,7 @@ impl Engine {
                 }
             }
             Observation::Gone | Observation::IdentityChanged => {
-                run.awaiting_stop = false;
+                self.confirm_agent_stop(&mut run);
                 run.tab_closed = true;
                 let active = matches!(
                     run.status,
@@ -3664,6 +3665,15 @@ impl Engine {
                     run.native_session = observation.native_session;
                     changed = true;
                 }
+                if !run.awaiting_stop
+                    && !run.status.holds_slot()
+                    && matches!(observation.status.as_str(), "working" | "blocked")
+                    && self.origin_blocks_resume(id)
+                {
+                    // Input in a retained tab is not a new assignment.
+                    self.stop_run(run, false, false).await?;
+                    return Ok(());
+                }
                 if observation.status == "idle" && self.launch_orphaned(&run) {
                     return self.settle_orphaned_launch(run).await;
                 }
@@ -3678,7 +3688,7 @@ impl Engine {
                     if observation.status != "idle" || self.workers.contains_key(id) {
                         return Ok(());
                     }
-                    run.awaiting_stop = false;
+                    self.confirm_agent_stop(&mut run);
                     changed = true;
                 } else if observation.status == "working"
                     || (observation.status == "blocked"
@@ -3770,7 +3780,7 @@ impl Engine {
                 }
             }
         }
-        Ok(())
+        self.finish_settled(&mut run)
     }
 
     // omp can start another turn for advisor feedback after reporting idle.
@@ -3884,14 +3894,6 @@ impl Engine {
             RunStatus::Interrupted
         };
         run.finished_at = Some(Utc::now());
-        run.summary = Some(
-            if timed_out {
-                "automatic execution budget expired"
-            } else {
-                "interrupted explicitly"
-            }
-            .into(),
-        );
         // A setup worker owns only git and wt subprocesses until it records
         // the worktree; stopping it kills wt. Later phases must finish their
         // Tern command, so what they leave in Tern is known.
@@ -3903,6 +3905,13 @@ impl Engine {
         }
         run.awaiting_stop = run.target.is_some();
         run.interrupt_sent = false;
+        run.summary = Some(if !alert {
+            self.worker_stop_summary(&run).into()
+        } else if timed_out {
+            "automatic execution budget expired".into()
+        } else {
+            "interrupted explicitly".into()
+        });
         let reason = "interruption intent recorded before sending input";
         if alert {
             self.persist_alert(&mut run, reason, RunEvent::State)?;
@@ -3922,6 +3931,9 @@ impl Engine {
             {
                 Ok(()) => {
                     run.interrupt_sent = true;
+                    if self.origin_blocks_resume(&run.id) {
+                        run.summary = Some(self.worker_stop_summary(run).into());
+                    }
                     self.persist(run, "owned agent acknowledged interruption input")?;
                 }
                 Err(error) => {
@@ -4104,6 +4116,9 @@ impl Engine {
                     .await?;
                 Ok(serde_json::to_value(self.interrupt_run(run, false).await?)?)
             }
+            Command::ConfirmStopped { run_id, expected } => Ok(serde_json::to_value(
+                self.confirm_stopped(&run_id, expected)?,
+            )?),
             Command::Clear { run_id, expected } => {
                 let mut run = self
                     .checked_run(&run_id, RunAction::Clear, expected)

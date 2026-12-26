@@ -10,6 +10,8 @@ pub(crate) struct Loan {
     pub grace_secs: u64,
     /// The worker reported the run at least once.
     pub accepted: bool,
+    /// After accepting the run the worker omitted it from a full exchange.
+    pub lost: bool,
     /// Interrupt the agent at the next exchange.
     pub stop: bool,
     /// The work went to another run; the worker must stop.
@@ -34,8 +36,10 @@ pub(crate) struct Lease {
     pub reported: Option<u32>,
     /// The segment whose conversation files the origin has.
     pub uploaded: Option<u32>,
-    /// The origin settled the run; only the upload is left.
+    /// The origin ended the assignment, even if the agent is still stopping.
     pub settled: bool,
+    /// A withdrawn assignment must not upload a conversation to the origin.
+    pub revoked: bool,
 }
 
 pub(super) fn initialize(conn: &Connection) -> Result<()> {
@@ -45,6 +49,7 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
             worker TEXT NOT NULL,
             grace_secs INTEGER NOT NULL,
             accepted INTEGER NOT NULL,
+            lost INTEGER NOT NULL DEFAULT 0,
             stop INTEGER NOT NULL,
             revoked INTEGER NOT NULL,
             published INTEGER NOT NULL,
@@ -62,27 +67,26 @@ pub(super) fn initialize(conn: &Connection) -> Result<()> {
             paused INTEGER NOT NULL,
             reported INTEGER,
             uploaded INTEGER,
-            settled INTEGER NOT NULL
+            settled INTEGER NOT NULL,
+            revoked INTEGER NOT NULL DEFAULT 0
         );",
     )
     .wrap_err("initialize delegation")?;
-    if !conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('leases') WHERE name='reported')",
-        [],
-        |row| row.get::<_, bool>(0),
-    )? {
-        conn.execute_batch("ALTER TABLE leases ADD COLUMN reported INTEGER")?;
-    }
-    // Older origins did not store the agreed grace. Allow the longest valid
-    // interval (seven days) rather than risk repeating a live run.
-    if !conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('loans') WHERE name='grace_secs')",
-        [],
-        |row| row.get::<_, bool>(0),
-    )? {
-        conn.execute_batch(
-            "ALTER TABLE loans ADD COLUMN grace_secs INTEGER NOT NULL DEFAULT 604800",
-        )?;
+    // Without a recorded grace, allow the longest valid interval (seven days)
+    // rather than risk repeating a live run.
+    for (table, column, kind) in [
+        ("leases", "reported", "INTEGER"),
+        ("leases", "revoked", "INTEGER NOT NULL DEFAULT 0"),
+        ("loans", "grace_secs", "INTEGER NOT NULL DEFAULT 604800"),
+        ("loans", "lost", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+            [table, column],
+            |row| row.get::<_, bool>(0),
+        )? {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
+        }
     }
     Ok(())
 }
@@ -91,7 +95,7 @@ impl Store {
     pub(crate) fn loans(&self) -> Result<HashMap<String, Loan>> {
         self.conn
             .prepare(
-                "SELECT run_id, worker, accepted, stop, revoked, published, contact, grace_secs FROM loans",
+                "SELECT run_id, worker, accepted, stop, revoked, published, contact, grace_secs, lost FROM loans",
             )?
             .query_map([], |row| {
                 Ok((
@@ -103,16 +107,18 @@ impl Store {
                     row.get(5)?,
                     row.get::<_, i64>(6)?,
                     row.get::<_, i64>(7)?,
+                    row.get(8)?,
                 ))
             })?
             .map(|row| {
-                let (id, worker, accepted, stop, revoked, published, contact, grace_secs) = row?;
+                let (id, worker, accepted, stop, revoked, published, contact, grace_secs, lost) = row?;
                 Ok((
                     id,
                     Loan {
                         worker,
                         grace_secs: u64::try_from(grace_secs)?,
                         accepted,
+                        lost,
                         stop,
                         revoked,
                         published,
@@ -127,8 +133,8 @@ impl Store {
         self.conn
             .prepare_cached(
                 "INSERT OR REPLACE INTO loans \
-                 (run_id, worker, accepted, stop, revoked, published, contact, grace_secs) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 (run_id, worker, accepted, stop, revoked, published, contact, grace_secs, lost) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?
             .execute(params![
                 run_id,
@@ -138,7 +144,8 @@ impl Store {
                 loan.revoked,
                 loan.published,
                 encode_time(loan.contact),
-                i64::try_from(loan.grace_secs)?
+                i64::try_from(loan.grace_secs)?,
+                loan.lost
             ])
             .wrap_err("save loan")?;
         Ok(())
@@ -178,10 +185,39 @@ impl Store {
             .collect()
     }
 
+    /// Only a worker that forgot a pending stop needs manual confirmation.
+    /// Older origins dropped the loan when the worker forgot it.
+    pub(crate) fn lost_stop(&self, run: &RunRecord, here: Option<&str>) -> Result<bool> {
+        if !run.awaiting_stop
+            || run.released
+            || run.target.is_some()
+            || !matches!(run.status, RunStatus::Interrupted | RunStatus::TimedOut)
+            || run.worker_id.is_none()
+            || run.worker_id.as_deref() == here
+        {
+            return Ok(false);
+        }
+        Ok(self.conn.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM loans WHERE run_id = ?1 AND lost = 0)",
+            [&run.id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// The origin marker outlives a withdrawn lease. Completion has no daemon
+    /// to ask, so read the same pause and settlement flags from disk.
+    pub(crate) fn lease_confirmed(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM leases WHERE run_id = ?1 AND paused = 0 AND settled = 0)",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn leases(&self) -> Result<HashMap<String, Lease>> {
         self.conn
             .prepare(
-                "SELECT run_id, assignment, grace_secs, contact, paused, uploaded, settled, reported \
+                "SELECT run_id, assignment, grace_secs, contact, paused, uploaded, settled, reported, revoked \
                  FROM leases",
             )?
             .query_map([], |row| {
@@ -194,10 +230,11 @@ impl Store {
                     row.get::<_, Option<i64>>(5)?,
                     row.get(6)?,
                     row.get(7)?,
+                    row.get(8)?,
                 ))
             })?
             .map(|row| {
-                let (id, assignment, grace, contact, paused, uploaded, settled, reported) = row?;
+                let (id, assignment, grace, contact, paused, uploaded, settled, reported, revoked) = row?;
                 Ok((
                     id,
                     Lease {
@@ -208,6 +245,7 @@ impl Store {
                         reported,
                         uploaded: uploaded.map(|segment| segment as u32),
                         settled,
+                        revoked,
                     },
                 ))
             })
@@ -218,8 +256,8 @@ impl Store {
         self.conn
             .prepare_cached(
                 "INSERT OR REPLACE INTO leases \
-                 (run_id, assignment, grace_secs, contact, paused, uploaded, settled, reported) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 (run_id, assignment, grace_secs, contact, paused, uploaded, settled, reported, revoked) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?
             .execute(params![
                 run_id,
@@ -229,7 +267,8 @@ impl Store {
                 lease.paused,
                 lease.uploaded.map(i64::from),
                 lease.settled,
-                lease.reported
+                lease.reported,
+                lease.revoked
             ])
             .wrap_err("save lease")?;
         Ok(())

@@ -745,6 +745,12 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected: Option<RunGuard>,
     },
+    /// The operator checked the worker after it lost a pending stop.
+    ConfirmStopped {
+        run_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected: Option<RunGuard>,
+    },
     HistoryPage(crate::store::history::HistoryQuery),
     RunState {
         run_id: String,

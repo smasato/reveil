@@ -43,8 +43,6 @@ pub(super) struct Lending {
     peers: BTreeMap<String, Peer>,
     /// Automatic placement stays local after a failed start, across all peers.
     cooldown: HashMap<String, DateTime<Utc>>,
-    /// Loans whose worker answers but no longer knows the run.
-    lost: HashSet<String>,
     checked: HashMap<String, DateTime<Utc>>,
     /// Loans whose last look for published work was inconclusive.
     uncertain: HashSet<String>,
@@ -584,7 +582,10 @@ impl Engine {
                     now,
                 )?;
             } else if loan.accepted {
-                self.lending.lost.insert(id);
+                if !loan.lost {
+                    loan.lost = true;
+                    self.put_loan(&id, loan)?;
+                }
             } else if loan.stop {
                 self.end_loan(&id)?;
                 self.finish_queued(
@@ -631,11 +632,14 @@ impl Engine {
 
     fn end_loan(&mut self, id: &str) -> Result<()> {
         self.store.delete_loan(id)?;
+        self.forget_loan(id);
+        Ok(())
+    }
+
+    fn forget_loan(&mut self, id: &str) {
         self.lending.loans.remove(id);
-        self.lending.lost.remove(id);
         self.lending.checked.remove(id);
         self.lending.uncertain.remove(id);
-        Ok(())
     }
 
     /// Lend the first queued run that waits for `worker` and may start.
@@ -690,6 +694,7 @@ impl Engine {
             worker: worker.to_owned(),
             grace_secs: self.config.settings.delegation.grace_secs,
             accepted: false,
+            lost: false,
             stop: false,
             revoked: false,
             published: false,
@@ -849,7 +854,7 @@ impl Engine {
         if loan.worker != worker || loan.revoked {
             return Ok(Order::Revoked);
         }
-        self.lending.lost.remove(&run.id);
+        loan.lost = false;
         self.lending.checked.remove(&run.id);
         self.lending.uncertain.remove(&run.id);
         loan.accepted = true;
@@ -880,10 +885,11 @@ impl Engine {
         if ended
             && !progress.awaiting_stop
             && !interrupted
-            && run.status.holds_slot()
+            && (run.status.holds_slot() || run.awaiting_stop)
             && !progress.prompt_submitted
             && progress.segment == 0
         {
+            run.awaiting_stop = false;
             let why = progress.summary.as_deref().unwrap_or("no summary");
             self.take_back(
                 run,
@@ -925,6 +931,7 @@ impl Engine {
         let outcome_known = run.status == progress.status
             && run.segment == progress.segment
             && run.awaiting_stop == progress.awaiting_stop
+            && (!run.awaiting_stop || run.summary == progress.summary)
             && run.finished_at == progress.finished_at;
         if progress.finished_at.is_some() && outcome_known {
             return Ok(());
@@ -1096,6 +1103,46 @@ impl Engine {
         Ok(run)
     }
 
+    /// Normal clear never acknowledges a stop. Require an explicit check on
+    /// the worker, and reject it if the worker has since reported the run.
+    pub(super) fn confirm_stopped(
+        &mut self,
+        id: &str,
+        expected: Option<RunGuard>,
+    ) -> Result<RunRecord> {
+        let mut run = self.record(id)?;
+        if expected.is_some_and(|guard| !guard.matches(run.status, run.segment)) {
+            return Err(CommandError::new(
+                ErrorCode::StateChanged,
+                format!("run {id} changed; clear cancelled"),
+            )
+            .into());
+        }
+        if !self
+            .store
+            .lost_stop(&run, self.config.settings.worker_id.as_deref())?
+        {
+            return Err(CommandError::new(
+                ErrorCode::DaemonRejected,
+                format!("run {id} has no pending stop lost by its worker"),
+            )
+            .into());
+        }
+        run.awaiting_stop = false;
+        run.released = true;
+        run.summary =
+            Some("operator confirmed the agent stopped on the worker and cleared the run".into());
+        self.atomically(|engine| {
+            engine.store.delete_loan(id)?;
+            engine.persist(
+                &mut run,
+                "operator confirmed stop after the worker lost its run record",
+            )
+        })?;
+        self.forget_loan(id);
+        Ok(run)
+    }
+
     /// Find lent runs whose worker has been silent for so long that it must
     /// have stopped the agent, and look for work it already published.
     pub(super) fn check_silent_workers(&mut self, now: DateTime<Utc>) -> Result<()> {
@@ -1106,8 +1153,7 @@ impl Engine {
             .iter()
             .filter(|(id, loan)| {
                 !loan.revoked
-                    && (self.lending.lost.contains(*id)
-                        || now - loan.contact.max(since) > loan_limit(loan))
+                    && (loan.lost || now - loan.contact.max(since) > loan_limit(loan))
                     && self
                         .lending
                         .checked
@@ -1117,8 +1163,22 @@ impl Engine {
             .map(|(id, _)| id.clone())
             .collect();
         for id in silent {
-            let run = self.record(&id)?;
-            let lost = self.lending.lost.contains(&id);
+            let mut run = self.record(&id)?;
+            let lost = self.lending.loans[&id].lost;
+            if lost && run.awaiting_stop {
+                // Keep the loan for a returning worker and keep every lock
+                // until it or a person confirms that the agent really stopped.
+                self.lending.checked.insert(id.clone(), now);
+                let worker = &self.lending.loans[&id].worker;
+                let message = format!(
+                    "worker {worker} lost this run; verify the agent stopped there before running reveil clear {id} --confirm-stopped"
+                );
+                if run.summary.as_deref() != Some(&message) {
+                    run.summary = Some(message);
+                    self.persist_alert(&mut run, "worker lost a pending stop", RunEvent::State)?;
+                }
+                continue;
+            }
             if self.lending.loans[&id].stop && run.controls().allows(RunAction::Interrupt) {
                 self.close_stopped(run, now)?;
                 continue;
@@ -1182,7 +1242,7 @@ impl Engine {
             loan.published = true;
             self.put_loan(id, loan.clone())?;
         }
-        let lost = self.lending.lost.contains(id);
+        let lost = loan.lost;
         if !lost && now - loan.contact <= loan_limit(&loan) {
             return Ok(());
         }

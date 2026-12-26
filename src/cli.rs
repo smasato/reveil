@@ -134,7 +134,7 @@ enum Commands {
     ///
     /// Clearing releases the task so future schedules may proceed; it does
     /// not remove the run from history.
-    Clear(RunRef),
+    Clear(ClearRunCmd),
     /// Show scheduler status: tracked runs, occupancy and config health.
     Status(StatusCmd),
     /// Monitor machines listed in fleet.json beside the configuration file.
@@ -535,6 +535,15 @@ struct RunCmd {
     /// follow the task's `workers`.
     #[usage(long, value_name = "MACHINE")]
     worker: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct ClearRunCmd {
+    #[usage(flatten)]
+    run: RunRef,
+    /// Only after verifying the agent stopped on a worker that lost its run record.
+    #[usage(long)]
+    confirm_stopped: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1176,8 +1185,13 @@ async fn execute(cli: Cli) -> Result<()> {
             dispatch(&paths, Rpc::Interrupt { run_id, expected }, json).await
         }
         Some(Commands::Clear(command)) => {
-            let (run_id, expected) = command.target()?;
-            dispatch(&paths, Rpc::Clear { run_id, expected }, json).await
+            let (run_id, expected) = command.run.target()?;
+            let request = if command.confirm_stopped {
+                Rpc::ConfirmStopped { run_id, expected }
+            } else {
+                Rpc::Clear { run_id, expected }
+            };
+            dispatch(&paths, request, json).await
         }
         Some(Commands::Wait(command)) => reports::wait(&paths, command, json).await,
         Some(Commands::Attention(cmd)) => report(json, reports::attention(&paths, cmd.all).await?),

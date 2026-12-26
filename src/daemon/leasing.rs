@@ -187,6 +187,44 @@ impl Engine {
         self.leasing.leases.get(id).map(|lease| &lease.assignment)
     }
 
+    pub(super) fn executed_elsewhere(&self, run: &RunRecord) -> bool {
+        run.worker_id.is_some() && run.worker_id != self.config.settings.worker_id
+    }
+
+    pub(super) fn origin_blocks_resume(&self, id: &str) -> bool {
+        self.leasing.leases.get(id).map_or_else(
+            || ssh::Origin::recorded(&self.paths.run_dir(id)),
+            |lease| lease.paused || lease.settled,
+        )
+    }
+
+    pub(super) fn worker_stop_summary(&self, run: &RunRecord) -> &'static str {
+        let paused = self
+            .leasing
+            .leases
+            .get(&run.id)
+            .is_some_and(|lease| lease.paused);
+        match (paused, run.awaiting_stop) {
+            (true, true) => {
+                "stop requested after losing contact with the origin; waiting for the agent to stop"
+            }
+            (true, false) => {
+                "stopped after losing contact with the origin; waiting for confirmation to resume"
+            }
+            (false, true) => "assignment ended; waiting for the agent to stop",
+            (false, false) => "agent stopped; the origin ended the assignment",
+        }
+    }
+
+    pub(super) fn confirm_agent_stop(&self, run: &mut RunRecord) {
+        if run.awaiting_stop {
+            run.awaiting_stop = false;
+            if self.origin_blocks_resume(&run.id) {
+                run.summary = Some(self.worker_stop_summary(run).into());
+            }
+        }
+    }
+
     pub(super) fn link_status(&self) -> Option<Value> {
         let link = self.config.settings.worker.as_ref()?;
         let mut runs: Vec<_> = self.leasing.leases.keys().collect();
@@ -296,11 +334,7 @@ impl Engine {
             let mut lease = self.leasing.leases[&id].clone();
             lease.paused = true;
             self.put_lease(&id, lease)?;
-            self.stop_run(run, false, false).await?;
-            let mut run = self.record(&id)?;
-            run.summary =
-                Some("stopped without contact to the origin; resumes when it answers".into());
-            self.persist(&mut run, "agent stopped for lack of contact to the origin")?;
+            self.enforce_worker_stop(run).await?;
         }
         Ok(())
     }
@@ -460,6 +494,9 @@ impl Engine {
 
     async fn obey(&mut self, id: &str, order: Order) -> Result<()> {
         let mut lease = self.leasing.leases[id].clone();
+        if lease.settled {
+            return Ok(());
+        }
         match order {
             Order::Keep if lease.paused => self.continue_paused(id, lease).await,
             Order::Keep => Ok(()),
@@ -485,32 +522,45 @@ impl Engine {
                 Ok(())
             }
             Order::Settled | Order::Revoked => {
-                // A resume may have started while the reply was in flight.
-                let mut run = self.record(id)?;
-                if run.controls().allows(RunAction::Interrupt) {
-                    run = self.stop_run(run, false, false).await?;
-                }
-                if run.awaiting_stop {
-                    return Ok(());
-                }
-                if order == Order::Revoked {
-                    self.release_leased(id, "the origin withdrew the run")?;
-                    self.drop_lease(id)
-                } else {
-                    self.release_leased(id, "the origin settled the run")?;
-                    lease.settled = true;
-                    lease.paused = false;
-                    self.put_lease(id, lease)
-                }
+                // Save the decision before touching Tern. A resume may have
+                // started in flight or the daemon may exit during the stop.
+                lease.settled = true;
+                lease.revoked = order == Order::Revoked;
+                lease.paused = false;
+                self.put_lease(id, lease)?;
+                self.enforce_worker_stop(self.record(id)?).await
             }
         }
     }
 
-    fn release_leased(&mut self, id: &str, why: &str) -> Result<()> {
-        let mut run = self.record(id)?;
+    pub(super) async fn enforce_worker_stop(&mut self, mut run: RunRecord) -> Result<()> {
+        if run.controls().allows(RunAction::Interrupt) {
+            run = self.stop_run(run, false, false).await?;
+        }
+        self.finish_settled(&mut run)
+    }
+
+    pub(super) fn finish_settled(&mut self, run: &mut RunRecord) -> Result<()> {
+        let Some(lease) = self.leasing.leases.get(&run.id) else {
+            return Ok(());
+        };
+        if !lease.settled || run.awaiting_stop {
+            return Ok(());
+        }
+        let revoked = lease.revoked;
         if !run.released && run.status.needs_recovery(run.finished_at.is_some()) {
             run.released = true;
-            self.persist(&mut run, why)?;
+            self.persist(
+                run,
+                if revoked {
+                    "the origin withdrew the run"
+                } else {
+                    "the origin settled the run"
+                },
+            )?;
+        }
+        if revoked {
+            self.drop_lease(&run.id)?;
         }
         Ok(())
     }
@@ -633,6 +683,7 @@ impl Engine {
             reported: None,
             uploaded: None,
             settled: false,
+            revoked: false,
         };
         self.atomically(|engine| {
             engine.persist(&mut run, "accepted a run delegated by the origin")?;
@@ -653,6 +704,9 @@ impl Engine {
             let lease = &self.leasing.leases[&id];
             let (settled, uploaded) = (lease.settled, lease.uploaded);
             let run = self.record(&id)?;
+            if lease.revoked || run.awaiting_stop {
+                continue;
+            }
             let directory = self.paths.run_dir(&id);
             let transcript = run
                 .native_session
@@ -665,7 +719,7 @@ impl Engine {
             if upload.running {
                 continue;
             }
-            let finished = run.finished_at.is_some() && !lease.paused && !run.awaiting_stop;
+            let finished = run.finished_at.is_some() && !lease.paused;
             let pending = finished && uploaded != Some(run.segment);
             let Some(transcript) =
                 transcript.filter(|_| pending && upload.failures < UPLOAD_ATTEMPTS)

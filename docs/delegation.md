@@ -126,11 +126,13 @@ If the run has [claimed a work item](scheduling/concurrency.md#claims-on-work-it
 
 Once the origin has found published work, or the worker has reported pushing its branch, the run counts as published for good. Deleting the branch after a merge does not make the origin repeat the work.
 
-To stop the run, use `reveil interrupt RUN_ID` on the origin. Check `reveil --json show RUN_ID` before using `reveil clear RUN_ID`. A run with `awaiting_stop: true` still holds its locks and cannot be cleared.
+To stop the run, use `reveil interrupt RUN_ID` on the origin. Check `reveil --json show RUN_ID` before using `reveil clear RUN_ID`. A run with `awaiting_stop: true` still holds its locks. `reveil lock list` shows them until the agent stops.
+
+If the worker reconnects but has lost the run record, the origin keeps waiting for confirmation. Check the worker's Tern tab and processes. **Only after you verify the agent has stopped**, run `reveil clear RUN_ID --confirm-stopped` on the origin. This releases the locks and rejects later attempts to continue that assignment. The command refuses to clear a local run or a stop the worker is still tracking.
 
 If the worker is still offline five minutes after `grace`, the origin can mark the run `interrupted` without confirmation. In that case the summary says `stop not confirmed`. Check on the worker that the agent has stopped before clearing the run, even if `awaiting_stop` is `false`. After `clear`, the origin no longer accepts the worker's result or memory for that run.
 
-You cannot manually resume a run paused for lack of contact. When the worker reconnects, it resumes the agent only if the origin confirms the assignment. Otherwise it stops and leaves the worktree for inspection. The origin does not start over runs requested with `--worker` or runs that wait for a person.
+You cannot manually resume a run paused for lack of contact. The worker interrupts new activity in a retained tab while the assignment is paused or after the origin withdraws it. When the worker reconnects, it resumes the agent only if the origin confirms the assignment. Otherwise it leaves the worktree for inspection. The origin does not start over runs requested with `--worker` or runs that wait for a person.
 
 A worker that wakes from sleep after `grace` stops its agent within a second or so. An agent could still push in that moment, so tasks that open PRs should check for an open PR of the same task before they start.
 

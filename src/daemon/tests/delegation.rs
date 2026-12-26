@@ -494,10 +494,141 @@ async fn a_shared_lock_survives_until_the_worker_confirms_interruption() {
     sync(&mut engine, 0, vec![interrupted.clone()]);
     engine.store.release_inactive_locks().unwrap();
     assert_eq!(engine.store.lock("ui").unwrap().unwrap().run_id, run.id);
+    let locks = engine.command(Command::LockList).await.unwrap();
+    assert_eq!(locks["locks"][0]["run_id"], run.id);
+    let other = holding(&mut engine, &task, "other", &[]);
+    let other = active_run(&mut engine, &other);
+    let take = Command::LockAcquire {
+        name: "ui".into(),
+        run_id: other.id,
+    };
+    assert_eq!(
+        engine.command(take.clone()).await.unwrap()["acquired"],
+        false
+    );
     interrupted.awaiting_stop = false;
     sync(&mut engine, 0, vec![interrupted]);
     engine.store.release_inactive_locks().unwrap();
     assert!(engine.store.lock("ui").unwrap().is_none());
+    assert_eq!(
+        engine.command(Command::LockList).await.unwrap()["locks"],
+        json!([])
+    );
+    assert_eq!(engine.command(take).await.unwrap()["acquired"], true);
+}
+
+#[tokio::test]
+async fn a_lost_pending_stop_requires_confirmation_and_still_accepts_a_late_stop() {
+    for manual in [true, false] {
+        let (_root, mut engine, task) = origin();
+        let run = lent(&mut engine, &task);
+        engine
+            .command(Command::LockAcquire {
+                name: "ui".into(),
+                run_id: run.id.clone(),
+            })
+            .await
+            .unwrap();
+        engine
+            .command(Command::Interrupt {
+                run_id: run.id.clone(),
+                expected: None,
+            })
+            .await
+            .unwrap();
+        let mut stopping = Progress {
+            status: RunStatus::Interrupted,
+            awaiting_stop: true,
+            finished_at: Some(Utc::now()),
+            ..working(&run)
+        };
+        let confirm = Command::ConfirmStopped {
+            run_id: run.id.clone(),
+            expected: None,
+        };
+        let clear = Command::Clear {
+            run_id: run.id.clone(),
+            expected: None,
+        };
+        sync(&mut engine, 0, vec![stopping.clone()]);
+        assert!(
+            engine.command(confirm.clone()).await.is_err(),
+            "worker still knows the run"
+        );
+        sync(&mut engine, 0, vec![]);
+        engine.check_silent_workers(Utc::now()).unwrap();
+        let mut restarted = engine_for(engine.paths.clone(), (*engine.config).clone());
+        restarted.recover().await.unwrap();
+        let pending = restarted.record(&run.id).unwrap();
+        assert!(pending.awaiting_stop && !pending.released);
+        assert!(pending.summary.unwrap().contains("--confirm-stopped"));
+        assert!(restarted.command(clear.clone()).await.is_err());
+        assert_eq!(restarted.store.locks().unwrap()[0].run_id, run.id);
+        assert!(restarted.store.blocking(&task.id, None).unwrap().is_some());
+        if manual {
+            let cleared = restarted.command(confirm.clone()).await.unwrap();
+            assert_eq!(cleared["released"], true);
+            assert_eq!(cleared["awaiting_stop"], false);
+            assert_eq!(
+                sync(&mut restarted, 0, vec![working(&run)]).orders[&run.id],
+                Order::Revoked
+            );
+        } else {
+            sync(&mut restarted, 0, vec![stopping.clone()]);
+            assert!(restarted.command(confirm.clone()).await.is_err());
+            stopping.awaiting_stop = false;
+            sync(&mut restarted, 0, vec![stopping]);
+            restarted.command(clear).await.unwrap();
+        }
+        assert!(restarted.command(confirm).await.is_err());
+        assert!(restarted.store.locks().unwrap().is_empty());
+        assert!(restarted.store.blocking(&task.id, None).unwrap().is_none());
+        assert_eq!(runs_of(&restarted, &task).len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn an_unsubmitted_timeout_requeues_only_after_the_worker_confirms_the_stop() {
+    let (_root, mut engine, task) = origin();
+    let run = engine.enqueue(&task, Utc::now(), false).unwrap();
+    sync(&mut engine, 1, vec![]).assignment.unwrap();
+    let mut timeout = Progress {
+        status: RunStatus::TimedOut,
+        prompt_submitted: false,
+        saw_activity: false,
+        awaiting_stop: true,
+        finished_at: Some(Utc::now()),
+        ..working(&run)
+    };
+    sync(&mut engine, 0, vec![timeout.clone()]);
+    assert_eq!(runs_of(&engine, &task).len(), 1);
+    assert!(engine.record(&run.id).unwrap().awaiting_stop);
+    timeout.awaiting_stop = false;
+    let now = Utc::now();
+    let result = engine
+        .worker_sync(request(1, vec![timeout.clone()]), now)
+        .unwrap();
+    assert_eq!(result.orders[&run.id], Order::Revoked);
+    assert!(result.assignment.is_none());
+    let old = engine.record(&run.id).unwrap();
+    assert!(old.released && !old.awaiting_stop);
+    sync(&mut engine, 0, vec![timeout]);
+    assert_eq!(queued_tasks(&engine), [task.id.as_str()]);
+    let expiry = now + TimeDelta::minutes(30);
+    assert!(
+        engine
+            .worker_sync(request(1, vec![]), expiry - TimeDelta::seconds(1))
+            .unwrap()
+            .assignment
+            .is_none()
+    );
+    let next = engine
+        .worker_sync(request(1, vec![]), expiry)
+        .unwrap()
+        .assignment
+        .unwrap();
+    assert_ne!(next.run.id, run.id);
+    assert_eq!(next.run.task_id, task.id);
 }
 
 #[tokio::test]
@@ -1260,6 +1391,110 @@ async fn running_assignment(engine: &mut Engine, task: &Task, name: &str) -> Run
     let mut run = engine.record(&id).unwrap();
     run.worktree = Some(task.repo.clone());
     working_run(engine, run)
+}
+
+#[tokio::test]
+async fn a_paused_worker_reports_stop_delivery_and_blocks_new_turns_in_the_retained_tab() {
+    let (root, mut engine, task) = worker();
+    let mut run = running_assignment(&mut engine, &task, "review").await;
+    run.target = Some(tern_tab(&engine, root.path(), &run, 1, &[]));
+    engine
+        .persist(&mut run, "running in the worker tab")
+        .unwrap();
+    let state = tern_state(root.path());
+    std::fs::write(state.join("down"), "").unwrap();
+    Arc::make_mut(&mut engine.config).settings.worker = None;
+    engine
+        .link_tick(Utc::now() + TimeDelta::seconds(GRACE + 1))
+        .await
+        .unwrap();
+    let failed = engine.record(&run.id).unwrap();
+    assert!(failed.awaiting_stop && !failed.interrupt_sent);
+    assert!(
+        failed
+            .summary
+            .unwrap()
+            .contains("interrupt delivery failed")
+    );
+    assert_eq!(engine.slots().unwrap(), 1);
+    std::fs::remove_file(state.join("down")).unwrap();
+    engine
+        .apply_observation(&run.id, native("working"))
+        .await
+        .unwrap();
+    let waiting = engine.record(&run.id).unwrap();
+    assert!(waiting.awaiting_stop && waiting.interrupt_sent);
+    assert!(waiting.summary.unwrap().contains("stop requested"));
+    engine
+        .apply_observation(&run.id, native("idle"))
+        .await
+        .unwrap();
+    let stopped = engine.record(&run.id).unwrap();
+    assert!(!stopped.awaiting_stop);
+    assert!(
+        stopped
+            .summary
+            .unwrap()
+            .contains("stopped after losing contact")
+    );
+    assert_eq!(engine.status().unwrap()["runs"][0]["resume_blocked"], true);
+    engine
+        .apply_observation(&run.id, native("working"))
+        .await
+        .unwrap();
+    let refused = engine.record(&run.id).unwrap();
+    assert_eq!(refused.segment, run.segment);
+    assert_eq!(refused.status, RunStatus::Interrupted);
+    assert!(refused.awaiting_stop && refused.interrupt_sent);
+    assert_eq!(
+        std::fs::read_to_string(state.join("panes/101/input")).unwrap(),
+        "keys Escape\nkeys Escape\n"
+    );
+}
+
+#[tokio::test]
+async fn withdrawal_survives_restart_before_the_stop_is_confirmed() {
+    for order in [Order::Revoked, Order::Settled] {
+        let (root, mut engine, task) = worker();
+        let mut run = running_assignment(&mut engine, &task, "review").await;
+        run.target = Some(tern_tab(&engine, root.path(), &run, 1, &[]));
+        engine.persist(&mut run, "live worker tab").unwrap();
+        engine
+            .synced(Utc::now(), Ok(answer(&run.id, order)))
+            .await
+            .unwrap();
+        let stopping = engine.record(&run.id).unwrap();
+        assert!(stopping.awaiting_stop && !stopping.released);
+        let mut restarted = engine_for(engine.paths.clone(), (*engine.config).clone());
+        restarted.recover_leases().unwrap();
+        assert!(restarted.origin_blocks_resume(&run.id));
+        restarted
+            .synced(Utc::now(), Ok(answer(&run.id, Order::Keep)))
+            .await
+            .unwrap();
+        // The stand-in reports idle to the command, before another sync.
+        let error = restarted
+            .command(Command::Resume {
+                run_id: run.id.clone(),
+                expected: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("confirmation from the origin"),
+            "{error:#}"
+        );
+        let stopped = restarted.record(&run.id).unwrap();
+        assert!(stopped.released && !stopped.awaiting_stop);
+        assert_eq!(restarted.leased(&run.id).is_none(), order == Order::Revoked);
+        restarted
+            .apply_observation(&run.id, native("blocked"))
+            .await
+            .unwrap();
+        let refused = restarted.record(&run.id).unwrap();
+        assert_eq!(refused.segment, run.segment);
+        assert!(refused.released && refused.awaiting_stop && refused.interrupt_sent);
+    }
 }
 
 #[tokio::test]

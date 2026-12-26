@@ -629,6 +629,79 @@ async fn partial_config_start_reports_the_bad_task_and_keeps_the_good_one_availa
 }
 
 #[tokio::test]
+async fn clear_requires_explicit_confirmation_for_a_lost_worker_stop() {
+    let f = Fixture::new();
+    let mut store = Store::open(&f.paths.database).unwrap();
+    for (id, worker) in [("lost", Some("studio")), ("local", None)] {
+        let mut run = Fixture::run(id, "interrupted", false);
+        run.worker_id = worker.map(String::from);
+        run.awaiting_stop = true;
+        store
+            .save(&run, "pending stop from an older daemon")
+            .unwrap();
+    }
+    let _daemon = f.start().await;
+    assert_eq!(
+        f.json(&["clear", "lost"], 1)["error"]["code"],
+        "daemon_rejected"
+    );
+    assert_eq!(
+        f.json(&["clear", "local", "--confirm-stopped"], 1)["error"]["code"],
+        "daemon_rejected"
+    );
+    assert_eq!(
+        f.json(
+            &["clear", "lost", "--confirm-stopped", "--if-segment", "0"],
+            1
+        )["error"]["code"],
+        "state_changed"
+    );
+    assert!(store.get("lost").unwrap().unwrap().awaiting_stop);
+    let cleared = f.json(
+        &["clear", "lost", "--confirm-stopped", "--if-segment", "1"],
+        0,
+    );
+    assert_eq!(cleared["released"], true);
+    assert_eq!(cleared["awaiting_stop"], false);
+    assert!(store.get("local").unwrap().unwrap().awaiting_stop);
+}
+
+#[tokio::test]
+async fn attention_and_resume_agree_after_the_origin_withdraws_a_run() {
+    let f = Fixture::new();
+    let mut run = Fixture::run("withdrawn", "interrupted", false);
+    run.worktree = Some(f._root.path().to_owned());
+    run.native_session = Some(
+        serde_json::from_value(json!({"source":"tern","agent":"omp","kind":"id","value":"s"}))
+            .unwrap(),
+    );
+    let dir = f.paths.run_dir(&run.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("origin.json"),
+        r#"{"destination":"mini","shared_locks":[]}"#,
+    )
+    .unwrap();
+    Store::open(&f.paths.database)
+        .unwrap()
+        .save(&run, "withdrawn")
+        .unwrap();
+    let _daemon = f.start().await;
+    assert_eq!(
+        f.json(&["attention"], 0)[0]["available_actions"],
+        json!(["clear"])
+    );
+    assert_eq!(
+        f.json(&["show", "withdrawn"], 0)["run"]["resume_blocked"],
+        true
+    );
+    assert_eq!(
+        f.json(&["resume", "withdrawn"], 1)["error"]["code"],
+        "daemon_rejected"
+    );
+}
+
+#[tokio::test]
 async fn stale_commands_do_not_mutate_a_later_segment_and_preview_never_enqueues() {
     let fixture = Fixture::new();
     fixture.save("r", "failed", false);

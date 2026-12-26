@@ -150,6 +150,27 @@ fn run_completion_filters_by_command_and_lock_owner() {
     ] {
         assert_choices(dir.path(), line, &expected);
     }
+    let run_dir = dir.path().join("runs/xyz");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::write(
+        run_dir.join("origin.json"),
+        r#"{"destination":"mini","shared_locks":[]}"#,
+    )
+    .unwrap();
+    assert_choices(dir.path(), "reveil resume ", &[]);
+    let db = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+    db.execute_batch(
+        "INSERT INTO leases (run_id, assignment, grace_secs, contact, paused, settled)
+        VALUES ('xyz', '{}', 60, 0, 1, 0);
+        UPDATE runs SET worker_id='studio' WHERE id='stopping';",
+    )
+    .unwrap();
+    assert_choices(dir.path(), "reveil clear --confirm-stopped ", &["stopping"]);
+    assert_choices(dir.path(), "reveil resume ", &[]);
+    db.execute_batch("UPDATE leases SET paused=0").unwrap();
+    assert_choices(dir.path(), "reveil resume ", &["xyz"]);
+    db.execute_batch("UPDATE leases SET settled=1").unwrap();
+    assert_choices(dir.path(), "reveil resume ", &[]);
     let missing = dir.path().join("missing");
     let line = format!("reveil clear --state-dir={} ab", dir.path().display());
     assert_eq!(

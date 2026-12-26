@@ -156,6 +156,7 @@ fn method(command: &Command) -> &'static str {
         Command::Resume { .. } | Command::ResumeWithMessage { .. } => "resume",
         Command::Interrupt { .. } => "interrupt",
         Command::Clear { .. } => "clear",
+        Command::ConfirmStopped { .. } => "clear --confirm-stopped",
         Command::History { .. } | Command::HistoryPage(_) => "history",
         Command::ShowPage(_) => "show",
         Command::Reload => "reload",
