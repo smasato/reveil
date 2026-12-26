@@ -148,7 +148,7 @@ fn method(command: &Command) -> &'static str {
         | Command::RunOnce { .. }
         | Command::RunOn { .. } => "run",
         Command::WorkerSync(_) => "worker sync",
-        Command::WorkerSessions { .. } => "worker sessions",
+        Command::InstallWorkerSessions { .. } => "worker sessions",
         Command::RunPreview { .. } => "run --dry-run",
         Command::RunState { .. } => "wait",
         Command::Resume { .. } | Command::ResumeWithMessage { .. } => "resume",

@@ -1117,13 +1117,35 @@ impl Commands {
 async fn execute(cli: Cli) -> Result<()> {
     let json = cli.json;
     // The agent of a lent run asks about its task where the task lives.
-    if cli.config.is_none()
-        && cli.state_dir.is_none()
-        && let Some(command) = &cli.command
+    if let Some(command) = &cli.command
+        && (matches!(command, Commands::Claim(_) | Commands::Lock(_))
+            || (cli.config.is_none() && cli.state_dir.is_none()))
         && let Some(origin) = crate::ssh::Origin::current()?
         && command.belongs_to(&origin)
     {
-        return origin.forward(std::env::args().skip(1)).await;
+        // A local path must neither select a different lock database nor
+        // travel to the origin. Environment defaults are not part of argv.
+        let mut args = std::env::args_os().skip(1);
+        let mut options = true;
+        let mut forwarded = Vec::new();
+        while let Some(word) = args.next() {
+            if options {
+                if word == "--config" || word == "--state-dir" {
+                    args.next();
+                    continue;
+                }
+                if word.as_encoded_bytes().starts_with(b"--config=")
+                    || word.as_encoded_bytes().starts_with(b"--state-dir=")
+                {
+                    continue;
+                }
+                options = word != "--";
+            }
+            forwarded.push(word.into_string().map_err(|_| {
+                CommandError::new(ErrorCode::InvalidArguments, "SSH requires UTF-8 arguments")
+            })?);
+        }
+        return origin.forward(forwarded.into_iter()).await;
     }
     let paths = Paths::new(cli.config, cli.state_dir).wrap_err("resolve configuration paths")?;
     match cli.command {

@@ -22,8 +22,6 @@ const UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 /// An upload the origin keeps refusing must not hold a settled run forever.
 const UPLOAD_ATTEMPTS: u32 = 5;
 const MAX_REPLY_BYTES: u64 = 32 << 20;
-/// A larger report travels as its summary and status alone.
-const MAX_REPORT_BYTES: u64 = 512 * 1024;
 
 pub(super) const PENDING: &str = "pending-candidates.json";
 
@@ -307,7 +305,7 @@ impl Engine {
         Ok(())
     }
 
-    fn sync_request(&self, link: &Link, now: DateTime<Utc>) -> Result<Request> {
+    pub(super) fn sync_request(&self, link: &Link, now: DateTime<Utc>) -> Result<Request> {
         let mut runs = Vec::new();
         let mut taken = 0;
         for (id, lease) in &self.leasing.leases {
@@ -391,6 +389,10 @@ impl Engine {
         self.leasing.error = None;
         self.leasing.contact = Some(sent_at);
         self.leasing.refused.clear();
+        if let Some((id, reason)) = reply.refusal {
+            self.leasing.refused.insert(id, reason);
+            self.leasing.attempted = None;
+        }
         self.store.touch_leases(sent_at)?;
         for lease in self.leasing.leases.values_mut() {
             lease.contact = sent_at;
@@ -682,7 +684,8 @@ fn progress(run: &RunRecord, lease: &Lease) -> Result<Progress> {
             RunStatus::Success | RunStatus::NoChanges | RunStatus::Attention | RunStatus::Failed
         );
     let report = if reported
-        && std::fs::metadata(&run.result_path).is_ok_and(|meta| meta.len() <= MAX_REPORT_BYTES)
+        && std::fs::metadata(&run.result_path)
+            .is_ok_and(|meta| meta.len() <= report::MAX_REPORT_BYTES)
     {
         Some(std::fs::read_to_string(&run.result_path)?)
     } else {

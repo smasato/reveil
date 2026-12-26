@@ -193,6 +193,10 @@ pub struct Reply {
     pub grace_secs: u64,
     pub orders: BTreeMap<String, Order>,
     pub assignment: Option<Box<Assignment>>,
+    /// The origin's CLI could not deliver the assignment. Return the run ID
+    /// and the reason through the same channel as a worker-side refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<(String, String)>,
     /// Files the assignment's prompt relies on. Filled by the CLI, which is
     /// not bound by the size of one daemon reply.
     #[serde(default)]

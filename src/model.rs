@@ -697,10 +697,10 @@ pub enum Command {
     /// One exchange with a worker: its state for the runs it holds, and the
     /// next run for it.
     WorkerSync(Box<delegation::Request>),
-    /// A worker's conversation files for `run_id` are in the run directory;
-    /// `transcript` is relative to it.
-    WorkerSessions {
+    /// Install a staged conversation only after validating its transcript.
+    InstallWorkerSessions {
         run_id: String,
+        upload: String,
         transcript: PathBuf,
     },
     RunPreview {

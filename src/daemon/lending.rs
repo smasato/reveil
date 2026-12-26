@@ -557,6 +557,7 @@ impl Engine {
             grace_secs,
             orders,
             assignment: assignment.map(Box::new),
+            refusal: None,
             files: Vec::new(),
         })
     }
@@ -1162,31 +1163,75 @@ impl Engine {
         )
     }
 
-    /// The conversation of a lent run arrived in its run directory.
-    pub(super) fn adopt_sessions(&mut self, id: &str, transcript: &Path) -> Result<Value> {
+    /// Serialize installation with the database update. The CLI may lose its
+    /// connection, so it never owns the previous copy of the conversation.
+    pub(super) fn adopt_sessions(
+        &mut self,
+        id: &str,
+        upload: &str,
+        transcript: &Path,
+    ) -> Result<Value> {
         let mut run = self.record(id)?;
         if run.worker_id.is_none() || run.worker_id == self.config.settings.worker_id {
-            return Err(invalid(format!("run {id} was not lent to a worker")));
+            return Err(invalid(format!("run {id} was not delegated to a worker")));
         }
-        let safe = transcript
-            .components()
-            .all(|part| matches!(part, std::path::Component::Normal(_)));
-        let path = self.paths.run_dir(id).join(transcript);
-        if !safe || !path.is_file() {
+        if ulid::Ulid::from_string(upload).is_err() {
+            return Err(invalid("invalid conversation upload ID"));
+        }
+        let directory = self.paths.run_dir(id);
+        let incoming = directory.join(format!(".sessions-{upload}"));
+        let mut staged = incoming.clone();
+        let safe = transcript.starts_with("sessions")
+            && transcript.components().all(|part| {
+                let std::path::Component::Normal(name) = part else {
+                    return false;
+                };
+                staged.push(name);
+                !staged.is_symlink()
+            });
+        if !safe || !staged.is_file() {
             return Err(invalid(format!(
                 "run {id} has no conversation {}",
                 transcript.display()
             )));
         }
+        let sessions = directory.join("sessions");
+        let previous = directory.join(format!(".previous-{upload}"));
+        let replacing = sessions.try_exists()?;
+        if replacing {
+            std::fs::rename(&sessions, &previous)?;
+        }
+        let restore = || -> Result<()> {
+            if replacing {
+                std::fs::rename(&previous, &sessions).wrap_err_with(|| {
+                    format!("restore conversation from {}", previous.display())
+                })?;
+            }
+            Ok(())
+        };
+        let incoming_sessions = incoming.join("sessions");
+        if let Err(error) = std::fs::rename(&incoming_sessions, &sessions) {
+            restore()?;
+            return Err(error.into());
+        }
         run.native_session = Some(NativeSession {
             source: "reveil:omp".into(),
             agent: "omp".into(),
             kind: "path".into(),
-            value: path.to_string_lossy().into_owned(),
+            value: directory.join(transcript).to_string_lossy().into_owned(),
         });
         // Not a state transition: keep the revision other checks compare.
-        self.store
-            .save(&run, "conversation received from the run's worker")?;
+        if let Err(error) = self
+            .store
+            .save(&run, "conversation received from the run's worker")
+        {
+            std::fs::rename(&sessions, incoming_sessions)?;
+            restore()?;
+            return Err(error);
+        }
+        if replacing && let Err(error) = std::fs::remove_dir_all(&previous) {
+            tracing::warn!(run = id, %error, "cannot remove previous conversation");
+        }
         self.budgets.invalidate(&run.task_id);
         Ok(json!({"id": id, "received": true}))
     }

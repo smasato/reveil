@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 use std::net::Ipv6Addr;
 use std::path::Path;
 
-const MAX_REPORT_BYTES: u64 = 1024 * 1024;
+pub(super) const MAX_REPORT_BYTES: u64 = 1024 * 1024;
 const MAX_MEMORY_BYTES: usize = 4096;
 pub(super) const MAX_KEY_BYTES: usize = 128;
 const MAX_REASON_CHARS: usize = 240;

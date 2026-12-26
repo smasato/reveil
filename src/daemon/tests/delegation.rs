@@ -473,6 +473,32 @@ async fn an_interruption_reaches_the_agent_through_its_worker() {
 }
 
 #[tokio::test]
+async fn a_shared_lock_survives_until_the_worker_confirms_interruption() {
+    let (_root, mut engine, task) = origin();
+    let run = lent(&mut engine, &task);
+    engine
+        .command(Command::LockAcquire {
+            name: "ui".into(),
+            run_id: run.id.clone(),
+        })
+        .await
+        .unwrap();
+    let mut interrupted = Progress {
+        status: RunStatus::Interrupted,
+        awaiting_stop: true,
+        finished_at: Some(Utc::now()),
+        ..working(&run)
+    };
+    sync(&mut engine, 0, vec![interrupted.clone()]);
+    engine.store.release_inactive_locks().unwrap();
+    assert_eq!(engine.store.lock("ui").unwrap().unwrap().run_id, run.id);
+    interrupted.awaiting_stop = false;
+    sync(&mut engine, 0, vec![interrupted]);
+    engine.store.release_inactive_locks().unwrap();
+    assert!(engine.store.lock("ui").unwrap().is_none());
+}
+
+#[tokio::test]
 async fn interrupting_an_approval_waits_for_the_worker_to_confirm_the_stop() {
     let (_root, mut engine, task) = origin();
     let run = lent(&mut engine, &task);
@@ -987,8 +1013,111 @@ fn answer(id: &str, order: Order) -> Box<Reply> {
         grace_secs: GRACE as u64,
         orders: BTreeMap::from([(id.to_owned(), order)]),
         assignment: None,
+        refusal: None,
         files: Vec::new(),
     })
+}
+
+#[tokio::test]
+async fn the_worker_cannot_create_a_second_claim_or_shared_lock_locally() {
+    let (_root, mut engine, task) = worker();
+    let mut reply = handover(&task);
+    let assignment = reply.assignment.as_mut().unwrap();
+    assignment.shared_locks.push("ui".into());
+    let id = assignment.run.id.clone();
+    engine.synced(Utc::now(), Ok(reply)).await.unwrap();
+    let error = engine.claim("issue:1", &id, None, None).unwrap_err();
+    assert!(error.to_string().contains("on the origin"));
+    assert!(engine.store.claim("issue:1").unwrap().is_none());
+    let acquire = |name: &str| Command::LockAcquire {
+        name: name.into(),
+        run_id: id.clone(),
+    };
+    let error = engine.command(acquire("ui")).await.unwrap_err();
+    assert!(error.to_string().contains("on the origin"));
+    assert!(engine.store.lock("ui").unwrap().is_none());
+    assert_eq!(
+        engine.command(acquire("local")).await.unwrap()["acquired"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn accepted_reports_up_to_one_mib_keep_artifacts_and_context_on_the_origin() {
+    for bytes in [512 * 1024 + 1, 1024 * 1024] {
+        let (_root, mut origin, task) = origin();
+        let (_checkout, mut worker, local) = worker();
+        let run = origin.enqueue(&task, Utc::now(), false).unwrap();
+        let mut reply = sync(&mut origin, 1, vec![]);
+        reply.assignment.as_mut().unwrap().task.repo = local.repo;
+        worker
+            .synced(Utc::now(), Ok(Box::new(reply)))
+            .await
+            .unwrap();
+        let mut copy = worker.record(&run.id).unwrap();
+        let text = r#"{"outcome":"success","summary":"done","artifacts":["https://example.org/pr/1"],"memory":{"decision":"keep"}} "#;
+        let mut padded = String::with_capacity(bytes);
+        padded.push_str(text);
+        padded.extend(std::iter::repeat_n(' ', bytes - text.len()));
+        std::fs::write(&copy.result_path, &padded).unwrap();
+        let report = read_result(&copy.result_path).unwrap();
+        let stamp = file_stamp(&copy.result_path).unwrap();
+        worker
+            .commit_report(&mut copy, report, stamp, Utc::now(), Reporter::Here)
+            .unwrap();
+        let request = worker
+            .sync_request(worker.config.settings.worker.as_ref().unwrap(), Utc::now())
+            .unwrap();
+        assert_eq!(request.runs[0].report.as_ref().unwrap().len(), bytes);
+        let reply = origin.worker_sync(request, Utc::now()).unwrap();
+        assert_eq!(reply.orders[&run.id], Order::Settled);
+        assert_eq!(
+            origin.record(&run.id).unwrap().artifacts,
+            ["https://example.org/pr/1"]
+        );
+        assert_eq!(
+            origin
+                .store
+                .task_memory(&task)
+                .unwrap()
+                .unwrap()
+                .memory
+                .decision,
+            "keep"
+        );
+        if bytes == 1024 * 1024 {
+            std::fs::write(&copy.result_path, padded + " ").unwrap();
+            assert!(
+                read_result(&copy.result_path)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("exceeds 1 MiB")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn undeliverable_files_return_the_assignment_without_starting_it() {
+    let (_root, mut origin, task) = origin();
+    let (_checkout, mut worker, _) = worker();
+    let run = origin.enqueue(&task, Utc::now(), false).unwrap();
+    let mut reply = sync(&mut origin, 1, vec![]);
+    let id = reply.assignment.take().unwrap().run.id;
+    reply.refusal = Some((id.clone(), "cannot send shared files".into()));
+    worker
+        .synced(Utc::now(), Ok(Box::new(reply)))
+        .await
+        .unwrap();
+    let request = worker
+        .sync_request(worker.config.settings.worker.as_ref().unwrap(), Utc::now())
+        .unwrap();
+    assert_eq!(request.refused[&id], "cannot send shared files");
+    assert!(worker.store.get(&id).unwrap().is_none());
+    origin.worker_sync(request, Utc::now()).unwrap();
+    let record = origin.record(&run.id).unwrap();
+    assert!(record.released && record.status == RunStatus::Cancelled);
 }
 
 #[tokio::test]

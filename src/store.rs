@@ -996,7 +996,7 @@ impl Store {
         self.conn
             .execute(
                 "DELETE FROM locks WHERE NOT EXISTS (SELECT 1 FROM runs WHERE id = locks.run_id
-                                                      AND status IN ('starting', 'working'))",
+                                                      AND (status IN ('starting', 'working') OR awaiting_stop = 1))",
                 [],
             )
             .wrap_err("release inactive locks")

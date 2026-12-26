@@ -35,8 +35,19 @@ pub(super) async fn sync(paths: &Paths) -> Result<()> {
     })?;
     let value = ipc::call(paths, Command::WorkerSync(Box::new(request))).await?;
     let mut reply: Reply = serde_json::from_value(value).wrap_err("unexpected daemon reply")?;
-    if reply.assignment.is_some() {
-        reply.files = shared_files(&paths.config)?;
+    if let Some(assignment) = &reply.assignment {
+        match shared_files(&paths.config) {
+            Ok(files) => reply.files = files,
+            Err(error) => {
+                // Preserve acknowledgements for other runs. The worker returns
+                // this refusal on its next exchange, just as for a failed checkout.
+                reply.refusal = Some((
+                    assignment.run.id.clone(),
+                    format!("cannot send shared files: {error:#}"),
+                ));
+                reply.assignment = None;
+            }
+        }
     }
     outln!("{}", serde_json::to_string(&reply)?);
     Ok(())
@@ -95,7 +106,8 @@ pub(super) async fn sessions(paths: &Paths, run_id: &str, transcript: PathBuf) -
     .await?;
     let directory = paths.run_dir(run_id);
     private_dir(&directory)?;
-    let incoming = directory.join(format!(".sessions-{}", std::process::id()));
+    let upload = ulid::Ulid::generate().to_string();
+    let incoming = directory.join(format!(".sessions-{upload}"));
     private_dir(&incoming)?;
     let unpacked = async {
         let status = tokio::process::Command::new("/usr/bin/tar")
@@ -109,26 +121,19 @@ pub(super) async fn sessions(paths: &Paths, run_id: &str, transcript: PathBuf) -
         if !status.success() {
             bail!("the conversation archive is incomplete");
         }
-        let sessions = directory.join("sessions");
-        let previous = incoming.join("previous");
-        if sessions.exists() {
-            std::fs::rename(&sessions, &previous)?;
-        }
-        std::fs::rename(incoming.join("sessions"), &sessions)
-            .wrap_err("the archive holds no conversation")
+        ipc::call(
+            paths,
+            Command::InstallWorkerSessions {
+                run_id: run_id.to_owned(),
+                upload,
+                transcript,
+            },
+        )
+        .await
     }
     .await;
     std::fs::remove_dir_all(&incoming)?;
-    unpacked?;
-    let value = ipc::call(
-        paths,
-        Command::WorkerSessions {
-            run_id: run_id.to_owned(),
-            transcript,
-        },
-    )
-    .await?;
-    outln!("{value}");
+    outln!("{}", unpacked?);
     Ok(())
 }
 

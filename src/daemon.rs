@@ -4068,9 +4068,11 @@ impl Engine {
             Command::WorkerSync(request) => Ok(serde_json::to_value(
                 self.worker_sync(*request, Utc::now())?,
             )?),
-            Command::WorkerSessions { run_id, transcript } => {
-                self.adopt_sessions(&run_id, &transcript)
-            }
+            Command::InstallWorkerSessions {
+                run_id,
+                upload,
+                transcript,
+            } => self.adopt_sessions(&run_id, &upload, &transcript),
             Command::Resume { run_id, expected } => {
                 let run = self
                     .checked_run(&run_id, RunAction::Resume, expected)
@@ -4109,6 +4111,12 @@ impl Engine {
             }
             Command::LockAcquire { name, run_id } => {
                 check_lock_name(&name)?;
+                if self
+                    .leased(&run_id)
+                    .is_some_and(|a| a.shared_locks.contains(&name))
+                {
+                    bail!("delegated run {run_id} must acquire lock {name} on the origin");
+                }
                 let run = self.record(&run_id)?;
                 if !run.status.holds_slot() {
                     bail!(
@@ -4229,6 +4237,9 @@ impl Engine {
             .is_some_and(|note| note.len() > MAX_CLAIM_NOTE)
         {
             bail!("the note of a claim is limited to {MAX_CLAIM_NOTE} bytes");
+        }
+        if self.leased(run_id).is_some() {
+            bail!("delegated run {run_id} must claim work on the origin");
         }
         let run = self.record(run_id)?;
         if !run.status.holds_slot() {

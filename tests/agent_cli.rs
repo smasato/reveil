@@ -149,6 +149,203 @@ async fn fleet_reports_unavailable_workers_and_keeps_run_details_local() {
     assert_eq!(wrong["summary"]["recovery"], 0);
 }
 
+#[test]
+fn delegated_claims_and_shared_locks_ignore_local_path_overrides() {
+    let f = Fixture::new();
+    let origin = f._root.path().join("origin.json");
+    std::fs::write(
+        &origin,
+        r#"{"destination":"mini","binary":null,"shared_locks":["ui"]}"#,
+    )
+    .unwrap();
+    for args in [
+        &[
+            "claim",
+            "acquire",
+            "issue:1",
+            "--run",
+            "run",
+            "--note",
+            "keep this",
+        ][..],
+        &["claim", "release", "issue:1", "--run", "run"],
+        &["claim", "list", "--abandoned"],
+        &["lock", "acquire", "ui", "--run", "run"],
+        &["lock", "release", "ui", "--run", "run"],
+    ] {
+        for explicit in [true, false] {
+            let mut cli = if explicit {
+                f.cli()
+            } else {
+                let mut cli = Command::new(env!("CARGO_BIN_EXE_reveil"));
+                cli.env_clear()
+                    .env("HOME", f._root.path())
+                    .env("REVEIL_CONFIG", &f.paths.config)
+                    .env("REVEIL_STATE_DIR", &f.paths.state_dir);
+                cli
+            };
+            let output = cli
+                .env("REVEIL_ORIGIN", &origin)
+                .env("REVEIL_SSH", "/bin/echo")
+                .arg("--json")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                text.contains("mini exec") && text.contains("--json"),
+                "{text}"
+            );
+            assert!(!text.contains(f._root.path().to_str().unwrap()), "{text}");
+            for arg in args {
+                assert!(text.contains(arg), "{text}");
+            }
+        }
+    }
+    let output = f
+        .cli()
+        .env("REVEIL_ORIGIN", &origin)
+        .env("REVEIL_SSH", "/usr/bin/false")
+        .args(["claim", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "no fallback to the worker's empty claim list"
+    );
+    let output = f
+        .cli()
+        .env("REVEIL_ORIGIN", origin)
+        .env("REVEIL_SSH", "/bin/echo")
+        .args(["lock", "acquire", "local-only", "--run", "run"])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "a local lock must not go to the origin"
+    );
+}
+
+#[tokio::test]
+async fn worker_sessions_replace_the_previous_copy_only_after_adoption() {
+    let f = Fixture::new();
+    f.paths.ensure_state().unwrap();
+    let id = ulid::Ulid::generate().to_string();
+    let mut run = Fixture::run(&id, "failed", false);
+    run.worker_id = Some("studio".into());
+    Store::open(&f.paths.database)
+        .unwrap()
+        .save(&run, "delegated")
+        .unwrap();
+    let sessions = f.paths.run_dir(&id).join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(sessions.join("old"), "original").unwrap();
+    let upload = f._root.path().join("upload");
+    std::fs::create_dir_all(upload.join("sessions")).unwrap();
+    std::fs::write(upload.join("sessions/new"), "replacement").unwrap();
+    std::fs::write(upload.join("unrelated"), "not a session").unwrap();
+    let _daemon = f.start().await;
+    let send = |entry: &str, transcript: &str| {
+        let mut archive = Command::new("/usr/bin/tar")
+            .arg("-czf")
+            .arg("-")
+            .arg("-C")
+            .arg(&upload)
+            .arg(entry)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = f
+            .cli()
+            .args(["worker", "sessions", &id, "--transcript", transcript])
+            .stdin(archive.stdout.take().unwrap())
+            .output()
+            .unwrap();
+        assert!(archive.wait().unwrap().success());
+        output
+    };
+    let original = || {
+        assert_eq!(
+            std::fs::read_to_string(sessions.join("old")).unwrap(),
+            "original"
+        )
+    };
+    for (entry, transcript) in [
+        ("unrelated", "sessions/new"),
+        ("sessions", "sessions/missing"),
+        ("sessions", "sessions/../sessions/new"),
+    ] {
+        assert!(!send(entry, transcript).status.success());
+        original();
+    }
+    let db = rusqlite::Connection::open(&f.paths.database).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_install BEFORE UPDATE ON runs
+                      BEGIN SELECT RAISE(ABORT, 'cannot save conversation'); END;",
+    )
+    .unwrap();
+    let failed = send("sessions", "sessions/new");
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("cannot save conversation"),
+        "{failed:?}"
+    );
+    original();
+    db.execute_batch("DROP TRIGGER fail_install").unwrap();
+    let installed = send("sessions", "sessions/new");
+    assert!(installed.status.success(), "{installed:?}");
+    assert!(!sessions.join("old").exists());
+    assert_eq!(
+        std::fs::read_to_string(sessions.join("new")).unwrap(),
+        "replacement"
+    );
+    let saved = Store::open(&f.paths.database)
+        .unwrap()
+        .get(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved.native_session.unwrap().value,
+        sessions.join("new").to_string_lossy()
+    );
+}
+
+#[tokio::test]
+async fn worker_sync_returns_a_refusal_when_shared_files_cannot_be_sent() {
+    use std::io::Write;
+    let f = Fixture::new();
+    let config = std::fs::read_to_string(&f.paths.config).unwrap();
+    std::fs::write(
+        &f.paths.config,
+        format!("[settings]\nworker_id = 'mini'\n{config}\nworkers = ['studio']\n"),
+    )
+    .unwrap();
+    let bin = f._root.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::File::create(bin.join("large"))
+        .unwrap()
+        .set_len((8 << 20) + 1)
+        .unwrap();
+    let _daemon = f.start().await;
+    let run = f.json(&["run", "review", "--worker", "studio"], 0);
+    let mut child = f
+        .cli()
+        .args(["worker", "sync"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let request = json!({"protocol": model::delegation::PROTOCOL, "worker":"studio", "capacity":1, "runs":[]});
+    write!(child.stdin.take().unwrap(), "{request}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(reply["assignment"].is_null(), "{reply}");
+    assert_eq!(reply["refusal"][0], run["id"], "{reply}");
+    assert!(reply["refusal"][1].as_str().unwrap().contains("exceeds"));
+}
+
 #[tokio::test]
 async fn retained_work_is_inspectable_offline_but_never_removed_for_a_failed_run() {
     let fixture = Fixture::new();
