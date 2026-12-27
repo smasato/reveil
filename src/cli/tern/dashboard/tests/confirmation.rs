@@ -195,14 +195,7 @@ fn timing_mode(mode: &str) -> Input<()> {
 async fn timing_review_validates_keeps_drafts_and_never_writes_a_stale_schedule() {
     let dir = tempfile::tempdir().unwrap();
     let paths = dashboard_paths(&dir);
-    let original = r#"[tasks.queue]
-repo = "/tmp"
-base_branch = "main"
-prompt = "Process the next item"
-probe = ["check"]
-rrule = "FREQ=DAILY"
-dtstart = "2026-01-01T00:00:00"
-"#;
+    let original = QUEUE_TASK;
     std::fs::write(&paths.config, original).unwrap();
     let mut app = Dashboard::default();
     app.show_task(&paths, "queue", None);
@@ -283,6 +276,97 @@ dtstart = "2026-01-01T00:00:00"
     app.finish_write(&paths).await;
     assert!(app.visible_conflict().is_some());
     assert_eq!(current().poll_interval_secs, Some(600));
+}
+
+const QUEUE_TASK: &str = r#"[tasks.queue]
+repo = "/tmp"
+base_branch = "main"
+prompt = "Process the next item"
+probe = ["check"]
+rrule = "FREQ=DAILY"
+dtstart = "2026-01-01T00:00:00"
+"#;
+
+async fn timing_draft(paths: &Paths) -> Dashboard {
+    std::fs::write(&paths.config, "").unwrap();
+    let tasks = crate::config::tasks_dir(&paths.config);
+    std::fs::create_dir_all(&tasks).unwrap();
+    std::fs::write(tasks.join("a.toml"), QUEUE_TASK).unwrap();
+    let mut app = Dashboard::default();
+    app.show_task(paths, "queue", None);
+    app.finish_read(paths).await;
+    app.handle(paths, click_control("Change-mode"))
+        .await
+        .unwrap();
+    app.handle(paths, timing_mode("Polling")).await.unwrap();
+    app.handle(paths, paste("5m")).await.unwrap();
+    app
+}
+
+#[tokio::test]
+async fn timing_review_blocks_a_move_before_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = dashboard_paths(&dir);
+    let mut app = timing_draft(&paths).await;
+    let tasks = crate::config::tasks_dir(&paths.config);
+    let moved = tasks.join("b.toml");
+    std::fs::rename(tasks.join("a.toml"), &moved).unwrap();
+    app.handle(&paths, confirm()).await.unwrap();
+    app.finish_read(&paths).await;
+    assert!(app.mutation.is_none());
+    assert_eq!(app.pending.as_ref().unwrap().label(), "Review timing");
+    let text = app.view(200).plain(200);
+    assert!(text.contains("Reload the task"), "{text}");
+    assert_eq!(std::fs::read_to_string(moved).unwrap(), QUEUE_TASK);
+}
+
+#[tokio::test]
+async fn timing_review_rejects_a_move_after_preview_without_resubmitting() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = dashboard_paths(&dir);
+    let mut app = timing_draft(&paths).await;
+    app.handle(&paths, confirm()).await.unwrap();
+    app.finish_read(&paths).await;
+    assert_eq!(app.pending.as_ref().unwrap().label(), "Save timing");
+    let text = app.view(200).plain(200);
+    assert!(text.contains("tasks/a.toml"), "{text}");
+    let tasks = crate::config::tasks_dir(&paths.config);
+    let moved = tasks.join("b.toml");
+    std::fs::rename(tasks.join("a.toml"), &moved).unwrap();
+    app.handle(&paths, confirm()).await.unwrap();
+    app.finish_write(&paths).await;
+    assert!(app.visible_conflict().unwrap().latest.is_none());
+    assert!(app.pending.is_none() && app.mutation.is_none());
+    assert!(!tasks.join("a.toml").exists());
+    assert_eq!(std::fs::read_to_string(moved).unwrap(), QUEUE_TASK);
+}
+
+#[tokio::test]
+async fn timing_review_back_to_edit_requires_a_new_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = dashboard_paths(&dir);
+    let mut app = timing_draft(&paths).await;
+    app.handle(&paths, confirm()).await.unwrap();
+    app.finish_read(&paths).await;
+    app.handle(&paths, click("layer.confirm-sheet.edit-timing"))
+        .await
+        .unwrap();
+    assert_eq!(app.focus(), Some("layer.confirm-sheet.poll-interval"));
+    let tasks = crate::config::tasks_dir(&paths.config);
+    let file = tasks.join("a.toml");
+    let target = dir.path().join("new-target.toml");
+    std::fs::rename(&file, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &file).unwrap();
+    app.handle(&paths, confirm()).await.unwrap();
+    app.finish_read(&paths).await;
+    assert!(app.mutation.is_none());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), QUEUE_TASK);
+    app.handle(&paths, confirm()).await.unwrap();
+    app.finish_write(&paths).await;
+    assert_eq!(std::fs::read_link(&file).unwrap(), target);
+    let task = &crate::config::load(&paths.config).unwrap().tasks["queue"];
+    assert_eq!(task.poll_interval_secs, Some(300));
+    assert!(!task.has_schedule());
 }
 
 #[tokio::test]

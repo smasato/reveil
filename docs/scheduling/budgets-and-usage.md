@@ -67,4 +67,6 @@ If a window resets within `pull_within` and has at least `pull_min_remaining` pe
 
 If the early run **reaches the stage where reveil sends instructions to omp**, reveil marks the first regular occurrence within `pull_lookahead` as `skipped`. The event says `occurrence covered by an early run`, and the summary includes the early run's ID. If the early run ends during preflight, reveil keeps the regular occurrence. If that occurrence comes due while the early run is still being prepared, reveil treats it as an overlapping run of the same task.
 
+If the daemon restarts during launch or the origin takes work back from a worker, a replacement early run can cover only the original scheduled time. If that time has arrived, has changed, or is missing from older run records, reveil doesn't queue another early run. Check `reveil show RUN_ID` on the original run for the reason. A retry never skips a later occurrence in its place.
+
 Pulling a run forward does not change the RRULE or replace an existing next run override. reveil ignores `next_run` in an early run's report. Set `pull = false` for tasks where omp sets the next run time or where runs should never start ahead of schedule.

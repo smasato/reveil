@@ -201,6 +201,27 @@ fn approval_label(value: Option<&Value>, allowed: &[&'static str]) -> Option<&'s
     allowed.iter().copied().find(|&label| label == value)
 }
 
+/// Withdraw a permit if its issuer fails or is cancelled before handoff.
+pub(crate) struct PendingPermit<'a>(Option<&'a Path>);
+
+impl<'a> PendingPermit<'a> {
+    pub(crate) fn new(dir: &'a Path) -> Self {
+        Self(Some(dir))
+    }
+
+    pub(crate) fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PendingPermit<'_> {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0 {
+            revoke(dir);
+        }
+    }
+}
+
 /// Permit one start of `command` and return the command line to run for it.
 ///
 /// `dir` must not exist yet: a launch directory belongs to one start, so
@@ -217,6 +238,7 @@ pub fn permit(
     if !dir.is_absolute() {
         bail!("launch directory {} is not absolute", dir.display());
     }
+    let reveil = text(reveil)?;
     let mut argv = vec!["launch".to_string(), text(dir)?, "--".to_string()];
     argv.extend_from_slice(command);
     std::fs::DirBuilder::new()
@@ -232,10 +254,12 @@ pub fn permit(
         .create_new(true)
         .mode(0o600)
         .open(dir.join(PERMIT))?;
+    let pending = PendingPermit::new(dir);
     file.write_all(&serde_json::to_vec(&permit)?)?;
     file.sync_all()?;
-    let mut line = vec![text(reveil)?];
+    let mut line = vec![reveil];
     line.extend(permit.argv);
+    pending.disarm();
     Ok(line)
 }
 

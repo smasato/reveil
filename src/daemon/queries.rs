@@ -1,57 +1,127 @@
 //! Queries that can run on the daemon thread while its writer awaits Tern.
 use super::*;
+use crate::store::history::{HistoryQuery, ShowQuery};
+
+enum Query<'a> {
+    Status,
+    CleanupList,
+    CleanupInspect(&'a str),
+    HistoryPage(&'a HistoryQuery),
+    ShowPage(&'a ShowQuery),
+    RunState(&'a str),
+    History(Option<&'a str>, usize),
+    LockList,
+    ClaimList,
+    RunPreview { task_id: &'a str, start_loop: bool },
+    PreviewReschedule(&'a str, Option<DateTime<Utc>>),
+}
 
 impl Command {
     pub(super) fn is_query(&self) -> bool {
-        matches!(
-            self,
-            Self::Status
-                | Self::HistoryPage(_)
-                | Self::History { .. }
-                | Self::ShowPage(_)
-                | Self::RunState { .. }
-                | Self::CleanupList
-                | Self::CleanupInspect { .. }
-                | Self::LockList
-                | Self::RunPreview { .. }
-                | Self::RunLoopPreview { .. }
-                | Self::PreviewReschedule { .. }
-        )
+        self.as_query().is_some()
+    }
+
+    /// Only operations safe to interleave with a suspended writer belong here.
+    fn as_query(&self) -> Option<Query<'_>> {
+        Some(match self {
+            Self::Status => Query::Status,
+            Self::CleanupList => Query::CleanupList,
+            Self::CleanupInspect { run_id } => Query::CleanupInspect(run_id),
+            Self::HistoryPage(query) => Query::HistoryPage(query),
+            Self::ShowPage(query) => Query::ShowPage(query),
+            Self::RunState { run_id } => Query::RunState(run_id),
+            Self::History { task_id, limit } => Query::History(task_id.as_deref(), *limit),
+            Self::LockList => Query::LockList,
+            Self::ClaimList => Query::ClaimList,
+            Self::RunPreview { task_id } => Query::RunPreview {
+                task_id,
+                start_loop: false,
+            },
+            Self::RunLoopPreview { task_id } => Query::RunPreview {
+                task_id,
+                start_loop: true,
+            },
+            Self::PreviewReschedule { task_id, due_at } => {
+                Query::PreviewReschedule(task_id, *due_at)
+            }
+            Self::Doctor
+            | Self::TestNotification
+            | Self::CleanupRetry { .. }
+            | Self::Check { .. }
+            | Self::Run { .. }
+            | Self::RunIfCurrent { .. }
+            | Self::RunWithSettings { .. }
+            | Self::RunOnce { .. }
+            | Self::RunOn { .. }
+            | Self::RunLoop { .. }
+            | Self::WorkerSync(_)
+            | Self::InstallWorkerSessions { .. }
+            | Self::Resume { .. }
+            | Self::ResumeWithMessage { .. }
+            | Self::Interrupt { .. }
+            | Self::Clear { .. }
+            | Self::ConfirmStopped { .. }
+            | Self::Reload
+            | Self::Stop
+            | Self::ResumeDispatch
+            | Self::ResumeScope { .. }
+            | Self::LockAcquire { .. }
+            | Self::LockRelease { .. }
+            | Self::ClaimAcquire { .. }
+            | Self::ClaimRelease { .. }
+            | Self::ClearMemory { .. }
+            | Self::CancelFollowUp { .. }
+            | Self::CancelFollowUpIfCurrent { .. }
+            | Self::Reschedule { .. }
+            | Self::RescheduleIfCurrent { .. } => return None,
+        })
     }
 }
 
 impl Engine {
     pub(super) fn reply_query(&self, request: Incoming) {
-        let result = self
+        let mut result = self
             .query(request.command)
             .map_err(|error| CommandError::from_report(error, ErrorCode::DaemonRejected));
+        if request.include_freshness_inputs
+            && let Ok(status) = &mut result
+        {
+            status["freshness_inputs"] = self
+                .freshness_inputs()
+                .map(|(id, inputs)| (id.to_owned(), json!(inputs)))
+                .collect();
+        }
         let _ = request.reply.send(result);
     }
 
     pub(super) fn query(&self, command: Command) -> Result<Value> {
         let render = |run: &RunRecord| Ok(serde_json::to_value(self.flagged(run)?)?);
-        match command {
-            Command::Status => self.status(),
-            Command::CleanupList => self.store.cleanup_list(),
-            Command::CleanupInspect { run_id } => self.store.cleanup_inspect(&run_id),
-            Command::HistoryPage(query) => self.store.history_page(&query, render),
-            Command::ShowPage(query) => self.store.show_page(&query, render),
-            Command::RunState { run_id } => render(&self.record(&run_id)?),
-            Command::History { task_id, limit } => self
+        let Some(query) = command.as_query() else {
+            bail!("request requires the daemon command loop");
+        };
+        match query {
+            Query::Status => self.status(),
+            Query::CleanupList => self.store.cleanup_list(),
+            Query::CleanupInspect(run_id) => self.store.cleanup_inspect(run_id),
+            Query::HistoryPage(query) => self.store.history_page(query, render),
+            Query::ShowPage(query) => self.store.show_page(query, render),
+            Query::RunState(run_id) => render(&self.record(run_id)?),
+            Query::History(task_id, limit) => self
                 .store
-                .history(task_id.as_deref(), limit)?
+                .history(task_id, limit)?
                 .iter()
                 .map(render)
                 .collect::<Result<Vec<_>>>()
                 .map(Value::Array),
-            Command::LockList => Ok(json!({"locks": self.store.locks()?})),
-            Command::ClaimList => Ok(json!({"claims": self.store.claims()?})),
-            Command::RunPreview { task_id } => self.preview_run(&task_id, false),
-            Command::RunLoopPreview { task_id } => self.preview_run(&task_id, true),
-            Command::PreviewReschedule { task_id, due_at } => Ok(serde_json::to_value(
-                self.preview_reschedule(&task_id, due_at, Utc::now)?,
+            Query::LockList => Ok(json!({"locks": self.store.locks()?})),
+            Query::ClaimList => Ok(json!({"claims": self.store.claims()?})),
+            Query::RunPreview {
+                task_id,
+                start_loop,
+            } => self.preview_run(task_id, start_loop),
+            Query::PreviewReschedule(task_id, due_at) => Ok(serde_json::to_value(
+                self.preview_reschedule(task_id, due_at, Utc::now)?,
             )?),
-            _ => bail!("request requires the daemon command loop"),
         }
     }
 

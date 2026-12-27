@@ -86,8 +86,12 @@ To find runs waiting only for tool approval, select **Needs approval** under **A
 
 Automatic refresh pauses while a confirmation is open. Confirm with the button named for the action or with `Ctrl+Enter`. For example, select **Keep follow-up** or press `Esc` to keep a follow-up, or select **Cancel follow-up** to cancel it. After confirming, you can navigate while **In progress** is visible without stopping the operation. You cannot submit another change until it finishes.
 
-**State changed** means the schedule, run state, or other relevant information changed after review, so reveil did not apply the action. Compare **Reviewed** with **Latest**. If the same action is still available, select **Review latest** or press `Enter` to reopen the confirmation. reveil waits for you to confirm again before acting. For example, if a queued run starts before you cancel it, reveil does not automatically interrupt it instead.
+**State changed** means reveil did not apply the action. If **Review latest** is available, compare **Reviewed** with **Latest**, then select **Review latest** or press `Enter` to reopen the confirmation. reveil waits for you to confirm again. For example, if a queued run starts before you cancel it, reveil does not automatically interrupt it instead.
 
-Lists normally refresh every 5 seconds. While **Refreshing…** is displayed, you can still search, scroll, switch tabs, or quit. **Updated** shows when data was last fetched. **Stale** means the view still shows the last fetched data. Check the current state once the connection returns.
+When saving **Model & effort** or editing a task's schedule or polling interval, reveil checks which file defines the task. Moving the definition, deleting it, adding a duplicate, or pointing a symlink at a different file blocks the save even if the settings look identical. Close the dialog, fix any duplicate definitions, and reopen the editor on the current task. Unrelated edits, such as changes to comments or the prompt, are preserved.
+
+Lists normally refresh every 5 seconds. While **Refreshing…** is displayed, you can still search, scroll, switch tabs, or quit. **Updated** shows when data was last fetched. **Stale** means some data may be from an earlier refresh. Check the current state once the connection returns.
+
+In **Tasks** and task details, reveil uses the current refresh's **Last check** data only if the daemon and the local task agree on whether the task is enabled, its `max_unchecked` limit, and its next run. Otherwise, including when the daemon is offline, reveil reads local history for that task.
 
 While the daemon is stopped, you can still view Tasks, Schedule, saved History, Timeline, and Cleanup, and enable or disable recurring runs. Live data for Runs and Locks is unavailable. Actions that need the daemon are also unavailable, even if the dashboard still shows data from before the disconnect.

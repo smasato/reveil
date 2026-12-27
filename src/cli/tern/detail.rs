@@ -69,7 +69,12 @@ pub(super) fn task_snapshot(paths: &Paths, id: &str) -> Result<Value> {
 
 /// Explain the same config resolution used by the daemon, without adding
 /// UI-only provenance or cancellation tokens to `task show --json`.
-pub(super) async fn load_dashboard(paths: &Paths, id: &str, online: bool) -> Result<Value> {
+pub(super) async fn load_dashboard(
+    paths: &Paths,
+    id: &str,
+    online: bool,
+    reported: Option<freshness::Reported<'_>>,
+) -> Result<Value> {
     let explanation = explain::load_for_scheduler(&paths.config, id)
         .wrap_err_with(|| format!("cannot explain task {id} from {}", paths.config.display()))
         .map_err(config_error)?;
@@ -93,7 +98,12 @@ pub(super) async fn load_dashboard(paths: &Paths, id: &str, online: bool) -> Res
         })
         .collect::<serde_json::Map<String, Value>>();
     task_value["source"] = task_file.into();
-    let mut value = snapshot(paths, task, task_value, Snapshot::Dashboard { online })?;
+    let mut value = snapshot(
+        paths,
+        task,
+        task_value,
+        Snapshot::Dashboard { online, reported },
+    )?;
     value["configuration_sources"] = Value::Object(sources);
     Ok(with_history(paths, id, value).await)
 }
@@ -106,12 +116,15 @@ async fn with_history(paths: &Paths, id: &str, mut value: Value) -> Value {
     value
 }
 
-enum Snapshot {
+enum Snapshot<'a> {
     Plain,
-    Dashboard { online: bool },
+    Dashboard {
+        online: bool,
+        reported: Option<freshness::Reported<'a>>,
+    },
 }
 
-fn snapshot(paths: &Paths, task: &Task, task_value: Value, kind: Snapshot) -> Result<Value> {
+fn snapshot(paths: &Paths, task: &Task, task_value: Value, kind: Snapshot<'_>) -> Result<Value> {
     let store = task_store(paths);
     let overrides = saved_overrides(&store);
     let now = Utc::now();
@@ -138,7 +151,7 @@ fn snapshot(paths: &Paths, task: &Task, task_value: Value, kind: Snapshot) -> Re
     if let Ok(store) = &store {
         // Dashboard refresh already reads daemon status. Keep saved results
         // for offline use without issuing a second status request.
-        if matches!(kind, Snapshot::Dashboard { online: false })
+        if matches!(kind, Snapshot::Dashboard { online: false, .. })
             && task.poll_interval_secs.is_some()
         {
             match crate::cli::offline_task_polling(task, store.as_ref()) {
@@ -146,14 +159,29 @@ fn snapshot(paths: &Paths, task: &Task, task_value: Value, kind: Snapshot) -> Re
                 Err(error) => value["polling_error"] = format!("{error:#}").into(),
             }
         }
-        match crate::store::freshness::snapshot(
-            store.as_ref(),
-            &task.id,
-            task.enabled,
-            task.max_unchecked_secs,
+        let inputs = crate::ipc::FreshnessInputs {
+            enabled: task.enabled,
+            max_unchecked_secs: task.max_unchecked_secs,
             next,
-            now,
-        ) {
+        };
+        let current = match kind {
+            Snapshot::Dashboard {
+                reported: Some(report),
+                ..
+            } => report.get(&task.id, &inputs),
+            _ => None,
+        };
+        let local = || {
+            crate::store::freshness::snapshot(
+                store.as_ref(),
+                &task.id,
+                inputs.enabled,
+                inputs.max_unchecked_secs,
+                inputs.next,
+                now,
+            )
+        };
+        match current.map_or_else(local, Ok) {
             Ok(data) => value["freshness"] = serde_json::to_value(data)?,
             Err(error) => value["freshness_error"] = format!("{error:#}").into(),
         }
@@ -2022,7 +2050,7 @@ mod tests {
             "[defaults]\ntimeout = '30m'\n[tasks.review]\nbase_branch = 'stable'\nprompt = 'Check reports'\nrrule = 'FREQ=DAILY'\ndtstart = '2030-04-07T09:00:00'\nmax_start_delay = '90s'\nadvisor_enabled = false\n",
         ).unwrap();
         let paths = Paths::new(Some(config), Some(dir.path().to_owned())).unwrap();
-        let value = load_dashboard(&paths, "review", false).await.unwrap();
+        let value = load_dashboard(&paths, "review", false, None).await.unwrap();
         let form = NextRun {
             section: Section::Configuration,
             ..NextRun::default()

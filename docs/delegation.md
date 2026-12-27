@@ -122,7 +122,7 @@ After `grace`, the worker stops its agent. Five minutes later, the origin looks 
 
 | Published work | What the origin does |
 | --- | --- |
-| Not found | Closes the run as `interrupted` and starts the work over in a new run. The old run has a note with the new run ID |
+| Not found | Closes the run as `interrupted` and checks whether the original trigger still applies. If it queues a replacement, the old run has a note with the new run ID |
 | Found | Keeps the task locked and waits for the worker, because repeating the work could open a second PR. It notifies you once |
 | Cannot tell | Checks again every five minutes and keeps the task locked. It notifies you once if two checks in a row cannot tell |
 
@@ -140,7 +140,7 @@ You cannot manually resume a run paused for lack of contact. The worker interrup
 
 A worker that wakes from sleep after `grace` stops its agent within a second or so. An agent could still push in that moment, so tasks that open PRs should check for an open PR of the same task before they start.
 
-If a worker cannot start a run, for example because the checkout is missing, the origin queues automatically placed work again under a new run ID. For 30 minutes after the failure, automatic placement keeps that task on the origin instead of trying any worker. This applies across daemon restarts. An explicit `--worker` still selects the requested machine.
+If a worker cannot start a run, for example because the checkout is missing, the origin applies the same [checks before starting over](daemon.md#restart-during-a-launch) to automatically placed work. For 30 minutes after the failure, automatic placement keeps that task on the origin instead of trying any worker. This applies across daemon restarts. An explicit `--worker` still selects the requested machine.
 
 ### Check for published work
 

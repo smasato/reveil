@@ -426,6 +426,63 @@ async fn a_restart_starts_over_a_launch_that_had_no_tab_yet() {
 }
 
 #[tokio::test]
+async fn a_restart_never_turns_an_unreviewed_manual_run_into_a_scheduled_run() {
+    let (_root, mut engine, task) = fixture();
+    let mut run = new_record(&task, &engine.paths, Utc::now(), true);
+    begin_segment(&mut run, Utc::now()).unwrap();
+    engine
+        .persist(&mut run, "legacy request without guard")
+        .unwrap();
+
+    let mut restarted = engine_for(engine.paths.clone(), (*engine.config).clone());
+    restarted.recover().await.unwrap();
+    assert_eq!(status(&restarted, &run), RunStatus::Cancelled);
+    assert!(queued(&restarted).is_empty());
+    assert!(
+        event_reasons(&restarted, &run)
+            .iter()
+            .any(|why| why.contains("missing review snapshot"))
+    );
+}
+
+#[tokio::test]
+async fn a_restart_restores_only_a_still_enabled_follow_up_to_its_timer() {
+    for enabled in [true, false] {
+        let (_root, mut engine, mut task) = fixture();
+        task.follow_up = true;
+        let now = Utc::now();
+        let parent = engine.enqueue(&task, now, false).unwrap();
+        finish(&mut engine, &parent, RunStatus::Success, "check later");
+        let check = FollowUp {
+            task_id: task.id.clone(),
+            key: "ci".into(),
+            reason: "Check CI".into(),
+            reference: None,
+            due_at: chrono::SubsecRound::trunc_subsecs(now, 0),
+            expires_at: chrono::SubsecRound::trunc_subsecs(now, 0) + TimeDelta::days(1),
+            source_run: parent.id,
+            attempt: 2,
+        };
+        engine.store.put_follow_up(&task, &check, now).unwrap();
+        let reserved = engine.start_check(&task, &check, now).unwrap();
+
+        task.follow_up = enabled;
+        let mut config = (*engine.config).clone();
+        config.tasks.insert(task.id.clone(), task.clone());
+        let mut restarted = engine_for(engine.paths.clone(), config);
+        restarted.recover().await.unwrap();
+        assert_eq!(status(&restarted, &reserved), RunStatus::Cancelled);
+        assert!(queued(&restarted).is_empty());
+        let timers = restarted.store.due_follow_ups(now).unwrap();
+        if enabled {
+            assert_eq!(timers, [check]);
+        } else {
+            assert!(timers.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_launch_that_omp_never_took_up_starts_over_once() {
     let (_root, mut engine, task) = fixture();
     let mut run = starting_run(&mut engine, &task);
@@ -3053,6 +3110,311 @@ fn occurrence(engine: &mut Engine, task: &Task, due: DateTime<Utc>) -> RunRecord
         .into_iter()
         .find(|run| run.scheduled_at == due)
         .expect("the occurrence is recorded")
+}
+
+fn near_pull() -> (tempfile::TempDir, Engine, Task, DateTime<Utc>) {
+    let (root, engine, mut task) = fixture();
+    task.model = Some("anthropic/claude-opus-5-5".into());
+    let due = recurring_from(
+        &mut task,
+        Utc::now() + TimeDelta::minutes(30),
+        "FREQ=HOURLY",
+    );
+    (root, engine, task, due)
+}
+
+async fn restart_pull(engine: &mut Engine, task: &Task, due: DateTime<Utc>) -> RunRecord {
+    let old = early_start(engine, task, due);
+    let mut restarted = engine_for(engine.paths.clone(), (*engine.config).clone());
+    restarted.recover().await.unwrap();
+    let next = continued(&restarted, &old);
+    assert!(
+        restarted
+            .store
+            .events(&old.id)
+            .unwrap()
+            .iter()
+            .any(|e| e["data"]["replaced_by"] == next.id)
+    );
+    assert_eq!(
+        restarted.store.pull_origin(&next.id).unwrap(),
+        restarted.store.pull_origin(&old.id).unwrap()
+    );
+    assert_eq!(restarted.store.pull_target(&next.id).unwrap(), Some(due));
+    assert!(next.first_started_at.is_none() && !next.prompt_submitted && next.worker_id.is_none());
+    *engine = restarted;
+    next
+}
+
+#[tokio::test]
+async fn requeued_pull_covers_only_its_original_occurrence_after_submission() {
+    let (_root, mut engine, mut task, due) = near_pull();
+    task.loop_limit = LoopLimit::Unlimited;
+    let mut next = restart_pull(&mut engine, &task, due).await;
+    assert!(next.loop_state.is_none());
+    assert!(engine.covering_early_run(&task, due).unwrap().is_none());
+    engine
+        .reserve_slot(&mut next, &task, None, Utc::now())
+        .unwrap();
+    assert!(engine.covering_early_run(&task, due).unwrap().is_none());
+    submit_prompt(&mut engine, &next).await;
+    finish(&mut engine, &next, RunStatus::Success, "done");
+
+    let covered = occurrence(&mut engine, &task, due);
+    let events = engine.store.events(&covered.id).unwrap();
+    assert_eq!(events[0]["kind"], "early_covered");
+    assert_eq!(events[0]["source_run"], next.id);
+    assert_eq!(
+        occurrence(&mut engine, &task, due + TimeDelta::hours(1)).status,
+        RunStatus::Queued
+    );
+}
+
+#[test]
+fn requeued_pull_stops_at_the_original_due_instant() {
+    for offset in [-1, 0, 1] {
+        let (_root, mut engine, task, due) = near_pull();
+        let mut old = early_start(&mut engine, &task, due);
+        let now = due + TimeDelta::microseconds(offset);
+        old.released = true;
+        old.status = RunStatus::Cancelled;
+        old.finished_at = Some(now);
+        engine
+            .atomically(|engine| {
+                engine.persist(&mut old, "launch cut short")?;
+                engine.queue_again(&old, now)
+            })
+            .unwrap();
+        if offset < 0 {
+            let next = continued(&engine, &old);
+            assert_eq!(next.scheduled_at, now);
+            assert_eq!(engine.store.pull_target(&next.id).unwrap(), Some(due));
+            assert!(engine.store.was_pulled(&next.id).unwrap());
+        } else {
+            assert!(queued(&engine).is_empty());
+            assert!(
+                event_reasons(&engine, &old)
+                    .iter()
+                    .any(|why| why.contains("original occurrence due"))
+            );
+            assert_eq!(
+                occurrence(&mut engine, &task, due).status,
+                RunStatus::Queued
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn requeued_pull_does_not_move_to_a_schedule_edited_while_offline() {
+    let (_root, mut engine, mut task, due) = near_pull();
+    let old = early_start(&mut engine, &task, due);
+    let changed = recurring_from(&mut task, due + TimeDelta::minutes(15), "FREQ=HOURLY");
+    let mut config = (*engine.config).clone();
+    config.tasks.insert(task.id.clone(), task.clone());
+    let mut restarted = engine_for(engine.paths.clone(), config);
+    restarted.recover().await.unwrap();
+    assert_eq!(status(&restarted, &old), RunStatus::Cancelled);
+    assert!(queued(&restarted).is_empty());
+    assert_eq!(
+        occurrence(&mut restarted, &task, changed).status,
+        RunStatus::Queued
+    );
+}
+
+#[tokio::test]
+async fn requeued_pull_never_covers_a_different_occurrence_after_a_second_restart() {
+    let (_root, mut engine, mut task, due) = near_pull();
+    let mut next = restart_pull(&mut engine, &task, due).await;
+    engine
+        .reserve_slot(&mut next, &task, None, Utc::now())
+        .unwrap();
+    let mut restarted = engine_for(engine.paths.clone(), (*engine.config).clone());
+    restarted.recover().await.unwrap();
+    let mut last = queued(&restarted).pop().unwrap();
+    assert_ne!(last.id, next.id);
+    assert_eq!(restarted.store.pull_target(&last.id).unwrap(), Some(due));
+    restarted
+        .reserve_slot(&mut last, &task, None, Utc::now())
+        .unwrap();
+    submit_prompt(&mut restarted, &last).await;
+    finish(&mut restarted, &last, RunStatus::Success, "done");
+
+    let changed = recurring_from(&mut task, due + TimeDelta::minutes(15), "FREQ=HOURLY");
+    let mut config = (*restarted.config).clone();
+    config.tasks.insert(task.id.clone(), task.clone());
+    let mut updated = engine_for(restarted.paths.clone(), config);
+    updated.recover().await.unwrap();
+    assert_eq!(
+        occurrence(&mut updated, &task, changed).status,
+        RunStatus::Queued
+    );
+}
+
+#[tokio::test]
+async fn requeued_pull_cannot_consume_an_override() {
+    let (_root, mut engine, task, due) = near_pull();
+    let earlier = due - TimeDelta::minutes(10);
+    engine.set_override(human_override(&task, earlier)).unwrap();
+    let old = early_start(&mut engine, &task, earlier);
+    let mut restarted = engine_for(engine.paths.clone(), (*engine.config).clone());
+    restarted.recover().await.unwrap();
+    let mut next = continued(&restarted, &old);
+    assert_eq!(restarted.store.pull_target(&next.id).unwrap(), Some(due));
+    restarted
+        .reserve_slot(&mut next, &task, None, Utc::now())
+        .unwrap();
+    submit_prompt(&mut restarted, &next).await;
+    finish(&mut restarted, &next, RunStatus::Success, "done");
+    let moved = occurrence(&mut restarted, &task, earlier);
+    assert!(moved.rescheduled && moved.status == RunStatus::Queued);
+    finish(&mut restarted, &moved, RunStatus::NoChanges, "done");
+    let covered = occurrence(&mut restarted, &task, due);
+    assert_eq!(
+        restarted.store.events(&covered.id).unwrap()[0]["source_run"],
+        next.id
+    );
+}
+
+#[tokio::test]
+async fn requeued_pull_stopped_by_preflight_leaves_the_regular_occurrence() {
+    for screening_slots in [0, 2] {
+        let (_root, mut engine, mut task, due) = near_pull();
+        Arc::make_mut(&mut engine.config)
+            .settings
+            .max_preflight_concurrent = screening_slots;
+        task.probe = vec!["echo \"$REVEIL_TRIGGER\" > trigger; exit 10".into()];
+        let next = restart_pull(&mut engine, &task, due).await;
+        let (tx, mut rx) = mpsc::channel(8);
+        engine.worker_tx = tx;
+        engine.dispatch().await.unwrap();
+        polling::drain(&mut engine, &mut rx).await;
+        assert_eq!(
+            std::fs::read_to_string(task.repo.join("trigger")).unwrap(),
+            "pulled_forward\n"
+        );
+        assert_eq!(status(&engine, &next), RunStatus::NoChanges);
+        assert_eq!(
+            occurrence(&mut engine, &task, due).status,
+            RunStatus::Queued
+        );
+    }
+}
+
+#[tokio::test]
+async fn requeued_pull_low_quota_skips_only_the_early_run() {
+    for defer in [false, true] {
+        let (_root, mut engine, mut task, due) = near_pull();
+        task.usage_defer = defer;
+        let next = restart_pull(&mut engine, &task, due).await;
+        with_usage(&mut engine, &[&task], 10.0, due);
+        engine.dispatch().await.unwrap();
+        assert_eq!(status(&engine, &next), RunStatus::Skipped);
+        assert!(engine.overrides.is_empty());
+        assert_eq!(engine.next_due[&task.id], Some(due));
+        assert_eq!(
+            occurrence(&mut engine, &task, due).status,
+            RunStatus::Queued
+        );
+    }
+}
+
+#[tokio::test]
+async fn requeued_pull_rejects_next_run() {
+    let (_root, mut engine, mut task, due) = near_pull();
+    task.reschedule = Some(Reschedule {
+        min_secs: 60,
+        max_secs: 7200,
+    });
+    let mut next = restart_pull(&mut engine, &task, due).await;
+    engine
+        .reserve_slot(&mut next, &task, None, Utc::now())
+        .unwrap();
+    let next = working_run(&mut engine, next);
+    let done = report(
+        &mut engine,
+        &next,
+        r#"{"outcome":"success","summary":"done","next_run":{"after":"1h"}}"#,
+    )
+    .await;
+    assert_eq!(done.status, RunStatus::Success);
+    assert!(engine.overrides.is_empty());
+    assert_eq!(engine.next_due[&task.id], Some(due));
+    assert!(
+        event_reasons(&engine, &done)
+            .iter()
+            .any(|why| why.contains("next_run ignored: the run was pulled forward"))
+    );
+}
+
+#[tokio::test]
+async fn requeued_pull_keeps_the_same_reset_mark_after_recovery() {
+    let (_root, mut engine, task, due) = near_pull();
+    let next = restart_pull(&mut engine, &task, due).await;
+    let surplus = engine.store.pull_origin(&next.id).unwrap().unwrap();
+    finish(&mut engine, &next, RunStatus::NoChanges, "done");
+    let mut restarted = engine_for(engine.paths.clone(), (*engine.config).clone());
+    restarted.recover().await.unwrap();
+    with_usage(
+        &mut restarted,
+        &[&task],
+        70.0,
+        surplus.resets_at + TimeDelta::seconds(1),
+    );
+    restarted.pull_forward(Utc::now()).unwrap();
+    assert!(queued(&restarted).is_empty());
+    assert_eq!(restarted.pulled.len(), 1);
+}
+
+#[tokio::test]
+async fn requeued_pull_requires_a_known_target_but_legacy_submissions_still_cover() {
+    for submitted in [false, true] {
+        let (_root, mut engine, task, due) = near_pull();
+        let now = Utc::now();
+        let reset = now + TimeDelta::minutes(90);
+        with_usage(&mut engine, &[&task], 60.0, reset);
+        let mut old = new_record(&task, &engine.paths, now, false);
+        let surplus = usage::Surplus {
+            key: "anthropic/5h".into(),
+            remaining: 60.0,
+            resets_at: reset,
+        };
+        engine
+            .persist_event(
+                &mut old,
+                &usage::pull_reason(&surplus),
+                RunEvent::UsagePulledForward {
+                    window: &surplus.key,
+                    remaining: surplus.remaining,
+                    resets_at: reset,
+                },
+            )
+            .unwrap();
+        engine.reserve_slot(&mut old, &task, None, now).unwrap();
+        if submitted {
+            submit_prompt(&mut engine, &old).await;
+            finish(&mut engine, &old, RunStatus::Success, "done");
+        }
+        let mut restarted = engine_for(engine.paths.clone(), (*engine.config).clone());
+        restarted.recover().await.unwrap();
+        assert!(queued(&restarted).is_empty());
+        assert_eq!(restarted.store.pull_origin(&old.id).unwrap(), Some(surplus));
+        assert_eq!(restarted.pulled.len(), 1);
+        let regular = occurrence(&mut restarted, &task, due);
+        if submitted {
+            assert_eq!(
+                restarted.store.events(&regular.id).unwrap()[0]["source_run"],
+                old.id
+            );
+        } else {
+            assert_eq!(regular.status, RunStatus::Queued);
+            assert!(
+                event_reasons(&restarted, &old)
+                    .iter()
+                    .any(|why| why.contains("original occurrence unknown"))
+            );
+        }
+    }
 }
 
 #[tokio::test]

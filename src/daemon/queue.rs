@@ -4,6 +4,10 @@ use super::*;
 pub(super) enum Source {
     Scheduled,
     Rescheduled,
+    PulledForward {
+        surplus: usage::Surplus,
+        target: DateTime<Utc>,
+    },
     Poll,
     Manual {
         guard: ManualGuard,
@@ -246,6 +250,18 @@ impl Engine {
         state: Option<LoopState>,
     ) -> Result<RunRecord> {
         self.check_unlocked(&task.id, None)?;
+        self.queue_unlocked(task, scheduled_at, source, state)
+    }
+
+    /// The caller has checked the task lock, including when lack of room
+    /// should skip a candidate rather than reject a request.
+    pub(super) fn queue_unlocked(
+        &mut self,
+        task: &Task,
+        scheduled_at: DateTime<Utc>,
+        source: Source,
+        state: Option<LoopState>,
+    ) -> Result<RunRecord> {
         let mut run = new_record(
             task,
             &self.paths,
@@ -267,6 +283,23 @@ impl Engine {
                         settings: settings.as_ref(),
                     },
                 )
+            }
+            Source::PulledForward { surplus, target } => {
+                let reason = usage::pull_reason(surplus);
+                self.atomically(|engine| {
+                    engine.store.set_pull_target(&run.id, *target)?;
+                    engine.persist_event(
+                        &mut run,
+                        &reason,
+                        RunEvent::UsagePulledForward {
+                            window: &surplus.key,
+                            remaining: surplus.remaining,
+                            resets_at: surplus.resets_at,
+                        },
+                    )
+                })?;
+                tracing::info!(task = %task.id, run = %run.id, %reason, "run pulled forward for usage");
+                return Ok(run);
             }
             Source::Poll => {
                 run.polled = true;
@@ -320,7 +353,7 @@ impl Engine {
         {
             return Ok(());
         }
-        let next = self.queue_with_state(
+        let next = self.queue_unlocked(
             task,
             now,
             Source::Scheduled,
@@ -356,34 +389,141 @@ impl Engine {
         Ok(())
     }
 
-    /// Queue the work of `run`, which is closed without having done it, as a
-    /// new run. The old run keeps a note that names it. A schedule that was
-    /// disabled or removed since has nothing to continue.
+    /// Revalidate the origin, not just whether the task can run some other way.
+    fn retired_origin(
+        &self,
+        run: &RunRecord,
+        task: &Task,
+        trigger: RunTrigger,
+    ) -> Option<&'static str> {
+        match trigger {
+            RunTrigger::Manual => None,
+            _ if !task.enabled => Some("Automatic scheduling was disabled"),
+            RunTrigger::Regular | RunTrigger::Rescheduled | RunTrigger::PulledForward
+                if !task.has_schedule() =>
+            {
+                Some("The task no longer has a schedule")
+            }
+            RunTrigger::Poll if task.poll_interval_secs.is_none() => Some("Polling was disabled"),
+            RunTrigger::FollowUp if !task.follow_up => Some("Follow-ups were disabled"),
+            RunTrigger::Loop
+                if self.overrides.contains_key(&task.id)
+                    || run
+                        .loop_state
+                        .as_ref()
+                        .is_some_and(|state| state.limit != task.loop_limit) =>
+            {
+                Some("Loop superseded by a schedule or limit change")
+            }
+            _ => None,
+        }
+    }
+
+    /// Regular and early runs have the same eligibility, so projections and
+    /// reload need no per-row queries for audit events.
+    pub(super) fn retired_queued_origin(
+        &self,
+        run: &RunRecord,
+        task: &Task,
+    ) -> Option<&'static str> {
+        let trigger = RunTrigger::from_launch(run, false, self.is_queued_follow_up(run));
+        self.retired_origin(run, task, trigger)
+    }
+
+    pub(super) fn recheck_automatic_queue(&mut self, now: DateTime<Utc>) -> Result<()> {
+        for run in self.store.queued(false)? {
+            let reason = match self.config.tasks.get(&run.task_id) {
+                Some(task) => self.retired_queued_origin(&run, task),
+                None if self.task_config_errors.contains_key(&run.task_id) => continue,
+                None => Some("The task was removed"),
+            };
+            if let Some(reason) = reason {
+                self.finish_queued(
+                    run,
+                    RunStatus::Cancelled,
+                    now,
+                    reason.into(),
+                    "queued run cancelled after its trigger was removed",
+                    RunEvent::State,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn local_trigger(&self, run: &RunRecord, follow_up: bool) -> Result<RunTrigger> {
+        Ok(RunTrigger::from_launch(
+            run,
+            self.store.was_pulled(&run.id)?,
+            follow_up,
+        ))
+    }
+
+    /// The caller closes the previous owner and records its replacement in
+    /// one transaction. A follow-up goes back to its timer, not the queue.
     pub(super) fn queue_again(&mut self, run: &RunRecord, now: DateTime<Utc>) -> Result<()> {
         let config = Arc::clone(&self.config);
-        let Some(task) = config
-            .tasks
-            .get(&run.task_id)
-            .filter(|task| task.enabled || run.manual)
-        else {
+        let Some(task) = config.tasks.get(&run.task_id) else {
             return Ok(());
         };
-        if let Some(check) = self.store.run_follow_up(&run.id)? {
-            self.store.put_follow_up(task, &check, now)?;
-            return Ok(());
+        let surplus = self.store.pull_origin(&run.id)?;
+        let check = self.store.run_follow_up(&run.id)?;
+        let trigger = RunTrigger::from_launch(run, surplus.is_some(), check.is_some());
+        if let Some(reason) = self.retired_origin(run, task, trigger) {
+            return self.store.note(&run.id, now, reason, json!({}));
         }
-        let source = match self.store.manual_guard(&run.id)? {
-            Some(guard) if run.manual => Source::Manual {
-                guard,
-                settings: self.store.manual_settings(&run.id)?,
-                worker: run.requested_worker.clone(),
-            },
-            _ if run.polled && task.poll_interval_secs.is_some() => Source::Poll,
-            _ if run.polled => return Ok(()),
-            _ if run.is_loop_continuation() => Source::Scheduled,
-            _ if !task.has_schedule() => return Ok(()),
-            _ if run.rescheduled => Source::Rescheduled,
-            _ => Source::Scheduled,
+        let source = match trigger {
+            RunTrigger::PulledForward => {
+                let Some(target) = self.store.pull_target(&run.id)? else {
+                    return self.store.note(
+                        &run.id,
+                        now,
+                        "early run not requeued: original occurrence unknown",
+                        json!({}),
+                    );
+                };
+                if target <= now || schedule::next_after(task, run.created_at)? != Some(target) {
+                    return self.store.note(
+                        &run.id,
+                        now,
+                        "early run not requeued: original occurrence due or changed",
+                        json!({}),
+                    );
+                }
+                Source::PulledForward {
+                    surplus: surplus.expect("pull trigger has a usage decision"),
+                    target,
+                }
+            }
+            RunTrigger::FollowUp => {
+                let check = check.expect("follow-up trigger has a reservation");
+                if check.expires_at > now
+                    && self
+                        .store
+                        .launched_with(&run.id, &task.execution_fingerprint())?
+                {
+                    self.store.put_follow_up(task, &check, now)?;
+                }
+                return Ok(());
+            }
+            RunTrigger::Manual => {
+                let Some(guard) = self.store.manual_guard(&run.id)? else {
+                    return self.store.note(
+                        &run.id,
+                        now,
+                        "manual run not requeued: missing review snapshot",
+                        json!({}),
+                    );
+                };
+                Source::Manual {
+                    guard,
+                    settings: self.store.manual_settings(&run.id)?,
+                    worker: run.requested_worker.clone(),
+                }
+            }
+            RunTrigger::Poll => Source::Poll,
+            RunTrigger::Rescheduled => Source::Rescheduled,
+            RunTrigger::Regular | RunTrigger::Loop => Source::Scheduled,
         };
         let next = self.queue_with_state(task, now, source, run.loop_state.clone())?;
         self.store.note(

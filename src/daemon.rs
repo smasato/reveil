@@ -1,6 +1,6 @@
 use crate::{
     config::{self, Config},
-    ipc::MAX_REQUEST_BYTES,
+    ipc::{Envelope, MAX_REPLY_BYTES, MAX_REQUEST_BYTES},
     model::*,
     paths::{Paths, private_dir},
     preflight, prompt, schedule,
@@ -73,6 +73,7 @@ fn stopping() -> CommandError {
 
 struct Incoming {
     command: Command,
+    include_freshness_inputs: bool,
     reply: Reply,
 }
 
@@ -633,7 +634,10 @@ async fn serve_connection(
     if line.len() as u64 > MAX_REQUEST_BYTES || !line.ends_with('\n') {
         bail!("invalid or oversized RPC frame");
     }
-    let request: RpcRequest = serde_json::from_str(&line)?;
+    let Envelope {
+        request,
+        include_freshness_inputs,
+    } = serde_json::from_str(&line)?;
     if request.id.len() > 128 {
         bail!("RPC id is too long");
     }
@@ -643,8 +647,11 @@ async fn serve_connection(
     } else {
         sender
     };
+    let include_freshness_inputs =
+        include_freshness_inputs && matches!(request.command, Command::Status);
     let incoming = Incoming {
         command: request.command,
+        include_freshness_inputs,
         reply,
     };
     let outcome = if queue.send(incoming).await.is_ok() {
@@ -668,11 +675,29 @@ async fn serve_connection(
             blocking_run_id: error.blocking_run_id,
         },
     };
-    let mut bytes = serde_json::to_vec(&response)?;
-    bytes.push(b'\n');
+    let bytes = reply_bytes(response, include_freshness_inputs, MAX_REPLY_BYTES)?;
     write.write_all(&bytes).await?;
     write.shutdown().await?;
     Ok(())
+}
+
+fn reply_bytes(
+    mut response: RpcResponse,
+    include_freshness_inputs: bool,
+    limit: u64,
+) -> Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(&response)?;
+    // An optional optimization must not push an otherwise valid status over the limit.
+    if include_freshness_inputs
+        && bytes.len() as u64 >= limit
+        && let Some(Value::Object(status)) = &mut response.result
+        && status.remove("freshness_inputs").is_some()
+    {
+        bytes.clear();
+        serde_json::to_writer(&mut bytes, &response)?;
+    }
+    bytes.push(b'\n');
+    Ok(bytes)
 }
 
 struct Engine {
@@ -1143,23 +1168,6 @@ impl Engine {
                             || old.dtstart != task.dtstart
                             || old.timezone != task.timezone
                     });
-                    if previous.is_some_and(Task::has_schedule)
-                        && !task.has_schedule()
-                        && let Some(run) = self.store.blocking(id, None)?
-                        && run.status == RunStatus::Queued
-                        && !run.manual
-                        && !run.polled
-                        && !self.is_queued_follow_up(&run)
-                    {
-                        self.finish_queued(
-                            run,
-                            RunStatus::Cancelled,
-                            now,
-                            "The task now polls for work without a schedule".into(),
-                            "queued occurrence cancelled after schedule removal",
-                            RunEvent::State,
-                        )?;
-                    }
                     if was_invalid || changed_schedule {
                         self.atomically(|engine| {
                             if task.enabled
@@ -1196,6 +1204,7 @@ impl Engine {
                     }
                 }
                 self.next_due.retain(|id, _| config.tasks.contains_key(id));
+                self.recheck_automatic_queue(now)?;
                 self.recheck_manual_queue(now)?;
             }
             Err(error) => {
@@ -1502,8 +1511,12 @@ impl Engine {
         let Some(early) = self.store.last_submitted_pull(&task.id, since)? else {
             return Ok(None);
         };
-        // The newest such run decides: an older one is further from `due`.
-        let covers = schedule::next_after(task, early.created_at)? == Some(due);
+        // A replacement must never move the original target. Only submitted
+        // pulls from before target tracking use the historical RRULE check.
+        let covers = match self.store.pull_target(&early.id)? {
+            Some(target) => target == due,
+            None => schedule::next_after(task, early.created_at)? == Some(due),
+        };
         Ok(covers.then_some(early))
     }
 
@@ -1736,18 +1749,17 @@ impl Engine {
             {
                 continue;
             }
-            let mut record = new_record(task, &self.paths, now, false);
-            let reason = usage::pull_reason(&surplus);
-            self.persist_event(
-                &mut record,
-                &reason,
-                RunEvent::UsagePulledForward {
-                    window: &surplus.key,
-                    remaining: surplus.remaining,
-                    resets_at: surplus.resets_at,
-                },
+            // The candidate's next due time can be an override. Only the
+            // first regular occurrence can ever be covered by this pull.
+            let Some(target) = schedule::next_after(task, now)? else {
+                continue;
+            };
+            self.queue_unlocked(
+                task,
+                now,
+                queue::Source::PulledForward { surplus, target },
+                None,
             )?;
-            tracing::info!(task = %task.id, run = %record.id, %reason, "run pulled forward for usage");
             self.pulled.insert(mark);
             available -= 1;
             if !screened_first {
@@ -2201,12 +2213,7 @@ impl Engine {
             }
             ScreenFor::Queued(check) => {
                 let deadline = self.screening_deadline(run, task, check.as_ref(), now)?;
-                let pulled = check.is_none()
-                    && !run.manual
-                    && !run.rescheduled
-                    && !run.polled
-                    && self.store.was_pulled(&run.id)?;
-                let trigger = RunTrigger::from_launch(run, pulled, check.is_some());
+                let trigger = self.local_trigger(run, check.is_some())?;
                 run.worker_id.clone_from(&self.config.settings.worker_id);
                 self.persist_event(
                     run,
@@ -2436,16 +2443,19 @@ impl Engine {
         if let Some(deadline) = self.start_deadline(run).filter(|at| *at <= now) {
             return Ok(Admission::Expired(deadline));
         }
-        let task = config
-            .tasks
-            .get(&run.task_id)
-            .filter(|task| task.enabled || run.manual);
-        let Some(task) = task else {
+        let Some(task) = config.tasks.get(&run.task_id) else {
             if let Some(error) = self.task_config_errors.get(&run.task_id) {
                 return Ok(Admission::Suspended(error.clone()));
             }
             return Ok(Admission::Ineligible);
         };
+        if let Some(reason) = self.retired_queued_origin(run, task) {
+            return Ok(if task.enabled {
+                Admission::Suspended(reason.into())
+            } else {
+                Admission::Ineligible
+            });
+        }
         if let Some(stop) = self
             .task_stop(task)
             .filter(|stop| stop.scope != Scope::Global)
@@ -2454,20 +2464,6 @@ impl Engine {
         }
         if let Some(blocker) = self.store.blocking(&run.task_id, Some(&run.id))? {
             return Ok(Admission::Locked(blocker.id));
-        }
-        if run.polled && task.poll_interval_secs.is_none() {
-            return Ok(Admission::Suspended("Polling was disabled".into()));
-        }
-        if run.is_loop_continuation()
-            && (self.overrides.contains_key(&task.id)
-                || run
-                    .loop_state
-                    .as_ref()
-                    .is_some_and(|state| state.limit != task.loop_limit))
-        {
-            return Ok(Admission::Suspended(
-                "Loop superseded by a schedule or limit change".into(),
-            ));
         }
         if !run.manual
             && let Some(block) = self.budgets.block(task, now)
@@ -2519,13 +2515,13 @@ impl Engine {
         if !run.manual
             && let Some(block) = self.usage_block(task, now)
         {
-            let follow_up = self
-                .screenings
-                .get(&run.id)
-                .and_then(Screening::check_expires)
-                .is_some();
-            if self.store.was_pulled(&run.id)?
-                || (task.usage_defer && (follow_up || run.polled || run.is_loop_continuation()))
+            let trigger = self.local_trigger(run, self.is_queued_follow_up(run))?;
+            if trigger == RunTrigger::PulledForward
+                || (task.usage_defer
+                    && matches!(
+                        trigger,
+                        RunTrigger::FollowUp | RunTrigger::Poll | RunTrigger::Loop
+                    ))
             {
                 return Ok(Some(Admission::Dropped(block)));
             }
@@ -2566,12 +2562,12 @@ impl Engine {
         let task = &config.tasks[&run.task_id];
         let directory = self.paths.run_dir(&run.id);
         // The context of a leased run is the origin's, not this machine's.
-        let (memory, hold, check, pulled, settings, offered) = match self.leased(&run.id) {
+        let (memory, hold, check, trigger, settings, offered) = match self.leased(&run.id) {
             Some(lease) => (
                 lease.memory.clone(),
                 lease.hold.clone(),
                 lease.follow_up.clone(),
-                lease.pulled,
+                RunTrigger::from_launch(&run, lease.pulled, lease.follow_up.is_some()),
                 lease.settings.clone(),
                 lease
                     .candidates
@@ -2580,10 +2576,7 @@ impl Engine {
             ),
             None => {
                 let check = check.or_else(|| screened.as_ref().and_then(|s| s.follow_up.clone()));
-                let pulled = check.is_none()
-                    && !run.manual
-                    && !run.rescheduled
-                    && self.store.was_pulled(&run.id)?;
+                let trigger = self.local_trigger(&run, check.is_some())?;
                 let settings = if run.manual {
                     self.store.manual_settings(&run.id)?
                 } else {
@@ -2593,7 +2586,7 @@ impl Engine {
                     self.store.task_memory(task)?,
                     self.store.task_hold(task)?,
                     check,
-                    pulled,
+                    trigger,
                     settings,
                     None,
                 )
@@ -2613,7 +2606,6 @@ impl Engine {
                     let task = &config.tasks[&run.task_id];
                     let log = directory.join("setup.log");
                     let wt_output = directory.join("wt-switch.json");
-                    let trigger = RunTrigger::from_launch(&run, pulled, check.is_some());
                     let (ran_probe, ran_preflight, mut checks, fetched) = match screened {
                         Some(screened) => (
                             screened.ran_probe,
@@ -2775,7 +2767,7 @@ impl Engine {
                         memory.as_ref(),
                         hold.as_ref(),
                         check.as_ref(),
-                        pulled,
+                        trigger == RunTrigger::PulledForward,
                     );
                     if let Some(path) = &checks.pending {
                         prompt::append_candidates(&mut text, path);

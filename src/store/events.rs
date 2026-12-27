@@ -354,8 +354,57 @@ impl Store {
             .wrap_err("check early run")
     }
 
+    /// Read the original decision, not a later snapshot or a new usage report.
+    /// A malformed pull must never be retried as an ordinary occurrence.
+    pub(crate) fn pull_origin(&self, id: &str) -> Result<Option<usage::Surplus>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT reason, json_extract(data, '$.kind'), json_extract(data, '$.window'), \
+                    data -> '$.remaining', json_extract(data, '$.resets_at') \
+             FROM events WHERE run_id = ?1 AND {KIND} = '{PULLED_KIND}' ORDER BY id LIMIT 1"
+        ))?;
+        let mut rows = stmt.query([id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let surplus = if row.get_ref(1)?.as_str_or_null()?.is_none() {
+            usage::parse_pull_surplus(row.get_ref(0)?.as_str()?)
+                .ok_or_else(|| eyre::eyre!("invalid legacy usage pull for run {id}"))?
+        } else {
+            usage::Surplus {
+                key: row.get(2).wrap_err("invalid usage window in pull event")?,
+                remaining: row
+                    .get_ref(3)?
+                    .as_str()?
+                    .parse()
+                    .wrap_err("invalid remaining percentage in pull event")?,
+                resets_at: row
+                    .get_ref(4)?
+                    .as_str()?
+                    .parse()
+                    .wrap_err("invalid usage reset in pull event")?,
+            }
+        };
+        eyre::ensure!(
+            !surplus.key.is_empty() && (0.0..=100.0).contains(&surplus.remaining),
+            "invalid usage pull for run {id}"
+        );
+        Ok(Some(surplus))
+    }
+
+    // `show` returns the entire event JSON. Keep this scheduling cursor
+    // private, keyed by run, in a namespace no task ID can occupy.
+    pub(crate) fn set_pull_target(&mut self, id: &str, due: DateTime<Utc>) -> Result<()> {
+        self.set_cursor(&format!("pull/{id}"), due)
+    }
+
+    pub(crate) fn pull_target(&self, id: &str) -> Result<Option<DateTime<Utc>>> {
+        self.cursor(&format!("pull/{id}"))
+    }
+
     /// Prompt submission is a durable fence, even if a later resume cleared
     /// the segment's `prompt_submitted` flag.
+    /// When withdrawn work passes to another early run, only the new
+    /// owner's own submission can cover its occurrence.
     pub(crate) fn last_submitted_pull(
         &self,
         task_id: &str,
@@ -371,6 +420,10 @@ impl Store {
                         THEN reason = 'prompt submission intent committed' \
                         ELSE json_extract(data, '$.version') = 1 \
                             AND json_extract(data, '$.kind') = 'prompt_submission_intent' END) \
+                AND NOT EXISTS (SELECT 1 FROM events WHERE run_id = runs.id \
+                    AND json_extract(data, '$.kind') = 'note' \
+                    AND EXISTS (SELECT 1 FROM cursors WHERE task_id = \
+                        'pull/' || json_extract(events.data, '$.data.replaced_by'))) \
                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
                     self.run_projection()
                 ),
@@ -417,6 +470,80 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pull_origin_round_trip() {
+        use crate::store::timeline::testing::run;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("state.sqlite3")).unwrap();
+        let at = DateTime::UNIX_EPOCH;
+        let resets_at = "2026-11-27T04:00:00.394123456Z".parse().unwrap();
+        let reason = "run pulled forward for usage: old/7d has 58% left and resets at 2026-11-27 04:00:00.394123456 UTC";
+        let modern = run("new", "job", at, RunStatus::Queued);
+        store.save(&modern, reason).unwrap();
+        assert_eq!(store.pull_origin("new").unwrap(), None);
+        store
+            .save_event(
+                &modern,
+                reason,
+                RunEvent::UsagePulledForward {
+                    window: "provider/5h",
+                    remaining: 67.8125,
+                    resets_at,
+                },
+            )
+            .unwrap();
+        store.save(&modern, "later snapshot").unwrap();
+        assert_eq!(
+            store.pull_origin("new").unwrap(),
+            Some(usage::Surplus {
+                key: "provider/5h".into(),
+                remaining: 67.8125,
+                resets_at,
+            })
+        );
+        assert_eq!(store.pull_target("new").unwrap(), None);
+        store
+            .conn
+            .execute(
+                "UPDATE events SET data = json_remove(data, '$.remaining') \
+             WHERE run_id='new' AND json_extract(data,'$.kind')='usage_pulled_forward'",
+                [],
+            )
+            .unwrap();
+        assert!(store.pull_origin("new").is_err());
+        assert!(store.was_pulled("new").unwrap());
+
+        for (id, text) in [
+            ("legacy", reason.to_owned()),
+            ("bad", reason.replace("58%", "?")),
+        ] {
+            store
+                .save(&run(id, "old", at, RunStatus::Queued), &text)
+                .unwrap();
+            store.conn.execute(
+                "UPDATE events SET data = json_remove(data, '$.kind', '$.version') WHERE run_id=?1", [id]
+            ).unwrap();
+        }
+        assert_eq!(
+            store.pull_origin("legacy").unwrap(),
+            Some(usage::Surplus {
+                key: "old/7d".into(),
+                remaining: 58.0,
+                resets_at,
+            })
+        );
+        assert!(store.pull_origin("bad").is_err());
+        assert_eq!(
+            store.pull_marks(at).unwrap(),
+            [
+                ("job".into(), "provider/5h".into(), resets_at),
+                ("old".into(), "old/7d".into(), resets_at),
+                ("old".into(), "old/7d".into(), resets_at),
+            ]
+        );
+    }
 
     #[test]
     fn every_kind_an_event_is_saved_with_is_listed() {

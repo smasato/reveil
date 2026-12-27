@@ -741,6 +741,71 @@ async fn unlimited_and_manual_requests_wait_without_consuming_execution_timeout(
     }
 }
 
+#[test]
+fn freshness_inputs_are_omitted_only_when_the_frame_would_exceed_the_limit() {
+    let status = json!({"freshness": {"review": {}}, "runs": []});
+    let reply = |extra| {
+        let mut result = status.clone();
+        if extra {
+            result["freshness_inputs"] =
+                json!({"review":{"enabled":true,"next":null,"max_unchecked_secs":null}});
+        }
+        RpcResponse {
+            id: "request".into(),
+            result: Some(result),
+            error: None,
+            error_code: None,
+            blocking_run_id: None,
+        }
+    };
+    let plain = reply_bytes(reply(false), false, MAX_REPLY_BYTES).unwrap();
+    let extended = reply_bytes(reply(true), true, MAX_REPLY_BYTES).unwrap();
+    let size = extended.len() as u64;
+    assert!(extended.len() > plain.len());
+    assert_eq!(reply_bytes(reply(true), true, size).unwrap(), extended);
+    assert_eq!(reply_bytes(reply(true), true, size - 1).unwrap(), plain);
+    assert_eq!(reply_bytes(reply(true), true, 1).unwrap(), plain);
+}
+
+#[tokio::test]
+async fn freshness_inputs_are_opt_in_even_while_waiting_for_tern() {
+    let (_root, mut engine, task) = fixture();
+    let paths = engine.paths.clone();
+    let next = Utc::now() + TimeDelta::days(1);
+    engine.next_due.insert(task.id.clone(), Some(next));
+    Arc::make_mut(&mut engine.config)
+        .tasks
+        .get_mut(&task.id)
+        .unwrap()
+        .max_unchecked_secs = Some(3600);
+    let listener = SocketGuard::bind(&paths.socket).unwrap();
+    let (writes, queued) = mpsc::channel(1);
+    let (queries, rx) = mpsc::channel(1);
+    engine.query_rx = rx;
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(serve(listener, writes, queries, stopped));
+    let inspect = async {
+        let normal = crate::ipc::call(&paths, Command::Status).await.unwrap();
+        assert!(normal.get("freshness_inputs").is_none());
+        let status = crate::ipc::status_with_freshness_inputs(&paths)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            status["freshness_inputs"][&task.id],
+            json!({
+                "enabled":true, "max_unchecked_secs":3600, "next":next
+            })
+        );
+        assert_eq!(status["freshness"], normal["freshness"]);
+    };
+    tokio::time::timeout(Duration::from_secs(3), engine.during_tern(inspect))
+        .await
+        .unwrap()
+        .unwrap();
+    stop_serving(server, stop, queued).await;
+}
+
 #[tokio::test]
 async fn read_queries_bypass_a_waiting_writer_but_cancellation_cannot() {
     let (_root, mut engine, task) = fixture();
@@ -801,6 +866,7 @@ async fn read_queries_bypass_a_waiting_writer_but_cancellation_cannot() {
             "queued"
         );
         assert_eq!(read(Command::LockList).await.unwrap()["locks"], json!([]));
+        assert_eq!(read(Command::ClaimList).await.unwrap()["claims"], json!([]));
         assert_eq!(read(Command::CleanupList).await.unwrap(), json!([]));
         assert_eq!(
             read(Command::CleanupInspect {
@@ -821,5 +887,63 @@ async fn read_queries_bypass_a_waiting_writer_but_cancellation_cannot() {
     let outcome = engine.command(writer.command).await.unwrap();
     writer.reply.send(Ok(outcome)).unwrap();
     assert_eq!(cancel.await.unwrap().unwrap()["status"], "cancelled");
+    stop_serving(server, stop, queued).await;
+}
+
+#[tokio::test]
+async fn claim_list_returns_held_items_while_a_writer_waits() {
+    let (_root, mut engine, task) = fixture();
+    let run = active_run(&mut engine, &task);
+    let acquired = engine
+        .command(Command::ClaimAcquire {
+            key: "issue:42".into(),
+            run_id: run.id.clone(),
+            note: Some("was open".into()),
+            take_over: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(acquired["acquired"], true);
+
+    let paths = engine.paths.clone();
+    let listener = SocketGuard::bind(&paths.socket).unwrap();
+    let (writes, mut queued) = mpsc::channel(1);
+    let (queries, rx) = mpsc::channel(1);
+    engine.query_rx = rx;
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(serve(listener, writes, queries, stopped));
+    let release = {
+        let paths = paths.clone();
+        tokio::spawn(async move {
+            crate::ipc::call(
+                &paths,
+                Command::ClaimRelease {
+                    key: "issue:42".into(),
+                    run_id: Some(run.id),
+                    force: false,
+                },
+            )
+            .await
+        })
+    };
+    let inspect = async {
+        let writer = queued.recv().await.unwrap();
+        let listed = crate::ipc::call(&paths, Command::ClaimList).await.unwrap();
+        assert_eq!(listed["claims"], json!([acquired["claim"]]));
+        assert_eq!(listed["claims"][0]["abandoned"], false);
+        assert!(!release.is_finished());
+        writer
+    };
+    let writer = tokio::time::timeout(Duration::from_secs(3), engine.during_tern(inspect))
+        .await
+        .unwrap()
+        .unwrap();
+    let result = engine.command(writer.command).await.unwrap();
+    writer.reply.send(Ok(result)).unwrap();
+    assert_eq!(release.await.unwrap().unwrap()["released"], true);
+    assert_eq!(
+        engine.command(Command::ClaimList).await.unwrap()["claims"],
+        json!([])
+    );
     stop_serving(server, stop, queued).await;
 }

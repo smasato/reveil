@@ -7,7 +7,9 @@
 
 use crate::model::{Command, CommandError, ErrorCode, RpcRequest, RpcResponse};
 use crate::paths::Paths;
+use chrono::{DateTime, Utc};
 use eyre::{Context, Result, bail, eyre};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -16,11 +18,30 @@ use tokio::net::UnixStream;
 /// Largest request accepted by the daemon, including the RPC envelope and newline.
 pub(crate) const MAX_REQUEST_BYTES: u64 = 8 << 20;
 /// Largest reply the daemon may send before it is cut off.
-const MAX_REPLY_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_REPLY_BYTES: u64 = 4 * 1024 * 1024;
 /// How long to wait for each socket step before giving up.
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// Most unrelated lines tolerated before the matching reply.
 const MAX_FOREIGN_LINES: u64 = 16;
+
+/// Older daemons ignore unknown envelope fields, but reject unknown command fields.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Envelope {
+    #[serde(flatten)]
+    pub request: RpcRequest,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_freshness_inputs: bool,
+}
+
+/// Both nullable fields must be present: a missing input cannot confirm a match.
+#[derive(Serialize, Deserialize, PartialEq)]
+pub(crate) struct FreshnessInputs {
+    pub enabled: bool,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub max_unchecked_secs: Option<u64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub next: Option<DateTime<Utc>>,
+}
 
 /// Send `command` to the daemon and return its result payload.
 ///
@@ -42,6 +63,18 @@ pub async fn call(paths: &Paths, command: Command) -> Result<Value> {
 /// mid-call failure stays an error. Lets read-only commands fall back to the
 /// on-disk store without masking a live-but-broken daemon.
 pub async fn call_opt(paths: &Paths, command: Command) -> Result<Option<Value>> {
+    request(paths, command, false).await
+}
+
+pub(crate) async fn status_with_freshness_inputs(paths: &Paths) -> Result<Option<Value>> {
+    request(paths, Command::Status, true).await
+}
+
+async fn request(
+    paths: &Paths,
+    command: Command,
+    include_freshness_inputs: bool,
+) -> Result<Option<Value>> {
     if !paths.socket.try_exists().unwrap_or(true) {
         return Ok(None);
     }
@@ -49,7 +82,18 @@ pub async fn call_opt(paths: &Paths, command: Command) -> Result<Option<Value>> 
         Some(stream) => stream,
         None => return Ok(None),
     };
-    exchange(stream, command).await.map(Some)
+    exchange(
+        stream,
+        Envelope {
+            request: RpcRequest {
+                id: ulid::Ulid::generate().to_string(),
+                command,
+            },
+            include_freshness_inputs,
+        },
+    )
+    .await
+    .map(Some)
 }
 
 /// Connect with a timeout, treating "nothing is listening" as daemon-absent.
@@ -68,12 +112,9 @@ async fn connect(paths: &Paths) -> Result<Option<UnixStream>> {
 }
 
 /// One bounded request/response round trip on an open socket.
-async fn exchange(stream: UnixStream, command: Command) -> Result<Value> {
-    let request = RpcRequest {
-        id: ulid::Ulid::generate().to_string(),
-        command,
-    };
-    let mut payload = serde_json::to_vec(&request).wrap_err("serialize RPC request")?;
+async fn exchange(stream: UnixStream, envelope: Envelope) -> Result<Value> {
+    let mut payload = serde_json::to_vec(&envelope).wrap_err("serialize RPC request")?;
+    let request = envelope.request;
     payload.push(b'\n');
 
     let (reader, mut writer) = stream.into_split();
@@ -227,6 +268,7 @@ mod tests {
             async |mut stream| {
                 let request = read_request(&mut stream).await;
                 assert_eq!(request["command"]["method"], "status");
+                assert!(request.get("include_freshness_inputs").is_none());
                 let reply = format!(
                     r#"{{"id":{},"result":{{"ok":true}},"error":null}}"#,
                     request["id"]
@@ -239,6 +281,30 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result, Some(serde_json::json!({"ok": true})));
+    }
+
+    #[tokio::test]
+    async fn freshness_inputs_request_works_with_an_older_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = with_server(
+            dir.path(),
+            async |mut stream| {
+                let frame = read_request(&mut stream).await;
+                assert_eq!(frame["include_freshness_inputs"], true);
+                assert_eq!(frame["command"], serde_json::json!({"method": "status"}));
+                let old: RpcRequest = serde_json::from_value(frame).unwrap();
+                assert!(matches!(old.command, Command::Status));
+                let reply = serde_json::json!({"id": old.id, "result": {"freshness": {}}});
+                stream
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            },
+            async |p| status_with_freshness_inputs(&p).await,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, Some(serde_json::json!({"freshness": {}})));
     }
 
     #[tokio::test]

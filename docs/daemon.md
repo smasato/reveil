@@ -25,7 +25,9 @@ The daemon starts at login. launchd restarts it only after an abnormal exit, not
 
 ### Restart during a launch
 
-If the daemon goes away while a run is `starting`, before it has sent the prompt to omp, the next daemon closes that run as `cancelled`, closes its tab, cleans up its worktree, and queues the work as a new run. Manual runs keep their `--model`, `--thinking`, and `--worker`. An event in `reveil show RUN_ID` names the new run.
+If the daemon stops during the first launch and reveil can confirm that it never sent the prompt to omp, the next daemon marks the run `cancelled` and cleans up its tab and worktree. Before starting over, reveil checks whether the original trigger still applies. For example, if you removed the schedule but kept polling, reveil won't retry a scheduled run as a poll.
+
+A replacement run keeps the original trigger. Manual runs keep their reviewed settings, including `--model`, `--thinking`, and `--worker`. Retrying a poll doesn't count as another detection. A valid follow-up goes back on its timer instead of joining the regular queue. A [run pulled forward](scheduling/budgets-and-usage.md#pull-runs-forward) can only cover its original occurrence. If reveil queues a replacement, `reveil show RUN_ID` on the old run lists the new run ID.
 
 If the tab holds a pane that reveil did not start, or the conversation already has messages, reveil keeps everything and marks the run `interrupted`. Use `reveil resume RUN_ID` to send the prompt. An interrupted `resume` ends the same way. Once reveil may have sent the prompt, it never sends it again on its own.
 

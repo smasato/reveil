@@ -186,7 +186,7 @@ impl TaskEdit {
             Utc::now(),
         );
         Ok(Self {
-            source: cli::source_label(paths, &expected.file),
+            source: cli::source_label(paths, &expected.target.file),
             editor: Editor::new(paths, local),
             expected: Arc::new(expected),
             impact,
@@ -247,10 +247,16 @@ impl TaskEdit {
         changes: &mut Vec<Change>,
     ) -> Result<Box<Self>> {
         let latest = config::task_model_settings(&paths.config, id)?;
-        if latest.file != self.expected.file {
-            let source = cli::source_label(paths, &latest.file);
+        if latest.target.file != self.expected.target.file {
+            let source = cli::source_label(paths, &latest.target.file);
             changes.push(Change::new("File", self.source, &source));
             self.source = source;
+        } else if latest.target.resolved != self.expected.target.resolved {
+            changes.push(Change::new(
+                "Link target",
+                cli::source_label(paths, &self.expected.target.resolved),
+                cli::source_label(paths, &latest.target.resolved),
+            ));
         }
         let old = &self.expected.local;
         let new = &latest.local;

@@ -64,8 +64,11 @@ impl Engine {
                 )?,
             }
         }
-        let pulled = (next_run.is_some() || request.is_some()) && self.store.was_pulled(&run.id)?;
-        let trigger = RunTrigger::from_launch(run, pulled, origin.is_some());
+        let trigger = if next_run.is_some() || request.is_some() {
+            self.local_trigger(run, origin.is_some())?
+        } else {
+            RunTrigger::from_launch(run, false, origin.is_some())
+        };
         if let Some(next) = next_run {
             let scheduled_task = match trigger {
                 RunTrigger::PulledForward => {

@@ -324,6 +324,83 @@ async fn unpublished_work_of_a_silent_worker_starts_over() {
 }
 
 #[tokio::test]
+async fn requeued_pull_after_worker_withdrawal() {
+    let (_root, mut engine, mut task) = origin();
+    task.model = Some("anthropic/claude-opus-5-5".into());
+    let now = Utc::now();
+    let due = recurring_from(&mut task, now + TimeDelta::hours(2), "FREQ=HOURLY");
+    let reset = now + TimeDelta::minutes(90);
+    with_usage(&mut engine, &[&task], 68.75, reset);
+    engine.next_due.insert(task.id.clone(), Some(due));
+    engine.pull_forward(now).unwrap();
+    let offer = sync(&mut engine, 1, vec![]).assignment.unwrap();
+    assert!(offer.pulled);
+    let old = offer.run;
+    sync(&mut engine, 0, vec![working(&old)]);
+    assert_eq!(
+        engine.covering_early_run(&task, due).unwrap().unwrap().id,
+        old.id
+    );
+    silence(&mut engine, &old);
+    engine.lent_branch(&old.id, Ok(false), Utc::now()).unwrap();
+    assert_eq!(status(&engine, &old), RunStatus::Interrupted);
+    assert!(engine.lending.loans[&old.id].revoked);
+    assert!(engine.covering_early_run(&task, due).unwrap().is_none());
+
+    let mut waiting = queued(&engine);
+    assert_eq!(waiting.len(), 1);
+    let mut next = waiting.pop().unwrap();
+    assert!(next.worker_id.is_none() && next.first_started_at.is_none() && !next.prompt_submitted);
+    assert_eq!(engine.store.pull_target(&next.id).unwrap(), Some(due));
+    assert_eq!(
+        engine.store.pull_origin(&next.id).unwrap(),
+        Some(usage::Surplus {
+            key: "anthropic/5h".into(),
+            remaining: 68.75,
+            resets_at: reset,
+        })
+    );
+    let late = reported(
+        &old,
+        RunStatus::Success,
+        r#"{"outcome":"success","summary":"late"}"#,
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            sync(&mut engine, 0, vec![late.clone()]).orders[&old.id],
+            Order::Revoked
+        );
+    }
+    assert_eq!(status(&engine, &old), RunStatus::Interrupted);
+    assert_eq!(runs_of(&engine, &task).len(), 2);
+
+    engine
+        .reserve_slot(&mut next, &task, None, Utc::now())
+        .unwrap();
+    submit_prompt(&mut engine, &next).await;
+    let covered = occurrence(&mut engine, &task, due);
+    assert_eq!(
+        engine.store.events(&covered.id).unwrap()[0]["source_run"],
+        next.id
+    );
+}
+
+#[test]
+fn a_worker_cannot_take_a_run_after_its_schedule_is_removed() {
+    let (_root, mut engine, mut task) = origin();
+    let run = engine.enqueue(&task, Utc::now(), false).unwrap();
+    task.rrule.clear();
+    task.dtstart.clear();
+    task.poll_interval_secs = Some(60);
+    Arc::make_mut(&mut engine.config)
+        .tasks
+        .insert(task.id.clone(), task);
+    assert!(sync(&mut engine, 1, vec![]).assignment.is_none());
+    assert_eq!(status(&engine, &run), RunStatus::Queued);
+    assert!(engine.lending.loans.is_empty());
+}
+
+#[tokio::test]
 async fn a_silent_worker_that_claimed_work_is_waited_for() {
     for during_search in [false, true] {
         let (_root, mut engine, task) = origin();

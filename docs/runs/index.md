@@ -18,6 +18,8 @@ reveil saves the full initial prompt in `initial-prompt.txt` and pastes a short 
 
 In a run tab, you cannot replace the conversation with `/new`, `/resume`, or `/branch`. You can use `/tree` to navigate within the same conversation. The launch guard also blocks command replay through Tern's automatic restore or `/fork`. If reveil detects a conversation switch or multiple conversation files, it marks the active run `interrupted` without sending input to another conversation or closing the tab.
 
+If reveil times out or cancels a new tab's launch before omp starts, it withdraws the unused launch permit. A delayed attempt to run that tab's command exits with code `75` instead of starting omp. This also applies when `resume` opens a new tab. It doesn't stop an agent already running in an existing tab.
+
 ## Timeout
 
 The `timeout` covers preflight checks, fetches, `wt` hooks, and time spent waiting for CI or tools. When reveil reserves a run slot, it subtracts time already spent on checks in a dedicated preflight slot, even if a worker executes the run on another machine. Time waiting in the queue or for human action does not count. Restarting the daemon does not extend the deadline.

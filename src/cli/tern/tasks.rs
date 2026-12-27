@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{
     cli::TaskRow,
+    ipc::FreshnessInputs,
     paths::Paths,
     store::{
         LatestRun, Store,
@@ -283,16 +284,41 @@ pub(crate) fn load_freshness(
     store: Option<&Store>,
     now: DateTime<Utc>,
 ) -> Result<HashMap<String, Freshness>> {
+    collect_freshness(rows, None, |row| row.local_freshness(store, now))
+}
+
+impl TaskRow {
+    fn local_freshness(&self, store: Option<&Store>, now: DateTime<Utc>) -> Result<Freshness> {
+        snapshot(
+            store,
+            &self.id,
+            self.enabled,
+            self.max_unchecked_secs,
+            self.next,
+            now,
+        )
+    }
+}
+
+fn collect_freshness(
+    rows: &[TaskRow],
+    reported: Option<freshness::Reported<'_>>,
+    mut local: impl FnMut(&TaskRow) -> Result<Freshness>,
+) -> Result<HashMap<String, Freshness>> {
     rows.iter()
         .map(|row| {
-            let data = snapshot(
-                store,
-                &row.id,
-                row.enabled,
-                row.max_unchecked_secs,
-                row.next,
-                now,
-            )?;
+            let data = reported
+                .and_then(|report| {
+                    report.get(
+                        &row.id,
+                        &FreshnessInputs {
+                            enabled: row.enabled,
+                            max_unchecked_secs: row.max_unchecked_secs,
+                            next: row.next,
+                        },
+                    )
+                })
+                .map_or_else(|| local(row), Ok)?;
             Ok((row.id.clone(), data))
         })
         .collect()
@@ -395,7 +421,12 @@ impl Tasks {
         self.constraints.get(task).copied().unwrap_or_default()
     }
 
-    pub fn load(&mut self, rows: Vec<TaskRow>, paths: &Paths) -> Result<()> {
+    pub(super) fn load(
+        &mut self,
+        rows: Vec<TaskRow>,
+        paths: &Paths,
+        reported: Option<freshness::Reported<'_>>,
+    ) -> Result<()> {
         self.rows = rows;
         let store = if !self.rows.is_empty() && paths.database.try_exists()? {
             Some(Store::open_readonly(&paths.database)?)
@@ -406,7 +437,10 @@ impl Tasks {
             Some(store) => store.latest_runs(self.rows.iter().map(|row| row.id.as_str()))?,
             None => HashMap::new(),
         };
-        self.freshness = load_freshness(&self.rows, store.as_ref(), Utc::now())?;
+        let now = Utc::now();
+        self.freshness = collect_freshness(&self.rows, reported, |row| {
+            row.local_freshness(store.as_ref(), now)
+        })?;
         Ok(())
     }
 
@@ -800,6 +834,125 @@ mod tests {
     }
 
     #[test]
+    fn freshness_reuse_reads_only_the_rows_whose_inputs_changed() {
+        use crate::store::timeline::testing::launched;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(
+            Some(dir.path().join("config.toml")),
+            Some(dir.path().into()),
+        )
+        .unwrap();
+        let mut store = Store::open(&paths.database).unwrap();
+        let now = "2026-12-01T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let next = now + TimeDelta::hours(1);
+        let mut rows = [row("rescheduled"), row("one-off"), row("poll")];
+        rows[0].next = Some(next);
+        rows[0].rescheduled = true;
+        rows[0].max_unchecked_secs = Some(3600);
+        rows[2].has_schedule = false;
+        rows[2].poll_interval_secs = Some(300);
+        let checked = now - TimeDelta::hours(2);
+        let mut status = json!({
+            "config": paths.config, "state_dir": paths.state_dir, "config_error": null,
+            "task_config_errors": {}, "freshness": {}, "freshness_inputs": {}
+        });
+        for (index, task) in rows.iter().enumerate() {
+            let at = checked + TimeDelta::minutes(index as i64);
+            store
+                .save(&launched(&task.id, &task.id, at, 10), "finished")
+                .unwrap();
+            status["freshness_inputs"][&task.id] = json!({
+                "enabled": true, "max_unchecked_secs": task.max_unchecked_secs, "next": task.next
+            });
+            status["freshness"][&task.id] = json!(Freshness {
+                last_checked_at: Some(at - TimeDelta::days(1)),
+                overdue_at: (index == 0).then_some(now),
+                unfulfilled: index == 1,
+                ..Default::default()
+            });
+        }
+        let read = |status: &Value, expected: &[&str]| {
+            let mut reads = Vec::new();
+            let data = collect_freshness(
+                &rows,
+                freshness::Reported::from_status(&paths, status),
+                |row| {
+                    reads.push(row.id.clone());
+                    row.local_freshness(Some(&store), now)
+                },
+            )
+            .unwrap();
+            assert_eq!(reads, expected);
+            for (index, task) in rows.iter().enumerate() {
+                let at = checked + TimeDelta::minutes(index as i64);
+                let expected_at = if expected.contains(&task.id.as_str()) {
+                    at + TimeDelta::seconds(10)
+                } else {
+                    at - TimeDelta::days(1)
+                };
+                assert_eq!(data[&task.id].last_checked_at, Some(expected_at));
+            }
+            data
+        };
+
+        let matched = read(&status, &[]);
+        let rescheduled = &matched["rescheduled"];
+        assert!(!freshness::label(rescheduled, now - TimeDelta::seconds(1)).contains("Overdue"));
+        assert!(freshness::label(rescheduled, now).contains("Overdue"));
+        assert!(matched["one-off"].unfulfilled);
+        assert!(!matched["poll"].unfulfilled);
+
+        for (field, changed) in [
+            ("enabled", json!(false)),
+            ("max_unchecked_secs", json!(60)),
+            ("next", json!(null)),
+            ("next", json!(next + TimeDelta::minutes(5))),
+        ] {
+            let mut different = status.clone();
+            different["freshness_inputs"]["rescheduled"][field] = changed;
+            read(&different, &["rescheduled"]);
+        }
+        for field in ["next", "max_unchecked_secs"] {
+            let mut missing = status.clone();
+            missing["freshness_inputs"]["poll"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            read(&missing, &["poll"]);
+        }
+        let mut changed = status.clone();
+        changed["freshness_inputs"]["one-off"]["next"] = json!(next);
+        read(&changed, &["one-off"]);
+        changed["freshness_inputs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("one-off");
+        read(&changed, &["one-off"]);
+        let mut mixed = status.clone();
+        mixed["task_config_errors"]["poll"] = json!("invalid task");
+        read(&mixed, &["poll"]);
+        mixed["freshness"]["one-off"]["last_checked_at"] = json!("not a date");
+        read(&mixed, &["one-off", "poll"]);
+        let mut missing = status.clone();
+        missing["freshness"]
+            .as_object_mut()
+            .unwrap()
+            .remove("one-off");
+        read(&missing, &["one-off"]);
+        let all = ["rescheduled", "one-off", "poll"];
+        for field in ["config", "state_dir", "config_error"] {
+            let mut unrelated = status.clone();
+            unrelated[field] = json!("different");
+            read(&unrelated, &all);
+        }
+        status.as_object_mut().unwrap().remove("freshness_inputs");
+        read(&status, &all);
+        read(&Value::Null, &all);
+    }
+
+    #[test]
     fn tasks_are_available_before_the_database_has_been_created() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {
@@ -810,7 +963,9 @@ mod tests {
             runs_dir: dir.path().join("runs"),
         };
         let mut tasks = Tasks::default();
-        tasks.load(vec![row("before-first-run")], &paths).unwrap();
+        tasks
+            .load(vec![row("before-first-run")], &paths, None)
+            .unwrap();
 
         assert!(!paths.database.exists());
         assert_eq!(tasks.visible(&Filters::default())[0].id, "before-first-run");

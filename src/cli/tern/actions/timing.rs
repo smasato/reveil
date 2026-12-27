@@ -159,30 +159,18 @@ impl Edit {
         )
     }
 
-    fn validate(&self, paths: &Paths) -> Result<()> {
-        let proposed = config::preview_task_timing(
-            &paths.config,
-            self.id(),
-            &self.expected,
-            self.value(Field::Rule),
-            self.value(Field::Start),
-            self.value(Field::Interval),
-        )?;
-        ensure!(
-            self.changes_schedule()
-                || proposed.poll_interval_secs != self.expected.poll_interval_secs,
-            "No changes to save"
-        );
-        Ok(())
-    }
-
-    pub(super) async fn save(self: &Arc<Self>, paths: &Paths) -> Result<()> {
+    pub(super) async fn save(
+        self: &Arc<Self>,
+        paths: &Paths,
+        target: &Arc<config::TaskEditTarget>,
+    ) -> Result<()> {
         let edit = Arc::clone(self);
+        let target = Arc::clone(target);
         let path = paths.config.clone();
         tokio::task::spawn_blocking(move || {
             config::set_task_timing(
                 &path,
-                edit.id(),
+                &target,
                 &edit.expected,
                 edit.value(Field::Rule),
                 edit.value(Field::Start),
@@ -359,33 +347,51 @@ impl Action {
         };
         Ok(Self(Operation::SaveTiming {
             edit: Arc::new(edit),
-            reviewed: false,
+            reviewed: None,
         }))
     }
 
     pub(in crate::cli::tern) fn timing(&self) -> Option<(&Arc<Edit>, bool)> {
         match &self.0 {
-            Operation::SaveTiming { edit, reviewed } => Some((edit, *reviewed)),
+            Operation::SaveTiming { edit, reviewed } => Some((edit, reviewed.is_some())),
             _ => None,
         }
     }
 
     pub(in crate::cli::tern) fn timing_input(&mut self, input: &Input<()>) {
         if let Operation::SaveTiming { edit, reviewed } = &mut self.0 {
-            if !*reviewed {
+            if reviewed.is_none() {
                 Arc::make_mut(edit).input(input);
             } else if matches!(input, Input::Event(Event::Action(a)) if a.act == "click" && a.id == "layer.confirm-sheet.edit-timing")
             {
-                *reviewed = false;
+                *reviewed = None;
             }
         }
     }
 
     pub(in crate::cli::tern) fn reviewed_timing(edit: Arc<Edit>, paths: &Paths) -> Result<Self> {
-        edit.validate(paths)?;
+        let (proposed, target) = config::preview_task_timing(
+            &paths.config,
+            &edit.expected,
+            edit.value(Field::Rule),
+            edit.value(Field::Start),
+            edit.value(Field::Interval),
+        )?;
+        ensure!(
+            crate::cli::source_label(paths, &target.file) == edit.source,
+            super::CommandError::new(
+                super::ErrorCode::StateChanged,
+                "Task moved. Reload the task and reopen the editor."
+            )
+        );
+        ensure!(
+            edit.changes_schedule()
+                || proposed.poll_interval_secs != edit.expected.poll_interval_secs,
+            "No changes to save"
+        );
         Ok(Self(Operation::SaveTiming {
             edit,
-            reviewed: true,
+            reviewed: Some(Arc::new(target)),
         }))
     }
 }

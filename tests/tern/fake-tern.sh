@@ -4,6 +4,7 @@
 #
 #   session            exists once the session was created
 #   down               when present, every command fails as without a daemon
+#   defer-start        save new panes' commands without running them
 #   calls.log          one line per command received
 #   panes/ID/argv      the pane's command, one word per line
 #   panes/ID/exited    the command's exit status, once it ended
@@ -157,7 +158,11 @@ new)
 	next_id
 	mkdir -p "$state/panes/$id"
 	echo "$cwd" >"$state/panes/$id/cwd"
-	start "$id" "$@"
+	if [ -e "$state/defer-start" ]; then
+		printf '%s\n' "$@" >"$state/panes/$id/argv"
+	else
+		start "$id" "$@"
+	fi
 	echo "{\"session\":1,\"tab\":$id,\"block\":$id}"
 	;;
 rename) ;;

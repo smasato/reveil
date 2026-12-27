@@ -2,6 +2,7 @@
 //! whose panes really run their command: the real launch guard, then a
 //! stand-in omp (`tests/tern/fake-omp.sh`).
 
+use reveil::launch;
 use reveil::model::{
     Approval, ModelSettings, NativeSession, Observation, RunRecord, RunStatus, Task, TernTarget,
 };
@@ -103,6 +104,39 @@ impl World {
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    /// Run the last new pane's saved command exactly as Tern would, but late.
+    async fn assert_late_start_refused(&self, target: &TernTarget) {
+        let id = self.read("next");
+        let pane = self.state().join("panes").join(id.trim());
+        let cwd = std::fs::read_to_string(pane.join("cwd")).unwrap();
+        let argv = std::fs::read_to_string(pane.join("argv")).unwrap();
+        assert_eq!(argv.lines().nth(2), target.launch_dir.to_str());
+        assert!(!target.launch_dir.join("permit.json").exists());
+        let mut words = argv.lines();
+        let mut child = tokio::process::Command::new(words.next().unwrap())
+            .args(words)
+            .current_dir(cwd.strip_suffix('\n').unwrap())
+            .env("TERN_PANE", id.trim())
+            .env("FAKE_TERN", self.state())
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let status = match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+            Ok(status) => status.unwrap(),
+            Err(_) => {
+                child.kill().await.unwrap();
+                panic!("the delayed launch did not exit");
+            }
+        };
+        assert_eq!(status.code(), Some(launch::REFUSED));
+        assert!(!target.launch_dir.join("consumed.json").exists());
+        assert_eq!(launch::started(&target.launch_dir).unwrap(), None);
+        assert!(!pane.join("prompts").exists());
+        assert!(self.sent().is_empty());
     }
 
     /// The prompt the stand-in omp last took from its extension inbox.
@@ -528,6 +562,98 @@ async fn a_direct_restore_blocks_a_second_writer_without_closing_the_restored_pa
 }
 
 #[tokio::test]
+async fn unused_permit_is_withdrawn_when_a_new_tab_times_out() {
+    let world = World::new();
+    std::fs::write(world.state().join("defer-start"), "").unwrap();
+    let target = world.tern.create_tab(&run("late")).unwrap();
+    let error = world
+        .tern
+        .start_agent(&target, &task(), &world.work(), &world.overlay(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("did not report its conversation"),
+        "{error:#}"
+    );
+    assert_eq!(world.calls("new").len(), 1);
+    world.assert_late_start_refused(&target).await;
+    assert!(world.read("omp-starts.log").is_empty());
+}
+
+#[tokio::test]
+async fn unused_permit_is_withdrawn_when_the_worker_is_aborted() {
+    let world = World::new();
+    std::fs::write(world.state().join("defer-start"), "").unwrap();
+    let target = world.tern.create_tab(&run("cancel")).unwrap();
+    let tern = world.tern.clone();
+    let launch = target.clone();
+    let work = world.work();
+    let overlay = world.overlay();
+    let worker = tokio::spawn(async move {
+        tern.start_agent(&launch, &task(), &work, &overlay, None)
+            .await
+    });
+    // Only the inspection after `new` is part of the readiness wait.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !world
+            .read("calls.log")
+            .lines()
+            .skip_while(|call| !call.starts_with("new "))
+            .any(|call| call.starts_with("inspect "))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(target.launch_dir.join("permit.json").exists());
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    world.assert_late_start_refused(&target).await;
+    assert!(world.read("omp-starts.log").is_empty());
+}
+
+#[tokio::test]
+async fn unused_permit_is_withdrawn_only_for_the_new_resume_tab() {
+    let world = World::new();
+    let mut record = run("resume");
+    let (original, native) = world.start(&record).await;
+    world.steer(&original, "quit");
+    world.reaches(&original, Some(&native), "exited").await;
+    let consumed = original.launch_dir.join("consumed.json");
+    let permit = std::fs::read(&consumed).unwrap();
+    let starts = world.read("omp-starts.log");
+    std::fs::write(&native.value, "saved conversation\n").unwrap();
+    record.target = Some(original.clone());
+    record.native_session = Some(native.clone());
+    let resumed = world.tern.resume_target(&record).await.unwrap();
+    assert_ne!(resumed.launch_id, original.launch_id);
+    std::fs::write(world.state().join("defer-start"), "").unwrap();
+    let error = world
+        .tern
+        .resume_agent(&resumed, &record, &world.work(), &world.overlay())
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("did not report its conversation"),
+        "{error:#}"
+    );
+    assert_eq!(world.calls("new").len(), 2);
+    world.assert_late_start_refused(&resumed).await;
+    assert_eq!(world.read("omp-starts.log"), starts);
+    assert_eq!(
+        std::fs::read_to_string(&native.value).unwrap(),
+        "saved conversation\n"
+    );
+    assert_eq!(std::fs::read(consumed).unwrap(), permit);
+    assert!(launch::started(&original.launch_dir).unwrap().is_some());
+}
+
+#[tokio::test]
 async fn omp_without_the_extension_never_receives_the_prompt() {
     let world = World::new();
     std::fs::write(world.state().join("omp-silent"), "").unwrap();
@@ -560,6 +686,8 @@ async fn omp_without_the_extension_never_receives_the_prompt() {
             .is_err()
     );
     assert!(world.calls("send").is_empty());
+    assert!(launch::started(&target.launch_dir).unwrap().is_some());
+    assert!(target.launch_dir.join("consumed.json").is_file());
     // The tab is still the run's and can be closed.
     world.tern.close_tab(&target, None).await.unwrap();
     assert_eq!(world.status(&target, None).await, "gone");

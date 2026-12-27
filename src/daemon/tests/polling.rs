@@ -311,11 +311,154 @@ async fn a_simultaneous_occurrence_wins_and_removing_the_schedule_retires_it() {
     assert!(queued(&engine).is_empty());
 }
 
+#[test]
+fn repairing_an_invalid_task_as_poll_only_retires_waiting_occurrences() {
+    for rescheduled in [false, true] {
+        let (_root, mut engine, task) = fixture();
+        let config = format!(
+            "[tasks.review]\nrepo={:?}\nbase_branch='main'\nprompt='task'\nenabled=true\npoll_interval='1m'\nprobe=['exit 10']\n",
+            task.repo
+        );
+        engine
+            .fire(&task, Utc::now(), Utc::now(), rescheduled)
+            .unwrap();
+        let run = queued(&engine).pop().unwrap();
+        std::fs::write(
+            &engine.paths.config,
+            config.replace("prompt='task'", "prompt=42"),
+        )
+        .unwrap();
+        engine.reload(true).unwrap();
+        assert!(engine.task_config_errors.contains_key(&task.id));
+        assert_eq!(status(&engine, &run), RunStatus::Queued);
+
+        std::fs::write(&engine.paths.config, config).unwrap();
+        engine.reload_checked().unwrap();
+        assert_eq!(status(&engine, &run), RunStatus::Cancelled);
+        assert!(engine.store.blocking(&task.id, None).unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn dispatch_rechecks_the_schedule_without_mutating_a_status_projection() {
+    let (_root, mut engine, task, due) = near_pull();
+    with_usage(&mut engine, &[&task], 60.0, due);
+    engine.next_due.insert(task.id.clone(), Some(due));
+    engine.pull_forward(Utc::now()).unwrap();
+    let early = queued(&engine).pop().unwrap();
+    let mut edited = task.clone();
+    edited.poll_interval_secs = Some(60);
+    edited.rrule.clear();
+    edited.dtstart.clear();
+    configure(&mut engine, &edited);
+
+    let events = event_reasons(&engine, &early);
+    engine.status().unwrap();
+    assert_eq!(event_reasons(&engine, &early), events);
+    assert_eq!(status(&engine, &early), RunStatus::Queued);
+    engine.dispatch().await.unwrap();
+    assert_eq!(status(&engine, &early), RunStatus::Cancelled);
+    assert!(engine.workers.is_empty());
+}
+
+#[tokio::test]
+async fn a_restart_preserves_a_poll_only_loop_without_recording_another_detection() {
+    let (_root, mut engine, mut task) = detector("exit 0");
+    task.loop_limit = LoopLimit::Count(2u32.try_into().unwrap());
+    configure(&mut engine, &task);
+    let since = Utc::now().date_naive();
+    poll(&mut engine).await;
+    let mut first = queued(&engine).pop().unwrap();
+    engine
+        .reserve_slot(&mut first, &task, None, Utc::now())
+        .unwrap();
+
+    let mut restarted = engine_for(engine.paths.clone(), (*engine.config).clone());
+    restarted.recover().await.unwrap();
+    let mut next = continued(&restarted, &first);
+    assert!(next.polled && !next.rescheduled);
+    assert_eq!(next.loop_state.as_ref().unwrap().iteration, 1);
+    assert_eq!(
+        restarted.store.events(&next.id).unwrap()[0]["kind"],
+        "poll_queued"
+    );
+    restarted
+        .reserve_slot(&mut next, &task, None, Utc::now())
+        .unwrap();
+    let next = working_run(&mut restarted, next);
+    report(
+        &mut restarted,
+        &next,
+        r#"{"outcome":"success","summary":"one"}"#,
+    )
+    .await;
+    let mut child = queued(&restarted).pop().unwrap();
+    restarted
+        .reserve_slot(&mut child, &task, None, Utc::now())
+        .unwrap();
+
+    let mut again = engine_for(restarted.paths.clone(), (*restarted.config).clone());
+    again.recover().await.unwrap();
+    again.recheck_automatic_queue(Utc::now()).unwrap();
+    let runs = queued(&again);
+    assert_eq!(runs.len(), 1);
+    let last = &runs[0];
+    assert_ne!(last.id, child.id);
+    assert!(!last.polled && last.is_loop_continuation());
+    let state = last.loop_state.as_ref().unwrap();
+    assert_eq!(state.iteration, 2);
+    assert_eq!(state.limit, task.loop_limit);
+    assert_eq!(state.parent_run.as_ref(), Some(&next.id));
+    assert!(matches!(
+        again
+            .admission(last, &again.config, None, Utc::now())
+            .unwrap(),
+        Admission::Start(_)
+    ));
+    let totals = again.store.poll_stats(since).unwrap()[&task.id];
+    assert_eq!((totals.checks, totals.work, totals.launches), (1, 1, 1));
+}
+
+#[tokio::test]
+async fn a_restart_keeps_a_reviewed_manual_run_when_the_task_is_disabled() {
+    let (_root, mut engine, mut task) = detector("exit 0");
+    let mut run = engine.enqueue(&task, Utc::now(), true).unwrap();
+    engine
+        .reserve_slot(&mut run, &task, None, Utc::now())
+        .unwrap();
+    task.enabled = false;
+    let mut config = (*engine.config).clone();
+    config.tasks.insert(task.id.clone(), task);
+    let mut restarted = engine_for(engine.paths.clone(), config);
+    restarted.recover().await.unwrap();
+    restarted.recheck_automatic_queue(Utc::now()).unwrap();
+    let next = continued(&restarted, &run);
+    assert!(next.manual);
+    assert_eq!(
+        restarted.store.manual_guard(&next.id).unwrap(),
+        engine.store.manual_guard(&run.id).unwrap()
+    );
+    assert!(matches!(
+        restarted
+            .admission(&next, &restarted.config, None, Utc::now())
+            .unwrap(),
+        Admission::Start(_)
+    ));
+}
+
 #[tokio::test]
 async fn restart_does_not_requeue_an_unsubmitted_launch_after_its_trigger_was_removed() {
     for source in [
         queue::Source::Scheduled,
         queue::Source::Rescheduled,
+        queue::Source::PulledForward {
+            surplus: usage::Surplus {
+                key: "anthropic/5h".into(),
+                remaining: 60.25,
+                resets_at: Utc::now() + TimeDelta::minutes(30),
+            },
+            target: Utc::now() + TimeDelta::hours(1),
+        },
         queue::Source::Poll,
     ] {
         let (_root, mut engine, mut task) = fixture();

@@ -121,7 +121,7 @@ enum Operation {
     },
     SaveTiming {
         edit: std::sync::Arc<timing::Edit>,
-        reviewed: bool,
+        reviewed: Option<std::sync::Arc<crate::config::TaskEditTarget>>,
     },
     ClearMemory {
         task_id: String,
@@ -449,10 +449,10 @@ impl Action {
             } => "Set next run",
             Operation::Control { kind, .. } => kind.label(),
             Operation::SaveModels { .. } => "Save model & effort",
+            Operation::SaveTiming { reviewed: None, .. } => "Review timing",
             Operation::SaveTiming {
-                reviewed: false, ..
-            } => "Review timing",
-            Operation::SaveTiming { reviewed: true, .. } => "Save timing",
+                reviewed: Some(_), ..
+            } => "Save timing",
             Operation::ClearMemory { .. } => "Clear memory",
             Operation::CancelFollowUp { .. } => "Cancel follow-up",
             Operation::ResumeDispatch(recovery) => recovery.label(),
@@ -501,7 +501,10 @@ impl Action {
             | Operation::CancelFollowUp { .. }
             | Operation::RetryCleanup { .. } => true,
             Operation::SaveModels { ref edit, .. } => edit.changes_execution(),
-            Operation::SaveTiming { ref edit, reviewed } => reviewed && edit.changes_schedule(),
+            Operation::SaveTiming {
+                ref edit,
+                ref reviewed,
+            } => reviewed.is_some() && edit.changes_schedule(),
             Operation::ResumeDispatch(_) | Operation::TestNotification => false,
         }
     }
@@ -536,7 +539,7 @@ impl Action {
     pub(super) fn prompt(&self, task_detail: Option<&Value>) -> String {
         let (kind, id) = match &self.0 {
             Operation::Control { kind, id, .. } => (*kind, id),
-            Operation::SaveTiming { edit, reviewed } => return edit.prompt(*reviewed),
+            Operation::SaveTiming { edit, reviewed } => return edit.prompt(reviewed.is_some()),
             Operation::SaveModels { task_id, edit } => {
                 return format!(
                     "Save settings for future runs of {task_id} in {}. The regular schedule stays unchanged. This does not start a run.",
@@ -632,8 +635,10 @@ impl Action {
                 review,
             } => (*kind, id, *expected, review.as_deref()),
             Operation::SaveTiming { edit, reviewed } => {
-                eyre::ensure!(*reviewed, "Review the new timing before saving.");
-                edit.save(paths).await?;
+                let target = reviewed
+                    .as_ref()
+                    .ok_or_else(|| eyre::eyre!("Review the new timing before saving."))?;
+                edit.save(paths, target).await?;
                 let (tone, message) =
                     after_save(paths, format!("Saved timing for {}", edit.id())).await;
                 return Ok(Done(tone, message));

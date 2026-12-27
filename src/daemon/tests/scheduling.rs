@@ -21,6 +21,7 @@ async fn one_shot_is_durable_and_visible_before_the_observer_returns() {
             queries
                 .send(Incoming {
                     command: Command::Status,
+                    include_freshness_inputs: false,
                     reply,
                 })
                 .await

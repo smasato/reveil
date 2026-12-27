@@ -424,40 +424,54 @@ fn load_with(
     mut trace: Option<&mut Trace<'_>>,
     errors: Option<&mut BTreeMap<String, String>>,
 ) -> Result<Config> {
-    let (raw, files) = read_files(path, replace, trace.as_deref_mut())?;
+    let (raw, files) = read_files(path, replace, trace.as_deref_mut(), None)?;
     let mut snippets = Snippets::new(Some(snippets_dir(path)));
     build_config(path, &raw, &files, &mut snippets, trace, errors)
 }
 
 /// Read and parse the main config and every task file, in merge order.
+/// When reviewing a task, keep the resolved path actually read rather than
+/// following the link a second time after parsing all the other files.
 fn read_files(
     path: &Path,
     replace: Option<(&Path, &str)>,
     mut trace: Option<&mut Trace<'_>>,
+    mut reviewed: Option<(&str, &mut PathBuf)>,
 ) -> Result<(RawFile, Vec<(PathBuf, RawTaskFile)>)> {
-    let read = |file: &Path| -> Result<String> {
+    let read = |file: &Path| -> Result<(String, PathBuf)> {
         let target = resolve(file)?;
-        if let Some((replaced, text)) = replace
+        let text = if let Some((replaced, text)) = replace
             && replaced == target
         {
-            return Ok(text.to_string());
-        }
-        std::fs::read_to_string(&target)
-            .wrap_err_with(|| format!("read config {}", target.display()))
+            text.to_owned()
+        } else {
+            std::fs::read_to_string(&target)
+                .wrap_err_with(|| format!("read config {}", target.display()))?
+        };
+        Ok((text, target))
     };
-    let main_text = read(path)?;
+    let mut record = |tasks: &BTreeMap<String, TaskEntry>, target: PathBuf| {
+        if let Some((id, resolved)) = &mut reviewed
+            && tasks.contains_key(*id)
+        {
+            **resolved = target;
+        }
+    };
+    let (main_text, target) = read(path)?;
     let raw: RawFile = toml::from_str(&main_text)
         .wrap_err("invalid TOML config")
         .wrap_err_with(|| format!("invalid config {}", path.display()))?;
+    record(&raw.tasks, target);
     if let Some(trace) = trace.as_deref_mut() {
         trace.main_text = main_text;
     }
     let mut files = Vec::new();
     for file in task_files(path)? {
-        let text = read(&file)?;
+        let (text, target) = read(&file)?;
         let parsed: RawTaskFile = toml::from_str(&text)
             .wrap_err("invalid TOML task file")
             .wrap_err_with(|| format!("invalid task file {}", file.display()))?;
+        record(&parsed.tasks, target);
         if let Some(trace) = trace.as_deref_mut()
             && parsed.tasks.contains_key(trace.id)
         {
@@ -878,7 +892,7 @@ pub(crate) fn snippet_use(path: &Path, name: &str) -> Result<SnippetUse> {
         );
         return Err(CommandError::new(ErrorCode::InvalidArguments, message).into());
     }
-    let (raw, files) = read_files(path, None, None)?;
+    let (raw, files) = read_files(path, None, None, None)?;
     let mut snippets = Snippets::new(Some(snippets_dir(path)));
     let config = build_config(path, &raw, &files, &mut snippets, None, None)?;
     // The load read only the snippets that a task includes, so a failure
@@ -2133,45 +2147,144 @@ fn planned_set<'a>(
     Ok((file, mutate))
 }
 
-/// Replace the three timing fields as a unit. The comparison reads the same
-/// document that will be edited, after taking its lock on the write path.
-fn planned_task_timing(
+/// The source users reviewed and the actual file whose sidecar we must lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskEditTarget {
+    pub file: PathBuf,
+    pub resolved: PathBuf,
+}
+
+fn task_changed(id: &str) -> CommandError {
+    CommandError::new(
+        ErrorCode::StateChanged,
+        format!("Task '{id}' changed. Reload the task and reopen the editor."),
+    )
+}
+
+fn is_not_found(error: &eyre::Report) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn missing_task_file(id: &str, error: eyre::Report) -> eyre::Report {
+    if is_not_found(&error)
+        || matches!(
+            error.downcast_ref::<CommandError>().map(|e| e.code),
+            Some(ErrorCode::TaskNotFound)
+        )
+    {
+        task_changed(id).into()
+    } else {
+        error
+    }
+}
+
+impl TaskEditTarget {
+    fn new(file: PathBuf) -> Result<Self> {
+        Ok(Self {
+            resolved: resolve(&file)?,
+            file,
+        })
+    }
+
+    fn check_path(&self, id: &str) -> Result<()> {
+        if resolve(&self.file).map_err(|error| missing_task_file(id, error))? != self.resolved {
+            return Err(task_changed(id).into());
+        }
+        Ok(())
+    }
+
+    fn save(&self, id: &str, prepare: impl FnOnce() -> Result<Option<String>>) -> Result<()> {
+        let result = with_edit_lock(&self.resolved, || {
+            self.check_path(id)?;
+            if let Some(out) = prepare()? {
+                self.check_path(id)?;
+                atomic_write(&self.resolved, out.as_bytes())?;
+            }
+            Ok(())
+        });
+        // The sidecar's directory itself may have disappeared. Don't turn
+        // unrelated missing files (e.g. snippets) into conflicts.
+        if result.as_ref().is_err_and(is_not_found) {
+            self.check_path(id)?;
+        }
+        result
+    }
+
+    fn edited(
+        &self,
+        path: &Path,
+        id: &str,
+        mutate: impl FnOnce(&mut dyn toml_edit::TableLike) -> Result<()>,
+    ) -> Result<EditedTask> {
+        let (_, mut doc) =
+            edit_document(&self.resolved).map_err(|error| missing_task_file(id, error))?;
+        let task = doc
+            .get_mut("tasks")
+            .and_then(|tasks| tasks.get_mut(id))
+            .and_then(toml_edit::Item::as_table_like_mut)
+            .ok_or_else(|| task_changed(id))?;
+        mutate(task)?;
+        let out = doc.to_string();
+        let mut resolved = PathBuf::new();
+        let (raw, files) = read_files(
+            path,
+            Some((&self.resolved, &out)),
+            None,
+            Some((id, &mut resolved)),
+        )
+        .wrap_err("refusing to write: resulting config is invalid")?;
+        if resolved != self.resolved {
+            return Err(task_changed(id).into());
+        }
+        Ok(EditedTask { out, raw, files })
+    }
+}
+
+struct EditedTask {
+    out: String,
+    raw: RawFile,
+    files: Vec<(PathBuf, RawTaskFile)>,
+}
+
+impl EditedTask {
+    // Check uniqueness before the general merge reports a duplicate as
+    // an invalid config, and against the very files used by that merge.
+    fn check_source<'a>(
+        &'a self,
+        path: &'a Path,
+        id: &'a str,
+        target: &TaskEditTarget,
+    ) -> Result<Option<&'a RawDefaults>> {
+        let mut entries = task_entries(path, &self.raw, &self.files, id);
+        let (file, _, defaults) = entries.next().ok_or_else(|| task_changed(id))?;
+        if file != target.file || entries.next().is_some() {
+            return Err(task_changed(id).into());
+        }
+        Ok(defaults)
+    }
+
+    fn config(&self, path: &Path) -> Result<Config> {
+        let mut snippets = Snippets::new(Some(snippets_dir(path)));
+        build_config(path, &self.raw, &self.files, &mut snippets, None, None)
+            .wrap_err("refusing to write: resulting config is invalid")
+    }
+}
+
+/// Replace the three timing fields as a unit, checking the same document
+/// that will be edited, after taking its lock on the write path.
+fn edited_task_timing(
     path: &Path,
-    id: &str,
+    target: &TaskEditTarget,
     expected: &Task,
     rrule: Option<&str>,
     dtstart: Option<&str>,
     poll_interval: Option<&str>,
-) -> Result<(PathBuf, impl FnOnce(&Path) -> Result<(String, Task)>)> {
-    let changed = move || {
-        CommandError::new(
-            ErrorCode::StateChanged,
-            format!("Timing for task '{id}' changed. Reopen the editor and try again."),
-        )
-    };
-    let [rule, start, interval] = TIMING_FIELDS;
-    let changes = [(rule, rrule), (start, dtstart), (interval, poll_interval)];
-    for (field, value) in changes {
-        if value == Some("") {
-            return Err(eyre!("{field} requires a non-empty value"));
-        }
-    }
-    let changes = changes.map(|(field, value)| (field, value.unwrap_or_default()));
-    let (file, apply) = planned_set(path, "task", Some(id), &changes).map_err(|error| {
-        if matches!(
-            error.downcast_ref::<CommandError>().map(|e| e.code),
-            Some(ErrorCode::TaskNotFound)
-        ) {
-            changed().into()
-        } else {
-            error
-        }
-    })?;
-    let guarded = move |doc: &mut toml_edit::DocumentMut| {
-        let task = doc
-            .get("tasks")
-            .and_then(|tasks| tasks.get(id))
-            .ok_or_else(changed)?;
+) -> Result<(String, Task)> {
+    let id = expected.id.as_str();
+    let changed = || task_changed(id);
+    let edited = target.edited(path, id, |task| {
         let matches = |field: &str, expected: &str| {
             task.get(field).map(toml_edit::Item::as_str)
                 == (!expected.is_empty()).then_some(Some(expected))
@@ -2187,52 +2300,66 @@ fn planned_task_timing(
                         .map(|(secs, _)| secs)
                 })
         });
-        if id != expected.id
-            || !matches("rrule", &expected.rrule)
+        if !matches("rrule", &expected.rrule)
             || !matches("dtstart", &expected.dtstart)
             || interval != expected.poll_interval_secs.map(Some)
         {
             return Err(changed().into());
         }
-        apply(doc)
-    };
-    let review = move |target: &Path| -> Result<(String, Task)> {
-        let (_, out, mut config) = edited(path, target, guarded)?;
-        // These fields are displayed in the review, not changed by it. Check
-        // the effective timezone, including defaults from either file.
-        let task = config.tasks.remove(id).ok_or_else(changed)?;
-        if task.timezone != expected.timezone || task.enabled != expected.enabled {
-            return Err(changed().into());
+        let label = scope_label("task", Some(id));
+        for (field, value) in TIMING_FIELDS
+            .into_iter()
+            .zip([rrule, dtstart, poll_interval])
+        {
+            if value == Some("") {
+                return Err(eyre!("{field} requires a non-empty value"));
+            }
+            put_value(
+                task,
+                field,
+                scalar_item(&label, field, value.unwrap_or_default())?,
+            );
         }
-        Ok((out, task))
-    };
-    Ok((resolve(&file)?, review))
+        Ok(())
+    })?;
+    edited.check_source(path, id, target)?;
+    let mut config = edited.config(path)?;
+    // Check what the review displays, including inherited timezone.
+    let task = config.tasks.remove(id).ok_or_else(changed)?;
+    if config.sources.get(id) != Some(&target.file)
+        || task.timezone != expected.timezone
+        || task.enabled != expected.enabled
+    {
+        return Err(changed().into());
+    }
+    Ok((edited.out, task))
 }
 
 pub(crate) fn preview_task_timing(
     path: &Path,
-    id: &str,
     expected: &Task,
     rrule: Option<&str>,
     dtstart: Option<&str>,
     poll_interval: Option<&str>,
-) -> Result<Task> {
-    let (target, review) = planned_task_timing(path, id, expected, rrule, dtstart, poll_interval)?;
-    review(&target).map(|(_, task)| task)
+) -> Result<(Task, TaskEditTarget)> {
+    let target = task_file(path, &expected.id)
+        .and_then(TaskEditTarget::new)
+        .map_err(|error| missing_task_file(&expected.id, error))?;
+    let (_, task) = edited_task_timing(path, &target, expected, rrule, dtstart, poll_interval)?;
+    Ok((task, target))
 }
 
 pub(crate) fn set_task_timing(
     path: &Path,
-    id: &str,
+    target: &TaskEditTarget,
     expected: &Task,
     rrule: Option<&str>,
     dtstart: Option<&str>,
     poll_interval: Option<&str>,
 ) -> Result<()> {
-    let (target, review) = planned_task_timing(path, id, expected, rrule, dtstart, poll_interval)?;
-    with_edit_lock(&target, || {
-        let (out, _) = review(&target)?;
-        atomic_write(&target, out.as_bytes())
+    target.save(&expected.id, || {
+        let (out, _) = edited_task_timing(path, target, expected, rrule, dtstart, poll_interval)?;
+        Ok(Some(out))
     })
 }
 
@@ -2263,12 +2390,12 @@ fn find_task_file(path: &Path, id: &str) -> Result<Option<PathBuf>> {
 /// Task-local values and the defaults they override, from the defining file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TaskModelSettings {
-    pub file: PathBuf,
+    pub target: TaskEditTarget,
     pub local: ModelSettings,
     pub defaults: ModelSettings,
 }
 
-fn task_model_entries<'a>(
+fn task_entries<'a>(
     path: &'a Path,
     raw: &'a RawFile,
     files: &'a [(PathBuf, RawTaskFile)],
@@ -2296,8 +2423,9 @@ fn inherited_model_values<'a>(
 }
 
 pub(crate) fn task_model_settings(path: &Path, id: &str) -> Result<TaskModelSettings> {
-    let (raw, files) = read_files(path, None, None)?;
-    let mut entries = task_model_entries(path, &raw, &files, id);
+    let mut resolved = PathBuf::new();
+    let (raw, files) = read_files(path, None, None, Some((id, &mut resolved)))?;
+    let mut entries = task_entries(path, &raw, &files, id);
     let (file, task, defaults) = entries
         .next()
         .ok_or_else(|| CommandError::task_not_found(id))?;
@@ -2314,7 +2442,10 @@ pub(crate) fn task_model_settings(path: &Path, id: &str) -> Result<TaskModelSett
         .map_err(|error| eyre!("task '{id}': {error}"))?;
     let (model, thinking) = inherited_model_values(&raw.defaults, defaults);
     Ok(TaskModelSettings {
-        file: file.to_path_buf(),
+        target: TaskEditTarget {
+            file: file.to_path_buf(),
+            resolved,
+        },
         local: ModelSettings {
             model: task.model.clone(),
             thinking: task.thinking.clone(),
@@ -2337,81 +2468,48 @@ pub(crate) fn save_task_model_settings(
 
     values.validate(expected.local.model.as_deref())?;
 
-    let changed = || {
-        CommandError::new(
-            ErrorCode::StateChanged,
-            format!("Model settings for task '{id}' changed. Reopen the editor and try again."),
-        )
-    };
-    let missing_is_changed = |error: eyre::Report| {
-        if error
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound)
-        {
-            changed().into()
-        } else {
-            error
-        }
-    };
-
-    let target = resolve(&expected.file).map_err(missing_is_changed)?;
-    with_edit_lock(&target, || {
-        let (_, mut doc) = edit_document(&target).map_err(missing_is_changed)?;
-        let task = doc
-            .get_mut("tasks")
-            .and_then(toml_edit::Item::as_table_like_mut)
-            .and_then(|tasks| tasks.get_mut(id))
-            .and_then(toml_edit::Item::as_table_like_mut)
-            .ok_or_else(changed)?;
-        let matches = |field, value: Option<&str>| {
-            task.get(field).map(toml_edit::Item::as_str) == value.map(Some)
-        };
-        if !matches("model", expected.local.model.as_deref())
-            || !matches("thinking", expected.local.thinking.as_deref())
-        {
-            return Err(changed().into());
-        }
-
-        let label = scope_label("tasks", Some(id));
-        for (field, is_changed, value) in [
-            ("model", model_changed, values.model.as_deref()),
-            ("thinking", thinking_changed, values.thinking.as_deref()),
-        ] {
-            if is_changed {
-                put_value(
-                    task,
-                    field,
-                    scalar_item(&label, field, value.unwrap_or_default())?,
-                );
+    let changed = || task_changed(id);
+    expected.target.save(id, || {
+        let edited = expected.target.edited(path, id, |task| {
+            let matches = |field, value: Option<&str>| {
+                task.get(field).map(toml_edit::Item::as_str) == value.map(Some)
+            };
+            if !matches("model", expected.local.model.as_deref())
+                || !matches("thinking", expected.local.thinking.as_deref())
+            {
+                return Err(changed().into());
             }
-        }
 
-        // Check inherited settings on the same files used for merged
-        // validation; the locked document contains the new local values.
-        let out = doc.to_string();
-        let (raw, files) = read_files(path, Some((&target, &out)), None)
-            .map_err(missing_is_changed)
-            .wrap_err("refusing to write: resulting config is invalid")?;
-        let mut entries = task_model_entries(path, &raw, &files, id);
-        let (file, _, defaults) = entries.next().ok_or_else(changed)?;
-        if file != expected.file
-            || entries.next().is_some()
-            || resolve(file).map_err(missing_is_changed)? != target
-            || inherited_model_values(&raw.defaults, defaults)
-                != (
-                    expected.defaults.model.as_deref(),
-                    expected.defaults.thinking.as_deref(),
-                )
+            let label = scope_label("tasks", Some(id));
+            for (field, is_changed, value) in [
+                ("model", model_changed, values.model.as_deref()),
+                ("thinking", thinking_changed, values.thinking.as_deref()),
+            ] {
+                if is_changed {
+                    put_value(
+                        task,
+                        field,
+                        scalar_item(&label, field, value.unwrap_or_default())?,
+                    );
+                }
+            }
+
+            Ok(())
+        })?;
+        let defaults = edited.check_source(path, id, &expected.target)?;
+        if inherited_model_values(&edited.raw.defaults, defaults)
+            != (
+                expected.defaults.model.as_deref(),
+                expected.defaults.thinking.as_deref(),
+            )
         {
             return Err(changed().into());
         }
         if !model_changed && !thinking_changed {
-            return Ok(());
+            return Ok(None);
         }
-        let mut snippets = Snippets::new(Some(snippets_dir(path)));
-        build_config(path, &raw, &files, &mut snippets, None, None)
-            .wrap_err("refusing to write: resulting config is invalid")?;
-        atomic_write(&target, out.as_bytes())
+        edited.config(path)?;
+        Ok(Some(edited.out))
     })
 }
 
@@ -3081,7 +3179,7 @@ max_start_delay = "1m"
         std::fs::write(&target, before).unwrap();
 
         let original = task_model_settings(&path, "a").unwrap();
-        assert_eq!(original.file, path);
+        assert_eq!(original.target.file, path);
         assert_eq!(original.defaults.model.as_deref(), Some("default"));
         assert_eq!(original.defaults.thinking, None);
         set_value(&path, "task", Some("a"), "description", "edited elsewhere").unwrap();
@@ -3142,7 +3240,7 @@ dtstart = '2025-01-01T08:00:00'
         )
         .unwrap();
         let original = task_model_settings(&path, "worker").unwrap();
-        assert_eq!(original.file, file);
+        assert_eq!(original.target.file, file);
         assert_eq!(original.defaults.model.as_deref(), Some("base"));
         assert_eq!(original.defaults.thinking.as_deref(), Some("low"));
 
@@ -3236,6 +3334,151 @@ dtstart = '2025-01-01T08:00:00'
         assert_conflict(&guard);
         assert_eq!(std::fs::read_to_string(moved).unwrap(), before);
         assert!(!file.exists());
+    }
+
+    fn assert_reviewed_edits_conflict(
+        path: &Path,
+        id: &str,
+        files: &[&Path],
+        change: impl FnOnce(),
+    ) {
+        let task = &load(path).unwrap().tasks[id];
+        let rule = Some("FREQ=WEEKLY");
+        let start = Some(task.dtstart.as_str());
+        let (_, target) = preview_task_timing(path, task, rule, start, None).unwrap();
+        let models = task_model_settings(path, id).unwrap();
+        let values = ModelSettings {
+            model: Some("chosen".into()),
+            thinking: Some("high".into()),
+        };
+        change();
+
+        let snapshot = || {
+            files
+                .iter()
+                .map(|file| {
+                    if !file.try_exists().unwrap() {
+                        assert!(!file.is_symlink());
+                        return None;
+                    }
+                    let link = file.is_symlink().then(|| std::fs::read_link(file).unwrap());
+                    Some((std::fs::read(file).unwrap(), link))
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = snapshot();
+        let assert_conflict = |result: Result<()>| {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(
+                    error.downcast_ref::<CommandError>().map(|e| e.code),
+                    Some(ErrorCode::StateChanged)
+                ),
+                "{error:#}"
+            );
+            assert_eq!(snapshot(), before);
+        };
+        assert_conflict(set_task_timing(path, &target, task, rule, start, None));
+        assert_conflict(save_task_model_settings(path, id, &models, &values));
+    }
+
+    #[test]
+    fn reviewed_target_rejects_moves_removals_and_duplicate_definitions() {
+        let task = task_text("b", "");
+        for (original, moved) in [
+            (None, true),
+            (Some(String::new()), true),
+            (Some(task_text("sibling", "")), true),
+            (None, false),
+            (Some(task_text("sibling", "")), false),
+            (Some(task.clone()), true),
+        ] {
+            let dir = dir();
+            let path = base_file(dir.path());
+            let file = task_file_at(dir.path(), "a.toml", &task);
+            let other = tasks_dir(&path).join("b.toml");
+            assert_reviewed_edits_conflict(&path, "b", &[&path, &file, &other], || {
+                if let Some(text) = original {
+                    std::fs::write(&file, text).unwrap();
+                } else {
+                    std::fs::remove_file(&file).unwrap();
+                }
+                if moved {
+                    std::fs::write(&other, &task).unwrap();
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn reviewed_target_rejects_retargeted_main_config_symlink() {
+        let dir = dir();
+        let original = base_file(dir.path());
+        let other = dir.path().join("other.toml");
+        std::fs::copy(&original, &other).unwrap();
+        let link = dir.path().join("link.toml");
+        std::os::unix::fs::symlink(&original, &link).unwrap();
+        assert_reviewed_edits_conflict(&link, "a", &[&link, &original, &other], || {
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&other, &link).unwrap();
+        });
+    }
+
+    #[test]
+    fn reviewed_target_accepts_atomic_replacement_and_preserves_unrelated_edits() {
+        let dir = dir();
+        let original = base_file(dir.path());
+        let path = dir.path().join("link.toml");
+        std::os::unix::fs::symlink(&original, &path).unwrap();
+        let task = &load(&path).unwrap().tasks["a"];
+        let rule = Some("FREQ=WEEKLY");
+        let start = Some(task.dtstart.as_str());
+        let (_, target) = preview_task_timing(&path, task, rule, start, None).unwrap();
+        let models = task_model_settings(&path, "a").unwrap();
+        let revised = std::fs::read_to_string(&original)
+            .unwrap()
+            .replace("\"do a\"   # trailing", "'revised' # keep this note");
+        atomic_write(&original, revised.as_bytes()).unwrap();
+        set_task_timing(&path, &target, task, rule, start, None).unwrap();
+        let values = ModelSettings {
+            model: Some("chosen".into()),
+            thinking: None,
+        };
+        save_task_model_settings(&path, "a", &models, &values).unwrap();
+        assert_eq!(std::fs::read_link(&path).unwrap(), original);
+        let text = std::fs::read_to_string(&original).unwrap();
+        assert!(text.contains("prompt = 'revised' # keep this note"));
+        let saved = &load(&path).unwrap().tasks["a"];
+        assert_eq!(saved.rrule, "FREQ=WEEKLY");
+        assert_eq!(saved.model, values.model);
+    }
+
+    #[test]
+    fn reviewed_target_keeps_unrelated_toml_errors_distinct_from_conflicts() {
+        let dir = dir();
+        let path = base_file(dir.path());
+        let task = &load(&path).unwrap().tasks["a"];
+        let rule = Some("FREQ=WEEKLY");
+        let start = Some(task.dtstart.as_str());
+        let (_, target) = preview_task_timing(&path, task, rule, start, None).unwrap();
+        let models = task_model_settings(&path, "a").unwrap();
+        let values = ModelSettings {
+            model: Some("chosen".into()),
+            thinking: None,
+        };
+        let before = std::fs::read(&path).unwrap();
+        task_file_at(dir.path(), "broken.toml", "[invalid");
+        for result in [
+            set_task_timing(&path, &target, task, rule, start, None),
+            save_task_model_settings(&path, "a", &models, &values),
+        ] {
+            let error = result.unwrap_err();
+            assert!(
+                error.downcast_ref::<toml::de::Error>().is_some(),
+                "{error:#}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
     }
 
     #[test]
@@ -3392,7 +3635,7 @@ dtstart = '2025-01-01T08:00:00'
         );
         let task = &load(&path).unwrap().tasks["b"];
         let original = std::fs::read_to_string(&file).unwrap();
-        let proposed = preview_task_timing(&path, "b", task, None, None, Some("5m")).unwrap();
+        let (proposed, target) = preview_task_timing(&path, task, None, None, Some("5m")).unwrap();
         assert!(!proposed.has_schedule());
         assert_eq!(proposed.poll_interval_secs, Some(300));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
@@ -3405,7 +3648,7 @@ dtstart = '2025-01-01T08:00:00'
             std::fs::write(&file, &original).unwrap();
             set_value(&path, "task", Some("b"), field, value).unwrap();
             let before = std::fs::read_to_string(&file).unwrap();
-            let error = set_task_timing(&path, "b", task, None, None, Some("5m")).unwrap_err();
+            let error = set_task_timing(&path, &target, task, None, None, Some("5m")).unwrap_err();
             assert!(matches!(
                 error.downcast_ref::<CommandError>().map(|error| error.code),
                 Some(ErrorCode::StateChanged)
@@ -3414,14 +3657,20 @@ dtstart = '2025-01-01T08:00:00'
         }
         set_value(&path, "task", Some("b"), "poll_interval", "1m").unwrap();
         set_value(&path, "defaults", None, "timezone", "UTC").unwrap();
-        let error = preview_task_timing(&path, "b", task, None, None, Some("5m")).unwrap_err();
-        assert!(matches!(
-            error.downcast_ref::<CommandError>().map(|error| error.code),
-            Some(ErrorCode::StateChanged)
-        ));
+        let before = std::fs::read(&file).unwrap();
+        for error in [
+            preview_task_timing(&path, task, None, None, Some("5m")).unwrap_err(),
+            set_task_timing(&path, &target, task, None, None, Some("5m")).unwrap_err(),
+        ] {
+            assert!(matches!(
+                error.downcast_ref::<CommandError>().map(|error| error.code),
+                Some(ErrorCode::StateChanged)
+            ));
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), before);
         set_value(&path, "defaults", None, "timezone", &task.timezone).unwrap();
         set_value(&path, "task", Some("b"), "prompt", "revised").unwrap();
-        set_task_timing(&path, "b", task, None, None, Some("5m")).unwrap();
+        set_task_timing(&path, &target, task, None, None, Some("5m")).unwrap();
         let saved = &load(&path).unwrap().tasks["b"];
         assert_eq!(saved.prompt, "revised");
         assert!(!saved.has_schedule());

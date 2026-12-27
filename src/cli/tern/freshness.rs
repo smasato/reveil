@@ -3,11 +3,45 @@ use super::{
     overview::{UNCHECKED_CARD, WATCH_HEADING, WatchList, WatchRow},
     relative, time_cell,
 };
-use crate::store::freshness::Freshness;
+use crate::{ipc::FreshnessInputs, paths::Paths, store::freshness::Freshness};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
+use std::path::Path;
 use tern_sdk::ui::{self, StatItem, TextCell, Tone};
+
+/// Borrowed only while loading the page that requested this status.
+#[derive(Clone, Copy)]
+pub(super) struct Reported<'a> {
+    inputs: &'a Map<String, Value>,
+    values: &'a Map<String, Value>,
+    errors: &'a Map<String, Value>,
+}
+
+impl<'a> Reported<'a> {
+    pub(super) fn from_status(paths: &Paths, status: &'a Value) -> Option<Self> {
+        if Path::new(status["config"].as_str()?) != paths.config
+            || Path::new(status["state_dir"].as_str()?) != paths.state_dir
+            || !status.get("config_error")?.is_null()
+        {
+            return None;
+        }
+        Some(Self {
+            inputs: status["freshness_inputs"].as_object()?,
+            values: status["freshness"].as_object()?,
+            errors: status["task_config_errors"].as_object()?,
+        })
+    }
+
+    pub(super) fn get(self, id: &str, local: &FreshnessInputs) -> Option<Freshness> {
+        if self.errors.contains_key(id)
+            || FreshnessInputs::deserialize(self.inputs.get(id)?).ok()? != *local
+        {
+            return None;
+        }
+        Freshness::deserialize(self.values.get(id)?).ok()
+    }
+}
 
 fn state(data: &Freshness, now: DateTime<Utc>) -> Option<&'static str> {
     if data.overdue_at.is_some_and(|due| now >= due) {

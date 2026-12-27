@@ -809,12 +809,11 @@ impl Engine {
             return Ok(None);
         };
         let follow_up = screened.follow_up;
-        let pulled = self.store.was_pulled(&run.id)?;
         let directory = self.paths.run_dir(&run.id);
         let seen = preflight::Checks::resume(
             task,
             &run.id,
-            RunTrigger::from_launch(run, pulled, follow_up.is_some()),
+            self.local_trigger(run, follow_up.is_some())?,
             follow_up.as_ref(),
             &directory,
             screened.checks,
@@ -1261,7 +1260,7 @@ impl Engine {
             run.released = true;
             run.finished_at = Some(now);
             run.deadline = None;
-            run.summary = Some(format!("{why}; the task starts over"));
+            run.summary = Some(why.to_owned());
             engine.persist(&mut run, "delegated run withdrawn from the worker")?;
             engine.queue_again(&run, now)
         })?;

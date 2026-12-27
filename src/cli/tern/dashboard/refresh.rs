@@ -5,6 +5,7 @@ use super::{
     dashboard_config, detail, field, history, operations, run_detail,
 };
 use crate::{
+    cli::tern::freshness::Reported,
     config::Config,
     ipc,
     model::{Command, CommandError, ModelSettings, Override},
@@ -162,14 +163,26 @@ enum Status {
 }
 
 impl Status {
-    async fn load(paths: &Paths) -> Self {
-        match ipc::call_opt(paths, Command::Status).await {
+    async fn load(paths: &Paths, include_freshness_inputs: bool) -> Self {
+        let result = if include_freshness_inputs {
+            ipc::status_with_freshness_inputs(paths).await
+        } else {
+            ipc::call_opt(paths, Command::Status).await
+        };
+        match result {
             Ok(Some(mut status)) => {
                 operations::hide_brief_observation(&mut status, Utc::now());
                 Self::Online(status, Local::now())
             }
             Ok(None) => Self::Offline,
             Err(error) => Self::Unavailable(format!("Daemon unavailable: {error:#}")),
+        }
+    }
+
+    fn freshness(&self, paths: &Paths) -> Option<Reported<'_>> {
+        match self {
+            Self::Online(status, _) => Reported::from_status(paths, status),
+            Self::Offline | Self::Unavailable(_) => None,
         }
     }
 }
@@ -247,7 +260,7 @@ impl Page {
                 let rows =
                     cli::task_rows(config.tasks, &overrides, |path| path.display().to_string());
                 let mut tasks = Tasks::default();
-                tasks.load(rows, paths)?;
+                tasks.load(rows, paths, status.freshness(paths))?;
                 LoadedPage::Tasks(tasks)
             }
             Self::Schedule => {
@@ -269,7 +282,13 @@ impl Page {
             Self::Analytics => LoadedPage::Analytics,
             Self::Report => LoadedPage::Report,
             Self::Task(id) => LoadedPage::Task(
-                detail::load_dashboard(paths, &id, matches!(status, Status::Online(..))).await?,
+                detail::load_dashboard(
+                    paths,
+                    &id,
+                    matches!(status, Status::Online(..)),
+                    status.freshness(paths),
+                )
+                .await?,
             ),
             Self::Run(read) => LoadedPage::Run(Box::new(read.load(paths).await?)),
         })
@@ -342,7 +361,7 @@ impl Dashboard {
             self.reads
                 .start(paths, Kind::Automatic, move |paths| async move {
                     Ok(Update::Refresh(Snapshot {
-                        status: Status::load(&paths).await,
+                        status: Status::load(&paths, false).await,
                         page: None,
                         usage,
                     }))
@@ -360,8 +379,12 @@ impl Dashboard {
     fn start_refresh(&mut self, paths: &Paths, kind: Kind) {
         match Page::capture(self) {
             Ok(page) => self.reads.start(paths, kind, move |paths| async move {
-                let status = Status::load(&paths).await;
+                let with_inputs = matches!(page, Page::Tasks | Page::Task(_));
+                let mut status = Status::load(&paths, with_inputs).await;
                 let page = page.load(&paths, &status).await;
+                if with_inputs && let Status::Online(Value::Object(value), _) = &mut status {
+                    value.remove("freshness_inputs");
+                }
                 Ok(Update::Refresh(Snapshot {
                     status,
                     page: Some(page),
@@ -473,7 +496,7 @@ impl Dashboard {
                 let adjacent = matches!(open, Open::Adjacent(_));
                 let opened = match open {
                     Open::Task(id, occurrence) => Opened::Task(
-                        detail::load_dashboard(&paths, &id, online).await?,
+                        detail::load_dashboard(&paths, &id, online, None).await?,
                         occurrence,
                     ),
                     Open::Run(id) | Open::Adjacent(id) => {

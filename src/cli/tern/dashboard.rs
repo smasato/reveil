@@ -2280,6 +2280,131 @@ rrule = "FREQ=DAILY"
     }
 
     #[tokio::test]
+    async fn freshness_reuse_is_limited_to_the_current_list_or_detail_refresh() {
+        use crate::store::{Store, freshness::Freshness, timeline::testing::launched};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = dashboard_paths(&dir);
+        std::fs::write(
+            &paths.config,
+            r#"[tasks.review]
+repo = "/tmp"
+base_branch = "main"
+prompt = "Review"
+enabled = true
+dtstart = "2000-01-01T00:00:00"
+rrule = "FREQ=DAILY;COUNT=1"
+"#,
+        )
+        .unwrap();
+        let last = launched(
+            "local-check",
+            "review",
+            "2025-02-03T07:00:00Z".parse().unwrap(),
+            20,
+        );
+        Store::open(&paths.database)
+            .unwrap()
+            .save(&last, "finished")
+            .unwrap();
+        let mut app = Dashboard {
+            tab: Tab::Tasks,
+            ..Dashboard::default()
+        };
+        let online = async |listener: &UnixListener| {
+            let (stream, request) = read_request(listener).await;
+            assert_eq!(request["command"], json!({"method":"status"}));
+            assert_eq!(request["include_freshness_inputs"], true);
+            respond(stream, &request, json!({"result":{
+                "config": paths.config, "state_dir": paths.state_dir, "runs": [],
+                "task_config_errors": {}, "config_error": null,
+                "freshness_inputs": {"review":{"enabled":true,"max_unchecked_secs":null,"next":null}},
+                "freshness": {"review":Freshness {
+                    unfulfilled: true,
+                    last_due_at: Some(last.created_at),
+                    ..Default::default()
+                }}
+            }})).await;
+        };
+        let history = async |listener: &UnixListener| {
+            reply(
+                listener,
+                json!({"method":"history","task_id":"review","limit":10}),
+                json!({"result":[last]}),
+            )
+            .await;
+        };
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let listener = UnixListener::bind(&paths.socket).unwrap();
+            app.reload(&paths);
+            online(&listener).await;
+            app.finish_read(&paths).await;
+            let text = app.view(180).plain(180);
+            assert!(
+                text.contains("Last check")
+                    && text.contains("Unfulfilled")
+                    && text.contains("Success"),
+                "{text}"
+            );
+            assert!(app.status.get("freshness_inputs").is_none());
+
+            // A failed connection still leaves the previous status on screen.
+            app.reload(&paths);
+            reply(
+                &listener,
+                json!({"method":"status"}),
+                json!({"error":"unavailable"}),
+            )
+            .await;
+            app.finish_read(&paths).await;
+            assert!(app.status_error.is_some() && !app.offline);
+            assert!(!app.view(180).plain(180).contains("Unfulfilled"));
+
+            drop(listener);
+            std::fs::remove_file(&paths.socket).unwrap();
+            reload(&mut app, &paths).await;
+            assert!(app.offline);
+            assert!(!app.view(180).plain(180).contains("Unfulfilled"));
+
+            let listener = UnixListener::bind(&paths.socket).unwrap();
+            app.reload(&paths);
+            online(&listener).await;
+            app.finish_read(&paths).await;
+            assert!(app.view(180).plain(180).contains("Unfulfilled"));
+
+            // Opening a detail has no status of its own. Only history crosses the socket.
+            app.show_task(&paths, "review", None);
+            history(&listener).await;
+            app.finish_read(&paths).await;
+            assert_eq!(
+                app.task.as_ref().unwrap().value["freshness"]["last_checked_at"],
+                json!(last.finished_at)
+            );
+
+            app.reload(&paths);
+            online(&listener).await;
+            history(&listener).await;
+            app.finish_read(&paths).await;
+            let detail = &app.task.as_ref().unwrap().value;
+            assert_eq!(detail["history"][0]["id"], "local-check");
+            assert_eq!(detail["freshness"]["unfulfilled"], true);
+            assert!(app.view(180).plain(180).contains("Unfulfilled"));
+
+            drop(listener);
+            std::fs::remove_file(&paths.socket).unwrap();
+            reload(&mut app, &paths).await;
+            assert!(app.offline);
+            assert_eq!(
+                app.task.as_ref().unwrap().value["freshness"]["last_checked_at"],
+                json!(last.finished_at)
+            );
+            assert!(!app.view(180).plain(180).contains("Unfulfilled"));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn slow_history_refresh_keeps_rows_and_preserves_live_search_caret_and_selection() {
         let dir = tempfile::tempdir().unwrap();
         let paths = dashboard_paths(&dir);

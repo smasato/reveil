@@ -349,8 +349,7 @@ impl Tern {
         if let Some(thinking) = thinking {
             args.extend(["--thinking".to_string(), thinking.clone()]);
         }
-        let pane = self.launch(target, cwd, args, &task.id, None).await?;
-        self.wait_ready(target, Some(pane), None).await
+        self.launch(target, cwd, args, &task.id, None).await
     }
 
     /// Resume the run's saved conversation: in the agent `target` already
@@ -384,21 +383,19 @@ impl Tern {
             "--resume".to_string(),
             expected.value.clone(),
         ];
-        let pane = self
-            .launch(target, cwd, args, &run.task_id, Some(transcript))
-            .await?;
-        self.wait_ready(target, Some(pane), Some(expected)).await
+        self.launch(target, cwd, args, &run.task_id, Some(expected))
+            .await
     }
 
-    /// Permit the launch and create its tab. Returns the tab's pane.
+    /// Permit the launch until the agent in its new tab reports its conversation.
     async fn launch(
         &self,
         target: &TernTarget,
         cwd: &Path,
         omp_args: Vec<String>,
         task_id: &str,
-        resume: Option<&Path>,
-    ) -> Result<u64> {
+        expected: Option<&NativeSession>,
+    ) -> Result<AgentObservation> {
         let mut script = format!("exec {}", quote(&self.inner.programs.omp));
         for arg in &omp_args {
             script.push(' ');
@@ -412,13 +409,14 @@ impl Tern {
             &target.launch_id,
             &command,
         )?;
+        let pending = launch::PendingPermit::new(&target.launch_dir);
         let cwd = text(cwd)?;
-        let created = async {
+        let created = {
             let _opening = self.inner.opening.lock().await;
             *self.inner.inspected.lock().await = None;
             let inspect = self.inspect().await?;
-            if let Some(transcript) = resume {
-                inspect.ensure_unclaimed(transcript)?;
+            if let Some(session) = expected {
+                inspect.ensure_unclaimed(Path::new(&session.value))?;
             }
             let exists = inspect
                 .sessions
@@ -439,16 +437,7 @@ impl Tern {
             // Tern quotes each word for the shell it runs the command in.
             args.extend(line.iter().map(String::as_str));
             let output = self.mutate(&args).await?;
-            serde_json::from_str::<Created>(&output).wrap_err("unexpected tern new output")
-        }
-        .await;
-        let created = match created {
-            Ok(created) => created,
-            Err(error) => {
-                // Whatever Tern did with the command, it must not start later.
-                launch::revoke(&target.launch_dir);
-                return Err(error);
-            }
+            serde_json::from_str::<Created>(&output).wrap_err("unexpected tern new output")?
         };
         let pane = created.block.to_string();
         if let Err(error) = self
@@ -463,7 +452,11 @@ impl Tern {
         {
             tracing::debug!(%error, "run tab keeps its default name");
         }
-        Ok(created.block)
+        let agent = self
+            .wait_ready(target, Some(created.block), expected)
+            .await?;
+        pending.disarm();
+        Ok(agent)
     }
 
     /// Wait until the launch's omp reports its conversation. `pane` is the

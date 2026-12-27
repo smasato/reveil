@@ -1,6 +1,8 @@
 use reveil::launch::{self, Phase, REFUSED};
 use reveil::model::Approval;
 use serde_json::{Value, json};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -180,6 +182,27 @@ fn a_launch_directory_is_never_reused() {
     )
     .unwrap_err();
     assert!(format!("{error:#}").contains("create launch directory"));
+
+    let first = start(&permitted.line, "pane-1");
+    assert!(first.status.success(), "{first:?}");
+    let second = start(&permitted.line, "pane-2");
+    assert_eq!(second.status.code(), Some(REFUSED), "{second:?}");
+    assert_eq!(runs(&permitted).len(), 1);
+}
+
+#[test]
+fn a_non_utf8_executable_path_leaves_no_permit() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("launch");
+    let error = launch::permit(
+        Path::new(OsStr::from_bytes(b"/reveil-\xff")),
+        &dir,
+        "launch-1",
+        &["/usr/bin/true".to_string()],
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("not UTF-8"));
+    assert!(!dir.join("permit.json").exists());
 }
 
 /// Deliver `steps` to the extension as omp would, with the environment the

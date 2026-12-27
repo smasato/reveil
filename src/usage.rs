@@ -159,6 +159,19 @@ pub(crate) fn parse_pull_reason(reason: &str) -> Option<(String, DateTime<Utc>)>
     Some((key.to_owned(), resets_at))
 }
 
+/// Restoring a run, unlike marking its reset as used, also needs the
+/// percentage. Keep accepting old marks even when that part is unreadable.
+pub(crate) fn parse_pull_surplus(reason: &str) -> Option<Surplus> {
+    let (key, resets_at) = parse_pull_reason(reason)?;
+    let (_, amount) = reason.split_once(" has ")?;
+    let (remaining, _) = amount.split_once("% left and resets at ")?;
+    Some(Surplus {
+        key,
+        remaining: remaining.parse().ok()?,
+        resets_at,
+    })
+}
+
 impl UsagePolicy {
     /// Providers of the task's model and of its advisor, when known.
     pub fn providers<'a>(&'a self, task: &'a Task) -> (Option<&'a str>, Option<&'a str>) {

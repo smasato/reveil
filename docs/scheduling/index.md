@@ -15,9 +15,9 @@ A task can run on a schedule, poll for work, or do both. Scheduled times come fr
 
 `task list` sorts tasks by their next run time, earliest first, and puts tasks with no scheduled run last. In text output, `NEXT RUN` uses `TZ` or, if unset, the system time zone, and includes a UTC offset. If the RRULE search reaches its limit, reveil returns an error rather than treating a partial calculation as a complete schedule.
 
-Even while waiting for Tern to respond, the daemon evaluates run conditions at the scheduled time and saves eligible runs to the queue. Use `status`, `history`, `show`, `lock list`, and `cleanup list` to inspect what's happening. In `status`, `observing_since` is when the query began, and `last_observed_at` is when the last successful observation took place. If Tern hasn't responded for at least five seconds, the dashboard shows **Tern observation pending**.
+Even while waiting for Tern to respond, the daemon evaluates run conditions at the scheduled time and saves eligible runs to the queue. Use `status`, `history`, `show`, `lock list`, `claim list`, and `cleanup list` to inspect what's happening. `claim list` shows the current claims even if a request to release one is still waiting. In `status`, `observing_since` is when the query began, and `last_observed_at` is when the last successful observation took place. If Tern hasn't responded for at least five seconds, the dashboard shows **Tern observation pending**.
 
-reveil does not catch up on runs that came due while the daemon was stopped or the Mac was asleep. It records the missed period as `missed`. On restart, the daemon cancels queued runs that haven't started and reconciles existing runs with Tern's state before starting new work. A run that was [still starting](../daemon.md#restart-during-a-launch) starts over.
+reveil does not catch up on runs that came due while the daemon was stopped or the Mac was asleep. It records the missed period as `missed`. On restart, the daemon cancels queued runs that haven't started and reconciles existing runs with Tern's state before starting new work. For runs already in `starting`, see [Restart during a launch](../daemon.md#restart-during-a-launch).
 
 ## Poll for work
 
@@ -40,6 +40,8 @@ Use a read-only detector that returns `0` when there is work and `10` when there
 - An eligible new task can poll immediately. The next interval starts when a check or run finishes. A restart preserves the next check time and never replays a backlog. A queued or locked task cannot poll again. A due scheduled run takes precedence over a simultaneous detection.
 - Only a positive automatic detection creates a run. Its trigger is `poll`. It joins the ordinary queue and is subject to the same limits, [budgets and quota](budgets-and-usage.md) as other automatic runs. The queue start deadline counts from detection. Checks that have passed are not repeated at launch.
 - A next-run override does not pause polling. A poll does not consume that override or change the regular schedule. A polling-only task cannot set a next run, even with `reschedule = true`. Removing the schedule clears any pending override. Disable the task to stop both automatic triggers.
+
+Removing a schedule cancels queued regular, rescheduled, and early runs, even if the task still polls. Turning off polling cancels runs queued by a poll, even if the task still has a schedule.
 
 Use `reveil --json status` to see `polling` by task. `last_result` is `work`, `empty`, `inconclusive`, or `error` after the first check. `last_checked_at` here refers to detection, not the last completed run in `freshness`.
 

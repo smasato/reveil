@@ -1,4 +1,5 @@
 use super::{Engine, Task, schedule, shorten};
+use crate::ipc::FreshnessInputs;
 use crate::store::freshness::{self, Stretch};
 use chrono::{DateTime, TimeDelta, Utc};
 use eyre::Result;
@@ -68,18 +69,31 @@ impl Engine {
         Ok(())
     }
 
+    pub(super) fn freshness_inputs(&self) -> impl Iterator<Item = (&str, FreshnessInputs)> {
+        self.config.tasks.values().map(|task| {
+            (
+                task.id.as_str(),
+                FreshnessInputs {
+                    enabled: task.enabled,
+                    max_unchecked_secs: task.max_unchecked_secs,
+                    next: self.next_due.get(&task.id).copied().flatten(),
+                },
+            )
+        })
+    }
+
     pub(super) fn task_freshness(&self, now: DateTime<Utc>) -> Result<Value> {
         let mut tasks = Map::new();
-        for task in self.config.tasks.values() {
+        for (id, inputs) in self.freshness_inputs() {
             let data = freshness::snapshot(
                 Some(&self.store),
-                &task.id,
-                task.enabled,
-                task.max_unchecked_secs,
-                self.next_due.get(&task.id).copied().flatten(),
+                id,
+                inputs.enabled,
+                inputs.max_unchecked_secs,
+                inputs.next,
                 now,
             )?;
-            tasks.insert(task.id.clone(), serde_json::to_value(data)?);
+            tasks.insert(id.to_owned(), serde_json::to_value(data)?);
         }
         Ok(Value::Object(tasks))
     }
