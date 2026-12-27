@@ -397,8 +397,15 @@ pub(super) struct Update {
 
 enum Apply {
     Replace(usize),
-    More { from_pending: usize, fetched: bool },
-    Insight(Read),
+    More {
+        from_pending: usize,
+        fetched: bool,
+    },
+    Insight {
+        task: Option<String>,
+        criteria: Criteria,
+        subset: Option<Arc<Subset>>,
+    },
 }
 
 impl Request {
@@ -433,7 +440,11 @@ impl Request {
                 self.read
                     .fetch(paths, PAGE_SIZE, None, &HashSet::new())
                     .await?,
-                Apply::Insight(self.read),
+                Apply::Insight {
+                    task: self.read.task,
+                    criteria: self.read.criteria,
+                    subset: self.read.subset,
+                },
             ),
         };
         Ok(Update { page, apply })
@@ -753,19 +764,23 @@ impl Dashboard {
                 }
                 false
             }
-            Apply::Insight(read) => {
-                if let Some(task) = &read.task {
+            Apply::Insight {
+                task,
+                criteria,
+                subset,
+            } => {
+                if let Some(task) = &task {
                     self.filter_mut().selected.clone_from(task);
                 }
                 // Reason and all-task drilldowns also get independent search and selection.
-                self.insight_task = Some(read.task.unwrap_or_default());
+                self.insight_task = Some(task.unwrap_or_default());
                 self.insight_filter = Filters::default();
                 self.history_ui.insight = Some(InsightHistory {
                     listing: Listing {
-                        criteria: read.criteria,
+                        criteria,
                         ..Listing::default()
                     },
-                    subset: read.subset,
+                    subset,
                     previous_history: std::mem::take(&mut self.history),
                     previous_updated: self.updated,
                 });

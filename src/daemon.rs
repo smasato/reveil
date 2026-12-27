@@ -2331,8 +2331,10 @@ impl Engine {
                         }
                         if plan.compare
                             && let Some((stop, audit)) = preview_compare(
-                                &sender,
-                                &id,
+                                ScreenReader {
+                                    sender: &sender,
+                                    run_id: &id,
+                                },
                                 task,
                                 detecting,
                                 seen,
@@ -4790,12 +4792,30 @@ async fn persist_ready(
     response.await?.map_err(|error| eyre!(error))
 }
 
+struct ScreenReader<'a> {
+    sender: &'a mpsc::Sender<WorkerEvent>,
+    run_id: &'a str,
+}
+
+impl ScreenReader<'_> {
+    async fn lookup(&self, lookup: ScreenLookup) -> Result<ScreenLookupResult> {
+        let (ack, response) = oneshot::channel();
+        self.sender
+            .send(WorkerEvent::ScreenPreview {
+                run_id: self.run_id.into(),
+                lookup,
+                ack,
+            })
+            .await?;
+        response.await?.map_err(|error| eyre!(error))
+    }
+}
+
 /// Read-only comparison during preflight screening. Writes nothing to the
 /// store on pass; returns stop + audit data only when the run can settle
 /// immediately as `no_changes`.
 async fn preview_compare(
-    sender: &mpsc::Sender<WorkerEvent>,
-    id: &str,
+    reader: ScreenReader<'_>,
     task: &Task,
     detecting: bool,
     seen: preflight::Seen,
@@ -4811,20 +4831,13 @@ async fn preview_compare(
                 Some(sha) => format!("{fingerprint}:{sha}"),
                 None => fingerprint,
             };
-            let (ack, response) = oneshot::channel();
-            sender
-                .send(WorkerEvent::ScreenPreview {
-                    run_id: id.into(),
-                    lookup: ScreenLookup::Candidates {
-                        scope: scope.clone(),
-                        items,
-                    },
-                    ack,
+            let result = reader
+                .lookup(ScreenLookup::Candidates {
+                    scope: scope.clone(),
+                    items,
                 })
                 .await?;
-            let ScreenLookupResult::HasPendingCandidates(has_pending) =
-                response.await?.map_err(|error| eyre!(error))?
-            else {
+            let ScreenLookupResult::HasPendingCandidates(has_pending) = result else {
                 bail!("unexpected preview response for candidates");
             };
             if !has_pending {
@@ -4842,20 +4855,14 @@ async fn preview_compare(
         }
         preflight::Seen::Inputs { key, fingerprint } => (key, fingerprint),
     };
-    let (ack, response) = oneshot::channel();
-    sender
-        .send(WorkerEvent::ScreenPreview {
-            run_id: id.into(),
-            lookup: ScreenLookup::Baseline {
-                key: key.clone(),
-                fingerprint: fingerprint.clone(),
-                sources: revision.is_some(),
-            },
-            ack,
+    let result = reader
+        .lookup(ScreenLookup::Baseline {
+            key: key.clone(),
+            fingerprint: fingerprint.clone(),
+            sources: revision.is_some(),
         })
         .await?;
-    let ScreenLookupResult::Baseline(previous) = response.await?.map_err(|error| eyre!(error))?
-    else {
+    let ScreenLookupResult::Baseline(previous) = result else {
         bail!("unexpected preview response for baseline");
     };
     let Some(previous) = previous else {
@@ -4880,7 +4887,7 @@ async fn preview_compare(
                     return Err(error.wrap_err("poll could not compare sources"));
                 }
                 Err(error) => {
-                    tracing::warn!(run = id, %error, "unable to compare sources; running task");
+                    tracing::warn!(run = reader.run_id, %error, "unable to compare sources; running task");
                     return Ok(None);
                 }
             }
