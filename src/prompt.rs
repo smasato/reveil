@@ -100,7 +100,7 @@ state, or the base branch. When you finish handling it, write {result_path} \
 again, even if the outcome and summary are unchanged: reveil accepts only a \
 report written after the segment started and otherwise records the run as \
 unknown.\n\
-{memory_note}{hold_note}{schedule_notes}\
+{memory_note}{hold_note}{schedule_notes}{loop_note}\
 \n\
 {timeout_note}",
         task_id = task.id,
@@ -122,6 +122,15 @@ focus on the check identified below; do not replay completed work.\n"
         memory_note = MEMORY_NOTE,
         hold_note = HOLD_NOTE,
         schedule_notes = schedule_notes(task.reschedule, task.follow_up, trigger),
+        loop_note = if run
+            .loop_state
+            .as_ref()
+            .is_some_and(|state| state.limit.allows_more(state.iteration))
+        {
+            LOOP_NOTE
+        } else {
+            ""
+        },
         timeout_note = timeout_note(run),
     )
 }
@@ -238,6 +247,24 @@ If passing CI was required for this run, pending CI is not a successful \
 outcome. A follow-up never grants approval or clears a required review.\n\
 - reveil allows up to three checks per chain, within seven days of the \
 initial request.\n";
+
+/// Only for a run whose success can start another run of its loop.
+const LOOP_NOTE: &str = "\n\
+Loop (optional): this run is part of a loop. After outcome success, reveil \
+may start this task again as the next run of the loop. If another run would \
+have nothing left to do, end the loop by adding this field to the report \
+object:\n\
+\n\
+  \"continue_loop\": false\n\
+\n\
+- Use only the JSON values true or false. Omitting the field or writing true \
+keeps the loop going; any other value, including null, ends it.\n\
+- It ends only the loop: the outcome, the regular schedule and the other \
+optional fields are unaffected.\n\
+- It cannot start or extend a loop: reveil still applies the task's loop \
+limit and its other conditions.\n\
+- Follow the Task's guidance on when the loop is finished; without guidance, \
+omit the field.\n";
 
 fn prior_run_context(label: &str, data: &impl serde::Serialize) -> String {
     let json = serde_json::to_string(data).expect("prior-run context is serializable");
@@ -496,6 +523,18 @@ mod tests {
         task.follow_up = false;
         let opted_out = initial(&task, &run, worktree, None, None, None, false);
         assert!(opted_out.contains("Task memory (optional)"));
+        assert!(!opted_out.contains("continue_loop"));
+        for (iteration, repeats) in [(1, true), (2, false)] {
+            run.loop_state = Some(crate::model::LoopState {
+                iteration,
+                ..crate::model::LoopState::first(crate::model::LoopLimit::Count(
+                    std::num::NonZeroU32::new(2).unwrap(),
+                ))
+            });
+            let looping = initial(&task, &run, worktree, None, None, None, false);
+            assert_eq!(looping.contains("\"continue_loop\": false"), repeats);
+        }
+        run.loop_state = None;
         assert!(!opted_out.contains("\"follow_up\""));
         assert!(!opted_out.contains("## Held pull request"));
 

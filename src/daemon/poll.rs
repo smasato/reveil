@@ -1,8 +1,15 @@
 //! Detection borrows a screening slot and a private run directory, not a task
 //! lock or a history row. Only a positive automatic check promotes both the
 //! directory and the completed screening into the ordinary queue.
+//!
+//! Windows gate only when an automatic check may start. Health is judged on
+//! every tick but written only when it changes: the unchecked clock advances
+//! in memory and the stored row stays valid between its pause transitions.
+use super::outbox::Delivery;
 use super::*;
-use crate::store::poll::PollState;
+use crate::store::poll::{
+    AlertReason, PollAlert, PollHealth, PollState, Unchecked, admitted, open_time,
+};
 
 #[derive(Default)]
 pub(super) struct Polls {
@@ -14,6 +21,10 @@ pub(super) struct Pending {
     pub run: RunRecord,
     reply: Option<Reply>,
     stale: bool,
+    /// End of the window an automatic check started in.
+    close: Option<DateTime<Utc>>,
+    /// An automatic check started before the task was overdue.
+    timely: bool,
 }
 
 impl Polls {
@@ -22,14 +33,81 @@ impl Polls {
     }
 }
 
-fn next_check(now: DateTime<Utc>, interval: u64, errors: u32) -> DateTime<Utc> {
+/// A check that falls due outside the windows waits for the next opening;
+/// the checks missed while closed are not made up.
+fn next_check(task: &Task, now: DateTime<Utc>, interval: u64, errors: u32) -> DateTime<Utc> {
     let backoff = interval.saturating_mul(1 << errors.min(12)).min(3600);
     let delay = interval.max(backoff);
-    i64::try_from(delay)
+    let due = i64::try_from(delay)
         .ok()
         .and_then(TimeDelta::try_seconds)
         .and_then(|delta| now.checked_add_signed(delta))
-        .unwrap_or(DateTime::<Utc>::MAX_UTC)
+        .unwrap_or(DateTime::<Utc>::MAX_UTC);
+    admitted(task, due)
+}
+
+/// The end of the window open at `now`, or `None` outside every window.
+fn window_close(task: &Task, now: DateTime<Utc>) -> Option<Option<DateTime<Utc>>> {
+    match &task.poll_windows {
+        Some(windows) => windows
+            .containing(now, task.tz())
+            .map(|window| Some(window.end)),
+        None => Some(None),
+    }
+}
+
+/// Raise, keep or clear the task's single incident. Returns the previous
+/// alert when this changes it. An overdue task with a timely check still out
+/// is not reported until that check ends.
+fn settle(
+    task: &Task,
+    health: &mut PollHealth,
+    deferred: bool,
+    now: DateTime<Utc>,
+) -> Option<Option<PollAlert>> {
+    let failing = health.failing(task);
+    let overdue = health.overdue(task, now);
+    let reason = if failing {
+        Some(AlertReason::Failures)
+    } else if overdue {
+        Some(AlertReason::Unchecked)
+    } else {
+        None
+    };
+    let next = match (health.alert, reason) {
+        (Some(alert), Some(reason)) => {
+            let holds = match alert.reason {
+                AlertReason::Failures => failing,
+                AlertReason::Unchecked => overdue,
+            };
+            Some(if holds {
+                alert
+            } else {
+                PollAlert { reason, ..alert }
+            })
+        }
+        (None, Some(AlertReason::Unchecked)) if deferred => None,
+        (None, Some(reason)) => Some(PollAlert { reason, since: now }),
+        (_, None) => None,
+    };
+    (next != health.alert).then(|| std::mem::replace(&mut health.alert, next))
+}
+
+fn sync_notice(
+    store: &Store,
+    task: &str,
+    previous: Option<PollAlert>,
+    current: Option<PollAlert>,
+) -> Result<()> {
+    let notice = |alert: PollAlert| Notice::PollHealth {
+        task: task.to_owned(),
+        since: alert.since,
+    };
+    match (previous, current) {
+        (Some(old), None) => store.cancel_notice(&notice(old)),
+        (None, Some(new)) => store.enqueue_notice(&notice(new)),
+        _ => Ok(()),
+    }
 }
 
 impl Engine {
@@ -45,10 +123,13 @@ impl Engine {
             let fingerprint = task.poll_fingerprint();
             let state = match saved.remove(&task.id) {
                 Some(state) if state.fingerprint == fingerprint => state,
-                _ => {
+                replaced => {
+                    if let Some(old) = &replaced {
+                        sync_notice(&self.store, &task.id, old.health.alert, None)?;
+                    }
                     let state = PollState {
                         fingerprint,
-                        next_check_at: Some(now),
+                        next_check_at: Some(admitted(task, now)),
                         ..PollState::default()
                     };
                     self.store.save_poll_state(&task.id, &state)?;
@@ -57,8 +138,9 @@ impl Engine {
             };
             states.insert(task.id.clone(), state);
         }
-        for id in saved.keys() {
+        for (id, old) in &saved {
             self.store.delete_poll_state(id)?;
+            sync_notice(&self.store, id, old.health.alert, None)?;
         }
         for pending in self.polls.active.values_mut() {
             let task = &pending.run.task_id;
@@ -110,15 +192,14 @@ impl Engine {
         let Some(state) = self.polls.states.get_mut(&run.task_id) else {
             return Ok(());
         };
-        let Some(interval) = self
+        let Some(due) = self
             .config
             .tasks
             .get(&run.task_id)
-            .and_then(|task| task.poll_interval_secs)
+            .and_then(|task| Some(next_check(task, finished, task.poll_interval_secs?, 0)))
         else {
             return Ok(());
         };
-        let due = next_check(finished, interval, 0);
         if state.next_check_at.is_none_or(|at| due > at) {
             state.next_check_at = Some(due);
             self.store.save_poll_state(&run.task_id, state)?;
@@ -127,12 +208,19 @@ impl Engine {
     }
 
     fn poll_wait(&self, task: &Task, now: DateTime<Utc>) -> Result<Option<&'static str>> {
-        let reason = if !task.enabled {
-            "Disabled"
-        } else if self.config_error.is_some()
-            || self.task_stop(task).is_some()
-            || self.observation_failed
-        {
+        if !task.enabled {
+            Ok(Some("Disabled"))
+        } else if self.config_error.is_some() || self.observation_failed {
+            Ok(Some("Dispatch suspended"))
+        } else {
+            self.poll_hold(task, now)
+        }
+    }
+
+    /// The reasons a missing check is expected rather than a fault: the task
+    /// is deliberately stopped or held back, or it is about to run anyway.
+    fn poll_hold(&self, task: &Task, now: DateTime<Utc>) -> Result<Option<&'static str>> {
+        let reason = if self.task_stop(task).is_some() {
             "Dispatch suspended"
         } else if self
             .next_due
@@ -157,37 +245,159 @@ impl Engine {
     pub(super) fn polling_status(&self, now: DateTime<Utc>) -> Result<Value> {
         let mut map = serde_json::Map::new();
         for task in self.config.tasks.values() {
-            let Some(interval) = task.poll_interval_secs else {
+            if task.poll_interval_secs.is_none() {
                 continue;
-            };
+            }
             let state = self.polls.states.get(&task.id);
             let checking = self.polls.checking(&task.id);
             let next = state.and_then(|s| s.next_check_at);
             let mut waiting = self.poll_wait(task, now)?;
-            if !checking
-                && waiting.is_none()
-                && next.is_some_and(|at| at <= now)
-                && self.running_screenings() >= self.config.settings.max_preflight_concurrent
-            {
-                waiting = Some("Waiting for a preflight slot");
+            if !checking && waiting.is_none() {
+                if window_close(task, now).is_none() {
+                    waiting = Some(crate::store::poll::OUTSIDE_WINDOW);
+                } else if next.is_some_and(|at| at <= now)
+                    && self.running_screenings() >= self.config.settings.max_preflight_concurrent
+                {
+                    waiting = Some("Waiting for a preflight slot");
+                }
             }
             map.insert(
                 task.id.clone(),
-                crate::store::poll::polling_json(interval, state, checking, waiting),
+                crate::store::poll::polling_json(task, state, checking, waiting, now),
             );
         }
         Ok(Value::Object(map))
     }
 
-    pub(super) fn start_due_polls(&mut self, now: DateTime<Utc>) -> Result<()> {
-        if self.polls.states.is_empty()
-            || self.config_error.is_some()
-            || self.observation_failed
-            || self.global_stop().is_some()
+    /// Advance each unchecked clock to `now` and settle alerts. A held task
+    /// accrues nothing; time outside the windows never counts.
+    fn watch_poll_health(&mut self, config: &Config, now: DateTime<Utc>) -> Result<()> {
+        let mut states = std::mem::take(&mut self.polls.states);
+        let result = states
+            .iter_mut()
+            .try_for_each(|(id, state)| self.watch_poll(&config.tasks[id], state, now));
+        self.polls.states = states;
+        result
+    }
+
+    fn watch_poll(&mut self, task: &Task, state: &mut PollState, now: DateTime<Utc>) -> Result<()> {
+        let mut health = state.health;
+        if task.max_poll_unchecked_secs.is_none()
+            && task.max_poll_failures.is_none()
+            && health.unchecked.is_none()
+            && health.alert.is_none()
         {
             return Ok(());
         }
+        let save = if task.max_poll_unchecked_secs.is_none() {
+            health.unchecked.take().is_some()
+        } else {
+            match &mut health.unchecked {
+                None => {
+                    health.unchecked = Some(Unchecked {
+                        at: now,
+                        eligible_micros: 0,
+                        paused: self.poll_hold(task, now)?.is_some(),
+                    });
+                    true
+                }
+                Some(unchecked) => {
+                    if now > unchecked.at {
+                        if !unchecked.paused {
+                            let open = open_time(task, unchecked.at, now);
+                            unchecked.eligible_micros = unchecked
+                                .eligible_micros
+                                .saturating_add(open.num_microseconds().unwrap_or(i64::MAX));
+                        }
+                        unchecked.at = now;
+                    }
+                    // Record a hold or release even while the windows are
+                    // closed, so a restart never resumes from a stale one.
+                    let held = self.poll_hold(task, now)?.is_some();
+                    std::mem::replace(&mut unchecked.paused, held) != held
+                }
+            }
+        };
+        let deferred = self
+            .polls
+            .active
+            .values()
+            .any(|p| p.timely && p.run.task_id == task.id);
+        let previous = settle(task, &mut health, deferred, now);
+        let unsaved = std::mem::replace(&mut state.health, health);
+        if save || previous.is_some() {
+            let written = self.atomically(|engine| {
+                engine.store.save_poll_state(&task.id, state)?;
+                match previous {
+                    Some(previous) => sync_notice(&engine.store, &task.id, previous, health.alert),
+                    None => Ok(()),
+                }
+            });
+            if written.is_err() {
+                state.health = unsaved;
+            }
+            written?;
+        }
+        Ok(())
+    }
+
+    /// Stale once the incident named by `since` is over. Outside the windows
+    /// nothing can end it, so the notice waits for the next opening instead
+    /// of interrupting or being dropped.
+    pub(super) fn poll_alert_delivery(
+        &self,
+        id: &str,
+        since: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Delivery {
+        let current = self.polls.states.get(id).and_then(|state| {
+            let alert = state.health.alert.filter(|alert| alert.since == since)?;
+            Some((state, alert, self.config.tasks.get(id)?))
+        });
+        let Some((state, alert, task)) = current else {
+            return Delivery::Stale;
+        };
+        // The outbox runs before the first tick after a restart or reload.
+        // A changed threshold can retire the incident or change its reason;
+        // let the health tick settle both the state and notice together.
+        let still_due = match alert.reason {
+            AlertReason::Failures => state.health.failing(task),
+            AlertReason::Unchecked => state.health.overdue(task, now),
+        };
+        if !still_due {
+            return Delivery::Recheck;
+        }
+        if window_close(task, now).is_none() {
+            return Delivery::Wait(admitted(task, now));
+        }
+        Delivery::Send(match alert.reason {
+            AlertReason::Failures => format!(
+                "reveil {id}: {} poll checks in a row failed or were inconclusive: {}",
+                state.health.consecutive_failures,
+                shorten(state.last_error.as_deref().unwrap_or("inspect the task"))
+            ),
+            AlertReason::Unchecked => {
+                let secs = state
+                    .health
+                    .unchecked
+                    .map_or(0, |unchecked| unchecked.eligible(task, now).num_seconds());
+                format!(
+                    "reveil {id}: no conclusive poll check in {} of eligible time",
+                    humantime::format_duration(Duration::from_secs(secs.max(0).unsigned_abs()))
+                )
+            }
+        })
+    }
+
+    pub(super) fn start_due_polls(&mut self, now: DateTime<Utc>) -> Result<()> {
+        if self.polls.states.is_empty() {
+            return Ok(());
+        }
         let config = Arc::clone(&self.config);
+        self.watch_poll_health(&config, now)?;
+        if self.config_error.is_some() || self.observation_failed || self.global_stop().is_some() {
+            return Ok(());
+        }
         let mut room = config
             .settings
             .max_preflight_concurrent
@@ -206,13 +416,17 @@ impl Engine {
         }
         due.sort_unstable_by(|(at, a), (bt, b)| at.cmp(bt).then_with(|| a.id.cmp(&b.id)));
         for (_, task) in due {
+            let Some(close) = window_close(task, now) else {
+                continue;
+            };
             if self.poll_wait(task, now)?.is_some() {
                 continue;
             }
             let Some(guard) = worktree::try_repository_guard(&task.repo) else {
                 continue;
             };
-            self.begin_poll(task, guard, false, now)?;
+            let pending = self.begin_poll(task, guard, false, now)?;
+            pending.close = close;
             room -= 1;
             if room == 0 {
                 break;
@@ -270,6 +484,12 @@ impl Engine {
             ScreenFor::Detect { interactive },
             now,
         )?;
+        let timely = !interactive
+            && self
+                .polls
+                .states
+                .get(&task.id)
+                .is_some_and(|state| !state.health.overdue(task, now));
         Ok(self
             .polls
             .active
@@ -278,6 +498,8 @@ impl Engine {
                 run,
                 reply: None,
                 stale: false,
+                close: None,
+                timely,
             })
             .into_mut())
     }
@@ -308,6 +530,8 @@ impl Engine {
             mut run,
             reply,
             stale,
+            close,
+            ..
         }) = self.polls.active.remove(id)
         else {
             return Ok(());
@@ -370,24 +594,46 @@ impl Engine {
         } else {
             0
         };
+        let work = passed.is_some();
+        // Work found after the window closed is detected again when it reopens.
+        let passed = passed.filter(|_| close.is_none_or(|end| now < end));
+        let mut health = previous.health;
+        if work || result == "empty" {
+            health.last_conclusive_at = Some(now);
+            health.consecutive_failures = 0;
+            health.unchecked = task.max_poll_unchecked_secs.map(|_| Unchecked {
+                at: now,
+                eligible_micros: 0,
+                paused: passed.is_some(),
+            });
+        } else {
+            health.consecutive_failures = health.consecutive_failures.saturating_add(1);
+        }
+        let alerted = settle(task, &mut health, false, now);
         let state = PollState {
             fingerprint: previous.fingerprint.clone(),
             last_checked_at: Some(now),
-            next_check_at: Some(next_check(now, task.poll_interval_secs.unwrap(), errors)),
+            next_check_at: Some(next_check(
+                task,
+                now,
+                task.poll_interval_secs.unwrap(),
+                errors,
+            )),
             last_result: Some(result.to_owned()),
             last_error: matches!(result, "error" | "inconclusive").then_some(summary),
             consecutive_errors: errors,
+            health,
         };
         self.atomically(|engine| {
             engine.store.save_poll_state(&task.id, &state)?;
-            engine.store.record_poll(&task.id, now, passed.is_some())?;
+            engine.store.record_poll(&task.id, now, work)?;
+            if let Some(previous) = alerted {
+                sync_notice(&engine.store, &task.id, previous, health.alert)?;
+            }
             if let Some(screened) = &passed {
                 run.scheduled_at = now;
                 run.created_at = now;
-                run.loop_state = task
-                    .loop_limit
-                    .allows_more(1)
-                    .then(|| LoopState::first(task.loop_limit));
+                run.loop_state = task.loop_limit.allows_more(1).then(|| task.first_loop());
                 engine.persist_event(
                     &mut run,
                     "poll detected work; run queued",

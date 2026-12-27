@@ -4,7 +4,7 @@ mod show;
 
 use chrono::{DateTime, Utc};
 use eyre::{Context, Result};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -38,8 +38,14 @@ const CANDIDATE: &str = "auto_clear_candidate";
 /// Whether that pull request was closed without merging.
 const CLOSED: &str = "pr_closed_unmerged";
 
-/// What only a daemon judges of a run.
-const JUDGED: [&str; 4] = [CANDIDATE, CLOSED, "pr_check", "start_deadline"];
+/// Derived fields that need the run record rather than an individual column.
+const WHOLE_RUN_FIELDS: [&str; 5] = [
+    CANDIDATE,
+    CLOSED,
+    "pr_check",
+    "start_deadline",
+    "loop_outcome",
+];
 
 /// When the first event that shows the run finished was saved. A resume
 /// clears `finished_at` and the next result replaces it; this stays.
@@ -100,7 +106,7 @@ pub struct HistoryQuery {
     /// Only runs that still hold their task's lock.
     pub unreleased: bool,
     /// Only these fields of every run, in this order: any field a run has,
-    /// `first_result_at`, and the `auto_clear_candidate`, `pr_closed_unmerged`
+    /// `first_result_at`, `loop_outcome`, and the `auto_clear_candidate`, `pr_closed_unmerged`
     /// and `pr_check` a daemon judges. `None` returns the entire run, including
     /// `first_result_at` when ordering by that timestamp.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -153,13 +159,13 @@ fn run_fields(names: &[String]) -> Result<Vec<&'static str>> {
             .iter()
             .copied()
             .chain([FIRST_RESULT_AT])
-            .chain(JUDGED)
+            .chain(WHOLE_RUN_FIELDS)
             .find(|known| *known == name.as_str());
         let Some(field) = known else {
             return Err(invalid(format!(
                 "unknown field '{name}'; a run has {}, {FIRST_RESULT_AT}, {}",
                 RUN_COLUMNS.join(", "),
-                JUDGED.join(", ")
+                WHOLE_RUN_FIELDS.join(", ")
             )));
         };
         if !fields.contains(&field) {
@@ -232,6 +238,21 @@ fn cut(mut run: Value, fields: &[&'static str]) -> Value {
 }
 
 impl Store {
+    /// Keep the business summary independent of the loop decision. The
+    /// note is durable even when a later run update replaces the snapshot.
+    fn add_loop_outcome(&self, record: &RunRecord, run: &mut Value) -> Result<()> {
+        if record.loop_state.is_some() && record.status == RunStatus::Success {
+            let reason: Option<String> = self.conn.prepare_cached(
+                "SELECT reason FROM events WHERE run_id = ?1 AND json_extract(data, '$.kind') = 'note' \
+                 AND json_type(data, '$.data.loop_stop') = 'text' ORDER BY id DESC LIMIT 1"
+            )?.query_row([&record.id], |row| row.get(0)).optional()?;
+            if let Some(reason) = reason {
+                run["loop_outcome"] = reason.into();
+            }
+        }
+        Ok(())
+    }
+
     /// One page of the runs matching `query` as `{"runs", "next_cursor"}`:
     /// newest first by its time field and, within one instant, latest
     /// recorded first. `to_value` renders a whole run; a run cut down to
@@ -330,7 +351,7 @@ impl Store {
         // the run. Any other field is read by itself.
         let judged = fields
             .as_ref()
-            .is_some_and(|fields| fields.iter().any(|name| JUDGED.contains(name)));
+            .is_some_and(|fields| fields.iter().any(|name| WHOLE_RUN_FIELDS.contains(name)));
         let direct = fields.as_deref().filter(|_| !judged);
         let wants_first = match &fields {
             Some(fields) => fields.contains(&FIRST_RESULT_AT),
@@ -384,7 +405,14 @@ impl Store {
                 }
                 return Ok(Value::Object(run));
             }
-            let mut run = to_value(&run_from_row(row)?)?;
+            let record = run_from_row(row)?;
+            let mut run = to_value(&record)?;
+            if fields
+                .as_ref()
+                .is_none_or(|fields| fields.contains(&"loop_outcome"))
+            {
+                self.add_loop_outcome(&record, &mut run)?;
+            }
             if wants_first {
                 run[FIRST_RESULT_AT] = first_result;
             }
@@ -496,6 +524,38 @@ mod tests {
                 ..
             })
         )
+    }
+
+    #[test]
+    fn history_projects_the_loop_decision_separately_from_the_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let mut done = run("done", "job", minute(1), RunStatus::Success);
+        done.summary = Some("Processed one item".into());
+        done.loop_state = Some(crate::model::LoopState::first(
+            crate::model::LoopLimit::Unlimited,
+        ));
+        store.save(&done, "recorded").unwrap();
+        store
+            .note(
+                &done.id,
+                minute(2),
+                "Loop stopped by result",
+                json!({"loop_stop":"result"}),
+            )
+            .unwrap();
+        store
+            .note(&done.id, minute(3), "other note", json!({}))
+            .unwrap();
+        let page = read(&store, &cut_to(&["summary", "loop_outcome"]));
+        assert_eq!(
+            page["runs"][0],
+            json!({"summary":"Processed one item","loop_outcome":"Loop stopped by result"})
+        );
+        assert_eq!(
+            read(&store, &query())["runs"][0]["loop_outcome"],
+            "Loop stopped by result"
+        );
     }
 
     #[test]

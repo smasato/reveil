@@ -115,6 +115,39 @@ fn trigger(run: &Value) -> &'static str {
     }
 }
 
+/// A later run of a chain says where it stands in it.
+fn trigger_cell(run: &Value) -> TextCell {
+    let label = trigger(run);
+    let state = &run["loop_state"];
+    match state["iteration"].as_u64() {
+        Some(iteration) if label == "Loop" => TextCell::new(if state["limit"].is_null() {
+            format!("Loop {iteration}")
+        } else {
+            format!("Loop {iteration} / {}", field(state, "limit"))
+        }),
+        _ => TextCell::new(label),
+    }
+}
+
+/// A queued loop run that its interval or windows still hold back.
+fn held_loop_cell(run: &Value, status: &str, now: DateTime<Utc>) -> Option<TextCell> {
+    let state = &run["loop_state"];
+    let at = timestamp(&state["not_before"]).filter(|&at| status == "queued" && at > now)?;
+    let mut title = format!("Earliest start: {}", local_time(at));
+    if let Some(end) = timestamp(&state["window_end"]) {
+        title.push_str(" · Loop window closes: ");
+        title.push_str(&local_time(end));
+    }
+    Some(
+        TextCell::new(format!(
+            "Not before {} · {}",
+            calendar_time(at, now),
+            relative(at, now)
+        ))
+        .title(title),
+    )
+}
+
 pub(super) fn matches_trigger(run: &Value, filter: &str) -> bool {
     filter.is_empty() || filter == trigger(run)
 }
@@ -170,6 +203,7 @@ fn build_run_table<'a>(
     let ids = RunIds::new(runs.clone().map(|r| text(r, "id")));
     let mut has_start_deadline = false;
     let mut has_worker = false;
+    let mut has_loop_outcome = false;
     let rows = runs
         .map(|run| {
             let status = text(run, "status");
@@ -187,7 +221,9 @@ fn build_run_table<'a>(
                 at.map_or_else(|| TextCell::new(EMPTY), |t| time_cell(t, now))
             };
             let scheduled = timestamp(&run["scheduled_at"]);
-            let time = if started.is_some() || active {
+            let time = if let Some(held) = held_loop_cell(run, status, now) {
+                held
+            } else if started.is_some() || active {
                 date(started)
             } else {
                 timestamp(&run["created_at"])
@@ -215,7 +251,7 @@ fn build_run_table<'a>(
                         TextCell::new(status_label(status)).dot(run_tone(status))
                     }),
                 )
-                .cell("trigger", trigger(run))
+                .cell("trigger", trigger_cell(run))
                 .cell("action", action_cell(run))
                 .cell("pr", pr_cell(run))
                 .cell("summary", summary_cell(run))
@@ -224,6 +260,13 @@ fn build_run_table<'a>(
                 .cell("branch", field(run, "branch"))
                 .cell("scheduled", date(scheduled))
                 .cell("deadline", date(timestamp(&run["deadline"])));
+            if let Some(outcome) = run["loop_outcome"].as_str() {
+                has_loop_outcome = true;
+                row = row.cell(
+                    "loop_outcome",
+                    TextCell::new(clip(outcome, SUMMARY_CELL)).title(outcome),
+                );
+            }
             if let Some(worker) = workers::cell(run) {
                 has_worker = true;
                 row = row.cell("worker", worker);
@@ -272,6 +315,15 @@ fn build_run_table<'a>(
             .col(Column::new("branch", "Branch").priority(3.))
             .col(Column::new("scheduled", "Scheduled").priority(2.))
             .col(Column::new("deadline", "Execution deadline").priority(1.));
+    let table = if has_loop_outcome {
+        table.col(
+            Column::new("loop_outcome", "Loop outcome")
+                .priority(5.9)
+                .truncate(ui::Truncate::End),
+        )
+    } else {
+        table
+    };
     // Without a worker_id there is only one machine to speak of.
     let table = if has_worker {
         table.col(Column::new("worker", "Machine").priority(6.7))
@@ -866,7 +918,8 @@ mod tests {
     fn only_the_first_loop_iteration_has_a_polling_trigger() {
         let records = json!([
             {"id":"first", "polled":true, "loop_state":{"iteration":1}},
-            {"id":"next", "polled":false, "loop_state":{"iteration":2}},
+            {"id":"next", "polled":false, "loop_state":{"iteration":2},
+             "loop_outcome":"Loop stopped by result"},
             {"id":"old"}
         ]);
         let mut filters = Filters::default();
@@ -875,13 +928,40 @@ mod tests {
         filters.trigger = "Loop".into();
         assert_eq!(ids(&records, &filters), ["next"]);
         let text = View::new()
-            .main(run_table(items(&records).iter(), "none", true, Utc::now()))
+            .main(run_table(items(&records).iter(), "none", false, Utc::now()))
             .plain(300);
+        assert!(text.contains("Loop stopped by result"), "{text}");
         assert!(
             text.lines()
                 .any(|line| line.contains("Polling") && line.contains("first")),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_held_loop_run_shows_its_iteration_and_earliest_start() {
+        let now: DateTime<Utc> = "2030-04-07T09:00:00Z".parse().unwrap();
+        let records = json!([
+            {"id":"held", "status":"queued", "loop_state":{"iteration":3, "limit":5,
+                "not_before":"2030-04-07T09:30:00Z", "window_end":"2030-04-07T12:00:00Z"}},
+            {"id":"ready", "status":"queued", "loop_state":{"iteration":2, "limit":"unlimited",
+                "not_before":"2030-04-07T08:30:00Z"}},
+            {"id":"origin", "status":"queued", "loop_state":{"iteration":1, "limit":5}}
+        ]);
+        let text = View::new()
+            .main(run_table(items(&records).iter(), "none", true, now))
+            .plain(300);
+        let line = |id: &str| text.lines().find(|line| line.contains(id)).unwrap();
+        assert!(
+            line("held").contains("Loop 3 / 5") && line("held").contains("Not before"),
+            "{text}"
+        );
+        assert!(line("held").contains("in 30m"), "{text}");
+        assert!(
+            line("ready").contains("Loop 2 / unlimited") && !line("ready").contains("Not before"),
+            "{text}"
+        );
+        assert!(!line("origin").contains("Loop"), "{text}");
     }
 
     #[test]

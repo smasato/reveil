@@ -10,7 +10,7 @@
 [data-role='summary-link']:hover { background-color: var(--fill-2); }
 
 /* Align both rows without limiting the task name under Next poll. */
-[data-role='overview-metrics'] > [data-role='summary-strip'] > .sf-stats:nth-child(-n+3) {
+[data-role='overview-metrics'] > [data-role='summary-strip'] > .sf-stats:nth-child(-n+4) {
   width: 10.5em;
 }
 

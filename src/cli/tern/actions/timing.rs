@@ -122,6 +122,9 @@ impl PartialEq for Edit {
             && self.expected.rrule == other.expected.rrule
             && self.expected.dtstart == other.expected.dtstart
             && self.expected.poll_interval_secs == other.expected.poll_interval_secs
+            && self.expected.poll_windows == other.expected.poll_windows
+            && self.expected.max_poll_failures == other.expected.max_poll_failures
+            && self.expected.max_poll_unchecked_secs == other.expected.max_poll_unchecked_secs
             && self.source == other.source
             && self.mode == other.mode
             && self.inputs == other.inputs
@@ -309,8 +312,17 @@ impl Edit {
             );
         }
         if self.mode == Mode::Scheduled && self.expected.poll_interval_secs.is_some() {
+            let task = &self.expected;
+            let dependent = task.poll_windows.is_some()
+                || task.max_poll_failures.is_some()
+                || task.max_poll_unchecked_secs.is_some();
             sheet = sheet.child(
-                ui::text("Scheduled mode removes the polling interval.").tone(Tone::Warning),
+                ui::text(if dependent {
+                    "Scheduled mode removes the polling interval, with any poll windows and poll alert thresholds."
+                } else {
+                    "Scheduled mode removes the polling interval."
+                })
+                .tone(Tone::Warning),
             );
         } else if self.mode == Mode::Both {
             sheet = sheet.child(ui::text("Polling and scheduled runs are independent. Moving the next run does not move a check."));

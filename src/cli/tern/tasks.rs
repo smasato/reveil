@@ -13,6 +13,7 @@ use crate::{
         LatestRun, Store,
         freshness::{Freshness, snapshot},
     },
+    windows::ExecutionWindows,
 };
 use chrono::{DateTime, Utc};
 use eyre::Result;
@@ -72,6 +73,16 @@ impl TaskRow {
         }
     }
 
+    /// The poll windows, while none of them is open. A disabled task waits on
+    /// no window.
+    fn closed_windows(&self, now: DateTime<Utc>) -> Option<&ExecutionWindows> {
+        closed_windows(
+            self.poll_windows.as_ref().filter(|_| self.enabled),
+            self.tz,
+            now,
+        )
+    }
+
     fn next_cell(&self, now: DateTime<Utc>, compact: bool) -> TextCell {
         if !self.has_schedule {
             return TextCell::new(EMPTY);
@@ -104,6 +115,29 @@ impl TaskRow {
     }
 }
 
+pub(super) fn closed_windows(
+    windows: Option<&ExecutionWindows>,
+    tz: chrono_tz::Tz,
+    now: DateTime<Utc>,
+) -> Option<&ExecutionWindows> {
+    windows.filter(|windows| windows.containing(now, tz).is_none())
+}
+
+/// Why a polling task alerts, with the figure that passed its threshold.
+pub(super) fn poll_alert(poll: &Value) -> Option<String> {
+    Some(match poll["alert_reason"].as_str()? {
+        "consecutive_failures" => match poll["consecutive_failures"].as_u64() {
+            Some(count) => format!("{count} consecutive failures"),
+            None => "Consecutive failures".into(),
+        },
+        "unchecked" => match poll["unchecked_secs"].as_u64() {
+            Some(secs) => format!("No conclusive poll for {}", format_duration(secs)),
+            None => "No conclusive poll".into(),
+        },
+        other => status_label(other),
+    })
+}
+
 /// The latest automatic detector result and the next attempt are independent:
 /// a task can be checking again while its previous attempt still shows an error.
 pub(super) struct Poll {
@@ -114,6 +148,10 @@ pub(super) struct Poll {
     error: Option<String>,
     checking: bool,
     waiting: Option<String>,
+    /// Empty when the daemon predates poll health.
+    health: &'static str,
+    failures: u64,
+    alert: Option<String>,
 }
 
 impl Poll {
@@ -133,6 +171,14 @@ impl Poll {
             error: data["last_error"].as_str().map(str::to_owned),
             checking: data["checking"] == true,
             waiting: data["waiting"].as_str().map(str::to_owned),
+            health: match data["health"].as_str() {
+                Some("healthy") => "Healthy",
+                Some("failing") => "Failing",
+                Some("alerting") => "Alerting",
+                _ => EMPTY,
+            },
+            failures: data["consecutive_failures"].as_u64().unwrap_or_default(),
+            alert: poll_alert(data),
         })
     }
 
@@ -141,13 +187,17 @@ impl Poll {
             "Checking" => self.checking,
             "Waiting" => self.waiting.is_some(),
             "Not yet checked" => self.last.is_none(),
+            "Failing" | "Alerting" => filter == self.health,
             result => result == self.result,
         }
     }
 
+    /// `closed` holds the task's poll windows while none of them is open. The
+    /// daemon already moved the next check into the next window.
     pub(super) fn cells(
         row: TableRow,
         poll: Option<&Self>,
+        closed: Option<&ExecutionWindows>,
         now: DateTime<Utc>,
         compact: bool,
     ) -> TableRow {
@@ -155,12 +205,30 @@ impl Poll {
             return row
                 .cell("next_poll", EMPTY)
                 .cell("last_poll", EMPTY)
-                .cell("poll_result", EMPTY);
+                .cell("poll_result", EMPTY)
+                .cell("poll_health", EMPTY);
         };
         let next = if poll.checking {
             TextCell::new("Checking").icon(Icon::Clock)
-        } else if let Some(reason) = &poll.waiting {
+        } else if let Some(reason) = &poll.waiting
+            && reason != crate::store::poll::OUTSIDE_WINDOW
+        {
             TextCell::new("Waiting").title(reason)
+        } else if let Some(windows) = closed {
+            match poll.next {
+                Some(next) => {
+                    let when = if compact {
+                        relative(next, now)
+                    } else {
+                        calendar_time(next, now)
+                    };
+                    TextCell::new(format!("Closed · {when}")).title(format!(
+                        "Next allowed check: {} · Poll windows: {windows}",
+                        local_time(next)
+                    ))
+                }
+                None => TextCell::new("Window closed").title(format!("Poll windows: {windows}")),
+            }
         } else if compact && let Some(next) = poll.next {
             TextCell::new(relative(next, now)).title(local_time(next))
         } else {
@@ -175,9 +243,19 @@ impl Poll {
         if let Some(message) = &poll.error {
             result = result.title(message);
         }
+        let mut health = match poll.health {
+            "Healthy" => TextCell::new(poll.health).dot(Tone::Success),
+            "Failing" => TextCell::new(format!("Failing × {}", poll.failures)).dot(Tone::Warning),
+            "Alerting" => TextCell::new(poll.health).dot(Tone::Error),
+            _ => TextCell::new(poll.health),
+        };
+        if let Some(reason) = &poll.alert {
+            health = health.title(reason);
+        }
         row.cell("next_poll", next)
             .cell("last_poll", freshness::time(poll.last, now, compact))
             .cell("poll_result", result)
+            .cell("poll_health", health)
     }
 }
 
@@ -196,6 +274,7 @@ fn table(interactive: bool, polling: bool) -> ui::Table<()> {
         ("mode", "Mode", 10.5),
         ("next", layout::NEXT_RUN, if interactive { 9. } else { 8. }),
         ("next_poll", "Next poll", 9.25),
+        ("poll_health", "Poll health", 9.),
         ("poll_result", "Last poll result", 8.75),
         ("last_poll", "Last poll", 7.75),
         ("interval", "Poll interval", 7.5),
@@ -221,7 +300,7 @@ fn table(interactive: bool, polling: bool) -> ui::Table<()> {
             .into_iter()
             .filter(|(id, _, _)| match *id {
                 "mode" | "interval" => polling,
-                "next_poll" | "last_poll" | "poll_result" => interactive && polling,
+                "next_poll" | "last_poll" | "poll_result" | "poll_health" => interactive && polling,
                 "constraint" | "last" | "model" | "advisor" => interactive,
                 _ => true,
             })
@@ -522,6 +601,9 @@ impl Tasks {
                         return by_date(poll(a).and_then(|p| p.last), poll(b).and_then(|p| p.last));
                     }
                     "poll_result" => poll(a).map(|p| p.result).cmp(&poll(b).map(|p| p.result)),
+                    "poll_health" => poll(a)
+                        .map(|p| (p.health, p.failures))
+                        .cmp(&poll(b).map(|p| (p.health, p.failures))),
                     "interval" => a.poll_interval_secs.cmp(&b.poll_interval_secs),
                     "constraint" => {
                         let first = |row: &TaskRow| {
@@ -708,6 +790,8 @@ impl Tasks {
                                 "Work found",
                                 "Inconclusive",
                                 "Error",
+                                "Failing",
+                                "Alerting",
                             ]
                             .map(|state| {
                                 SelectOption::new(
@@ -765,6 +849,7 @@ impl Tasks {
                         cells = Poll::cells(
                             row.timing_cells(cells),
                             self.polls.get(&row.id),
+                            row.closed_windows(now),
                             now,
                             compact,
                         );
@@ -822,6 +907,8 @@ mod tests {
             max_unchecked_secs: None,
             has_schedule: true,
             poll_interval_secs: None,
+            poll_windows: None,
+            tz: chrono_tz::UTC,
             next: None,
             label: "never".into(),
             rescheduled: false,
@@ -1071,6 +1158,55 @@ mod tests {
             text.contains("Checking") && text.contains("Work found"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn poll_health_and_a_closed_window_show_beside_the_next_allowed_check() {
+        let now: DateTime<Utc> = "2026-12-05T11:00:00Z".parse().unwrap();
+        let mut windowed = row("windowed");
+        windowed.poll_interval_secs = Some(60);
+        // 2026-12-05 is a Saturday.
+        windowed.poll_windows = Some(
+            serde_json::from_value(
+                serde_json::json!([{"days":["MO"], "start":"09:00", "end":"18:00"}]),
+            )
+            .unwrap(),
+        );
+        let mut failing = row("failing");
+        failing.poll_interval_secs = Some(60);
+        let mut tasks = Tasks {
+            rows: vec![windowed, failing],
+            ..Default::default()
+        };
+        tasks.update_status(&serde_json::json!({"polling": {
+            "windowed": {"next_check_at":"2026-12-07T09:00:00Z", "health":"alerting",
+                "waiting":"Outside poll window",
+                "consecutive_failures":4, "alert_reason":"consecutive_failures"},
+            "failing": {"next_check_at":"2026-12-05T11:01:00Z", "health":"failing",
+                "consecutive_failures":2}
+        }}));
+        let mut f = Filters::default();
+        let text = View::new()
+            .main(tasks.view(ui::col(), &f, now, 400))
+            .plain(400);
+        for expected in ["Poll health", "Closed · ", "Failing × 2"] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        let line = |id: &str| text.lines().find(|line| line.contains(id)).unwrap();
+        assert!(line("windowed").contains("Alerting"), "{text}");
+        assert!(!line("failing").contains("Closed"), "{text}");
+        let next = "2026-12-07T09:00:00Z".parse().unwrap();
+        assert!(
+            line("windowed").contains(&calendar_time(next, now)),
+            "{text}"
+        );
+        let narrow = View::new()
+            .main(tasks.view(ui::col(), &f, now, 90))
+            .plain(90);
+        assert!(narrow.contains("Closed · in 1d"), "{narrow}");
+        f.polling = "Alerting".into();
+        assert_eq!(tasks.visible(&f)[0].id, "windowed");
+        assert_eq!(tasks.visible(&f).len(), 1);
     }
 
     #[test]

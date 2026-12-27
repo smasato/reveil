@@ -156,6 +156,8 @@ impl Engine {
             "placement": config.settings.delegation.placement,
             "preferred_workers": task.workers,
             "loop_limit": if start_loop { task.loop_limit } else { LoopLimit::default() },
+            "loop_interval_secs": if start_loop { task.loop_interval_secs } else { 0 },
+            "loop_windows": if start_loop { task.loop_windows.as_ref() } else { None },
             "guard": task.request_guard(&config.settings, start_loop)?,
         }))
     }

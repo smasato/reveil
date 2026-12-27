@@ -59,6 +59,16 @@
 //! rrule = "FREQ=DAILY"
 //! dtstart = "2025-01-01T08:00:04" # fixed local anchor, seconds preserved
 //! # poll_interval = "5m"         # task-local; can replace rrule and dtstart
+//! # poll_windows = [{ days = ["MO", "TU"], start = "09:00", end = "18:00" }]
+//! #   automatic checks and the runs they queue start only inside these
+//! #   windows (task-local, file-only; requires poll_interval)
+//! # max_poll_unchecked = "1h"    # alert after this long without a conclusive
+//! #   check; longer than poll_interval (task-local)
+//! # max_poll_failures = 3        # alert after this many failed checks in a row
+//! # loop_interval = "10m"        # wait after a successful run before the next
+//! #   loop run; needs loop_limit above 1 (task-local)
+//! # loop_windows = [{ days = ["SA"], start = "00:00", end = "06:00" }]
+//! #   loop runs after the first start only inside these windows (file-only)
 //! ```
 //!
 //! Task files (`tasks/*.toml` beside the main file, read in name order) group
@@ -98,6 +108,7 @@ use crate::model::{
     ModelSettings, Reschedule, Settings, Task,
 };
 use crate::usage::{Pull, UsagePolicy, WindowPolicy};
+use crate::windows::ExecutionWindows;
 use explain::{IncludedSnippet, PromptPartKind, Scope, Trace};
 
 /// Loaded configuration with task defaults already merged in.
@@ -182,10 +193,23 @@ pub(crate) const TASK_FIELDS: &[&str] = &[
     "reschedule_max",
     "follow_up",
     "loop_limit",
+    "loop_interval",
     "rrule",
     "dtstart",
     "poll_interval",
+    "max_poll_unchecked",
+    "max_poll_failures",
 ];
+
+/// Task tables that hold lists of windows: read from the file, never set as
+/// a scalar.
+const WINDOW_FIELDS: [&str; 2] = ["poll_windows", "loop_windows"];
+
+/// Task fields that mean nothing without `poll_interval`.
+const POLL_OPTIONS: [&str; 3] = ["poll_windows", "max_poll_unchecked", "max_poll_failures"];
+
+/// Task fields that mean nothing when a loop cannot repeat.
+const LOOP_CONTROLS: [&str; 2] = ["loop_interval", "loop_windows"];
 
 /// `task add` may seed a detector but a scalar edit must not replace a list.
 const ADD_TASK_COMMANDS: &[&str] = &["probe", "preflight"];
@@ -367,6 +391,11 @@ struct RawTask {
     rrule: Option<String>,
     dtstart: Option<String>,
     poll_interval: Option<RawDuration>,
+    poll_windows: Option<ExecutionWindows>,
+    max_poll_unchecked: Option<RawDuration>,
+    max_poll_failures: Option<std::num::NonZeroU32>,
+    loop_interval: Option<RawDuration>,
+    loop_windows: Option<ExecutionWindows>,
     repo: Option<String>,
     base_remote: Option<String>,
     base_branch: Option<String>,
@@ -1231,6 +1260,14 @@ fn build_task(
                 Scope::BuiltIn,
             )
         };
+        // A field with no built-in value: traced only where the task sets it.
+        (set $field:ident) => {
+            if raw.$field.is_some() {
+                pick!(local $field)
+            } else {
+                None
+            }
+        };
         ($field:ident) => {
             pick!($field, BuiltIn)
         };
@@ -1358,11 +1395,15 @@ fn build_task(
         return Err(fail("prompt must not be empty"));
     }
     let enabled = pick!(local enabled).copied().unwrap_or(false);
-    let poll_interval_secs = if raw.poll_interval.is_some() {
-        duration("poll_interval", pick!(local poll_interval))?
-    } else {
-        None
-    };
+    let poll_interval_secs = duration("poll_interval", pick!(set poll_interval))?;
+    let max_poll_unchecked_secs = duration("max_poll_unchecked", pick!(set max_poll_unchecked))?;
+    let max_poll_failures = pick!(set max_poll_failures).map(|limit| limit.get());
+    let poll_windows = pick!(set poll_windows).cloned();
+    let loop_interval_secs = pick!(local loop_interval)
+        .map(|value| wait_secs("loop_interval", value).map_err(|e| fail(&e.to_string())))
+        .transpose()?
+        .unwrap_or(0);
+    let loop_windows = pick!(set loop_windows).cloned();
     let (rrule, dtstart) = if raw.rrule.is_some() || raw.dtstart.is_some() {
         let rrule = pick!(local rrule).ok_or_else(|| fail("rrule is required with dtstart"))?;
         let dtstart = pick!(local dtstart).ok_or_else(|| fail("dtstart is required with rrule"))?;
@@ -1400,12 +1441,17 @@ fn build_task(
         rrule,
         dtstart,
         poll_interval_secs,
+        poll_windows,
+        max_poll_unchecked_secs,
+        max_poll_failures,
         probe,
         preflight,
         worktree_preflight,
         reschedule,
         follow_up: pick!(follow_up).copied().unwrap_or(false),
         loop_limit: pick!(loop_limit).copied().unwrap_or_default(),
+        loop_interval_secs,
+        loop_windows,
         usage_defer: pick!(usage_defer).copied().unwrap_or(true),
         pull: pick!(pull).copied().unwrap_or(true),
         resources,
@@ -1429,6 +1475,36 @@ fn build_task(
             return Err(fail(
                 "poll_interval requires a non-empty probe or a non-empty preflight without resources",
             ));
+        }
+        if task
+            .max_poll_unchecked_secs
+            .is_some_and(|limit| limit <= interval)
+        {
+            return Err(fail(
+                "max_poll_unchecked must be greater than poll_interval",
+            ));
+        }
+    } else {
+        for (field, set) in POLL_OPTIONS.into_iter().zip([
+            task.poll_windows.is_some(),
+            task.max_poll_unchecked_secs.is_some(),
+            task.max_poll_failures.is_some(),
+        ]) {
+            if set {
+                return Err(fail(&format!("{field} requires poll_interval")));
+            }
+        }
+    }
+    if !task.loop_limit.allows_more(1) {
+        for (field, set) in LOOP_CONTROLS
+            .into_iter()
+            .zip([task.loop_interval_secs > 0, task.loop_windows.is_some()])
+        {
+            if set {
+                return Err(fail(&format!(
+                    "{field} requires loop_limit greater than 1 or \"unlimited\""
+                )));
+            }
         }
     }
     if !task.workers.is_empty() {
@@ -1554,6 +1630,29 @@ fn duration_secs(field: &str, value: &RawDuration) -> Result<u64> {
     }
 }
 
+/// Like [`parse_duration`] for a wait, where zero is a value: no wait.
+fn parse_wait<'a>(field: &str, value: &'a str) -> Result<(u64, Option<&'a str>)> {
+    let trimmed = value.trim();
+    let zero = match trimmed.parse::<u64>() {
+        Ok(secs) => secs == 0,
+        Err(_) => humantime::parse_duration(trimmed).is_ok_and(|d| d.is_zero()),
+    };
+    if zero {
+        Ok((0, None))
+    } else {
+        parse_duration(field, value)
+    }
+}
+
+fn wait_secs(field: &str, value: &RawDuration) -> Result<u64> {
+    match value {
+        RawDuration::String(text) => parse_wait(field, text).map(|(secs, _)| secs),
+        RawDuration::Seconds(0) => Ok(0),
+        RawDuration::Seconds(n) if *n < 0 => Err(eyre!("{field} must not be negative, got {n}")),
+        seconds => duration_secs(field, seconds),
+    }
+}
+
 fn check_duration_secs(field: &str, secs: u64, now: DateTime<Utc>) -> Result<()> {
     if secs == 0 {
         return Err(eyre!("{field} must be greater than zero"));
@@ -1643,6 +1742,7 @@ timeout = "2h"
 # max_start_delay = "30m"      # omit to allow scheduled runs to wait
 # max_unchecked = "48h"        # omit to disable overdue-check alerts
 # loop_limit = 1               # total runs per occurrence, or "unlimited"; only success repeats
+#   a task with a higher limit may add loop_interval = "10m" and loop_windows
 # model = "claude-opus-4.1"     # omit to inherit normal omp settings
 # thinking = "medium"           # off|minimal|low|medium|high|xhigh|max|auto
 # advisor_enabled = true        # omit to inherit omp's advisor settings
@@ -1651,7 +1751,8 @@ timeout = "2h"
 # advisor_sync_backlog = "off"  # "off"|"1"|"3"|"5"|"strict"
 
 # Per-task overrides under [tasks.<id>]. Task-local-only fields:
-# description / prompt / enabled / rrule / dtstart
+# description / prompt / enabled / rrule / dtstart / poll_interval
+#   poll_windows / max_poll_unchecked / max_poll_failures / loop_interval / loop_windows
 #   dtstart is a fixed local anchor "YYYY-MM-DDTHH:MM:SS" (seconds preserved);
 #   rrule is a single iCalendar RRULE body such as "FREQ=DAILY;INTERVAL=2".
 [tasks]
@@ -1817,7 +1918,10 @@ fn scalar_item(scope_label: &str, field: &str, value: &str) -> Result<Option<tom
             | "poll_interval"
             | "max_start_delay"
             | "max_unchecked"
+            | "max_poll_unchecked"
+            | "max_poll_failures"
             | "loop_limit"
+            | "loop_interval"
             | "advisor_enabled"
             | "advisor_review_mode"
             | "advisor_review_interval"
@@ -1854,6 +1958,12 @@ fn scalar_item(scope_label: &str, field: &str, value: &str) -> Result<Option<tom
                 Item::Value(Value::from(i64::from(limit.get())))
             }
         }
+        "max_poll_failures" => {
+            let limit: std::num::NonZeroU32 = value.trim().parse().map_err(|_| {
+                eyre!("{scope_label}.max_poll_failures must be a positive integer, got '{value}'")
+            })?;
+            Item::Value(Value::from(i64::from(limit.get())))
+        }
         "max_concurrent" | "advisor_review_interval" => {
             let n: i64 = value
                 .trim()
@@ -1876,9 +1986,13 @@ fn scalar_item(scope_label: &str, field: &str, value: &str) -> Result<Option<tom
             Item::Value(Value::from(n))
         }
         "timeout" | "max_start_delay" | "max_unchecked" | "reschedule_min" | "reschedule_max"
-        | "poll_interval" => {
-            let (secs, spelling) =
-                parse_duration(field, value).map_err(|e| eyre!("{scope_label}.{e}"))?;
+        | "poll_interval" | "max_poll_unchecked" | "loop_interval" => {
+            let parsed = if field == "loop_interval" {
+                parse_wait(field, value)
+            } else {
+                parse_duration(field, value)
+            };
+            let (secs, spelling) = parsed.map_err(|e| eyre!("{scope_label}.{e}"))?;
             Item::Value(match spelling {
                 Some(spelling) => Value::from(spelling),
                 None => Value::from(format!("{secs}s")),
@@ -2014,6 +2128,10 @@ fn table_for_write<'a>(
 /// spelling (bool/integer/duration/IANA tz/etc.). An empty `value` removes
 /// an optional field. Schedule fields are validated together after the edit.
 /// Unknown fields and scopes are rejected before any write.
+///
+/// On a task, removing `poll_interval` also removes the options that depend
+/// on polling, and `loop_limit = 1` removes the loop controls, unless the
+/// same call sets them (which the validation then refuses).
 pub fn set_value(
     path: &Path,
     scope: &str,
@@ -2102,6 +2220,13 @@ fn planned_set<'a>(
     let label = scope_label(scope, task_id);
     let mut items = Vec::with_capacity(changes.len());
     for &(field, value) in changes {
+        if task_id.is_some() && WINDOW_FIELDS.contains(&field) {
+            return Err(CommandError::new(
+                ErrorCode::InvalidArguments,
+                format!("{field} is a list of windows; edit it in the task's TOML file"),
+            )
+            .into());
+        }
         if !allowed.contains(&field) {
             return Err(eyre!(
                 "unknown {scope} field '{field}'; allowed: {}",
@@ -2116,6 +2241,29 @@ fn planned_set<'a>(
             .into());
         }
         items.push((field, scalar_item(&label, field, value)?));
+    }
+    let mut dependents = Vec::new();
+    if task_id.is_some() {
+        for (switch, fields) in [
+            ("poll_interval", &POLL_OPTIONS[..]),
+            ("loop_limit", &LOOP_CONTROLS[..]),
+        ] {
+            let off = items.iter().any(|(field, item)| {
+                *field == switch
+                    && match item {
+                        None => switch == "poll_interval",
+                        Some(item) => item.as_integer() == Some(1),
+                    }
+            });
+            if off {
+                dependents.extend(
+                    fields
+                        .iter()
+                        .copied()
+                        .filter(|name| !items.iter().any(|(field, _)| field == name)),
+                );
+            }
+        }
     }
 
     let file = match (scope, task_id) {
@@ -2139,6 +2287,9 @@ fn planned_set<'a>(
                     .ok_or_else(|| CommandError::task_not_found(id))?;
                 for (field, item) in items {
                     put_value(task_table, field, item);
+                }
+                for field in dependents {
+                    remove_value(task_table, field);
                 }
             }
         }
@@ -2273,7 +2424,8 @@ impl EditedTask {
 }
 
 /// Replace the three timing fields as a unit, checking the same document
-/// that will be edited, after taking its lock on the write path.
+/// that will be edited, after taking its lock on the write path. Without a
+/// `poll_interval` the options that depend on polling go with it.
 fn edited_task_timing(
     path: &Path,
     target: &TaskEditTarget,
@@ -2306,6 +2458,29 @@ fn edited_task_timing(
         {
             return Err(changed().into());
         }
+        // Disabling polling must not erase options added or changed since
+        // the review. Compare the same locked document we are about to edit.
+        if poll_interval.is_none() && expected.poll_interval_secs.is_some() {
+            let mut options = toml_edit::DocumentMut::new();
+            for key in POLL_OPTIONS {
+                if let Some(item) = task.get(key) {
+                    options[key] = item.clone();
+                }
+            }
+            let current: RawTask = toml::from_str(&options.to_string()).map_err(|_| changed())?;
+            let unchecked = current
+                .max_poll_unchecked
+                .as_ref()
+                .map(|value| duration_secs("max_poll_unchecked", value))
+                .transpose()
+                .map_err(|_| changed())?;
+            if current.poll_windows != expected.poll_windows
+                || current.max_poll_failures.map(|n| n.get()) != expected.max_poll_failures
+                || unchecked != expected.max_poll_unchecked_secs
+            {
+                return Err(changed().into());
+            }
+        }
         let label = scope_label("task", Some(id));
         for (field, value) in TIMING_FIELDS
             .into_iter()
@@ -2319,6 +2494,11 @@ fn edited_task_timing(
                 field,
                 scalar_item(&label, field, value.unwrap_or_default())?,
             );
+        }
+        if poll_interval.is_none() {
+            for field in POLL_OPTIONS {
+                remove_value(task, field);
+            }
         }
         Ok(())
     })?;
@@ -3675,6 +3855,254 @@ dtstart = '2025-01-01T08:00:00'
         assert_eq!(saved.prompt, "revised");
         assert!(!saved.has_schedule());
         assert_eq!(saved.poll_interval_secs, Some(300));
+    }
+
+    const WINDOWS: &str = "[{days=['MO','TU'],start='09:00',end='18:00'}]";
+
+    #[test]
+    fn poll_and_loop_controls_are_task_local_and_need_their_switch() {
+        let task = |defaults: &str, extra: &str| {
+            parse(&format!(
+                "{TASK_DEFAULTS}{defaults}[tasks.t]\nprompt='p'\nprobe=['x']\n{extra}\n"
+            ))
+            .map(|mut config| config.tasks.remove("t").unwrap())
+        };
+        let full = task(
+            "",
+            &format!(
+                "poll_interval='5m'\npoll_windows={WINDOWS}\nmax_poll_unchecked=301\n\
+                 max_poll_failures=1\nloop_limit=2\nloop_interval=0\nloop_windows={WINDOWS}"
+            ),
+        )
+        .unwrap();
+        assert!(full.poll_windows.is_some() && full.loop_windows.is_some());
+        assert_eq!(
+            (
+                full.max_poll_unchecked_secs,
+                full.max_poll_failures,
+                full.loop_interval_secs
+            ),
+            (Some(301), Some(1), 0)
+        );
+        let plain = task("", "poll_interval='5m'\nloop_interval='0s'").unwrap();
+        assert!(plain.poll_windows.is_none() && plain.loop_windows.is_none());
+        assert_eq!(
+            (
+                plain.max_poll_unchecked_secs,
+                plain.max_poll_failures,
+                plain.loop_interval_secs
+            ),
+            (None, None, 0)
+        );
+        // The limit that permits a loop control may be inherited.
+        for (defaults, extra) in [
+            ("loop_limit=3\n", "loop_interval='90s'"),
+            ("", "loop_limit='unlimited'\nloop_interval=90"),
+        ] {
+            let looped = task(defaults, &format!("poll_interval='5m'\n{extra}")).unwrap();
+            assert_eq!(looped.loop_interval_secs, 90, "{extra}");
+        }
+
+        let scheduled = "rrule='FREQ=DAILY'\ndtstart='2025-01-01T00:00:00'\n";
+        let polled = "poll_interval='5m'\n";
+        for (timing, extra, why) in [
+            (
+                scheduled,
+                format!("poll_windows={WINDOWS}"),
+                "poll_windows requires",
+            ),
+            (
+                scheduled,
+                "max_poll_unchecked='1h'".into(),
+                "max_poll_unchecked requires",
+            ),
+            (
+                scheduled,
+                "max_poll_failures=3".into(),
+                "max_poll_failures requires",
+            ),
+            (polled, "max_poll_unchecked='5m'".into(), "greater than"),
+            (polled, "max_poll_unchecked=299".into(), "greater than"),
+            (polled, "max_poll_unchecked=0".into(), "max_poll_unchecked"),
+            (polled, "max_poll_failures=0".into(), ""),
+            (polled, "max_poll_failures=-1".into(), ""),
+            (polled, "max_poll_failures='3'".into(), ""),
+            (polled, "loop_interval=-1".into(), "loop_interval"),
+            (polled, "loop_interval='later'".into(), "loop_interval"),
+            (polled, "loop_interval='1m'".into(), "loop_limit"),
+            (polled, format!("loop_windows={WINDOWS}"), "loop_limit"),
+            (
+                polled,
+                "loop_limit=1\nloop_interval=60".into(),
+                "loop_limit",
+            ),
+        ] {
+            let defaults = if why == "loop_limit" && !extra.contains("loop_limit") {
+                // An inherited limit of one is as final as a local one.
+                "loop_limit=1\n"
+            } else {
+                ""
+            };
+            let err = task(defaults, &format!("{timing}{extra}")).unwrap_err();
+            assert!(format!("{err:#}").contains(why), "{extra}: {err:#}");
+        }
+        for field in [
+            "loop_interval='1m'".to_string(),
+            "max_poll_unchecked='1h'".to_string(),
+            "max_poll_failures=3".to_string(),
+            format!("poll_windows={WINDOWS}"),
+            format!("loop_windows={WINDOWS}"),
+        ] {
+            assert!(
+                parse(&format!("{TASK_DEFAULTS}loop_limit=3\n{field}\n")).is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn task_set_edits_poll_and_loop_scalars_and_drops_what_a_switch_turns_off() {
+        let dir = dir();
+        let path = base_file(dir.path());
+        let file = task_file_at(
+            dir.path(),
+            "team.toml",
+            &task_text(
+                "b",
+                &format!(
+                    "probe=['check']\npoll_interval='5m'\npoll_windows={WINDOWS}\n\
+                     loop_limit=3\nloop_windows={WINDOWS}\n"
+                ),
+            ),
+        );
+        let text = || std::fs::read_to_string(&file).unwrap();
+        let task = || load(&path).unwrap().tasks.remove("b").unwrap();
+        let set = |changes: &[(&str, &str)]| set_values(&path, "task", Some("b"), changes);
+
+        set(&[
+            ("max_poll_unchecked", "10m"),
+            ("max_poll_failures", "3"),
+            ("loop_interval", "90"),
+        ])
+        .unwrap();
+        let saved = task();
+        assert_eq!(
+            (
+                saved.max_poll_unchecked_secs,
+                saved.max_poll_failures,
+                saved.loop_interval_secs
+            ),
+            (Some(600), Some(3), 90)
+        );
+        let trace = explain::load(&path, "b").unwrap();
+        for field in POLL_OPTIONS.into_iter().chain(LOOP_CONTROLS) {
+            assert!(trace.fields[field].line.is_some(), "{field}");
+        }
+        assert!(
+            !explain::load(&path, "a")
+                .unwrap()
+                .fields
+                .contains_key("poll_windows")
+        );
+
+        let before = text();
+        for change in [
+            ("max_poll_unchecked", "5m"),
+            ("max_poll_unchecked", "0"),
+            ("max_poll_failures", "0"),
+            ("max_poll_failures", "-1"),
+            ("max_poll_failures", "many"),
+            ("loop_interval", "-1"),
+            ("loop_interval", "soon"),
+            ("poll_windows", "[]"),
+            ("loop_windows", ""),
+            // The saved alert threshold must stay above the interval.
+            ("poll_interval", "10m"),
+            // Falling back to an inherited limit of one is not a request to
+            // drop the loop controls.
+            ("loop_limit", ""),
+        ] {
+            assert!(set(&[change]).is_err(), "{change:?}");
+            assert_eq!(text(), before, "{change:?}");
+        }
+        for changes in [
+            [("loop_limit", "1"), ("loop_interval", "5m")],
+            [("poll_interval", ""), ("max_poll_unchecked", "1h")],
+        ] {
+            assert!(set(&changes).is_err(), "{changes:?}");
+            assert_eq!(text(), before, "{changes:?}");
+        }
+
+        set(&[("loop_interval", "0"), ("max_poll_failures", "")]).unwrap();
+        assert!(text().contains("loop_interval = \"0s\""));
+        assert!(!text().contains("max_poll_failures"));
+        assert_eq!(task().loop_interval_secs, 0);
+
+        set(&[("loop_interval", "5m"), ("max_poll_failures", "2")]).unwrap();
+        set(&[("loop_limit", "1")]).unwrap();
+        let saved = task();
+        assert!(LOOP_CONTROLS.iter().all(|field| !text().contains(field)));
+        assert_eq!(saved.loop_interval_secs, 0);
+        assert!(saved.loop_windows.is_none() && saved.poll_windows.is_some());
+        assert_eq!(saved.max_poll_failures, Some(2));
+
+        set(&[("poll_interval", "")]).unwrap();
+        let saved = task();
+        assert!(POLL_OPTIONS.iter().all(|field| !text().contains(field)));
+        assert!(saved.has_schedule() && saved.poll_interval_secs.is_none());
+        assert!(saved.poll_windows.is_none());
+    }
+
+    #[test]
+    fn timing_edit_that_ends_polling_drops_the_poll_options_with_it() {
+        let dir = dir();
+        let path = base_file(dir.path());
+        let file = task_file_at(
+            dir.path(),
+            "team.toml",
+            &task_text(
+                "b",
+                &format!(
+                    "probe=['check']\npoll_interval='5m'\npoll_windows={WINDOWS}\n\
+                     max_poll_unchecked='1h'\nmax_poll_failures=3\n"
+                ),
+            ),
+        );
+        let task = &load(&path).unwrap().tasks["b"];
+        let (rrule, dtstart) = (Some(task.rrule.as_str()), Some(task.dtstart.as_str()));
+        let original = std::fs::read_to_string(&file).unwrap();
+        assert!(preview_task_timing(&path, task, rrule, dtstart, Some("1h")).is_err());
+        let (kept, _) = preview_task_timing(&path, task, rrule, dtstart, Some("10m")).unwrap();
+        assert_eq!(kept.max_poll_failures, Some(3));
+        assert!(kept.poll_windows.is_some());
+
+        let (proposed, target) = preview_task_timing(&path, task, rrule, dtstart, None).unwrap();
+        assert!(proposed.poll_interval_secs.is_none() && proposed.poll_windows.is_none());
+        assert_eq!(
+            (proposed.max_poll_unchecked_secs, proposed.max_poll_failures),
+            (None, None)
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+
+        // A later edit to an option that would be cleared invalidates the review.
+        set_value(&path, "task", Some("b"), "max_poll_failures", "4").unwrap();
+        let error = set_task_timing(&path, &target, task, rrule, dtstart, None).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<CommandError>().map(|error| error.code),
+            Some(ErrorCode::StateChanged)
+        ));
+        std::fs::write(&file, &original).unwrap();
+        set_value(&path, "task", Some("b"), "poll_interval", "2m").unwrap();
+        let error = set_task_timing(&path, &target, task, rrule, dtstart, None).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<CommandError>().map(|error| error.code),
+            Some(ErrorCode::StateChanged)
+        ));
+        std::fs::write(&file, &original).unwrap();
+        set_task_timing(&path, &target, task, rrule, dtstart, None).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("poll_"));
+        assert!(load(&path).unwrap().tasks["b"].has_schedule());
     }
 
     #[test]

@@ -56,7 +56,7 @@ impl Engine {
             } else if run.status == RunStatus::Queued && !run.released {
                 if let Some(deadline) = self.start_deadline(&run).filter(|at| *at <= now) {
                     self.expire_run(run, deadline, now)?;
-                } else {
+                } else if run.loop_wait_until(now).is_none() {
                     queue.push(run);
                 }
             }
@@ -82,7 +82,7 @@ impl Engine {
         now: DateTime<Utc>,
         screening_only: bool,
     ) -> Result<Option<(Next, Admission<'a>)>> {
-        if self.is_screening_running(run) {
+        if self.is_screening_running(run) || run.loop_wait_until(now).is_some() {
             return Ok(None);
         }
         let task = config.tasks.get(&run.task_id);
@@ -223,7 +223,7 @@ impl Engine {
                 settings,
                 worker: worker.map(str::to_owned),
             },
-            start_loop.then(|| LoopState::first(task.loop_limit)),
+            start_loop.then(|| task.first_loop()),
         )
     }
 
@@ -238,7 +238,7 @@ impl Engine {
             task,
             scheduled_at,
             source,
-            start_loop.then(|| LoopState::first(task.loop_limit)),
+            start_loop.then(|| task.first_loop()),
         )
     }
 
@@ -319,40 +319,99 @@ impl Engine {
     }
 
     /// Called inside the origin's report transaction, after applying any next_run.
-    pub(super) fn continue_loop(&mut self, run: &RunRecord) -> Result<()> {
+    pub(super) fn continue_loop(
+        &mut self,
+        run: &RunRecord,
+        decision: Result<bool, &'static str>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
         let Some(state) = &run.loop_state else {
             return Ok(());
         };
         if run.status != RunStatus::Success
             || run.segment != 0
-            || !state.limit.allows_more(state.iteration)
+            || self.store.loop_decided(&run.id)?
         {
             return Ok(());
         }
+        let stop = |engine: &mut Self, kind: &str, reason: &str| {
+            engine
+                .store
+                .note(&run.id, now, reason, json!({"loop_stop": kind}))
+        };
+        match decision {
+            Ok(true) => {}
+            Ok(false) => return stop(self, "result", "Loop stopped by result"),
+            Err(reason) => return stop(self, "invalid_result", reason),
+        }
+        if !state.limit.allows_more(state.iteration) {
+            return stop(self, "limit", "Loop limit reached");
+        }
         let config = Arc::clone(&self.config);
         let Some(task) = config.tasks.get(&run.task_id) else {
-            return Ok(());
+            return stop(self, "task_removed", "Loop task removed");
         };
-        // Use the origin's clock, not a worker's (possibly delayed) finish time.
-        let now = Utc::now();
         if !task.enabled
             || task.loop_limit != state.limit
+            || task.loop_policy() != state.policy
             || self.config_error.is_some()
             || self.task_stop(task).is_some()
-            || self.overrides.contains_key(&task.id)
-            || self
-                .next_due
-                .get(&task.id)
-                .is_some_and(|due| due.is_some_and(|at| at <= now))
-            || self.store.occurrence_since(&task.id, run.created_at)?
-            || self.store.blocking(&task.id, None)?.is_some()
-            || self.store.loop_continued(&run.id)?
             || !self
                 .store
                 .launched_with(&run.id, &task.execution_fingerprint())?
         {
-            return Ok(());
+            return stop(
+                self,
+                "settings",
+                "Loop stopped after task settings or eligibility changed",
+            );
         }
+        if self.overrides.contains_key(&task.id)
+            || self
+                .next_due
+                .get(&task.id)
+                .copied()
+                .flatten()
+                .is_some_and(|at| at <= now)
+            || self.store.occurrence_since(&task.id, run.created_at)?
+            || self.store.blocking(&task.id, None)?.is_some()
+        {
+            return stop(
+                self,
+                "superseded",
+                "Loop superseded by another occurrence or task lock",
+            );
+        }
+        // Use the origin's clock, not a worker's (possibly delayed) finish time.
+        let Some(ready) = i64::try_from(task.loop_interval_secs)
+            .ok()
+            .and_then(TimeDelta::try_seconds)
+            .and_then(|delay| now.checked_add_signed(delay))
+        else {
+            return stop(
+                self,
+                "interval",
+                "Loop interval exceeds the supported date range",
+            );
+        };
+        let window_end = if let Some(windows) = &task.loop_windows {
+            // The first reservation fixes the window for the entire chain.
+            let end = state.window_end.or_else(|| {
+                windows
+                    .containing(run.first_started_at?, task.tz())
+                    .map(|w| w.end)
+            });
+            if end.is_none_or(|end| ready >= end) {
+                return stop(
+                    self,
+                    "window_closed",
+                    "No time for another run in this loop window",
+                );
+            }
+            end
+        } else {
+            None
+        };
         let next = self.queue_unlocked(
             task,
             now,
@@ -361,6 +420,9 @@ impl Engine {
                 iteration: state.iteration + 1,
                 limit: state.limit,
                 parent_run: Some(run.id.clone()),
+                not_before: (ready > now).then_some(ready),
+                window_end,
+                policy: state.policy.clone(),
             }),
         )?;
         self.store.note(
@@ -408,10 +470,9 @@ impl Engine {
             RunTrigger::FollowUp if !task.follow_up => Some("Follow-ups were disabled"),
             RunTrigger::Loop
                 if self.overrides.contains_key(&task.id)
-                    || run
-                        .loop_state
-                        .as_ref()
-                        .is_some_and(|state| state.limit != task.loop_limit) =>
+                    || run.loop_state.as_ref().is_some_and(|state| {
+                        state.limit != task.loop_limit || state.policy != task.loop_policy()
+                    }) =>
             {
                 Some("Loop superseded by a schedule or limit change")
             }
@@ -471,6 +532,14 @@ impl Engine {
         let trigger = RunTrigger::from_launch(run, surplus.is_some(), check.is_some());
         if let Some(reason) = self.retired_origin(run, task, trigger) {
             return self.store.note(&run.id, now, reason, json!({}));
+        }
+        if self.window_end(run, task).is_some_and(|end| now >= end) {
+            return self.store.note(
+                &run.id,
+                now,
+                "Execution window closed before retry",
+                json!({}),
+            );
         }
         let source = match trigger {
             RunTrigger::PulledForward => {
@@ -580,6 +649,18 @@ impl Engine {
         )
     }
 
+    fn window_end(&self, run: &RunRecord, task: &Task) -> Option<DateTime<Utc>> {
+        if run.polled {
+            let windows = task.poll_windows.as_ref()?;
+            return Some(
+                windows
+                    .containing(run.scheduled_at, task.tz())
+                    .map_or(run.scheduled_at, |window| window.end),
+            );
+        }
+        run.loop_state.as_ref()?.window_end
+    }
+
     pub(super) fn start_deadline(&self, run: &RunRecord) -> Option<DateTime<Utc>> {
         if run.manual
             || run.status != RunStatus::Queued
@@ -595,17 +676,25 @@ impl Engine {
         {
             return Some(expires);
         }
-        deadline(self.config.tasks.get(&run.task_id)?, run.scheduled_at)
+        let task = self.config.tasks.get(&run.task_id)?;
+        let start = run
+            .loop_state
+            .as_ref()
+            .and_then(|state| state.not_before)
+            .unwrap_or(run.scheduled_at);
+        deadline(task, start)
+            .into_iter()
+            .chain(self.window_end(run, task))
+            .min()
     }
 
     /// Expiry does not require available capacity or a successful Tern probe.
     pub(super) fn expire_queue(&mut self, now: DateTime<Utc>) -> Result<()> {
-        if !self
-            .config
-            .tasks
-            .values()
-            .any(|task| task.max_start_delay_secs.is_some())
-            && self.screenings.is_empty()
+        if !self.config.tasks.values().any(|task| {
+            task.max_start_delay_secs.is_some()
+                || task.poll_windows.is_some()
+                || task.loop_windows.is_some()
+        }) && self.screenings.is_empty()
         {
             return Ok(());
         }
@@ -626,6 +715,23 @@ impl Engine {
         deadline: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<()> {
+        if let Some(task) = self.config.tasks.get(&run.task_id)
+            && self.window_end(&run, task) == Some(deadline)
+        {
+            let reason = if run.polled {
+                "Polling window closed"
+            } else {
+                "Loop window closed"
+            };
+            return self.finish_queued(
+                run,
+                RunStatus::Cancelled,
+                now,
+                reason.into(),
+                reason,
+                RunEvent::State,
+            );
+        }
         self.finish_queued(
             run,
             RunStatus::Skipped,

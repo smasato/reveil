@@ -16,4 +16,5 @@ mod ssh;
 pub mod store;
 pub mod tern;
 pub mod usage;
+pub mod windows;
 pub mod worktree;

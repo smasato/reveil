@@ -460,6 +460,11 @@ impl Engine {
                             waits.push(Wait::new("usage", reason));
                         }
                     }
+                } else if let Some(at) = run.loop_wait_until(now) {
+                    waits.push(Wait::new(
+                        "loop_interval",
+                        format!("Waiting for loop interval until {at}"),
+                    ));
                 } else {
                     waits.push(Wait::new(
                         "preflight",

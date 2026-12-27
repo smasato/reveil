@@ -67,7 +67,14 @@ impl Task {
     /// Unlike saved task memory, a pending poll also depends on its timing,
     /// eligibility, resource requirements and destination.
     pub(crate) fn poll_fingerprint(&self) -> String {
-        digest(self, b"poll-v1")
+        // Alert thresholds do not change what the detector checked.
+        if self.max_poll_failures.is_none() && self.max_poll_unchecked_secs.is_none() {
+            return digest(self, b"poll-v1");
+        }
+        let mut detector = self.clone();
+        detector.max_poll_failures = None;
+        detector.max_poll_unchecked_secs = None;
+        digest(&detector, b"poll-v1")
     }
 
     /// This tuple and suffix are the v1 continuity key. Capacity and schedule
@@ -135,6 +142,18 @@ impl Task {
             guard
                 .0
                 .insert("loop_limit".into(), digest(&self.loop_limit, &[]));
+            if self.loop_interval_secs != 0 {
+                guard.0.insert(
+                    "loop_interval".into(),
+                    digest(&self.loop_interval_secs, &[]),
+                );
+            }
+            if let Some(windows) = &self.loop_windows {
+                guard.0.insert(
+                    "loop_windows".into(),
+                    digest(&(windows, &self.timezone), &[]),
+                );
+            }
         }
         Ok(guard)
     }
@@ -201,6 +220,8 @@ impl ManualGuard {
             "advisor_review_interval",
             "advisor_sync_backlog",
             "loop_limit",
+            "loop_interval",
+            "loop_windows",
         ]
         .into_iter()
         .filter(|name| !current.0.contains_key(*name) && self.0.contains_key(*name));

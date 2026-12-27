@@ -15,10 +15,12 @@ use crate::{
     config::explain::{self, Scope},
     model::Task,
     paths::Paths,
+    windows::ExecutionWindows,
 };
 use chrono::{DateTime, Local, NaiveDate, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use eyre::{Context, Result};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tern_sdk::ui::{self, Icon, Span, StatItem, Text, Tone};
 use tern_sdk::{Event, Node, View};
@@ -638,7 +640,54 @@ pub(super) fn detector(task: &Value) -> Option<&'static str> {
     }
 }
 
-fn polling(value: &Value, connection: Option<Connection<'_>>, interval: u64) -> ui::Kv<()> {
+/// The daemon evaluates a task's windows in the task's own timezone.
+fn windows(task: &Value, key: &str) -> Option<(ExecutionWindows, Tz)> {
+    Some((
+        ExecutionWindows::deserialize(&task[key]).ok()?,
+        task["timezone"].as_str()?.parse().ok()?,
+    ))
+}
+
+fn windows_text(task: &Value, key: &str) -> Option<String> {
+    windows(task, key).map(|(windows, zone)| format!("{windows} · {zone}"))
+}
+
+/// What notifies the user about a polling task, if anything does.
+fn poll_thresholds(task: &Value) -> Option<String> {
+    let failures = task["max_poll_failures"]
+        .as_u64()
+        .map(|limit| format!("{limit} consecutive failure{}", plural(limit as usize)));
+    let unchecked = task["max_poll_unchecked_secs"]
+        .as_u64()
+        .map(|secs| format!("{} without a conclusive poll", duration(secs)));
+    let parts: Vec<_> = failures.into_iter().chain(unchecked).collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// A task that never repeats has no use for its loop timing.
+fn loop_timing(task: &Value, mut info: ui::Kv<()>) -> ui::Kv<()> {
+    if task["loop_limit"].is_null() || task["loop_limit"] == 1 {
+        return info;
+    }
+    if let Some(secs) = task["loop_interval_secs"].as_u64().filter(|&secs| secs > 0) {
+        info = info.item(
+            "Loop interval",
+            format!("{} after a successful run", duration(secs)),
+        );
+    }
+    if let Some(text) = windows_text(task, "loop_windows") {
+        info = info.item("Loop windows (runs 2+)", text);
+    }
+    info
+}
+
+fn polling(
+    value: &Value,
+    connection: Option<Connection<'_>>,
+    interval: u64,
+    now: DateTime<Utc>,
+) -> ui::Kv<()> {
+    let task = &value["task"];
     let id = value["task"]["id"].as_str().unwrap_or_default();
     let saved = &value["polling"];
     let (poll, unavailable) = match connection {
@@ -655,13 +704,21 @@ fn polling(value: &Value, connection: Option<Connection<'_>>, interval: u64) -> 
         None => (saved, None),
     };
     let when = |key: &str| timestamp(&poll[key]).map_or_else(|| EMPTY.to_owned(), local_time);
-    let mut info = ui::kv()
-        .item(
-            "Poll interval",
-            humantime::format_duration(std::time::Duration::from_secs(interval)).to_string(),
-        )
+    let windows = windows(task, "poll_windows");
+    let mut info = ui::kv().item(
+        "Poll interval",
+        humantime::format_duration(std::time::Duration::from_secs(interval)).to_string(),
+    );
+    if let Some((windows, zone)) = &windows {
+        info = info.item("Poll windows", format!("{windows} · {zone}"));
+    }
+    info = info
         .item("Next poll (local)", when("next_check_at"))
-        .item("Last poll (local)", when("last_checked_at"))
+        .item("Last poll (local)", when("last_checked_at"));
+    if let Some(at) = timestamp(&poll["last_conclusive_at"]) {
+        info = info.item("Last conclusive poll (local)", local_time(at));
+    }
+    info = info
         .item("Last poll result", field(poll, "last_result"))
         .item("Consecutive errors", field(poll, "consecutive_errors"));
     if let Some(error) = poll["last_error"].as_str() {
@@ -672,10 +729,46 @@ fn polling(value: &Value, connection: Option<Connection<'_>>, interval: u64) -> 
         };
         info = info.item(label, error);
     }
+    if let Some(health) = poll["health"].as_str() {
+        info = info.item("Poll health", status_label(health));
+    }
+    let against = |count: String, limit: Option<String>| match limit {
+        Some(limit) => format!("{count} / {limit}"),
+        None => count,
+    };
+    if let Some(failures) = poll["consecutive_failures"].as_u64().filter(|&n| n > 0) {
+        info = info.item(
+            "Consecutive failures",
+            against(
+                failures.to_string(),
+                task["max_poll_failures"].as_u64().map(|n| n.to_string()),
+            ),
+        );
+    }
+    if let Some(unchecked) = poll["unchecked_secs"].as_u64() {
+        info = info.item(
+            "Without a conclusive poll",
+            against(
+                duration(unchecked),
+                task["max_poll_unchecked_secs"].as_u64().map(duration),
+            ),
+        );
+    }
+    if let Some(reason) = super::tasks::poll_alert(poll) {
+        info = info.item("Alert", reason);
+    }
+    if let Some(thresholds) = poll_thresholds(task) {
+        info = info.item("Notify after", thresholds);
+    }
     if let Some(reason) = unavailable {
         info = info.item("Polling status", reason);
     } else if poll["checking"] == true {
         info = info.item("Polling status", "Checking now");
+    } else if poll["waiting"].is_null()
+        && task["enabled"] != false
+        && windows.is_some_and(|(windows, zone)| windows.containing(now, zone).is_none())
+    {
+        info = info.item("Polling status", "Outside poll windows");
     }
     if let Some(wait) = poll["waiting"].as_str()
         && (unavailable.is_none() || wait == "Disabled")
@@ -715,6 +808,7 @@ fn schedule(task: &Value, next: &Value) -> ui::Kv<()> {
     if let Some(detector) = detector(task) {
         schedule = schedule.item("Detector", detector);
     }
+    schedule = loop_timing(task, schedule);
     if mode == Mode::Polling {
         return schedule.item(
             "Agent follow-ups",
@@ -1028,6 +1122,21 @@ fn settings(value: &Value) -> ui::Kv<()> {
                 humantime::format_duration(std::time::Duration::from_secs(interval)).to_string(),
             ),
         );
+        if let Some(text) = windows_text(task, "poll_windows") {
+            settings = settings.item("Poll windows", sourced("poll_windows", text));
+        }
+        if let Some(limit) = task["max_poll_failures"].as_u64() {
+            settings = settings.item(
+                "Max poll failures",
+                sourced("max_poll_failures", limit.to_string()),
+            );
+        }
+        if let Some(secs) = task["max_poll_unchecked_secs"].as_u64() {
+            settings = settings.item(
+                "Max poll unchecked",
+                sourced("max_poll_unchecked", duration(secs)),
+            );
+        }
     }
     if let Some(workers) = task["workers"].as_array().filter(|list| !list.is_empty()) {
         let names: Vec<_> = workers.iter().filter_map(Value::as_str).collect();
@@ -1109,6 +1218,12 @@ fn settings(value: &Value) -> ui::Kv<()> {
         "Loop limit",
         sourced("loop_limit", field(task, "loop_limit")),
     );
+    if let Some(secs) = task["loop_interval_secs"].as_u64().filter(|&secs| secs > 0) {
+        settings = settings.item("Loop interval", sourced("loop_interval", duration(secs)));
+    }
+    if let Some(text) = windows_text(task, "loop_windows") {
+        settings = settings.item("Loop windows", sourced("loop_windows", text));
+    }
     for (key, origin, label) in [
         ("min_secs", "reschedule_min", "Reschedule minimum"),
         ("max_secs", "reschedule_max", "Reschedule maximum"),
@@ -1294,7 +1409,7 @@ fn render(
             .children(
                 task["poll_interval_secs"]
                     .as_u64()
-                    .map(|interval| polling(value, connection, interval)),
+                    .map(|interval| polling(value, connection, interval, now)),
             )
             .children(online.map(|online| timing_controls(task, online)));
         if let Some((form, connection)) = controls
@@ -1667,6 +1782,87 @@ mod tests {
         let text = page(ui::col(), &value, None, None, &form, ONLINE, None).plain(240);
         assert!(text.contains("Next run at"));
         assert!(!text.contains("2001-06-15"));
+    }
+
+    #[test]
+    fn polling_health_thresholds_and_windows_appear_only_when_configured_or_reported() {
+        let mut value = json!({
+            "task": {"id":"queue", "enabled":true, "timezone":"UTC", "poll_interval_secs":90,
+                "probe":["check"], "loop_limit":3, "loop_interval_secs":600,
+                "max_poll_failures":5, "max_poll_unchecked_secs":7200,
+                "poll_windows":[{"days":["MO"], "start":"09:00", "end":"18:00"}],
+                "loop_windows":[{"days":["TU"], "start":"10:00", "end":"12:00"}]},
+        });
+        let status = json!({"polling":{"queue":{
+            "interval_secs":90, "last_result":"error", "consecutive_errors":3,
+            "consecutive_failures":3, "unchecked_secs":3600, "health":"failing",
+            "last_conclusive_at":"2030-04-06T07:00:00Z",
+            "next_check_at":"2030-04-08T09:00:00Z",
+        }}});
+        let form = NextRun {
+            section: Section::Schedule,
+            ..Default::default()
+        };
+        let show = |value: &Value, status: &Value| {
+            page(
+                ui::col(),
+                value,
+                None,
+                None,
+                &form,
+                Connection::Online(Some(status)),
+                None,
+            )
+            .plain(240)
+        };
+        let text = show(&value, &status);
+        let field = |label: &str, expected: &str| {
+            text.lines()
+                .any(|line| line.contains(label) && line.contains(expected))
+        };
+        for (label, expected) in [
+            ("Poll windows", "UTC"),
+            ("Loop windows (runs 2+)", "UTC"),
+            ("Loop interval", "10m after a successful run"),
+            ("Poll health", "Failing"),
+            ("Consecutive failures", "3 / 5"),
+            ("Without a conclusive poll", "1h / 2h"),
+            (
+                "Notify after",
+                "5 consecutive failures · 2h without a conclusive poll",
+            ),
+            (
+                "Last conclusive poll (local)",
+                &local_time(at("2030-04-06T07:00:00Z")),
+            ),
+        ] {
+            assert!(field(label, expected), "{label}: {text}");
+        }
+        assert!(!text.contains("Alert:"), "{text}");
+
+        for key in [
+            "loop_interval_secs",
+            "max_poll_failures",
+            "max_poll_unchecked_secs",
+            "poll_windows",
+            "loop_windows",
+        ] {
+            value["task"][key] = Value::Null;
+        }
+        let plain = show(
+            &value,
+            &json!({"polling":{"queue":{"interval_secs":90, "last_result":"empty"}}}),
+        );
+        for hidden in [
+            "windows",
+            "Loop interval",
+            "Poll health",
+            "Consecutive failures",
+            "conclusive",
+            "Notify after",
+        ] {
+            assert!(!plain.contains(hidden), "{hidden}: {plain}");
+        }
     }
 
     #[test]

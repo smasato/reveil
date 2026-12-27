@@ -192,6 +192,43 @@ fn stale_memory_note(event: &Value) -> bool {
     event["kind"] == "note" && event["data"]["memory_ignored"] == "stale"
 }
 
+/// Why the chain ended at this run. Most of the daemon's reasons already name
+/// the loop; a rejected result only says what was wrong with it.
+fn loop_stop(event: &Value) -> Option<Cow<'_, str>> {
+    let code = event["data"]["loop_stop"].as_str()?;
+    Some(match nonblank(&event["reason"]) {
+        Some(reason) if code != "invalid_result" && reason.starts_with("Loop ") => {
+            Cow::Borrowed(reason)
+        }
+        Some(reason) => Cow::Owned(format!("Loop stopped: {reason}")),
+        None => Cow::Owned(format!("Loop stopped: {}", code.replace('_', " "))),
+    })
+}
+
+/// A chain of one run has no loop to describe.
+fn loop_details(run: &Value, mut info: ui::Kv<()>) -> ui::Kv<()> {
+    let state = &run["loop_state"];
+    let Some(iteration) = state["iteration"].as_u64() else {
+        return info;
+    };
+    if iteration > 1 || state["limit"] != 1 {
+        info = info.item(
+            "Loop run",
+            format!("{iteration} / {}", field(state, "limit")),
+        );
+    }
+    if let Some(parent) = state["parent_run"].as_str() {
+        info = info.item("Previous run", parent.to_owned());
+    }
+    if let Some(at) = timestamp(&state["not_before"]) {
+        info = info.item("Earliest start", local_time(at));
+    }
+    if let Some(at) = timestamp(&state["window_end"]) {
+        info = info.item("Loop window closes", local_time(at));
+    }
+    info
+}
+
 fn event_label(event: &Value) -> String {
     let time = timestamp(&event["at"])
         .map(local_time)
@@ -200,6 +237,8 @@ fn event_label(event: &Value) -> String {
     let reason = if stale_memory_note(event) {
         let why = reason.strip_prefix("memory ignored: ").unwrap_or(reason);
         Cow::Owned(format!("Task memory protected: {why}"))
+    } else if let Some(stop) = loop_stop(event) {
+        stop
     } else {
         reason.strip_prefix("next_run ignored: ").map_or_else(
             || Cow::Borrowed(reason),
@@ -223,6 +262,11 @@ fn event_item(index: usize, event: &Value) -> TreeItem {
         .chain(facts(&snapshot["native_session"], SESSION_DETAILS))
         .chain((snapshot["released"] == true).then_some(("Task lock", Cow::Borrowed("Released"))))
         .chain(facts(&event["data"]["override"], OVERRIDE_DETAILS))
+        .chain(
+            event["data"]["loop_stop"]
+                .as_str()
+                .map(|code| ("Loop stop", Cow::Borrowed(code))),
+        )
         .chain(artifacts(snapshot).map(|url| ("Artifact", Cow::Borrowed(url))))
         .enumerate()
         .fold(
@@ -571,6 +615,10 @@ pub(super) fn view(value: &Value) -> View {
         }
     }
     let events = items(&value["events"]);
+    info = loop_details(run, info);
+    if let Some(stop) = events.iter().rev().find_map(loop_stop) {
+        info = info.item("Loop outcome", stop.into_owned());
+    }
     page = page.child(
         ui::card()
             .head("Run details")
@@ -1108,15 +1156,9 @@ impl Timeline {
             self.origin.as_ref(),
             ui::kv().item("Trigger", trigger_label(run, trigger)),
         );
-        let state = &run["loop_state"];
-        if let Some(iteration) = state["iteration"].as_u64() {
-            info = info.item(
-                "Loop run",
-                format!("{iteration} / {}", field(state, "limit")),
-            );
-            if let Some(parent) = state["parent_run"].as_str() {
-                info = info.item("Previous run", parent.to_owned());
-            }
+        info = loop_details(run, info);
+        if let Some(reason) = nonblank(&run["loop_outcome"]) {
+            info = info.item("Loop outcome", reason);
         }
         if let Some(reason) = self
             .origin
@@ -2259,6 +2301,48 @@ mod tests {
             timeline.event(&shown, &click(key)).unwrap(),
             TimelineInput::Ignored
         ));
+    }
+
+    #[test]
+    fn a_loop_run_shows_its_place_its_earliest_start_and_why_the_chain_stopped() {
+        let not_before = timestamp(&json!("2030-04-07T09:30:00Z")).unwrap();
+        let window_end = timestamp(&json!("2030-04-07T12:00:00Z")).unwrap();
+        let value = json!({
+            "run": {
+                "status": "success",
+                "loop_state": {"iteration": 2, "limit": 5, "parent_run": "first",
+                    "not_before": not_before, "window_end": window_end},
+            },
+            "events": [
+                {"kind": "note", "data": {"loop_stop": "invalid_result"},
+                    "reason": "loop must be true or false"},
+            ],
+        });
+        let text = view(&value).plain(180);
+        let field = |label: &str, expected: &str| {
+            text.lines()
+                .any(|line| line.contains(label) && line.contains(expected))
+        };
+        assert!(field("Loop run", "2 / 5"), "{text}");
+        assert!(field("Earliest start", &local_time(not_before)), "{text}");
+        assert!(
+            field("Loop window closes", &local_time(window_end)),
+            "{text}"
+        );
+        assert!(
+            field("Loop outcome", "Loop stopped: loop must be true or false"),
+            "{text}"
+        );
+        assert!(text.contains("Loop stop: invalid_result"), "{text}");
+        let named = json!({"kind": "note", "data": {"loop_stop": "result"},
+            "reason": "Loop stopped by result"});
+        assert!(event_label(&named).ends_with(" · Loop stopped by result"));
+        let single = view(&json!({
+            "run": {"status": "success", "loop_state": {"iteration": 1, "limit": 1}},
+            "events": [],
+        }))
+        .plain(180);
+        assert!(!single.contains("Loop"), "{single}");
     }
 
     #[test]

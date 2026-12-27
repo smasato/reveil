@@ -532,3 +532,360 @@ async fn check_now_reports_work_without_promoting_and_poll_only_clears_override(
     assert!(engine.reschedule(&task.id, None, None).is_err());
     assert!(engine.overrides.is_empty());
 }
+
+fn at(day: u32, clock: &str) -> DateTime<Utc> {
+    format!("2030-01-{day:02}T{clock}Z").parse().unwrap()
+}
+
+fn office_hours() -> Option<crate::windows::ExecutionWindows> {
+    serde_json::from_value(json!([{"start": "09:00", "end": "18:00"}])).unwrap()
+}
+
+fn watched(command: &str, edit: impl FnOnce(&mut Task)) -> (tempfile::TempDir, Engine, Task) {
+    let (root, mut engine, mut task) = detector(command);
+    task.timezone = "UTC".into();
+    edit(&mut task);
+    configure(&mut engine, &task);
+    (root, engine, task)
+}
+
+fn polling(engine: &Engine, task: &Task, now: DateTime<Utc>) -> Value {
+    engine.polling_status(now).unwrap()[&task.id].clone()
+}
+
+fn pending_notices(engine: &Engine) -> Value {
+    engine.store.outbox_status(Utc::now()).unwrap()["pending"].clone()
+}
+
+async fn outcome(rx: &mut mpsc::Receiver<WorkerEvent>) -> (String, Result<ScreenOutcome, String>) {
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let WorkerEvent::PollFinished { run_id, outcome } = event else {
+        panic!("expected poll completion")
+    };
+    (run_id, outcome)
+}
+
+/// Start the due automatic check at `start` and deliver its result at `end`.
+async fn check(
+    engine: &mut Engine,
+    rx: &mut mpsc::Receiver<WorkerEvent>,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) {
+    engine.start_due_polls(start).unwrap();
+    let (run_id, outcome) = outcome(rx).await;
+    engine.finish_poll(&run_id, outcome, end).unwrap();
+}
+
+#[tokio::test]
+async fn automatic_checks_start_only_inside_a_window_and_never_catch_up() {
+    let (_root, mut engine, task) = watched("echo unavailable; exit 2", |task| {
+        task.poll_windows = office_hours()
+    });
+    let (tx, mut rx) = mpsc::channel(8);
+    engine.worker_tx = tx;
+    let early = at(7, "08:59:59");
+    engine.start_due_polls(early).unwrap();
+    assert!(engine.screen_workers.is_empty());
+    let waiting = polling(&engine, &task, early);
+    assert_eq!(waiting["waiting"], "Outside poll window");
+    assert_eq!(waiting["next_check_at"], json!(at(7, "09:00:00")));
+
+    // The opening instant is inside; backoff within the window is unchanged.
+    check(&mut engine, &mut rx, at(7, "09:00:00"), at(7, "09:00:01")).await;
+    let next = |engine: &Engine| engine.polls.states[&task.id].next_check_at;
+    assert_eq!(next(&engine), Some(at(7, "09:02:01")));
+    assert!(polling(&engine, &task, at(7, "09:01:00"))["waiting"].is_null());
+
+    // A backoff that ends after closing waits for the next opening.
+    check(&mut engine, &mut rx, at(7, "17:59:00"), at(7, "17:59:30")).await;
+    assert_eq!(next(&engine), Some(at(8, "09:00:00")));
+
+    // The closing instant is outside, even for a check that was already due.
+    engine.polls.states.get_mut(&task.id).unwrap().next_check_at = Some(at(7, "17:59:59"));
+    let closed = at(7, "18:00:00");
+    engine.start_due_polls(closed).unwrap();
+    assert!(engine.screen_workers.is_empty());
+    let waiting = polling(&engine, &task, closed);
+    assert_eq!(waiting["waiting"], "Outside poll window");
+    assert_eq!(waiting["next_check_at"], json!(at(8, "09:00:00")));
+
+    // Fifteen closed hours owe one check, not fifteen hours of them.
+    let opened = at(8, "09:00:00");
+    engine.start_due_polls(opened).unwrap();
+    engine.start_due_polls(opened).unwrap();
+    assert_eq!(engine.screen_workers.len(), 1);
+    let (run_id, result) = outcome(&mut rx).await;
+    engine.finish_poll(&run_id, result, opened).unwrap();
+    assert!(next(&engine).unwrap() > opened);
+    engine.start_due_polls(at(8, "09:00:30")).unwrap();
+    assert!(engine.screen_workers.is_empty());
+    let stats = engine
+        .store
+        .poll_stats(at(7, "00:00:00").date_naive())
+        .unwrap();
+    assert_eq!(stats[&task.id].checks, 3);
+}
+
+#[tokio::test]
+async fn work_found_after_the_window_closed_counts_for_health_but_is_not_queued() {
+    for (finished, queues, next) in [
+        (at(7, "17:59:59.999999"), true, at(8, "09:00:00")),
+        (at(7, "18:00:00"), false, at(8, "09:00:00")),
+        // A later window does not readmit a check from an earlier one.
+        (at(8, "09:00:01"), false, at(8, "09:01:01")),
+    ] {
+        let (_root, mut engine, task) = watched("exit 0", |task| {
+            task.poll_windows = office_hours();
+            task.timeout_secs = 2 * 86_400;
+        });
+        let (tx, mut rx) = mpsc::channel(8);
+        engine.worker_tx = tx;
+        check(&mut engine, &mut rx, at(7, "17:59:59"), finished).await;
+        assert_eq!(queued(&engine).len(), usize::from(queues), "{finished}");
+        assert_eq!(
+            engine.store.history(None, 10).unwrap().len(),
+            usize::from(queues)
+        );
+        assert_eq!(
+            std::fs::read_dir(&engine.paths.runs_dir).unwrap().count(),
+            usize::from(queues)
+        );
+        let state = &engine.polls.states[&task.id];
+        assert_eq!(state.last_result.as_deref(), Some("work"));
+        assert_eq!(state.last_checked_at, Some(finished));
+        assert_eq!(state.health.last_conclusive_at, Some(finished));
+        assert_eq!(state.health.consecutive_failures, 0);
+        assert_eq!(state.next_check_at, Some(next));
+    }
+}
+
+#[tokio::test]
+async fn a_manual_check_ignores_windows_and_leaves_health_alone() {
+    let (_root, mut engine, task) = fixture();
+    let clock = |hours| (Utc::now() + TimeDelta::hours(hours)).format("%H:%M");
+    std::fs::write(
+        &engine.paths.config,
+        format!(
+            "[tasks.review]\nrepo={:?}\nbase_branch='main'\nprompt='task'\nenabled=true\n\
+             timezone='UTC'\npoll_interval='1m'\nprobe=['exit 11']\nmax_poll_failures=1\n\
+             poll_windows=[{{start='{}',end='{}'}}]\n",
+            task.repo,
+            clock(2),
+            clock(3)
+        ),
+    )
+    .unwrap();
+    let (tx, mut rx) = mpsc::channel(8);
+    engine.worker_tx = tx;
+    let (reply, result) = oneshot::channel();
+    engine.check_now(&task.id, reply);
+    drain(&mut engine, &mut rx).await;
+    assert_eq!(result.await.unwrap().unwrap()["result"], "inconclusive");
+    engine.start_due_polls(Utc::now()).unwrap();
+    assert!(engine.screen_workers.is_empty());
+    let state = &engine.polls.states[&task.id];
+    assert!(state.last_checked_at.is_none());
+    assert_eq!(state.health, Default::default());
+    assert_eq!(pending_notices(&engine), 0);
+    let status = polling(&engine, &task, Utc::now());
+    assert_eq!(status["waiting"], "Outside poll window");
+    assert_eq!(status["health"], "healthy");
+}
+
+#[tokio::test]
+async fn failed_checks_alert_once_per_incident_and_recovery_discards_the_notice() {
+    let (root, mut engine, task) =
+        watched("exit $(cat code)", |task| task.max_poll_failures = Some(2));
+    let log = tern_state(root.path()).join("notify.log");
+    let sent = || std::fs::read_to_string(&log).unwrap_or_default();
+    let mut now = at(7, "10:00:00");
+    // Run the next check when it falls due and report the task's health.
+    async fn step(engine: &mut Engine, task: &Task, now: &mut DateTime<Utc>, code: &str) -> Value {
+        std::fs::write(task.repo.join("code"), code).unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        engine.worker_tx = tx;
+        *now = engine.polls.states[&task.id]
+            .next_check_at
+            .unwrap()
+            .max(*now + TimeDelta::seconds(1));
+        check(engine, &mut rx, *now, *now).await;
+        polling(engine, task, *now)
+    }
+
+    let first = step(&mut engine, &task, &mut now, "11").await;
+    assert_eq!(first["health"], "failing");
+    assert_eq!(first["consecutive_failures"], 1);
+    assert_eq!(first["consecutive_errors"], 0);
+    assert!(first["alert_reason"].is_null());
+    assert_eq!(pending_notices(&engine), 0);
+
+    let second = step(&mut engine, &task, &mut now, "2").await;
+    assert_eq!(second["health"], "alerting");
+    assert_eq!(second["alert_reason"], "consecutive_failures");
+    assert_eq!(second["consecutive_failures"], 2);
+    assert_eq!(second["consecutive_errors"], 1);
+    assert_eq!(pending_notices(&engine), 1);
+    let since = engine.polls.states[&task.id].health.alert.unwrap().since;
+    assert_eq!(since, now);
+
+    step(&mut engine, &task, &mut now, "2").await;
+    assert_eq!(pending_notices(&engine), 1);
+    engine.stop_notifications().await;
+    assert_eq!(sent().lines().count(), 1, "{}", sent());
+    assert!(sent().contains("3 poll checks in a row"), "{}", sent());
+
+    // The same incident continues through further failures and a restart.
+    step(&mut engine, &task, &mut now, "11").await;
+    let mut engine = engine_for(engine.paths.clone(), (*engine.config).clone());
+    engine.recover().await.unwrap();
+    engine.start_due_polls(now).unwrap();
+    assert!(engine.screen_workers.is_empty());
+    let restarted = polling(&engine, &task, now);
+    assert_eq!(restarted["health"], "alerting");
+    assert_eq!(restarted["consecutive_failures"], 4);
+    assert_eq!(
+        engine.polls.states[&task.id].health.alert.unwrap().since,
+        since
+    );
+    assert_eq!(pending_notices(&engine), 0);
+
+    let recovered = step(&mut engine, &task, &mut now, "10").await;
+    assert_eq!(recovered["health"], "healthy");
+    assert!(recovered["alert_reason"].is_null());
+    assert_eq!(recovered["consecutive_failures"], 0);
+    assert_eq!(recovered["last_conclusive_at"], json!(now));
+
+    // A second incident that ends before its notice is handed off stays silent.
+    step(&mut engine, &task, &mut now, "2").await;
+    step(&mut engine, &task, &mut now, "11").await;
+    assert_eq!(pending_notices(&engine), 1);
+    assert_eq!(
+        step(&mut engine, &task, &mut now, "0").await["health"],
+        "healthy"
+    );
+    assert_eq!(pending_notices(&engine), 0);
+    engine.stop_notifications().await;
+    assert_eq!(sent().lines().count(), 1, "{}", sent());
+}
+
+#[tokio::test]
+async fn unchecked_time_counts_only_eligible_time_and_survives_a_restart() {
+    let (root, mut engine, task) = watched("exit 10", |task| {
+        task.poll_windows = office_hours();
+        task.max_poll_unchecked_secs = Some(600);
+    });
+    // No slot: every check is owed but none can start.
+    Arc::make_mut(&mut engine.config)
+        .settings
+        .max_preflight_concurrent = 0;
+    fn tick(engine: &mut Engine, task: &Task, now: DateTime<Utc>) -> Value {
+        engine.start_due_polls(now).unwrap();
+        polling(engine, task, now)
+    }
+    assert_eq!(
+        tick(&mut engine, &task, at(7, "17:55:00"))["unchecked_secs"],
+        0
+    );
+    // Five minutes before closing and four after opening; the night is free.
+    let morning = tick(&mut engine, &task, at(8, "09:04:00"));
+    assert_eq!(morning["unchecked_secs"], 540);
+    assert_eq!(morning["waiting"], "Waiting for a preflight slot");
+
+    // A queued or running task is not expected to be checked.
+    let run = engine.enqueue(&task, at(8, "09:04:00"), true).unwrap();
+    assert_eq!(
+        tick(&mut engine, &task, at(8, "09:04:30"))["unchecked_secs"],
+        570
+    );
+    let locked = tick(&mut engine, &task, at(8, "12:00:00"));
+    assert_eq!(locked["unchecked_secs"], 570);
+    assert_eq!(locked["waiting"], "Task locked");
+    finish(&mut engine, &run, RunStatus::NoChanges, "done");
+    assert_eq!(
+        tick(&mut engine, &task, at(8, "12:00:10"))["unchecked_secs"],
+        570
+    );
+
+    // Downtime inside a window counts; the boundary second raises the alert.
+    let mut engine = engine_for(engine.paths.clone(), (*engine.config).clone());
+    engine.recover().await.unwrap();
+    let before = tick(&mut engine, &task, at(8, "12:00:39"));
+    assert_eq!(before["unchecked_secs"], 599);
+    assert_eq!(before["health"], "healthy");
+    assert_eq!(pending_notices(&engine), 0);
+    let overdue = tick(&mut engine, &task, at(8, "12:00:40"));
+    assert_eq!(overdue["unchecked_secs"], 600);
+    assert_eq!(overdue["health"], "alerting");
+    assert_eq!(overdue["alert_reason"], "unchecked");
+    assert!(overdue["last_conclusive_at"].is_null());
+    tick(&mut engine, &task, at(8, "12:05:00"));
+    let mut engine = engine_for(engine.paths.clone(), (*engine.config).clone());
+    engine.recover().await.unwrap();
+    assert_eq!(
+        tick(&mut engine, &task, at(8, "12:06:00"))["health"],
+        "alerting"
+    );
+    assert_eq!(pending_notices(&engine), 1);
+
+    // A notice still undelivered at closing waits for the next opening.
+    for closed in [at(8, "18:00:00"), at(9, "08:59:59")] {
+        engine.dispatch_notification(closed).unwrap();
+        assert!(engine.notifications.is_empty());
+        assert_eq!(pending_notices(&engine), 1);
+    }
+    engine.dispatch_notification(at(9, "09:00:00")).unwrap();
+    let done = engine.notifications.join_next().await.unwrap().unwrap();
+    engine.notification_done(done).unwrap();
+    assert_eq!(pending_notices(&engine), 0);
+    let sent = std::fs::read_to_string(tern_state(root.path()).join("notify.log")).unwrap();
+    assert_eq!(sent.lines().count(), 1, "{sent}");
+    assert!(sent.contains("no conclusive poll check"), "{sent}");
+}
+
+#[tokio::test]
+async fn an_overdue_notice_waits_for_the_check_that_started_in_time() {
+    for (command, timeout, health, notices) in [
+        ("exit 11", 300, "alerting", 1),
+        ("exit 10", 300, "healthy", 0),
+        ("exit 10", 120, "alerting", 1),
+    ] {
+        let (_root, mut engine, mut task) = watched(command, |task| {
+            task.max_poll_unchecked_secs = Some(120);
+            task.timeout_secs = timeout;
+        });
+        let (tx, mut rx) = mpsc::channel(8);
+        engine.worker_tx = tx;
+        let start = at(7, "10:00:00");
+        engine.start_due_polls(start).unwrap();
+        let (run_id, result) = outcome(&mut rx).await;
+        let late = start + TimeDelta::seconds(120);
+        engine.start_due_polls(late).unwrap();
+        let waiting = polling(&engine, &task, late);
+        assert_eq!(waiting["unchecked_secs"], 120);
+        assert_eq!(waiting["health"], "healthy");
+        assert_eq!(pending_notices(&engine), 0);
+
+        engine.finish_poll(&run_id, result, late).unwrap();
+        let settled = polling(&engine, &task, late);
+        assert_eq!(settled["health"], health, "{command}");
+        assert_eq!(pending_notices(&engine), notices, "{command}");
+
+        // Dropping the threshold ends the incident without a new detector.
+        task.max_poll_unchecked_secs = None;
+        configure(&mut engine, &task);
+        engine.dispatch_notification(late).unwrap();
+        assert!(
+            engine.notifications.is_empty(),
+            "threshold removed before delivery"
+        );
+        engine.start_due_polls(late).unwrap();
+        let opted_out = polling(&engine, &task, late);
+        assert!(opted_out["unchecked_secs"].is_null());
+        assert!(opted_out["alert_reason"].is_null());
+        assert_eq!(pending_notices(&engine), 0);
+    }
+}

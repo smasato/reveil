@@ -269,8 +269,10 @@ enum TaskSub {
     /// base_remote, base_branch, timezone, timeout, max_start_delay,
     /// max_unchecked, model, thinking, advisor_enabled, advisor_review_mode,
     /// advisor_review_interval, advisor_sync_backlog, reschedule,
-    /// reschedule_min, reschedule_max, follow_up, loop_limit, rrule, dtstart
-    /// or poll_interval.
+    /// reschedule_min, reschedule_max, follow_up, loop_limit, loop_interval,
+    /// rrule, dtstart, poll_interval, max_poll_failures or max_poll_unchecked.
+    /// Set poll_windows and loop_windows in TOML. Removing polling or
+    /// setting loop_limit to 1 also removes its dependent task settings.
     ///
     /// Several FIELD VALUE pairs are validated together and saved at once,
     /// or not at all.
@@ -458,7 +460,8 @@ struct TaskSet {
     #[usage(complete = completion::fields)]
     field: String,
     /// New value. Use "" to clear model, thinking, max_start_delay,
-    /// max_unchecked, loop_limit, an advisor override, poll_interval, or
+    /// max_unchecked, loop_limit, loop_interval, max_poll_failures,
+    /// max_poll_unchecked, an advisor override, poll_interval, or
     /// both rrule and dtstart in the same edit.
     #[usage(complete = completion::values)]
     value: String,
@@ -2060,9 +2063,9 @@ pub(super) async fn task_polling(paths: &Paths, task: &Task) -> Result<Value> {
 }
 
 pub(super) fn offline_task_polling(task: &Task, store: Option<&Store>) -> Result<Value> {
-    let Some(interval) = task.poll_interval_secs else {
+    if task.poll_interval_secs.is_none() {
         return Ok(Value::Null);
-    };
+    }
     let state = store
         .filter(|_| task.enabled)
         .map(Store::poll_states)
@@ -2075,10 +2078,11 @@ pub(super) fn offline_task_polling(task: &Task, store: Option<&Store>) -> Result
         "Disabled"
     };
     Ok(crate::store::poll::polling_json(
-        interval,
+        task,
         state.as_ref(),
         false,
         Some(waiting),
+        chrono::Utc::now(),
     ))
 }
 
@@ -2088,6 +2092,24 @@ fn print_polling(state: &Value) {
             "polling: every {}",
             humantime::format_duration(std::time::Duration::from_secs(secs))
         );
+    }
+    if let Some(health) = state["health"].as_str() {
+        outln!(
+            "polling health: {health} ({} consecutive failures)",
+            field(state, "consecutive_failures")
+        );
+        if let Some(secs) = state["unchecked_secs"].as_u64() {
+            outln!(
+                "unchecked time: {}",
+                humantime::format_duration(std::time::Duration::from_secs(secs))
+            );
+        }
+        if let Some(reason) = state["alert_reason"].as_str() {
+            outln!("polling alert: {reason}");
+        }
+        if let Some(at) = state["last_conclusive_at"].as_str() {
+            outln!("last conclusive poll: {}", local_time(at));
+        }
     }
     if state["checking"] == true {
         outln!("checking for work");
@@ -2482,6 +2504,8 @@ struct TaskRow {
     enabled: bool,
     has_schedule: bool,
     poll_interval_secs: Option<u64>,
+    poll_windows: Option<crate::windows::ExecutionWindows>,
+    tz: chrono_tz::Tz,
     timeout_secs: u64,
     max_unchecked_secs: Option<u64>,
     next: Option<chrono::DateTime<chrono::Utc>>,
@@ -2639,6 +2663,8 @@ fn task_rows(
             TaskRow {
                 has_schedule: task.has_schedule(),
                 poll_interval_secs: task.poll_interval_secs,
+                tz: task.tz(),
+                poll_windows: task.poll_windows,
                 id: task.id,
                 description: task.description,
                 enabled: task.enabled,
@@ -3273,6 +3299,7 @@ mod tests {
             last_result: Some("error".into()),
             last_error: Some("network unavailable".into()),
             consecutive_errors: 1,
+            ..Default::default()
         };
         store.save_poll_state(&task.id, &state).unwrap();
         let saved = offline_task_polling(&task, Some(&store)).unwrap();

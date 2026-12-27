@@ -375,7 +375,12 @@ impl Engine {
 
     /// The offer is a snapshot, not a reservation. Check the same conditions
     /// again when the reply arrives, after processing any resumes it orders.
-    fn worker_capacity(&self, link: &Link, tracked: &[RunRecord]) -> (usize, Option<String>) {
+    fn worker_capacity(
+        &self,
+        link: &Link,
+        tracked: &[RunRecord],
+        now: DateTime<Utc>,
+    ) -> (usize, Option<String>) {
         let unavailable = if self.config_error.is_some() {
             Some(INVALID_CONFIG.to_owned())
         } else if let Some(stop) = self.global_stop() {
@@ -395,6 +400,7 @@ impl Engine {
             if active
                 || (run.status == RunStatus::Queued
                     && !run.released
+                    && run.loop_wait_until(now).is_none()
                     && (run.requested_worker.is_none()
                         || run.requested_worker == self.config.settings.worker_id))
             {
@@ -433,7 +439,7 @@ impl Engine {
             }
         }
         let tracked = self.store.tracked()?;
-        let (capacity, unavailable) = self.worker_capacity(link, &tracked);
+        let (capacity, unavailable) = self.worker_capacity(link, &tracked, now);
         let local_resources = self
             .resource_use(
                 &self.config,
@@ -695,7 +701,7 @@ impl Engine {
             bail!("the assignment names a different machine");
         }
         let tracked = self.store.tracked()?;
-        let (capacity, unavailable) = self.worker_capacity(link, &tracked);
+        let (capacity, unavailable) = self.worker_capacity(link, &tracked, contact);
         if capacity == 0 {
             bail!("{}", unavailable.as_deref().unwrap_or("worker at capacity"));
         }

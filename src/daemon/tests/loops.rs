@@ -75,9 +75,153 @@ async fn each_success_joins_the_tail_once_and_the_limit_includes_the_occurrence(
     let third = start(&mut engine, &task, third);
     report(&mut engine, &third, SUCCESS).await;
     // A duplicate effect must not restart the chain even after the task unlocks.
-    engine.continue_loop(&first).unwrap();
+    engine.continue_loop(&first, Ok(true), Utc::now()).unwrap();
     assert_eq!(only_queued(&engine).id, waiting.id);
     assert_eq!(engine.store.history(Some(&task.id), 10).unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn explicit_or_invalid_stop_keeps_success_and_survives_replay() {
+    for (value, reason) in [
+        ("false", "Loop stopped by result"),
+        ("null", "continue_loop must be"),
+        ("1", "continue_loop must be"),
+    ] {
+        let (_root, mut engine, task) = looping(LoopLimit::Unlimited);
+        let run = scheduled(&mut engine, &task);
+        let body = format!(r#"{{"outcome":"success","summary":"done","continue_loop":{value}}}"#);
+        let done = report(&mut engine, &run, &body).await;
+        assert_eq!(done.status, RunStatus::Success);
+        assert_eq!(done.summary.as_deref(), Some("done"));
+        engine.continue_loop(&done, Ok(true), Utc::now()).unwrap();
+        assert!(queued(&engine).is_empty());
+        assert!(
+            event_reasons(&engine, &run)
+                .iter()
+                .any(|s| s.contains(reason))
+        );
+    }
+}
+
+#[tokio::test]
+async fn delayed_repeat_survives_restart_without_holding_capacity_and_can_be_interrupted() {
+    let (_root, mut engine, mut task) = looping(LoopLimit::Unlimited);
+    task.loop_interval_secs = 600;
+    task.max_start_delay_secs = Some(30);
+    task.resources = vec!["compute".into()];
+    let config = Arc::make_mut(&mut engine.config);
+    config.settings.max_concurrent = 1;
+    config.settings.resource_limits.insert("compute".into(), 1);
+    config.tasks.insert(task.id.clone(), task.clone());
+    let first = scheduled(&mut engine, &task);
+    let done = report(&mut engine, &first, SUCCESS).await;
+    let child = only_queued(&engine);
+    let at = child.loop_state.as_ref().unwrap().not_before.unwrap();
+    assert_eq!(
+        at.timestamp_micros(),
+        (done.finished_at.unwrap() + TimeDelta::minutes(10)).timestamp_micros()
+    );
+    engine.cancel_queue("shutdown").unwrap();
+    let mut restarted = engine_for(engine.paths.clone(), (*engine.config).clone());
+    restarted.recover().await.unwrap();
+    restarted
+        .continue_loop(&done, Ok(true), Utc::now())
+        .unwrap();
+    assert_eq!(only_queued(&restarted).id, child.id);
+    assert_eq!(
+        restarted.start_deadline(&child),
+        Some(at + TimeDelta::seconds(30))
+    );
+    let mut other = task.clone();
+    other.id = "independent".into();
+    Arc::make_mut(&mut restarted.config)
+        .tasks
+        .insert(other.id.clone(), other.clone());
+    let free = restarted.enqueue(&other, Utc::now(), true).unwrap();
+    let status = restarted.status().unwrap();
+    assert_eq!(wait_kinds(&status, &child), ["loop_interval"]);
+    assert!(wait_kinds(&status, &free).is_empty());
+    let before = restarted
+        .dispatch_batch(at - TimeDelta::microseconds(1))
+        .unwrap();
+    assert_eq!(before.queue.len(), 1);
+    assert_eq!(before.queue[0].id, free.id);
+    assert_eq!(restarted.dispatch_batch(at).unwrap().queue[0].id, child.id);
+    let stopped = restarted.interrupt_run(child, false).await.unwrap();
+    assert_eq!(stopped.status, RunStatus::Cancelled);
+    assert!(restarted.store.blocking(&task.id, None).unwrap().is_none());
+}
+
+#[test]
+fn only_the_original_loop_window_can_admit_the_next_iteration() {
+    let open: DateTime<Utc> = "2030-01-02T09:00:00Z".parse().unwrap();
+    let close = open + TimeDelta::hours(9);
+    for (start, finish, expected) in [
+        (open - TimeDelta::seconds(1), open, false),
+        (open, close - TimeDelta::minutes(16), true),
+        (open, close - TimeDelta::minutes(15), false),
+        (open, open + TimeDelta::days(1), false),
+    ] {
+        let (_root, mut engine, mut task) = looping(LoopLimit::Unlimited);
+        task.timezone = "UTC".into();
+        task.loop_interval_secs = 900;
+        task.loop_windows =
+            Some(serde_json::from_value(json!([{"start":"09:00","end":"18:00"}])).unwrap());
+        Arc::make_mut(&mut engine.config)
+            .tasks
+            .insert(task.id.clone(), task.clone());
+        let mut run = engine.enqueue(&task, start, false).unwrap();
+        engine.reserve_slot(&mut run, &task, None, start).unwrap();
+        run.status = RunStatus::Success;
+        run.finished_at = Some(finish);
+        run.released = true;
+        engine.persist(&mut run, "completed").unwrap();
+        engine.continue_loop(&run, Ok(true), finish).unwrap();
+        if expected {
+            let child = only_queued(&engine);
+            assert_eq!(engine.start_deadline(&child), Some(close));
+            assert_eq!(
+                engine
+                    .dispatch_batch(close - TimeDelta::seconds(1))
+                    .unwrap()
+                    .queue[0]
+                    .id,
+                child.id
+            );
+            engine.expire_queue(close).unwrap();
+            assert_eq!(
+                engine.record(&child.id).unwrap().status,
+                RunStatus::Cancelled
+            );
+        }
+        assert!(queued(&engine).is_empty());
+    }
+}
+
+#[test]
+fn queued_poll_expires_at_close_but_a_regular_occurrence_does_not() {
+    let (_root, mut engine, mut task) = fixture();
+    let at: DateTime<Utc> = "2030-01-02T17:59:00Z".parse().unwrap();
+    task.timezone = "UTC".into();
+    task.poll_interval_secs = Some(60);
+    task.poll_windows =
+        Some(serde_json::from_value(json!([{"start":"09:00","end":"18:00"}])).unwrap());
+    Arc::make_mut(&mut engine.config)
+        .tasks
+        .insert(task.id.clone(), task.clone());
+    let detected = engine.queue(&task, at, queue::Source::Poll).unwrap();
+    let close = at + TimeDelta::minutes(1);
+    assert_eq!(engine.start_deadline(&detected), Some(close));
+    assert!(engine.dispatch_batch(close).unwrap().queue.is_empty());
+    assert_eq!(
+        engine.record(&detected.id).unwrap().status,
+        RunStatus::Cancelled
+    );
+    let regular = engine.enqueue(&task, close, false).unwrap();
+    assert_eq!(
+        engine.dispatch_batch(close).unwrap().queue[0].id,
+        regular.id
+    );
 }
 
 #[tokio::test]
@@ -347,8 +491,46 @@ async fn recovery_continues_a_success_unless_an_occurrence_was_missed() {
 }
 
 #[tokio::test]
+async fn missed_occurrences_and_policy_edits_retire_a_delayed_repeat_on_recovery() {
+    for change in ["missed", "interval", "disabled"] {
+        let (_root, mut engine, mut task) = looping(LoopLimit::Unlimited);
+        let due = Utc::now() - TimeDelta::minutes(5);
+        task.timezone = "UTC".into();
+        task.dtstart = due.format("%Y-%m-%dT%H:%M:%S").to_string();
+        task.loop_interval_secs = 900;
+        Arc::make_mut(&mut engine.config)
+            .tasks
+            .insert(task.id.clone(), task.clone());
+        let first = scheduled(&mut engine, &task);
+        report(&mut engine, &first, SUCCESS).await;
+        let child = only_queued(&engine);
+        let mut config = (*engine.config).clone();
+        let updated = config.tasks.get_mut(&task.id).unwrap();
+        match change {
+            "missed" => engine
+                .store
+                .set_cursor(&task.id, due - TimeDelta::minutes(1))
+                .unwrap(),
+            "interval" => updated.loop_interval_secs = 60,
+            _ => updated.enabled = false,
+        }
+        let mut restarted = engine_for(engine.paths.clone(), config);
+        restarted.recover().await.unwrap();
+        assert!(queued(&restarted).is_empty(), "{change}");
+        assert_eq!(
+            restarted.record(&child.id).unwrap().status,
+            RunStatus::Cancelled
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_regular_tick_supersedes_a_waiting_iteration_and_starts_a_new_count() {
-    let (_root, mut engine, task) = looping(LoopLimit::Unlimited);
+    let (_root, mut engine, mut task) = looping(LoopLimit::Unlimited);
+    task.loop_interval_secs = 600;
+    Arc::make_mut(&mut engine.config)
+        .tasks
+        .insert(task.id.clone(), task.clone());
     let first = scheduled(&mut engine, &task);
     report(&mut engine, &first, SUCCESS).await;
     let waiting = only_queued(&engine);
@@ -375,6 +557,8 @@ async fn editing_the_limit_or_disabling_the_task_stops_an_existing_loop() {
     for change in [
         "enabled=true\nloop_limit=1",
         "enabled=true\nloop_limit=2",
+        "enabled=true\nloop_limit='unlimited'\nloop_interval='3m'",
+        "enabled=true\nloop_limit='unlimited'\nloop_windows=[{start='10:00',end='12:00'}]",
         "enabled=false\nloop_limit='unlimited'",
     ] {
         let (_root, mut engine, task) = looping(LoopLimit::Unlimited);

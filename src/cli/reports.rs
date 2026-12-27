@@ -113,6 +113,21 @@ pub(super) fn tasks(paths: &Paths, cmd: ListCmd) -> Result<Value> {
         if poll_interval {
             value["poll_interval_secs"] = json!(task.poll_interval_secs);
         }
+        if !summary_only {
+            // Sparse task serialization must not make a requested column
+            // unknown just because this particular task uses the default.
+            value["loop_interval_secs"] = json!(task.loop_interval_secs);
+            for key in [
+                "max_poll_unchecked_secs",
+                "max_poll_failures",
+                "poll_windows",
+                "loop_windows",
+            ] {
+                if value.get(key).is_none() {
+                    value[key] = Value::Null;
+                }
+            }
+        }
         if rrule {
             value["rrule"] = json!(task.has_schedule().then_some(&task.rrule));
         }

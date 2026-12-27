@@ -8,7 +8,8 @@ mod scenario;
 
 use super::{
     EMPTY, Filters, calendar_time, format_duration, layout, local_time, model_label, relative,
-    tasks::Poll, time_cell,
+    tasks::{Poll, closed_windows},
+    time_cell,
 };
 use crate::cli::{plural, task_data};
 use crate::model::{CommandError, ErrorCode, Override, Task};
@@ -396,6 +397,8 @@ struct PollPlan {
     task: String,
     interval: u64,
     state: Option<Poll>,
+    windows: Option<crate::windows::ExecutionWindows>,
+    tz: chrono_tz::Tz,
 }
 
 #[derive(Default)]
@@ -406,6 +409,8 @@ pub(super) struct Upcoming {
     calendar: Option<Box<Calendar>>,
     has_polls: bool,
     polls: Vec<PollPlan>,
+    /// Format once per task, not once per occurrence in the forecast.
+    windows: BTreeMap<String, String>,
     range: Range,
     metric: Metric,
     /// Id of the time bucket the list is narrowed to; empty for all.
@@ -563,6 +568,8 @@ impl Upcoming {
                         interval: task.poll_interval_secs?,
                         task: task.id.clone(),
                         state: Poll::load(status, &task.id),
+                        windows: task.poll_windows.clone(),
+                        tz: task.tz(),
                     })
                 }),
         );
@@ -648,6 +655,17 @@ impl Upcoming {
         overrides: &BTreeMap<String, Override>,
         now: DateTime<Utc>,
     ) {
+        self.windows.clear();
+        for task in config.tasks.values().filter(|task| task.enabled) {
+            let text = match (&task.poll_windows, &task.loop_windows) {
+                (None, None) => continue,
+                (Some(poll), None) => format!("Poll: {poll}"),
+                (None, Some(repeat)) => format!("Loop: {repeat}"),
+                (Some(poll), Some(repeat)) => format!("Poll: {poll} · Loop: {repeat}"),
+            };
+            self.windows
+                .insert(task.id.clone(), format!("{text} ({})", task.timezone));
+        }
         self.has_polls = config
             .tasks
             .values()
@@ -1142,6 +1160,25 @@ impl Upcoming {
         }
     }
 
+    fn window_cell(&self, row: TableRow, task: &str) -> TableRow {
+        match self.windows.get(task) {
+            Some(text) => row.cell("windows", TextCell::new(text.as_str()).title(text.as_str())),
+            None => row,
+        }
+    }
+
+    fn window_column(&self, table: ui::Table<()>) -> ui::Table<()> {
+        if self.windows.is_empty() {
+            table
+        } else {
+            table.col(
+                Column::new("windows", "Execution windows")
+                    .priority(3.4)
+                    .truncate(ui::Truncate::End),
+            )
+        }
+    }
+
     fn poll_view(&self, page: ui::Col<()>, f: &Filters, now: DateTime<Utc>) -> ui::Col<()> {
         let rows = self
             .visible_polls(f)
@@ -1150,7 +1187,13 @@ impl Upcoming {
                     .menu("Open details")
                     .cell("task", plan.task.as_str())
                     .cell("interval", format_duration(plan.interval));
-                Poll::cells(row, plan.state.as_ref(), now, f.narrow)
+                Poll::cells(
+                    self.window_cell(row, &plan.task),
+                    plan.state.as_ref(),
+                    closed_windows(plan.windows.as_ref(), plan.tz, now),
+                    now,
+                    f.narrow,
+                )
             })
             .collect::<Vec<_>>();
         let shown = rows.len();
@@ -1177,10 +1220,11 @@ impl Upcoming {
                     .truncate(ui::Truncate::End),
             )
             .col(Column::new("next_poll", "Next poll").priority(4.))
+            .col(Column::new("poll_health", "Poll health").priority(3.5))
             .col(Column::new("interval", "Poll interval").priority(2.))
             .col(Column::new("last_poll", "Last poll").priority(1.))
-            .col(Column::new("poll_result", "Last poll result").priority(3.))
-            .rows(rows);
+            .col(Column::new("poll_result", "Last poll result").priority(3.));
+        let table = self.window_column(table).rows(rows);
         layout::results(
             page,
             f.table(table),
@@ -1291,32 +1335,37 @@ impl Upcoming {
             };
             return page.child(empty.frame(true));
         }
-        let rows: Vec<_> = self.visible(f).map(|row| row.table_row(now)).collect();
+        let rows: Vec<_> = self
+            .visible(f)
+            .map(|row| self.window_cell(row.table_row(now), &row.task))
+            .collect();
         let shown = rows.len();
         page = page.child(
             f.table(
-                ui::table()
-                    .key("upcoming")
-                    .selectable(true)
-                    .selected(&f.selected)
-                    .col(Column::new("at", "Scheduled").priority(7.))
-                    .col(Column::new("task", "Task").priority(6.).grow(1.))
-                    .col(Column::new("kind", "Schedule").priority(5.))
-                    .col(
-                        Column::new("rate", "Launch rate")
-                            .priority(4.)
-                            .align(TextAlign::End)
-                            .mono(true),
-                    )
-                    .col(
-                        Column::new("run", "Avg run")
-                            .priority(3.)
-                            .align(TextAlign::End)
-                            .mono(true),
-                    )
-                    .col(Column::new("model", "Model · effort").priority(2.))
-                    .col(Column::new("advisor", "Advisor · effort").priority(1.))
-                    .rows(rows),
+                self.window_column(
+                    ui::table()
+                        .key("upcoming")
+                        .selectable(true)
+                        .selected(&f.selected)
+                        .col(Column::new("at", "Scheduled").priority(7.))
+                        .col(Column::new("task", "Task").priority(6.).grow(1.))
+                        .col(Column::new("kind", "Schedule").priority(5.))
+                        .col(
+                            Column::new("rate", "Launch rate")
+                                .priority(4.)
+                                .align(TextAlign::End)
+                                .mono(true),
+                        )
+                        .col(
+                            Column::new("run", "Avg run")
+                                .priority(3.)
+                                .align(TextAlign::End)
+                                .mono(true),
+                        )
+                        .col(Column::new("model", "Model · effort").priority(2.))
+                        .col(Column::new("advisor", "Advisor · effort").priority(1.)),
+                )
+                .rows(rows),
             ),
         );
         if listed > shown {
@@ -1890,6 +1939,9 @@ mod tests {
             prompt = "Work"
             probe = ["check"]
             poll_interval = "5m"
+            poll_windows = [{start="00:00",end="18:00"}]
+            loop_limit = 3
+            loop_windows = [{start="01:00",end="12:00"}]
             dtstart = "2026-12-01T01:00:00"
             rrule = "FREQ=DAILY;COUNT=1"
         "#,
@@ -1935,7 +1987,12 @@ mod tests {
         );
         assert!(schedule.visible(&all).next().is_none());
         assert_eq!(schedule.key(&Key::named("t")), Effect::None);
-        assert!(plain(&schedule, &all, now).contains("Next poll"));
+        let text = plain(&schedule, &all, now);
+        assert!(text.contains("Next poll"));
+        assert!(
+            text.contains("Poll: 00:00-18:00") && text.contains("Loop: 01:00-12:00"),
+            "{text}"
+        );
     }
 
     #[test]

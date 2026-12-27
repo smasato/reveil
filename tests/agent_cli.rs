@@ -139,6 +139,31 @@ fn task_timing_can_switch_modes_without_inventing_a_scheduled_run() {
         "task"
     );
     assert!(explanation["fields"].get("rrule").is_none());
+    f.json(
+        &[
+            "task",
+            "set",
+            "inbox",
+            "max_poll_failures",
+            "3",
+            "max_poll_unchecked",
+            "1h",
+            "loop_limit",
+            "2",
+            "loop_interval",
+            "10m",
+        ],
+        0,
+    );
+    let explanation = f.json(&["task", "show", "inbox", "--explain"], 0);
+    let fields = &explanation["fields"];
+    assert_eq!(fields["max_poll_failures"]["value"], 3);
+    assert_eq!(fields["max_poll_unchecked"]["value"], 3600);
+    assert_eq!(fields["loop_interval"]["value"], 600);
+    let list = f.json(&["task", "list", "--fields", "loop_interval_secs,max_poll_failures,max_poll_unchecked_secs,poll_windows,loop_windows"], 0);
+    assert_eq!(list["inbox"]["loop_interval_secs"], 600);
+    assert_eq!(list["review"]["loop_interval_secs"], 0);
+    assert!(list["review"]["max_poll_failures"].is_null());
 
     f.json(&["task", "enable", "inbox"], 0);
     let list = f.json(
@@ -1100,6 +1125,27 @@ async fn manual_loop_uses_the_reviewed_limit_and_has_a_distinct_request_key() {
             .as_str()
             .unwrap()
             .contains("loop_limit")
+    );
+    f.json(&["task", "set", "review", "loop_interval", "5m"], 0);
+    let delayed = preview();
+    assert_eq!(delayed["loop_interval_secs"], 300);
+    f.json(&["task", "set", "review", "loop_interval", ""], 0);
+    let stale = f.json(
+        &[
+            "run",
+            "review",
+            "--loop",
+            "--if-guard",
+            &delayed["guard"].to_string(),
+        ],
+        1,
+    );
+    assert_eq!(stale["error"]["code"], "state_changed");
+    assert!(
+        stale["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("loop_interval")
     );
     let reviewed = preview();
     assert_eq!(reviewed["loop_limit"], "unlimited");

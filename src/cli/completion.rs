@@ -458,6 +458,11 @@ pub(super) fn fields<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
                 "rrule" => "Recurrence rule",
                 "dtstart" => "First occurrence in local time",
                 "poll_interval" => "Check for work every duration (at least 60s)",
+                "max_poll_failures" => "Alert after consecutive failed or inconclusive checks",
+                "max_poll_unchecked" => {
+                    "Alert after this much eligible time without a conclusive check"
+                }
+                "loop_interval" => "Minimum delay from success to the next iteration",
                 _ => return Candidate::new(field),
             };
             Candidate::described(field, help)

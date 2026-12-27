@@ -23,9 +23,11 @@ pub(super) async fn test_notification(tern: Result<Tern>) -> Result<Value> {
     )
 }
 
-enum Delivery {
+pub(super) enum Delivery {
     Send(String),
     Recheck,
+    /// Not a failed attempt: the condition cannot be judged before this time.
+    Wait(DateTime<Utc>),
     Stale,
 }
 
@@ -149,6 +151,9 @@ impl Engine {
                 }
                 self.freshness_message(task, *stretch, now)?
             }
+            Notice::PollHealth { task, since } => {
+                return Ok(self.poll_alert_delivery(task, *since, now));
+            }
             Notice::TernWait => {
                 let queued = self.queue_waiting;
                 if queued == 0 {
@@ -184,6 +189,7 @@ impl Engine {
                 Delivery::Recheck => self
                     .store
                     .defer_notice(pending.id, now + TimeDelta::seconds(1))?,
+                Delivery::Wait(until) => self.store.defer_notice(pending.id, until)?,
                 Delivery::Send(message) => {
                     let sender = self.tern();
                     self.notifications

@@ -1194,6 +1194,9 @@ impl Engine {
                         && config.tasks.get(id).is_none_or(|task| {
                             !task.enabled
                                 || previous.loop_limit != task.loop_limit
+                                || previous.loop_interval_secs != task.loop_interval_secs
+                                || previous.loop_windows != task.loop_windows
+                                || previous.poll_windows != task.poll_windows
                                 || previous.poll_interval_secs != task.poll_interval_secs
                                 || previous.rrule != task.rrule
                                 || previous.dtstart != task.dtstart
@@ -1286,6 +1289,8 @@ impl Engine {
                 Ok(())
             })?;
         }
+        self.recheck_automatic_queue(now)?;
+        self.expire_queue(now)?;
         self.last_tick = now;
         self.observe_all().await
     }
@@ -1301,6 +1306,20 @@ impl Engine {
                 .tasks
                 .get(&run.task_id)
                 .map_or(&run.repo, |task| &task.repo);
+            // Delayed repeats are durable reservations. On recovery the
+            // schedule gap and eligibility checks below can still retire them.
+            if stop.is_none()
+                && run.status == RunStatus::Queued
+                && run.is_loop_continuation()
+                && run.loop_state.as_ref().is_some_and(|s| s.policy.is_some())
+                && self.config.tasks.get(&run.task_id).is_some_and(|task| {
+                    task.enabled
+                        && self.task_stop(task).is_none()
+                        && self.retired_queued_origin(&run, task).is_none()
+                })
+            {
+                continue;
+            }
             if run.status == RunStatus::Queued
                 && stop.is_none_or(|stop| stop.affects(&run.task_id, repo))
             {
@@ -1324,6 +1343,7 @@ impl Engine {
         if let Some(first) = schedule::next_after(task, after)?
             && first <= through
         {
+            self.cancel_queued_loop(&task.id, through)?;
             let mut record = new_record(task, &self.paths, first, false);
             record.status = RunStatus::Missed;
             record.released = true;
@@ -1354,6 +1374,7 @@ impl Engine {
         match self.overrides.get(&task.id).map(|value| value.due_at) {
             Some(due) if due <= through => {
                 self.take_override(&task.id)?;
+                self.cancel_queued_loop(&task.id, through)?;
                 let mut record = new_record(task, &self.paths, due, false);
                 record.rescheduled = true;
                 record.status = RunStatus::Missed;
@@ -1678,7 +1699,10 @@ impl Engine {
         // The runs that hold an execution slot or wait in the queue for one.
         let busy = || {
             tracked.iter().filter(|run| {
-                self.occupies_slot(run) || (run.status == RunStatus::Queued && !run.released)
+                self.occupies_slot(run)
+                    || (run.status == RunStatus::Queued
+                        && !run.released
+                        && run.loop_wait_until(now).is_none())
             })
         };
         let mut available = config
@@ -3121,6 +3145,9 @@ impl Engine {
                 }
                 let now = Utc::now();
                 if deadline <= now {
+                    if let Some(end) = self.start_deadline(&run).filter(|at| *at <= now) {
+                        return self.expire_run(run, end, now);
+                    }
                     self.finish_screen_timeout(
                         run,
                         started_at,
@@ -3490,6 +3517,7 @@ impl Engine {
             follow_up,
             hold,
             candidates,
+            continue_loop,
         } = report;
         run.summary = Some(result.summary);
         run.artifacts = result.artifacts;
@@ -3528,7 +3556,12 @@ impl Engine {
             }
             engine.apply_context(run, next_run, memory, follow_up, candidates)?;
             engine.apply_hold(run, hold)?;
-            engine.continue_loop(run)
+            let committed = if reporter == Reporter::Here {
+                finished_at
+            } else {
+                Utc::now()
+            };
+            engine.continue_loop(run, continue_loop, committed)
         })
     }
 

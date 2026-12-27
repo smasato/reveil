@@ -131,6 +131,13 @@ pub struct LoopState {
     pub iteration: u64,
     pub limit: LoopLimit,
     pub parent_run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_end: Option<DateTime<Utc>>,
+    /// Identifies the timing rules that originated a repeat, including across restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) policy: Option<String>,
 }
 
 impl LoopState {
@@ -139,6 +146,9 @@ impl LoopState {
             iteration: 1,
             limit,
             parent_run: None,
+            not_before: None,
+            window_end: None,
+            policy: None,
         }
     }
 }
@@ -186,6 +196,12 @@ pub struct Task {
     /// Delay between checks for work, independent of regular occurrences.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poll_interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_windows: Option<crate::windows::ExecutionWindows>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_poll_failures: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_poll_unchecked_secs: Option<u64>,
     /// Lightweight repository checks that need a slot but no named resources.
     #[serde(default)]
     pub probe: Vec<String>,
@@ -215,6 +231,10 @@ pub struct Task {
     /// A regular occurrence may queue another run after a successful change.
     #[serde(default)]
     pub loop_limit: LoopLimit,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub loop_interval_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_windows: Option<crate::windows::ExecutionWindows>,
     /// Whether a usage window below its `defer_below` may delay scheduled
     /// runs. Only meaningful with `[usage]`.
     #[serde(default = "usage_defer_default")]
@@ -757,7 +777,47 @@ impl RunStatus {
     }
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+impl Task {
+    pub(crate) fn tz(&self) -> chrono_tz::Tz {
+        self.timezone.parse().expect("validated task timezone")
+    }
+
+    pub(crate) fn first_loop(&self) -> LoopState {
+        LoopState {
+            policy: self.loop_policy(),
+            ..LoopState::first(self.loop_limit)
+        }
+    }
+
+    pub(crate) fn loop_policy(&self) -> Option<String> {
+        if self.loop_interval_secs == 0 && self.loop_windows.is_none() {
+            return None;
+        }
+        Some(digest(
+            &(
+                self.loop_limit,
+                self.loop_interval_secs,
+                &self.loop_windows,
+                &self.timezone,
+                &self.rrule,
+                &self.dtstart,
+                self.poll_interval_secs,
+                &self.poll_windows,
+            ),
+            b"loop-v1",
+        ))
+    }
+}
+
 impl RunRecord {
+    pub(crate) fn loop_wait_until(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.loop_state.as_ref()?.not_before.filter(|at| *at > now)
+    }
+
     pub(crate) fn is_loop_continuation(&self) -> bool {
         self.loop_state
             .as_ref()

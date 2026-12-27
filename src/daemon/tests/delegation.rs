@@ -213,6 +213,7 @@ async fn a_poll_runs_only_on_the_origin_and_hands_the_detected_work_to_the_worke
 async fn a_delegated_loop_queues_once_on_the_origin_even_if_the_reply_was_lost() {
     let (_root, mut origin, mut task) = origin();
     task.loop_limit = LoopLimit::Unlimited;
+    task.loop_interval_secs = 600;
     Arc::make_mut(&mut origin.config)
         .tasks
         .insert(task.id.clone(), task.clone());
@@ -247,6 +248,9 @@ async fn a_delegated_loop_queues_once_on_the_origin_even_if_the_reply_was_lost()
         next[0].loop_state.as_ref().unwrap().parent_run.as_ref(),
         Some(&run.id)
     );
+    let ready = next[0].loop_state.as_ref().unwrap().not_before.unwrap();
+    assert!(ready > Utc::now());
+    assert!(sync(&mut origin, 1, vec![]).assignment.is_none());
     assert_eq!(runs_of(&origin, &task).len(), 2);
 }
 

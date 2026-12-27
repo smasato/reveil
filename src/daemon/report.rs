@@ -78,6 +78,9 @@ pub(super) struct Report {
     pub(super) follow_up: Option<Result<FollowUpRequest, String>>,
     pub(super) hold: Option<Result<HoldRequest, String>>,
     pub(super) candidates: Option<Result<Vec<crate::preflight::candidates::Decision>, String>>,
+    /// Whether the agent lets its loop go on: `Ok(true)` also when omitted.
+    /// An `Err` stops the loop like `Ok(false)` and says why the value is invalid.
+    pub(super) continue_loop: Result<bool, &'static str>,
 }
 
 impl Report {
@@ -116,6 +119,13 @@ pub(super) fn parse_result(content: String) -> Result<Report> {
     let follow_up = fields.remove("follow_up");
     let hold = fields.remove("hold");
     let candidates = fields.remove("candidates");
+    // Unlike the requests above, null is not an omission here: only a
+    // report that is clear about it may start another run.
+    let continue_loop = match fields.remove("continue_loop") {
+        None => Ok(true),
+        Some(Value::Bool(allowed)) => Ok(allowed),
+        Some(_) => Err("continue_loop must be true or false"),
+    };
 
     let result: RunResult = serde_json::from_value(value)?;
     if result.summary.trim().is_empty() {
@@ -143,6 +153,7 @@ pub(super) fn parse_result(content: String) -> Result<Report> {
         follow_up: optional(follow_up).map(|field| field.and_then(validate_follow_up)),
         hold: optional(hold).map(|field| field.and_then(validate_hold)),
         candidates: optional(candidates),
+        continue_loop,
     })
 }
 
@@ -420,6 +431,29 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn only_an_omitted_or_true_continue_loop_lets_the_loop_go_on() {
+        let check = |continue_loop: Option<Value>| {
+            let mut report = json!({
+                "outcome": "success", "summary": "Done",
+                "memory": {"decision": "One batch left"}
+            });
+            if let Some(value) = continue_loop {
+                report["continue_loop"] = value;
+            }
+            let report = parse(report).unwrap();
+            assert!(matches!(report.result.outcome, Outcome::Success));
+            assert!(matches!(report.memory, Some(Ok(_))));
+            report.continue_loop
+        };
+        assert_eq!(check(None), Ok(true));
+        assert_eq!(check(Some(json!(true))), Ok(true));
+        assert_eq!(check(Some(json!(false))), Ok(false));
+        for invalid in [json!(null), json!("false"), json!(0), json!({}), json!([])] {
+            assert!(check(Some(invalid.clone())).is_err(), "{invalid}");
+        }
     }
 
     #[test]

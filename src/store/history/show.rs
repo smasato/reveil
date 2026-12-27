@@ -143,7 +143,8 @@ impl Store {
         let run = self
             .get(run_id)?
             .ok_or_else(|| CommandError::run_not_found(run_id))?;
-        let run = to_value(&run)?;
+        let mut snapshot = to_value(&run)?;
+        self.add_loop_outcome(&run, &mut snapshot)?;
         let newest = tx
             .query_row(
                 "SELECT id FROM events WHERE run_id = ?1 AND id > ?2 ORDER BY id DESC LIMIT 1",
@@ -153,7 +154,7 @@ impl Store {
             .optional()?;
 
         let mut page = Map::new();
-        page.insert("run".to_owned(), run);
+        page.insert("run".to_owned(), snapshot);
         if let Some(newest) = newest {
             let cursor = format!("{run_id}.{newest}");
             page.insert("cursor".to_owned(), cursor.into());

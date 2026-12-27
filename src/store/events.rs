@@ -237,11 +237,12 @@ pub(crate) struct Baseline {
 }
 
 impl Store {
-    /// The parent link survives cancellation or replacement of the queued child.
-    pub(crate) fn loop_continued(&self, id: &str) -> Result<bool> {
+    /// Replaying a report cannot replace a stop or enqueue a second child.
+    pub(crate) fn loop_decided(&self, id: &str) -> Result<bool> {
         Ok(self.conn.prepare_cached(
             "SELECT EXISTS (SELECT 1 FROM events WHERE run_id=?1 \
-             AND json_extract(data, '$.kind')='note' AND json_type(data, '$.data.loop_next')='text')"
+             AND json_extract(data, '$.kind')='note' AND (json_type(data, '$.data.loop_next')='text' \
+             OR json_type(data, '$.data.loop_stop')='text'))"
         )?.query_row([id], |row| row.get(0))?)
     }
 

@@ -58,6 +58,11 @@ pub(crate) enum Notice {
         task: String,
         stretch: super::freshness::Stretch,
     },
+    /// `since` names one incident; the poll state decides whether it is current.
+    PollHealth {
+        task: String,
+        since: DateTime<Utc>,
+    },
     TernWait,
     Suspended,
 }
@@ -108,6 +113,7 @@ impl Notice {
             }
             Self::Budget { .. }
             | Self::Freshness { .. }
+            | Self::PollHealth { .. }
             | Self::TernWait
             | Self::Suspended
             | Self::ScopedSuspended { .. } => false,

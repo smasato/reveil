@@ -3,7 +3,9 @@ use super::{
     attention::{self, Category},
     checks, dashboard_config, freshness, items, layout, lists, model_label, operations,
     resources::{self, Constraints},
-    run_tone, status_label, time_cell, timestamp,
+    run_tone, status_label,
+    tasks::poll_alert,
+    time_cell, timestamp,
     upcoming::{Occurrence, Upcoming},
     workers,
 };
@@ -294,12 +296,17 @@ fn polling_summary(status: &Value, now: DateTime<Utc>) -> Option<ui::Row<()>> {
         .filter(|map| !map.is_empty())?;
     let mut checking = 0;
     let mut errors = 0;
+    let mut alerts = 0;
+    let mut failing = 0;
     let mut next = None;
     for (id, poll) in polls {
         errors += usize::from(poll["last_result"] == "error");
+        alerts += usize::from(poll["health"] == "alerting");
+        failing += usize::from(poll["health"] == "failing");
         if poll["checking"] == true {
             checking += 1;
-        } else if poll["waiting"].is_null()
+        } else if (poll["waiting"].is_null()
+            || poll["waiting"] == crate::store::poll::OUTSIDE_WINDOW)
             && let Some(at) = timestamp(&poll["next_check_at"])
             && next.is_none_or(|(time, _)| at < time)
         {
@@ -312,6 +319,16 @@ fn polling_summary(status: &Value, now: DateTime<Utc>) -> Option<ui::Row<()>> {
             .title(super::local_time_tz(at)),
         None => StatItem::new("Next poll", EMPTY),
     };
+    let mut alerting = StatItem::new("Poll alerts", alerts.to_string())
+        .title("Polling tasks past a failure or unchecked threshold")
+        .tone(if alerts > 0 {
+            Tone::Error
+        } else {
+            Tone::Neutral
+        });
+    if failing > 0 {
+        alerting = alerting.sub(format!("{failing} failing"));
+    }
     let items = [
         StatItem::new("Polling tasks", polls.len().to_string())
             .title("All configured polling tasks"),
@@ -321,9 +338,33 @@ fn polling_summary(status: &Value, now: DateTime<Utc>) -> Option<ui::Row<()>> {
         } else {
             Tone::Neutral
         }),
+        alerting,
         next,
     ];
     Some(layout::summary(items.map(|item| (item, ""))).key("overview-polling"))
+}
+
+/// Tasks whose polling passed a notification threshold, with the daemon's reason.
+fn polling_alerts(status: &Value) -> Option<ui::Card<()>> {
+    let mut alerts = status["polling"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, poll)| poll["health"] == "alerting")
+        .peekable();
+    alerts.peek()?;
+    let mut details = ui::kv();
+    for (task, poll) in alerts {
+        details = details.item(
+            task.as_str(),
+            poll_alert(poll).unwrap_or_else(|| "Alerting".into()),
+        );
+    }
+    Some(
+        layout::card("Polling alerts", Icon::Warn)
+            .key("overview-polling-alerts")
+            .child(details),
+    )
 }
 
 impl Overview {
@@ -854,6 +895,7 @@ impl Overview {
             .children(operations::observation(status, now))
             .children(checks.card)
             .children(freshness.card)
+            .children(online.then(|| polling_alerts(status)).flatten())
             .children(operations::dispatch_suspensions(status, now, online))
             .children(if online {
                 operations::task_config_errors(status)
@@ -961,15 +1003,55 @@ mod tests {
             "busy": {"checking":true,"next_check_at":"2026-12-13T11:00:00Z"},
             "paused": {"waiting":"Task locked","next_check_at":"2026-12-13T11:30:00Z"},
             "later": {"next_check_at":"2026-12-13T12:03:00Z"},
-            "retry": {"next_check_at":"2026-12-13T12:02:00Z","last_result":"error"}
+            "retry": {"waiting":"Outside poll window","next_check_at":"2026-12-13T12:02:00Z","last_result":"error"}
         }});
         let text = View::new()
             .main(polling_summary(&status, now).unwrap())
             .plain(200);
-        for label in ["Polling tasks: 4", "Checking: 1", "Poll errors: 1", "retry"] {
+        for label in [
+            "Polling tasks: 4",
+            "Checking: 1",
+            "Poll errors: 1",
+            "Poll alerts: 0",
+            "retry",
+        ] {
             assert!(text.contains(label), "{text}");
         }
         assert!(polling_summary(&json!({}), now).is_none());
+    }
+
+    #[test]
+    fn poll_alerts_count_and_name_only_the_tasks_past_a_threshold() {
+        let now = "2026-12-13T12:00:00Z".parse().unwrap();
+        let status = json!({"polling":{
+            "stuck": {"health":"alerting","alert_reason":"consecutive_failures",
+                "consecutive_failures":5},
+            "stale": {"health":"alerting","alert_reason":"unchecked","unchecked_secs":7200},
+            "flaky": {"health":"failing","consecutive_failures":2},
+            "fine": {"health":"healthy"}
+        }});
+        let text = View::new()
+            .main(
+                ui::col()
+                    .child(polling_summary(&status, now).unwrap())
+                    .children(polling_alerts(&status)),
+            )
+            .plain(200);
+        for expected in ["Poll alerts: 2", "1 failing", "Polling alerts"] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        for (task, reason) in [
+            ("stuck", "5 consecutive failures"),
+            ("stale", "No conclusive poll for 2h"),
+        ] {
+            assert!(
+                text.lines()
+                    .any(|line| line.contains(task) && line.contains(reason)),
+                "{task}: {text}"
+            );
+        }
+        assert!(!text.contains("flaky") && !text.contains("fine"), "{text}");
+        assert!(polling_alerts(&json!({"polling":{"fine":{"health":"healthy"}}})).is_none());
     }
 
     #[test]
