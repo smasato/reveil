@@ -205,6 +205,7 @@ fn column_json(row: &rusqlite::Row<'_>, index: usize, column: &str) -> Result<Va
         "target" => stored_json::<TernTarget>(row, index, column)?,
         "native_session" => stored_json::<NativeSession>(row, index, column)?,
         "approval" => stored_json::<crate::model::Approval>(row, index, column)?,
+        "loop_state" => stored_json::<crate::model::LoopState>(row, index, column)?,
         "artifacts" => stored_json::<Vec<String>>(row, index, column)?,
         _ => json!(row.get::<_, Option<String>>(index)?),
     })

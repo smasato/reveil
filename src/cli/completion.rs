@@ -450,6 +450,7 @@ pub(super) fn fields<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
                 "reschedule_min" => "Minimum reschedule delay",
                 "reschedule_max" => "Maximum reschedule delay",
                 "follow_up" => "Allow agent follow-up checks",
+                "loop_limit" => "Total runs per loop, including the first, or unlimited",
                 "rrule" => "Recurrence rule",
                 "dtstart" => "First occurrence in local time",
                 _ => return Candidate::new(field),
@@ -491,6 +492,10 @@ pub(super) fn values<P>(partial: &P, ctx: &CompleteCtx<'_>) -> Candidates {
             Candidate::described("3", "Wait up to 30s at 3 pending reviews"),
             Candidate::described("5", "Wait up to 30s at 5 pending reviews"),
             Candidate::described("strict", "Wait for scheduled reviews without a time limit"),
+        ],
+        "loop_limit" => vec![
+            Candidate::described("1", "Run once"),
+            Candidate::described("unlimited", "Repeat until a result other than success"),
         ],
         "enabled" | "reschedule" | "follow_up" | "advisor_enabled" => vec![
             Candidate::described("true", "Enable"),

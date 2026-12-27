@@ -742,6 +742,7 @@ impl Engine {
         run.result_path = directory.join("result.json");
         run.id = id.clone();
         run.rescheduled = origin.rescheduled;
+        run.loop_state.clone_from(&origin.loop_state);
         run.requested_worker.clone_from(&origin.requested_worker);
         let lease = Lease {
             assignment: Assignment {

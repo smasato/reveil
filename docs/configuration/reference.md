@@ -58,6 +58,7 @@ You can set these fields in either `[defaults]` or `[tasks.<key>]`. Specify dura
 | `reschedule` | `false` | Allow omp to [change the next run time](../scheduling/index.md#let-omp-set-the-next-run-time) |
 | `reschedule_min` / `reschedule_max` | `"15m"` / `"7d"` | Minimum and maximum delay omp can specify for the next run |
 | `follow_up` | `false` | Allow omp to [schedule a follow-up](../scheduling/continuity.md#schedule-a-follow-up) without changing the regular schedule |
+| `loop_limit` | `1` | [Repeat after `success`](../scheduling/index.md#repeat-after-success). Total runs per loop, including the first: `1` to `4294967295`, or `"unlimited"` |
 | `usage_defer` / `pull` | Both `true` | Independently allow `[usage]` to [defer runs or pull them forward](../scheduling/budgets-and-usage.md#defer-or-pull-runs-forward-based-on-usage) |
 | `auto_clear_merged_pr` | `false` | [Unlock the task after its PR merges](../runs/recovery.md#automatically-release-the-lock-after-a-merge) |
 | `workers` | `[]` | Ordered machine IDs for [automatic placement](../delegation.md#where-a-run-executes). An empty list runs the task locally |

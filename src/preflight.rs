@@ -390,6 +390,7 @@ fn trigger_name(trigger: RunTrigger) -> &'static str {
         RunTrigger::Rescheduled => "rescheduled",
         RunTrigger::PulledForward => "pulled_forward",
         RunTrigger::FollowUp => "follow_up",
+        RunTrigger::Loop => "loop",
     }
 }
 

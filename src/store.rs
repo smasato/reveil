@@ -101,7 +101,8 @@ CREATE TABLE IF NOT EXISTS runs (
     rescheduled INTEGER NOT NULL DEFAULT 0,
     approval TEXT,
     worker_id TEXT,
-    requested_worker TEXT
+    requested_worker TEXT,
+    loop_state TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_runs_task_created ON runs (task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_task_blocked ON runs (task_id, blocked, released);
@@ -169,6 +170,7 @@ const RUN_COLUMNS: &[&str] = &[
     "approval",
     "worker_id",
     "requested_worker",
+    "loop_state",
 ];
 
 /// Columns added to v8 databases after their creation, and how a reader of a
@@ -177,6 +179,7 @@ const ADDED_COLUMNS: &[(&str, &str)] = &[
     ("approval", "NULL AS approval"),
     ("worker_id", "NULL AS worker_id"),
     ("requested_worker", "NULL AS requested_worker"),
+    ("loop_state", "NULL AS loop_state"),
 ];
 
 fn run_column(name: &'static str, missing: &[&'static str]) -> &'static str {
@@ -360,6 +363,11 @@ fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         rescheduled: row.get("rescheduled")?,
         worker_id: row.get("worker_id")?,
         requested_worker: row.get("requested_worker")?,
+        loop_state: row
+            .get::<_, Option<String>>("loop_state")?
+            .map(|raw| decode_json(&raw, "loop_state"))
+            .transpose()
+            .map_err(field)?,
     })
 }
 
@@ -529,6 +537,11 @@ impl Store {
             .as_ref()
             .map(|value| json_string(value, "run.approval"))
             .transpose()?;
+        let loop_state = run
+            .loop_state
+            .as_ref()
+            .map(|value| json_string(value, "run.loop_state"))
+            .transpose()?;
         let artifacts = json_string(&run.artifacts, "run.artifacts")?;
         let reopened = matches!(event, RunEvent::PrReopened);
         // A savepoint, so a save can join a caller's `atomically` block.
@@ -539,8 +552,8 @@ impl Store {
              worktree, cleanup, \
              result_path, target, native_session, deadline, summary, artifacts, released, \
              prompt_submitted, saw_activity, tab_closed, segment, report_stamp, awaiting_stop, manual, interrupt_sent, \
-             first_started_at, preflight_key, rescheduled, approval, worker_id, requested_worker) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34) \
+             first_started_at, preflight_key, rescheduled, approval, worker_id, requested_worker, loop_state) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35) \
              ON CONFLICT (id) DO UPDATE SET \
              task_id=excluded.task_id, scheduled_at=excluded.scheduled_at, \
              created_at=excluded.created_at, updated_at=excluded.updated_at, \
@@ -557,7 +570,8 @@ impl Store {
              awaiting_stop=excluded.awaiting_stop, manual=excluded.manual, interrupt_sent=excluded.interrupt_sent, \
              first_started_at=excluded.first_started_at, preflight_key=excluded.preflight_key, \
              rescheduled=excluded.rescheduled, approval=excluded.approval, \
-             worker_id=excluded.worker_id, requested_worker=excluded.requested_worker",
+             worker_id=excluded.worker_id, requested_worker=excluded.requested_worker, \
+             loop_state=excluded.loop_state",
             params![
                 run.id,
                 run.task_id,
@@ -593,6 +607,7 @@ impl Store {
                 approval,
                 run.worker_id,
                 run.requested_worker,
+                loop_state,
             ],
         )
         .wrap_err("insert run row")?;
@@ -1110,6 +1125,7 @@ mod tests {
             preflight_key: Some("pino 10.4.0>10.4.1~".into()),
             worker_id: Some("studio".into()),
             requested_worker: Some("studio".into()),
+            loop_state: None,
         }
     }
 
@@ -1572,13 +1588,15 @@ mod tests {
         db.conn
             .execute_batch(
                 "DROP TABLE follow_ups; DROP TABLE task_memory; \
-                ALTER TABLE runs DROP COLUMN approval; DROP TABLE notification_outbox;",
+                ALTER TABLE runs DROP COLUMN approval; ALTER TABLE runs DROP COLUMN loop_state; \
+                DROP TABLE notification_outbox;",
             )
             .unwrap();
         drop(db);
         let reader = Store::open_readonly(&path).unwrap();
         assert_eq!(reader.events("legacy").unwrap()[0]["reason"], "preserved");
         assert!(reader.get("legacy").unwrap().unwrap().approval.is_none());
+        assert!(reader.get("legacy").unwrap().unwrap().loop_state.is_none());
         let page = reader
             .history_page(
                 &history::HistoryQuery {
@@ -1599,6 +1617,7 @@ mod tests {
         let writer = Store::open(&path).unwrap();
         assert_eq!(writer.events("legacy").unwrap()[0]["reason"], "preserved");
         assert!(writer.get("legacy").unwrap().unwrap().approval.is_none());
+        assert!(writer.get("legacy").unwrap().unwrap().loop_state.is_none());
         assert_eq!(writer.outbox_status(Utc::now()).unwrap()["pending"], 0);
         assert!(writer.due_follow_ups(Utc::now()).unwrap().is_empty());
         writer.conn.execute_batch("DROP TABLE task_memory").unwrap();

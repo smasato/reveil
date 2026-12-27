@@ -7,7 +7,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use eyre::{Context, Result};
 use rusqlite::{Statement, params};
 
-use super::events::{FOLLOW_UP_KIND, KIND, PULLED_KIND};
+use super::events::{FOLLOW_UP_KIND, KIND, LOOP_KIND, PULLED_KIND};
 use super::{AGENT_STARTED, Store, decode_json, decode_time, encode_time};
 use crate::model::{FollowUp, NativeSession, RunRecord, RunStatus};
 
@@ -97,6 +97,8 @@ fn sample_sql(sampled: Sampled) -> String {
          status IN ('success', 'no_changes', 'failed', 'timed_out'), native_session, first_started_at \
          FROM runs WHERE task_id = ?1 AND manual = 0 AND created_at >= ?2 \
          AND status NOT IN ('queued', 'starting', 'working', 'missed') \
+         AND NOT EXISTS (SELECT 1 FROM events WHERE run_id = runs.id \
+          AND {KIND} = '{LOOP_KIND}') \
          AND {check} (SELECT 1 FROM events WHERE run_id = runs.id \
           AND {KIND} = '{FOLLOW_UP_KIND}') \
          ORDER BY created_at DESC, rowid DESC LIMIT ?3"
@@ -521,6 +523,7 @@ pub(crate) mod testing {
             preflight_key: None,
             worker_id: None,
             requested_worker: None,
+            loop_state: None,
         }
     }
 

@@ -100,6 +100,49 @@ pub enum AdvisorSyncBacklog {
     Strict,
 }
 
+/// Maximum number of runs in one chain, including the first run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(expecting = "loop_limit must be a positive integer or \"unlimited\"")]
+pub enum LoopLimit {
+    #[serde(rename = "unlimited")]
+    Unlimited,
+    #[serde(untagged)]
+    Count(std::num::NonZeroU32),
+}
+
+impl Default for LoopLimit {
+    fn default() -> Self {
+        Self::Count(std::num::NonZeroU32::MIN)
+    }
+}
+
+impl LoopLimit {
+    pub(crate) fn allows_more(self, iteration: u64) -> bool {
+        match self {
+            Self::Unlimited => true,
+            Self::Count(limit) => iteration < u64::from(limit.get()),
+        }
+    }
+}
+
+/// Only the first run can be manual. Replacing an unstarted run keeps its place.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LoopState {
+    pub iteration: u64,
+    pub limit: LoopLimit,
+    pub parent_run: Option<String>,
+}
+
+impl LoopState {
+    pub(crate) fn first(limit: LoopLimit) -> Self {
+        Self {
+            iteration: 1,
+            limit,
+            parent_run: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,
@@ -163,6 +206,9 @@ pub struct Task {
     /// Permit an extra, keyed check without moving a regular occurrence.
     #[serde(default)]
     pub follow_up: bool,
+    /// A regular occurrence may queue another run after a successful change.
+    #[serde(default)]
+    pub loop_limit: LoopLimit,
     /// Whether a usage window below its `defer_below` may delay scheduled
     /// runs. Only meaningful with `[usage]`.
     #[serde(default = "usage_defer_default")]
@@ -457,6 +503,7 @@ pub(crate) enum RunTrigger {
     Rescheduled,
     PulledForward,
     FollowUp,
+    Loop,
 }
 
 impl RunTrigger {
@@ -466,6 +513,8 @@ impl RunTrigger {
             Self::PulledForward
         } else if follow_up {
             Self::FollowUp
+        } else if run.is_loop_continuation() {
+            Self::Loop
         } else {
             Self::from_run_flags(run.manual, run.rescheduled)
         }
@@ -539,6 +588,8 @@ pub struct RunRecord {
     /// The only worker allowed to execute this run, when its request named one.
     #[serde(default)]
     pub requested_worker: Option<String>,
+    #[serde(default)]
+    pub loop_state: Option<LoopState>,
 }
 
 /// The business fields of `result.json`. `next_run` is parsed separately so
@@ -691,6 +742,12 @@ impl RunStatus {
 }
 
 impl RunRecord {
+    pub(crate) fn is_loop_continuation(&self) -> bool {
+        self.loop_state
+            .as_ref()
+            .is_some_and(|state| state.iteration > 1)
+    }
+
     pub(crate) fn controls(&self) -> RunControls {
         RunControls {
             status: self.status,
@@ -751,6 +808,14 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
     },
+    /// A distinct method prevents an old daemon from accepting a single run instead.
+    RunLoop {
+        task_id: String,
+        choice: ModelSettings,
+        guard: Option<ManualGuard>,
+        worker: Option<String>,
+        key: Option<String>,
+    },
     /// One exchange with a worker: its state for the runs it holds, and the
     /// next run for it.
     WorkerSync(Box<delegation::Request>),
@@ -761,6 +826,9 @@ pub enum Command {
         transcript: PathBuf,
     },
     RunPreview {
+        task_id: String,
+    },
+    RunLoopPreview {
         task_id: String,
     },
     Resume {

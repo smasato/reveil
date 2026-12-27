@@ -262,7 +262,7 @@ fn schedule_notes(
     let mut notes = match trigger {
         RunTrigger::PulledForward => return String::new(),
         RunTrigger::FollowUp => "\nDo not set `next_run` from a follow-up run.\n".to_owned(),
-        RunTrigger::Regular | RunTrigger::Manual | RunTrigger::Rescheduled => {
+        RunTrigger::Regular | RunTrigger::Manual | RunTrigger::Rescheduled | RunTrigger::Loop => {
             next_run_note(reschedule)
         }
     };

@@ -14,6 +14,7 @@ use serde_json::Value;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum RunEvent<'a> {
     State,
+    LoopQueued,
     ManualQueued {
         guard: &'a ManualGuard,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -136,12 +137,14 @@ pub(super) enum PrWait {
 
 pub(super) const PULLED_KIND: &str = "usage_pulled_forward";
 pub(super) const FOLLOW_UP_KIND: &str = "follow_up_queued";
+pub(super) const LOOP_KIND: &str = "loop_queued";
 
 impl RunEvent<'_> {
     pub(super) fn trigger_from_kind(kind: Option<&str>) -> Option<RunTrigger> {
         match kind {
             Some(PULLED_KIND) => Some(RunTrigger::PulledForward),
             Some(FOLLOW_UP_KIND) => Some(RunTrigger::FollowUp),
+            Some(LOOP_KIND) => Some(RunTrigger::Loop),
             _ => None,
         }
     }
@@ -163,13 +166,14 @@ impl RunEvent<'_> {
 
 /// Every `kind` an event carries: the [`RunEvent`] variants, and `note` for
 /// what [`Store::note`] appends.
-pub(super) const KINDS: [&str; 30] = [
+pub(super) const KINDS: [&str; 31] = [
     "state",
     "manual_queued",
     "missed_interval",
     "start_deadline_exceeded",
     PULLED_KIND,
     FOLLOW_UP_KIND,
+    LOOP_KIND,
     "probe_started",
     "probe_passed",
     "launch",
@@ -229,6 +233,14 @@ pub(crate) struct Baseline {
 }
 
 impl Store {
+    /// The parent link survives cancellation or replacement of the queued child.
+    pub(crate) fn loop_continued(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE run_id=?1 \
+             AND json_extract(data, '$.kind')='note' AND json_type(data, '$.data.loop_next')='text')"
+        )?.query_row([id], |row| row.get(0))?)
+    }
+
     /// Only the original queue event owns the reviewed guard. Waiting for a
     /// resource may append later snapshots to this run.
     pub(crate) fn manual_guard(&self, id: &str) -> Result<Option<ManualGuard>> {
@@ -440,6 +452,7 @@ mod tests {
             RunEvent::MergeWait,
             RunEvent::HumanWait,
             RunEvent::State,
+            RunEvent::LoopQueued,
             RunEvent::UsagePulledForward {
                 window: "provider/5h",
                 remaining: 1.0,
@@ -470,6 +483,7 @@ mod tests {
             // or `history --reason` rejects its kind.
             match event {
                 RunEvent::State
+                | RunEvent::LoopQueued
                 | RunEvent::ManualQueued { .. }
                 | RunEvent::MissedInterval { .. }
                 | RunEvent::StartDeadlineExceeded

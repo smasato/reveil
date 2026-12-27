@@ -14,6 +14,7 @@ impl Command {
                 | Self::CleanupInspect { .. }
                 | Self::LockList
                 | Self::RunPreview { .. }
+                | Self::RunLoopPreview { .. }
                 | Self::PreviewReschedule { .. }
         )
     }
@@ -45,7 +46,8 @@ impl Engine {
                 .map(Value::Array),
             Command::LockList => Ok(json!({"locks": self.store.locks()?})),
             Command::ClaimList => Ok(json!({"claims": self.store.claims()?})),
-            Command::RunPreview { task_id } => self.preview_run(&task_id),
+            Command::RunPreview { task_id } => self.preview_run(&task_id, false),
+            Command::RunLoopPreview { task_id } => self.preview_run(&task_id, true),
             Command::PreviewReschedule { task_id, due_at } => Ok(serde_json::to_value(
                 self.preview_reschedule(&task_id, due_at, Utc::now)?,
             )?),
@@ -53,7 +55,7 @@ impl Engine {
         }
     }
 
-    fn preview_run(&self, id: &str) -> Result<Value> {
+    fn preview_run(&self, id: &str, start_loop: bool) -> Result<Value> {
         // A reload would also update cursors and discard overrides. Validate
         // the same on-disk inputs without changing any daemon state.
         let (config, invalid) = config::load_for_scheduler(&self.paths.config)
@@ -83,7 +85,8 @@ impl Engine {
             "workers": self.worker_choices(&config, task, Utc::now()),
             "placement": config.settings.delegation.placement,
             "preferred_workers": task.workers,
-            "guard": task.manual_guard(&config.settings),
+            "loop_limit": if start_loop { task.loop_limit } else { LoopLimit::default() },
+            "guard": task.request_guard(&config.settings, start_loop)?,
         }))
     }
 }

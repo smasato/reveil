@@ -662,6 +662,7 @@ mod tests {
         let settings = ModelSettings::default();
         let events = [
             RunEvent::State,
+            RunEvent::LoopQueued,
             RunEvent::ManualQueued {
                 guard: &guard,
                 settings: Some(&settings),

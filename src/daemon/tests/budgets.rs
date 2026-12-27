@@ -25,6 +25,42 @@ async fn read_charges(engine: &mut Engine, task: &Task, now: DateTime<Utc>) {
 }
 
 #[tokio::test]
+async fn a_loop_cannot_spend_past_the_budget_reached_by_its_parent() {
+    let (_root, mut engine, mut task) = fixture();
+    task.loop_limit = LoopLimit::Unlimited;
+    task.budget = Some(Budget {
+        daily_usd: Some(1.0),
+        weekly_usd: None,
+    });
+    Arc::make_mut(&mut engine.config)
+        .tasks
+        .insert(task.id.clone(), task.clone());
+    engine.budgets = budget::Tracker::new(&engine.config);
+    let now = Utc::now();
+    let mut run = engine.enqueue(&task, now, false).unwrap();
+    engine.reserve_slot(&mut run, &task, None, now).unwrap();
+    let run = working_run(&mut engine, run);
+    std::fs::write(
+        &run.native_session.as_ref().unwrap().value,
+        request(now, 1.0),
+    )
+    .unwrap();
+    report(
+        &mut engine,
+        &run,
+        r#"{"outcome":"success","summary":"done"}"#,
+    )
+    .await;
+    let child = queued(&engine).pop().unwrap();
+    read_charges(&mut engine, &task, now).await;
+    engine.dispatch().await.unwrap();
+    let skipped = engine.record(&child.id).unwrap();
+    assert_eq!(skipped.status, RunStatus::Skipped);
+    assert!(skipped.summary.unwrap().contains("daily budget"));
+    assert!(queued(&engine).is_empty());
+}
+
+#[tokio::test]
 async fn ten_ten_cent_charges_reach_the_daily_dollar_limit() {
     check_dollar_limit(
         "daily",

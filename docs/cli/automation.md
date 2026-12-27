@@ -87,6 +87,8 @@ The check compares effective values such as the expanded prompt, checks before l
 
 In the preview, `preferred_workers` gives the configured order, `placement` gives the selection rule, and `workers` lists the machines you can choose. To require a particular machine, pass the same [`--worker`](../delegation.md#choose-the-machine-for-a-manual-run) when previewing and running the task.
 
+For a [loop](../scheduling/index.md#repeat-after-success), pass `--loop` both when previewing and when running with `--if-guard`. The preview shows the total `loop_limit` for this request, and the guard checks that limit. Without `--loop` the preview shows `1`. The idempotency key and `wait` refer to the first run only.
+
 To safely retry a `run` request that did not get a response, include `--idempotency-key` starting with the first request.
 
 ```sh
@@ -94,7 +96,7 @@ reveil --json run readme-check --idempotency-key deploy-20261222-1
 ```
 
 - Requests with the same key return the original run. They do not create a new run after completion, after the daemon restarts, or after a configuration change. `replayed` is `true` when the request returns an existing run. Check `status` for its current state.
-- Reusing a key with a different task, `--model`, `--thinking`, or `--worker` returns `invalid_arguments`. Use a new key to run the task again. Keys do not expire.
+- Reusing a key with a different task, `--model`, `--thinking`, `--worker`, or `--loop` choice returns `invalid_arguments`. Use a new key to run the task again. Keys do not expire.
 - Keys are shared across all tasks. Start with an ASCII letter or digit, followed by ASCII letters, digits, or the characters `-`, `_`, `.`, and `:`. The maximum length is 128 bytes.
 - You can combine `--idempotency-key` with `--if-guard`. If the daemon rejects the request without creating a run, the key remains unused. You cannot use it with `--dry-run`.
 

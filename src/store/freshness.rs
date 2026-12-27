@@ -33,9 +33,9 @@ const REPORT: &str = "json_extract(data, '$.status') IN ('success', 'no_changes'
 const FOLLOW_UP: &str = "NOT EXISTS (SELECT 1 FROM events AS origin WHERE origin.run_id = runs.id
     AND json_extract(origin.data, '$.version') = 1
     AND json_extract(origin.data, '$.kind') = 'follow_up_queued')";
-const EARLY: &str = "NOT EXISTS (SELECT 1 FROM events AS origin WHERE origin.run_id = runs.id AND (
+const EXTRA: &str = "NOT EXISTS (SELECT 1 FROM events AS origin WHERE origin.run_id = runs.id AND (
     (json_extract(origin.data, '$.version') = 1
-        AND json_extract(origin.data, '$.kind') = 'usage_pulled_forward')
+        AND json_extract(origin.data, '$.kind') IN ('usage_pulled_forward', 'loop_queued', 'follow_up_queued'))
     OR (json_type(origin.data, '$.kind') IS NULL AND origin.reason GLOB 'run pulled forward for usage: *')
 ))";
 
@@ -195,7 +195,7 @@ impl Store {
         static QUERY: LazyLock<String> = LazyLock::new(|| {
             format!(
             "SELECT scheduled_at FROM runs WHERE task_id = ?1 AND manual = 0 AND scheduled_at <= ?2
-                AND {FOLLOW_UP} AND {EARLY} ORDER BY scheduled_at LIMIT 1"
+                AND {EXTRA} ORDER BY scheduled_at LIMIT 1"
         )
         });
         let first = self
@@ -214,7 +214,7 @@ impl Store {
         static QUERY: LazyLock<String> = LazyLock::new(|| {
             format!(
                 "SELECT id, scheduled_at, status, summary FROM runs
-                WHERE task_id = ?1 AND manual = 0 AND scheduled_at <= ?2 AND {FOLLOW_UP} AND {EARLY}
+                WHERE task_id = ?1 AND manual = 0 AND scheduled_at <= ?2 AND {EXTRA}
                 ORDER BY scheduled_at DESC, rowid DESC LIMIT 1"
             )
         });
@@ -527,6 +527,7 @@ mod tests {
             preflight_key: None,
             worker_id: None,
             requested_worker: None,
+            loop_state: None,
         }
     }
 

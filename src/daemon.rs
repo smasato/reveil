@@ -813,6 +813,7 @@ impl Engine {
 
     /// Save `value` as the task's next run, replacing any earlier override.
     fn set_override(&mut self, value: Override) -> Result<()> {
+        self.cancel_queued_loop(&value.task_id, Utc::now())?;
         self.store.put_override(&value)?;
         self.next_due
             .insert(value.task_id.clone(), Some(value.due_at));
@@ -1136,6 +1137,19 @@ impl Engine {
                         })?;
                     }
                 }
+                for (id, previous) in &previous_config.tasks {
+                    if previous.loop_limit.allows_more(1)
+                        && config.tasks.get(id).is_none_or(|task| {
+                            !task.enabled
+                                || previous.loop_limit != task.loop_limit
+                                || previous.rrule != task.rrule
+                                || previous.dtstart != task.dtstart
+                                || previous.timezone != task.timezone
+                        })
+                    {
+                        self.cancel_queued_loop(id, now)?;
+                    }
+                }
                 self.next_due.retain(|id, _| config.tasks.contains_key(id));
                 self.recheck_manual_queue(now)?;
             }
@@ -1366,6 +1380,9 @@ impl Engine {
         now: DateTime<Utc>,
         rescheduled: bool,
     ) -> Result<()> {
+        if task.loop_limit.allows_more(1) {
+            self.cancel_queued_loop(&task.id, now)?;
+        }
         let skip = if let Some(stop) = self.task_stop(task) {
             Some((
                 stop.message(),
@@ -1953,8 +1970,8 @@ impl Engine {
                         run,
                         RunStatus::Skipped,
                         now,
-                        format!("early run dropped: low remaining quota ({})", block.why),
-                        "early run dropped due to low remaining quota",
+                        format!("extra run dropped: low remaining quota ({})", block.why),
+                        "extra run dropped due to low remaining quota",
                         RunEvent::State,
                     )?;
                     continue;
@@ -2314,6 +2331,17 @@ impl Engine {
         if let Some(blocker) = self.store.blocking(&run.task_id, Some(&run.id))? {
             return Ok(Admission::Locked(blocker.id));
         }
+        if run.is_loop_continuation()
+            && (self.overrides.contains_key(&task.id)
+                || run
+                    .loop_state
+                    .as_ref()
+                    .is_some_and(|state| state.limit != task.loop_limit))
+        {
+            return Ok(Admission::Suspended(
+                "Loop superseded by a schedule or limit change".into(),
+            ));
+        }
         if !run.manual
             && let Some(block) = self.budgets.block(task, now)
         {
@@ -2369,7 +2397,9 @@ impl Engine {
                 .get(&run.id)
                 .and_then(Screening::check_expires)
                 .is_some();
-            if self.store.was_pulled(&run.id)? || (task.usage_defer && follow_up) {
+            if self.store.was_pulled(&run.id)?
+                || (task.usage_defer && (follow_up || run.is_loop_continuation()))
+            {
                 return Ok(Some(Admission::Dropped(block)));
             }
             if task.usage_defer {
@@ -3367,7 +3397,8 @@ impl Engine {
                 return engine.store.queue_report(run, Some(&content));
             }
             engine.apply_context(run, next_run, memory, follow_up, candidates)?;
-            engine.apply_hold(run, hold)
+            engine.apply_hold(run, hold)?;
+            engine.continue_loop(run)
         })
     }
 
@@ -4065,14 +4096,35 @@ impl Engine {
                 task_id,
                 choice,
                 guard,
-            } => self.request_once(&key, &task_id, choice, guard.as_ref(), None),
+            } => self.request_run(&task_id, choice, guard.as_ref(), None, Some(&key), false),
             Command::RunOn {
                 worker,
                 task_id,
                 choice,
                 guard,
                 key,
-            } => self.request_on(&worker, &task_id, choice, guard.as_ref(), key.as_deref()),
+            } => self.request_run(
+                &task_id,
+                choice,
+                guard.as_ref(),
+                Some(&worker),
+                key.as_deref(),
+                false,
+            ),
+            Command::RunLoop {
+                task_id,
+                choice,
+                guard,
+                worker,
+                key,
+            } => self.request_run(
+                &task_id,
+                choice,
+                guard.as_ref(),
+                worker.as_deref(),
+                key.as_deref(),
+                true,
+            ),
             Command::WorkerSync(request) => Ok(serde_json::to_value(
                 self.worker_sync(*request, Utc::now())?,
             )?),
@@ -4507,6 +4559,7 @@ fn new_record(task: &Task, paths: &Paths, scheduled_at: DateTime<Utc>, manual: b
         preflight_key: None,
         worker_id: None,
         requested_worker: None,
+        loop_state: None,
     }
 }
 

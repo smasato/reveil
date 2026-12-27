@@ -162,7 +162,14 @@ async fn disabling_screening_cancels_only_unchecked_remote_pins_on_reload() {
         );
         std::fs::write(&engine.paths.config, &config).unwrap();
         let queued = engine
-            .request_on(worker, &task.id, ModelSettings::default(), None, None)
+            .request_run(
+                &task.id,
+                ModelSettings::default(),
+                None,
+                Some(worker),
+                None,
+                false,
+            )
             .unwrap();
         let id = queued["id"].as_str().unwrap();
         std::fs::write(

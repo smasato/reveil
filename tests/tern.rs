@@ -227,6 +227,7 @@ fn task() -> Task {
         budget: None,
         reschedule: None,
         follow_up: false,
+        loop_limit: Default::default(),
         usage_defer: true,
         pull: true,
         resources: Vec::new(),
@@ -280,6 +281,7 @@ fn run(id: &str) -> RunRecord {
         preflight_key: None,
         worker_id: None,
         requested_worker: None,
+        loop_state: None,
     }
 }
 

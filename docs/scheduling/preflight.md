@@ -48,7 +48,7 @@ The following environment variables are available at every check stage. A variab
 | Environment variable | Contents |
 | --- | --- |
 | `REVEIL_RUN_ID` / `REVEIL_TASK_ID` | The current run ID and task key |
-| `REVEIL_TRIGGER` | One of `regular`, `manual`, `rescheduled`, `pulled_forward`, or `follow_up` |
+| `REVEIL_TRIGGER` | One of `regular`, `manual`, `rescheduled`, `pulled_forward`, `follow_up`, or `loop` (a repeat after `success`) |
 | `REVEIL_FOLLOW_UP_KEY` / `REVEIL_FOLLOW_UP_REF` | The follow-up key and, if specified, its reference |
 | `REVEIL_MEMORY_PATH` | If the task has memory, the path to a JSON file with the contents of `task memory show` at startup. reveil does not pass memory written [before the task's execution settings changed](continuity.md#leave-a-decision-for-the-next-run) |
 | `REVEIL_PREFLIGHT_KEY` | The path where the check writes a key for comparison |

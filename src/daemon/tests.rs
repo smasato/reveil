@@ -6,6 +6,7 @@ mod cleanup;
 mod continuity;
 mod delegation;
 mod dispatch;
+mod loops;
 mod outbox;
 mod pr_watch;
 mod preflight;
@@ -71,6 +72,7 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         budget: None,
         reschedule: None,
         follow_up: false,
+        loop_limit: Default::default(),
         usage_defer: true,
         pull: true,
         resources: Vec::new(),

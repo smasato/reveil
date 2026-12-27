@@ -56,6 +56,7 @@ fn event_reasons() -> impl Iterator<Item = (&'static str, &'static str)> {
             ("pr_reopened", "Pull request reopened"),
             ("usage_pulled_forward", "Pulled forward for usage"),
             ("follow_up_queued", "Follow-up queued"),
+            ("loop_queued", "Loop run queued"),
             ("agent_result", "Agent result"),
         ])
 }

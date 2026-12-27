@@ -935,6 +935,10 @@ fn settings(value: &Value) -> ui::Kv<()> {
     let reschedule = &task["reschedule"];
     let label = if reschedule.is_object() { "On" } else { "Off" };
     settings = settings.item("Agent reschedule", sourced("reschedule", label.into()));
+    settings = settings.item(
+        "Loop limit",
+        sourced("loop_limit", field(task, "loop_limit")),
+    );
     for (key, origin, label) in [
         ("min_secs", "reschedule_min", "Reschedule minimum"),
         ("max_secs", "reschedule_max", "Reschedule maximum"),
@@ -1240,6 +1244,7 @@ mod tests {
                 "id": "report",
                 "model": "local/llama:8b",
                 "thinking": "off",
+                "loop_limit": "unlimited",
                 "advisor_model": "nanogpt/coding-router:max"
             }
         });
@@ -1248,6 +1253,7 @@ mod tests {
             text.lines()
                 .any(|line| line.contains(label) && line.ends_with(value))
         };
+        assert!(field("Loop limit", "unlimited"));
         assert!(field("Model", "local/llama:8b"));
         assert!(field("Effort", "off"));
         assert!(field("Advisor model", "nanogpt/coding-router:max"));

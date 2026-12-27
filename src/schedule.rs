@@ -427,6 +427,7 @@ mod tests {
             budget: None,
             reschedule: None,
             follow_up: false,
+            loop_limit: Default::default(),
             usage_defer: true,
             pull: true,
             resources: Vec::new(),

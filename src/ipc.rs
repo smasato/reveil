@@ -148,10 +148,11 @@ fn method(command: &Command) -> &'static str {
         | Command::RunIfCurrent { .. }
         | Command::RunWithSettings { .. }
         | Command::RunOnce { .. }
+        | Command::RunLoop { .. }
         | Command::RunOn { .. } => "run",
         Command::WorkerSync(_) => "worker sync",
         Command::InstallWorkerSessions { .. } => "worker sessions",
-        Command::RunPreview { .. } => "run --dry-run",
+        Command::RunPreview { .. } | Command::RunLoopPreview { .. } => "run --dry-run",
         Command::RunState { .. } => "wait",
         Command::Resume { .. } | Command::ResumeWithMessage { .. } => "resume",
         Command::Interrupt { .. } => "interrupt",

@@ -1464,6 +1464,7 @@ mod tests {
             preflight_key: None,
             worker_id: None,
             requested_worker: None,
+            loop_state: None,
         }
     }
 

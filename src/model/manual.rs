@@ -108,6 +108,27 @@ impl Task {
         }
     }
 
+    /// Only a request to start a loop depends on automatic eligibility and its limit.
+    pub(crate) fn request_guard(
+        &self,
+        settings: &Settings,
+        start_loop: bool,
+    ) -> Result<ManualGuard, CommandError> {
+        let mut guard = self.manual_guard(settings);
+        if start_loop {
+            if !self.enabled || !self.loop_limit.allows_more(1) {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidArguments,
+                    "--loop requires an enabled task with loop_limit greater than 1 or \"unlimited\"",
+                ));
+            }
+            guard
+                .0
+                .insert("loop_limit".into(), digest(&self.loop_limit, &[]));
+        }
+        Ok(guard)
+    }
+
     /// A manual run also commits to its launch destination and resource claims.
     /// Eligibility, descriptions and current capacity are not execution inputs.
     pub(crate) fn manual_guard(&self, settings: &Settings) -> ManualGuard {
@@ -162,13 +183,14 @@ impl ManualGuard {
         &'a self,
         current: &'a Self,
     ) -> impl Iterator<Item = (&'a str, Option<&'a str>, Option<&'a str>)> {
-        // Unset advisor overrides have no entry, including in guards saved
+        // Optional settings have no entry when absent, including in guards saved
         // before these settings existed. Report removals by known names only.
         let removed = [
             "advisor_enabled",
             "advisor_review_mode",
             "advisor_review_interval",
             "advisor_sync_backlog",
+            "loop_limit",
         ]
         .into_iter()
         .filter(|name| !current.0.contains_key(*name) && self.0.contains_key(*name));

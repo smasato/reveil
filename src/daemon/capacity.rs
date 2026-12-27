@@ -434,7 +434,7 @@ impl Engine {
                         Admission::Dropped(block) => waits.push(Wait::new(
                             "usage",
                             format!(
-                                "low remaining quota ({}); this early run is dropped at dispatch",
+                                "low remaining quota ({}); this extra run is dropped at dispatch",
                                 block.why
                             ),
                         )),

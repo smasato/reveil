@@ -921,6 +921,85 @@ async fn guarded_manual_runs_reject_changed_work_and_allow_a_fresh_review() {
 }
 
 #[tokio::test]
+async fn manual_loop_uses_the_reviewed_limit_and_has_a_distinct_request_key() {
+    let f = Fixture::new();
+    let _daemon = f.start().await;
+    let preview = || f.json(&["run", "review", "--loop", "--dry-run"], 0);
+    f.json(&["config", "set", "defaults", "loop_limit", "3"], 0);
+    assert_eq!(
+        f.json(&["run", "review", "--loop"], 1)["error"]["code"],
+        "invalid_arguments"
+    );
+    f.json(
+        &[
+            "task",
+            "set",
+            "review",
+            "enabled",
+            "true",
+            "loop_limit",
+            "1",
+        ],
+        0,
+    );
+    assert_eq!(
+        f.json(&["run", "review", "--loop", "--dry-run"], 1)["error"]["code"],
+        "invalid_arguments"
+    );
+    f.json(&["task", "set", "review", "loop_limit", ""], 0);
+    let first = preview();
+    assert_eq!(first["loop_limit"], 3);
+    assert_eq!(f.json(&["run", "review", "--dry-run"], 0)["loop_limit"], 1);
+    f.json(&["task", "set", "review", "loop_limit", "unlimited"], 0);
+    let stale = f.json(
+        &[
+            "run",
+            "review",
+            "--loop",
+            "--if-guard",
+            &first["guard"].to_string(),
+        ],
+        1,
+    );
+    assert_eq!(stale["error"]["code"], "state_changed");
+    assert!(
+        stale["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("loop_limit")
+    );
+    let reviewed = preview();
+    assert_eq!(reviewed["loop_limit"], "unlimited");
+    let guard = reviewed["guard"].to_string();
+    let args = [
+        "run",
+        "review",
+        "--loop",
+        "--if-guard",
+        &guard,
+        "--idempotency-key",
+        "batch",
+    ];
+    let run = f.json(&args, 0);
+    assert_eq!(
+        run["loop_state"],
+        json!({"limit":"unlimited", "iteration":1, "parent_run":null})
+    );
+    assert_eq!(f.json(&args, 0)["id"], run["id"]);
+    assert_eq!(
+        f.json(&["run", "review", "--idempotency-key", "batch"], 1)["error"]["code"],
+        "invalid_arguments"
+    );
+    let history = f.json(&["history", "review", "--fields", "loop_state"], 0);
+    assert_eq!(history[0]["loop_state"], run["loop_state"]);
+    f.json(&["task", "set", "review", "loop_limit", "2"], 0);
+    assert_eq!(
+        f.json(&["show", run["id"].as_str().unwrap()], 0)["run"]["status"],
+        "cancelled"
+    );
+}
+
+#[tokio::test]
 async fn a_repeated_run_request_returns_its_first_run_instead_of_starting_another() {
     let fixture = Fixture::new();
     let once = |key: &str, extra: &[&str], exit| {

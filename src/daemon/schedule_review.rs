@@ -223,14 +223,16 @@ impl Engine {
                     reason.replace_range(..start, "");
                     (!reason.is_empty()).then_some(reason)
                 });
-                self.set_override(Override {
-                    task_id: id.clone(),
-                    due_at,
-                    source_run: None,
-                    usage_deferred: false,
-                    reason,
-                    created_at: now,
-                    schedule: task.schedule_fingerprint(),
+                self.atomically(|engine| {
+                    engine.set_override(Override {
+                        task_id: id.clone(),
+                        due_at,
+                        source_run: None,
+                        usage_deferred: false,
+                        reason,
+                        created_at: now,
+                        schedule: task.schedule_fingerprint(),
+                    })
                 })?;
                 tracing::info!(task = %id, due = %due_at, "next run rescheduled by hand");
                 Ok(json!({"task": id, "override": &self.overrides[id]}))

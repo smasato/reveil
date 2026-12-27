@@ -19,6 +19,29 @@ Even while waiting for Tern to respond, the daemon evaluates run conditions at t
 
 reveil does not catch up on runs that came due while the daemon was stopped or the Mac was asleep. It records the missed period as `missed`. On restart, the daemon cancels queued runs that haven't started and reconciles existing runs with Tern's state before starting new work. A run that was [still starting](../daemon.md#restart-during-a-launch) starts over.
 
+## Repeat after success
+
+For a task that processes one item at a time, set `loop_limit` to the total number of runs allowed per regular occurrence. For example, this task can process up to three items each morning:
+
+```toml
+[tasks.triage]
+enabled = true
+repo = "~/src/project"
+base_branch = "main"
+prompt = "Triage one open issue. Report no_changes if there are none left."
+rrule = "FREQ=DAILY"
+dtstart = "2026-01-01T09:00:00"
+loop_limit = 3
+```
+
+Only `success` adds a new run at the back of the ordinary queue. `no_changes`, an empty preflight, an error, a request for attention, or an interruption ends the loop. Each run gets a new ID, worktree, and session. Automatic runs still pass through the usual checks, concurrency limits, budgets, and usage policy. Low quota can drop a repeat without changing the schedule.
+
+The default is `1` (run once). With `loop_limit = "unlimited"`, a task that always reports `success` can keep spending until you stop it. Changing the limit stops the current loop and applies the new limit to future starts. To stop repeating without disabling the schedule, run `reveil task set triage loop_limit 1`. To stop only the current loop, use `reveil interrupt RUN_ID` on its running or queued run.
+
+A loop does not move the next regular occurrence. An explicit next time, including an accepted `next_run` in the result, takes priority over a repeat. A regular occurrence replaces a waiting repeat; if a run has already started, the normal same-task lock applies. A rescheduled run, a run pulled forward for usage, a follow-up check, and a resumed conversation do not start loops.
+
+`reveil run triage` runs once. Use `reveil run triage --loop` to start a loop now. The task must be enabled and have a limit greater than `1` or `"unlimited"`. The first run alone uses any `--model`, `--thinking`, or `--worker` choice. To see the iteration, limit, and previous run ID, use `reveil --json history triage --fields id,status,loop_state`.
+
 ## Queue start deadline
 
 To skip a daily 9:00 check if it can't start by 9:30, set `max_start_delay` on the task:

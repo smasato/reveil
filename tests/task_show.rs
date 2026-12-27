@@ -51,6 +51,7 @@ dtstart = "2026-01-01T00:00:00"
     assert_eq!(data["history"], json!([]));
     assert!(data.get("history_error").is_none());
     assert_eq!(data["task"]["follow_up"], false);
+    assert_eq!(data["task"]["loop_limit"], 1);
     for field in ["max_start_delay_secs", "max_unchecked_secs"] {
         assert_eq!(data["task"].get(field), Some(&Value::Null));
     }
@@ -334,6 +335,10 @@ fn explain_resolves_overrides_and_reports_the_winning_scope_for_a_dotted_id() {
             "{field}"
         );
     }
+    assert_eq!(
+        fields["loop_limit"],
+        json!({"value": 1, "source": {"scope": "built_in"}})
+    );
     assert_eq!(
         fields["reschedule_min"],
         json!({"value": 900, "source": {"scope": "built_in"}})

@@ -109,30 +109,8 @@ impl Engine {
     ) -> Result<Value> {
         self.reload_checked()?;
         Ok(serde_json::to_value(
-            self.queue_manual(id, expected, settings, None)?,
+            self.queue_manual(id, expected, settings, None, false)?,
         )?)
-    }
-
-    /// Queue a manual run that only `worker` may execute.
-    pub(super) fn request_on(
-        &mut self,
-        worker: &str,
-        id: &str,
-        choice: ModelSettings,
-        expected: Option<&ManualGuard>,
-        key: Option<&str>,
-    ) -> Result<Value> {
-        if let Some(key) = key {
-            return self.request_once(key, id, choice, expected, Some(worker));
-        }
-        self.reload_checked()?;
-        let settings = self.one_run_settings(id, choice);
-        Ok(serde_json::to_value(self.queue_manual(
-            id,
-            expected,
-            settings,
-            Some(worker),
-        )?)?)
     }
 
     /// The settings `choice` leaves for one run of task `id`; `None` for the
@@ -151,14 +129,22 @@ impl Engine {
     /// Queue a manual run unless `key` already created one. The lookup comes
     /// first: a repeated request must find its run even while that run locks
     /// the task, or after the configuration changed.
-    pub(super) fn request_once(
+    pub(super) fn request_run(
         &mut self,
-        key: &str,
         id: &str,
         choice: ModelSettings,
         expected: Option<&ManualGuard>,
         worker: Option<&str>,
+        key: Option<&str>,
+        start_loop: bool,
     ) -> Result<Value> {
+        let Some(key) = key else {
+            self.reload_checked()?;
+            let settings = self.one_run_settings(id, choice);
+            return Ok(serde_json::to_value(
+                self.queue_manual(id, expected, settings, worker, start_loop)?,
+            )?);
+        };
         if !report::simple_id(key) {
             return Err(CommandError::new(
                 ErrorCode::InvalidArguments,
@@ -169,9 +155,11 @@ impl Engine {
             )
             .into());
         }
-        let request = match worker {
-            Some(worker) => serde_json::to_string(&(id, &choice, worker))?,
-            None => serde_json::to_string(&(id, &choice))?,
+        // Preserve the identity of single-run requests saved by earlier versions.
+        let request = match (start_loop, worker) {
+            (true, worker) => serde_json::to_string(&(id, &choice, worker, "loop"))?,
+            (false, Some(worker)) => serde_json::to_string(&(id, &choice, worker))?,
+            (false, None) => serde_json::to_string(&(id, &choice))?,
         };
         let (run, replayed) = match self.store.requested_run(key)? {
             Some((run_id, saved)) => {
@@ -179,7 +167,7 @@ impl Engine {
                     return Err(CommandError::new(
                         ErrorCode::InvalidArguments,
                         format!(
-                            "idempotency key {key} belongs to run {run_id}, which was requested with another task, model, thinking level or machine; use a new key"
+                            "idempotency key {key} belongs to run {run_id}, which was requested with another task, model, thinking level, machine or loop choice; use a new key"
                         ),
                     )
                     .into());
@@ -190,7 +178,7 @@ impl Engine {
                 self.reload_checked()?;
                 let settings = self.one_run_settings(id, choice);
                 let run = self.atomically(|engine| {
-                    let run = engine.queue_manual(id, expected, settings, worker)?;
+                    let run = engine.queue_manual(id, expected, settings, worker, start_loop)?;
                     engine.store.remember_request(key, &request, &run.id)?;
                     Ok(run)
                 })?;
@@ -208,10 +196,11 @@ impl Engine {
         expected: Option<&ManualGuard>,
         settings: Option<ModelSettings>,
         worker: Option<&str>,
+        start_loop: bool,
     ) -> Result<RunRecord> {
         let config = Arc::clone(&self.config);
         let task = self.manual_task(&config, &self.task_config_errors, id)?;
-        let guard = task.manual_guard(&config.settings);
+        let guard = task.request_guard(&config.settings, start_loop)?;
         if let Some(expected) = expected {
             expected.check(&guard)?;
         }
@@ -221,7 +210,7 @@ impl Engine {
         if let Some(worker) = worker {
             self.check_requested_worker(task, worker)?;
         }
-        self.queue(
+        self.queue_with_state(
             task,
             Utc::now(),
             Source::Manual {
@@ -229,6 +218,7 @@ impl Engine {
                 settings,
                 worker: worker.map(str::to_owned),
             },
+            start_loop.then(|| LoopState::first(task.loop_limit)),
         )
     }
 
@@ -238,6 +228,22 @@ impl Engine {
         scheduled_at: DateTime<Utc>,
         source: Source,
     ) -> Result<RunRecord> {
+        let start_loop = matches!(source, Source::Scheduled) && task.loop_limit.allows_more(1);
+        self.queue_with_state(
+            task,
+            scheduled_at,
+            source,
+            start_loop.then(|| LoopState::first(task.loop_limit)),
+        )
+    }
+
+    fn queue_with_state(
+        &mut self,
+        task: &Task,
+        scheduled_at: DateTime<Utc>,
+        source: Source,
+        state: Option<LoopState>,
+    ) -> Result<RunRecord> {
         self.check_unlocked(&task.id, None)?;
         let mut run = new_record(
             task,
@@ -245,6 +251,7 @@ impl Engine {
             scheduled_at,
             matches!(source, Source::Manual { .. }),
         );
+        run.loop_state = state;
         let (reason, event) = match &source {
             Source::Manual {
                 guard,
@@ -264,10 +271,90 @@ impl Engine {
                 run.rescheduled = true;
                 ("rescheduled run queued", RunEvent::State)
             }
+            Source::Scheduled if run.is_loop_continuation() => {
+                ("loop run queued after success", RunEvent::LoopQueued)
+            }
             Source::Scheduled => ("scheduled run queued", RunEvent::State),
         };
         self.persist_event(&mut run, reason, event)?;
         Ok(run)
+    }
+
+    /// Called inside the origin's report transaction, after applying any next_run.
+    pub(super) fn continue_loop(&mut self, run: &RunRecord) -> Result<()> {
+        let Some(state) = &run.loop_state else {
+            return Ok(());
+        };
+        if run.status != RunStatus::Success
+            || run.segment != 0
+            || !state.limit.allows_more(state.iteration)
+        {
+            return Ok(());
+        }
+        let config = Arc::clone(&self.config);
+        let Some(task) = config.tasks.get(&run.task_id) else {
+            return Ok(());
+        };
+        // Recovery advances the cursor even when no occurrence fell due.
+        // Only search the recurrence if the cursor moved past this run.
+        // Use the origin's clock, not a worker's (possibly delayed) finish time.
+        let now = Utc::now();
+        if !task.enabled
+            || task.loop_limit != state.limit
+            || self.config_error.is_some()
+            || self.task_stop(task).is_some()
+            || self.overrides.contains_key(&task.id)
+            || self
+                .next_due
+                .get(&task.id)
+                .is_some_and(|due| due.is_some_and(|at| at <= now))
+            || (self
+                .store
+                .cursor(&task.id)?
+                .is_some_and(|at| at > run.created_at)
+                && schedule::next_after(task, run.created_at)?.is_some_and(|at| at <= now))
+            || self.store.blocking(&task.id, None)?.is_some()
+            || self.store.loop_continued(&run.id)?
+            || !self
+                .store
+                .launched_with(&run.id, &task.execution_fingerprint())?
+        {
+            return Ok(());
+        }
+        let next = self.queue_with_state(
+            task,
+            now,
+            Source::Scheduled,
+            Some(LoopState {
+                iteration: state.iteration + 1,
+                limit: state.limit,
+                parent_run: Some(run.id.clone()),
+            }),
+        )?;
+        self.store.note(
+            &run.id,
+            now,
+            "next loop run queued",
+            json!({"loop_next": next.id}),
+        )
+    }
+
+    /// A waiting continuation must not take the lock from a scheduled occurrence.
+    pub(super) fn cancel_queued_loop(&mut self, id: &str, now: DateTime<Utc>) -> Result<()> {
+        if let Some(run) = self.store.blocking(id, None)?
+            && run.status == RunStatus::Queued
+            && run.is_loop_continuation()
+        {
+            self.finish_queued(
+                run,
+                RunStatus::Cancelled,
+                now,
+                "Loop stopped by a schedule or configuration change".into(),
+                "queued loop run superseded",
+                RunEvent::State,
+            )?;
+        }
+        Ok(())
     }
 
     /// Queue the work of `run`, which is closed without having done it, as a
@@ -295,7 +382,7 @@ impl Engine {
             _ if run.rescheduled => Source::Rescheduled,
             _ => Source::Scheduled,
         };
-        let next = self.queue(task, now, source)?;
+        let next = self.queue_with_state(task, now, source, run.loop_state.clone())?;
         self.store.note(
             &run.id,
             now,
@@ -310,8 +397,9 @@ impl Engine {
                 "Manual run has no review snapshot. Review the task and run again.".into(),
             ));
         };
-        Ok(guard
-            .check(&task.manual_guard(&self.config.settings))
+        Ok(task
+            .request_guard(&self.config.settings, run.loop_state.is_some())
+            .and_then(|current| guard.check(&current))
             .err()
             .map(|error| error.message)
             .or_else(|| self.invalid_worker_pin(run, task)))

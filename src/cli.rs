@@ -114,7 +114,7 @@ enum Commands {
     Config(ConfigCmd),
     /// Manage scheduled tasks.
     Task(TaskCmd),
-    /// Start one task run now, even if the task is disabled.
+    /// Start a task now. A single run is allowed even if the task is disabled.
     ///
     /// The run goes through the daemon and counts against its concurrency
     /// limit; it does not change the task's schedule.
@@ -206,9 +206,9 @@ enum ConfigSub {
     /// defaults accepts repo, base_remote, base_branch,
     /// timezone, timeout, max_start_delay, max_unchecked, model, thinking,
     /// advisor_enabled, advisor_review_mode, advisor_review_interval,
-    /// advisor_sync_backlog, reschedule, reschedule_min, reschedule_max and follow_up.
+    /// advisor_sync_backlog, reschedule, reschedule_min, reschedule_max, follow_up and loop_limit.
     /// Durations take humantime ("2h") or seconds ("7200"). An empty VALUE
-    /// clears model, thinking, max_start_delay, max_unchecked or an advisor override.
+    /// clears model, thinking, max_start_delay, max_unchecked, loop_limit or an advisor override.
     Set(ConfigSet),
     /// Open the config file in $VISUAL or $EDITOR, then validate it.
     Edit,
@@ -261,7 +261,7 @@ enum TaskSub {
     /// base_remote, base_branch, timezone, timeout, max_start_delay,
     /// max_unchecked, model, thinking, advisor_enabled, advisor_review_mode,
     /// advisor_review_interval, advisor_sync_backlog, reschedule,
-    /// reschedule_min, reschedule_max, follow_up, rrule or dtstart.
+    /// reschedule_min, reschedule_max, follow_up, loop_limit, rrule or dtstart.
     ///
     /// Several FIELD VALUE pairs are validated together and saved at once,
     /// or not at all.
@@ -440,7 +440,7 @@ struct TaskSet {
     #[usage(complete = completion::fields)]
     field: String,
     /// New value. Use "" to clear model, thinking, max_start_delay,
-    /// max_unchecked or an advisor override.
+    /// max_unchecked, loop_limit or an advisor override.
     #[usage(complete = completion::values)]
     value: String,
     /// Further FIELD VALUE pairs to change in the same edit.
@@ -524,6 +524,9 @@ struct RunCmd {
     /// "" uses omp's own setting. Omit to keep the task's level.
     #[usage(long, complete = completion::thinking)]
     thinking: Option<String>,
+    /// Start a loop using the enabled task's loop_limit. Only success queues another run.
+    #[usage(long = "loop")]
+    start_loop: bool,
     /// Ask the daemon if the task can be queued, without running any checks or work.
     #[usage(long)]
     dry_run: bool,
@@ -1550,6 +1553,7 @@ async fn run_command(command: RunCmd, paths: &Paths, json: bool) -> Result<()> {
         model,
         thinking,
         dry_run,
+        start_loop,
         if_guard,
         idempotency_key,
         worker,
@@ -1568,25 +1572,32 @@ async fn run_command(command: RunCmd, paths: &Paths, json: bool) -> Result<()> {
             })
         })
         .transpose()?;
-    if idempotency_key.is_some() || (worker.is_some() && !dry_run) {
+    if !dry_run && (start_loop || idempotency_key.is_some() || worker.is_some()) {
         // The daemon resolves an omitted flag itself: a preview would fail
         // while the run of an earlier attempt still locks the task.
         let choice = ModelSettings { model, thinking };
-        let request = match (worker, idempotency_key) {
-            (Some(worker), key) => Rpc::RunOn {
+        let request = match (start_loop, worker, idempotency_key) {
+            (true, worker, key) => Rpc::RunLoop {
+                task_id,
+                choice,
+                guard: expected,
+                worker,
+                key,
+            },
+            (false, Some(worker), key) => Rpc::RunOn {
                 worker,
                 task_id,
                 choice,
                 guard: expected,
                 key,
             },
-            (None, Some(key)) => Rpc::RunOnce {
+            (false, None, Some(key)) => Rpc::RunOnce {
                 key,
                 task_id,
                 choice,
                 guard: expected,
             },
-            (None, None) => unreachable!("one of them is given"),
+            (false, None, None) => unreachable!("one of them is given"),
         };
         let run = ipc::call(paths, request).await?;
         return emit(json, &run, || {
@@ -1606,8 +1617,14 @@ async fn run_command(command: RunCmd, paths: &Paths, json: bool) -> Result<()> {
 
     // One-off settings replace both task values, so an omitted flag needs the
     // task's current one. The guard refuses the run if that changes meanwhile.
-    let request = Rpc::RunPreview {
-        task_id: task_id.clone(),
+    let request = if start_loop {
+        Rpc::RunLoopPreview {
+            task_id: task_id.clone(),
+        }
+    } else {
+        Rpc::RunPreview {
+            task_id: task_id.clone(),
+        }
     };
     let mut preview = ipc::call(paths, request).await?;
     let saved = ModelSettings {

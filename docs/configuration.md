@@ -22,6 +22,7 @@ reveil config show
 reveil --json config show
 reveil config set settings max_concurrent 4
 reveil task set readme-check timeout 15m
+reveil task set readme-check loop_limit 3
 reveil task set readme-check advisor_enabled true advisor_review_mode agent-end advisor_review_interval 1 advisor_sync_backlog strict
 reveil task set readme-check rrule "FREQ=WEEKLY;BYDAY=MO" dtstart "2026-01-05T10:00:00"
 ```
@@ -78,7 +79,7 @@ reveil task add weekly-check --file checks \
 
 `task set`, `task enable`, `task disable`, and `task remove` update the file that defines the task. `reveil task remove TASK` asks for confirmation before deleting the task from the configuration and leaves its history intact. Non-interactive removal requires `--yes`.
 
-`config set` and `task set` preserve comments and validate all files together before writing. Pass `""` for `model`, `thinking`, `max_start_delay`, `max_unchecked`, `advisor_enabled`, `advisor_review_mode`, `advisor_review_interval`, or `advisor_sync_backlog` to remove an override and restore inheritance. See [Advisor reviews](configuration/reference.md#advisor-reviews) for examples.
+`config set` and `task set` preserve comments and validate all files together before writing. Pass `""` for `model`, `thinking`, `max_start_delay`, `max_unchecked`, `loop_limit`, `advisor_enabled`, `advisor_review_mode`, `advisor_review_interval`, or `advisor_sync_backlog` to remove an override and restore inheritance. See [Repeat after success](scheduling/index.md#repeat-after-success) and [Advisor reviews](configuration/reference.md#advisor-reviews) for examples.
 
 Edit the TOML directly for `[usage]`, `resource_limits`, `resources`, `advisor_model`, `fallback_chains`, each preflight stage, `sources`, `inputs`, `budget`, `usage_defer`, `pull`, and `auto_clear_merged_pr`.
 

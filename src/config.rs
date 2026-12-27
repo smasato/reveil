@@ -31,6 +31,7 @@
 //! # reschedule = true lets the agent choose the next run, within
 //! # reschedule_min (default 15m) and reschedule_max (default 7d)
 //! # follow_up = true permits up to 3 extra checks per chain within 7 days
+//! # loop_limit = 3             # up to three runs per occurrence, including the first
 //! # usage_defer = false keeps scheduled runs from waiting on [usage]
 //! # pull = false keeps [usage] from starting the task early
 //! # probe = ["check-for-work"] runs in repo before reserving named resources
@@ -92,8 +93,8 @@ use std::str::FromStr;
 
 use crate::model::delegation::{Link, Placement, Policy};
 use crate::model::{
-    AdvisorReviewMode, AdvisorSyncBacklog, Budget, CommandError, ErrorCode, ModelSettings,
-    Reschedule, Settings, Task,
+    AdvisorReviewMode, AdvisorSyncBacklog, Budget, CommandError, ErrorCode, LoopLimit,
+    ModelSettings, Reschedule, Settings, Task,
 };
 use crate::usage::{Pull, UsagePolicy, WindowPolicy};
 use explain::{IncludedSnippet, PromptPartKind, Scope, Trace};
@@ -145,6 +146,7 @@ pub(crate) const COMMON_FIELDS: &[&str] = &[
     "reschedule_min",
     "reschedule_max",
     "follow_up",
+    "loop_limit",
 ];
 
 /// Default bounds on an agent's `next_run` request: 15 minutes and 7 days.
@@ -178,6 +180,7 @@ pub(crate) const TASK_FIELDS: &[&str] = &[
     "reschedule_min",
     "reschedule_max",
     "follow_up",
+    "loop_limit",
     "rrule",
     "dtstart",
 ];
@@ -324,6 +327,7 @@ struct RawDefaults {
     reschedule_min: Option<RawDuration>,
     reschedule_max: Option<RawDuration>,
     follow_up: Option<bool>,
+    loop_limit: Option<LoopLimit>,
     usage_defer: Option<bool>,
     pull: Option<bool>,
     resources: Option<Vec<String>>,
@@ -376,6 +380,7 @@ struct RawTask {
     reschedule_min: Option<RawDuration>,
     reschedule_max: Option<RawDuration>,
     follow_up: Option<bool>,
+    loop_limit: Option<LoopLimit>,
     usage_defer: Option<bool>,
     pull: Option<bool>,
     resources: Option<Vec<String>>,
@@ -1367,6 +1372,7 @@ fn build_task(
         worktree_preflight,
         reschedule,
         follow_up: pick!(follow_up).copied().unwrap_or(false),
+        loop_limit: pick!(loop_limit).copied().unwrap_or_default(),
         usage_defer: pick!(usage_defer).copied().unwrap_or(true),
         pull: pick!(pull).copied().unwrap_or(true),
         resources,
@@ -1588,6 +1594,7 @@ timezone = "Asia/Tokyo"
 timeout = "2h"
 # max_start_delay = "30m"      # omit to allow scheduled runs to wait
 # max_unchecked = "48h"        # omit to disable overdue-check alerts
+# loop_limit = 1               # total runs per occurrence, or "unlimited"; only success repeats
 # model = "claude-opus-4.1"     # omit to inherit normal omp settings
 # thinking = "medium"           # off|minimal|low|medium|high|xhigh|max|auto
 # advisor_enabled = true        # omit to inherit omp's advisor settings
@@ -1759,6 +1766,7 @@ fn scalar_item(scope_label: &str, field: &str, value: &str) -> Result<Option<tom
             | "thinking"
             | "max_start_delay"
             | "max_unchecked"
+            | "loop_limit"
             | "advisor_enabled"
             | "advisor_review_mode"
             | "advisor_review_interval"
@@ -1784,6 +1792,16 @@ fn scalar_item(scope_label: &str, field: &str, value: &str) -> Result<Option<tom
                 }
             };
             Item::Value(Value::from(b))
+        }
+        "loop_limit" => {
+            if value == "unlimited" {
+                Item::Value(Value::from(value))
+            } else {
+                let limit: std::num::NonZeroU32 = value.trim().parse().map_err(|_| {
+                    eyre!("{scope_label}.loop_limit must be a positive integer or \"unlimited\"")
+                })?;
+                Item::Value(Value::from(i64::from(limit.get())))
+            }
         }
         "max_concurrent" | "advisor_review_interval" => {
             let n: i64 = value
@@ -3343,6 +3361,50 @@ dtstart = "2025-01-01T09:00:00"
         );
         assert_eq!(config.sources["a"], path);
         assert_eq!(config.sources["b"], deps);
+    }
+
+    #[test]
+    fn loop_limits_inherit_and_only_explicit_unlimited_removes_the_cap() {
+        let dir = dir();
+        let path = base_file(dir.path());
+        let limit =
+            |id: &str| serde_json::to_value(load(&path).unwrap().tasks[id].loop_limit).unwrap();
+        assert_eq!(limit("a"), 1);
+        set_value(&path, "defaults", None, "loop_limit", "3").unwrap();
+        task_file_at(
+            dir.path(),
+            "loop.toml",
+            r#"
+[defaults]
+loop_limit = "unlimited"
+[tasks.review]
+prompt = "Review"
+rrule = "FREQ=DAILY"
+dtstart = "2025-01-01T08:00:00"
+loop_limit = 1
+"#,
+        );
+        assert_eq!(limit("a"), 3);
+        assert_eq!(limit("review"), 1);
+        set_value(&path, "task", Some("review"), "loop_limit", "").unwrap();
+        assert_eq!(limit("review"), "unlimited");
+        let original = std::fs::read_to_string(&path).unwrap();
+        for bad in ["0", "-1", "1.5", "4294967296", "forever"] {
+            assert!(set_value(&path, "task", Some("a"), "loop_limit", bad).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+        for bad in ["0", "-1", "1.5", "4294967296", "'3'", "'forever'", "true"] {
+            assert!(
+                parse(&format!("[defaults]\nloop_limit = {bad}")).is_err(),
+                "{bad}"
+            );
+            std::fs::write(&path, format!("{original}\nloop_limit = {bad}")).unwrap();
+            let (config, errors) = load_for_scheduler(&path).unwrap();
+            assert!(
+                errors.contains_key("a") && config.tasks.contains_key("review"),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

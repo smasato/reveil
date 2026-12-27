@@ -175,6 +175,47 @@ async fn a_report_is_committed_once_with_its_context() {
 }
 
 #[tokio::test]
+async fn a_delegated_loop_queues_once_on_the_origin_even_if_the_reply_was_lost() {
+    let (_root, mut origin, mut task) = origin();
+    task.loop_limit = LoopLimit::Unlimited;
+    Arc::make_mut(&mut origin.config)
+        .tasks
+        .insert(task.id.clone(), task.clone());
+    let (_checkout, mut worker, local) = worker();
+    let run = origin.enqueue(&task, Utc::now(), false).unwrap();
+    let mut reply = sync(&mut origin, 1, vec![]);
+    reply.assignment.as_mut().unwrap().task.repo = local.repo;
+    worker
+        .synced(Utc::now(), Ok(Box::new(reply)))
+        .await
+        .unwrap();
+    let mut copy = worker.record(&run.id).unwrap();
+    let text = r#"{"outcome":"success","summary":"done"}"#;
+    std::fs::write(&copy.result_path, text).unwrap();
+    let report = read_result(&copy.result_path).unwrap();
+    let stamp = file_stamp(&copy.result_path).unwrap();
+    worker
+        .commit_report(&mut copy, report, stamp, Utc::now(), Reporter::Here)
+        .unwrap();
+    assert!(queued(&worker).is_empty());
+    let mut request = worker
+        .sync_request(worker.config.settings.worker.as_ref().unwrap(), Utc::now())
+        .unwrap();
+    request.capacity = 0;
+    for _ in 0..2 {
+        let reply = origin.worker_sync(request.clone(), Utc::now()).unwrap();
+        assert_eq!(reply.orders[&run.id], Order::Settled);
+    }
+    let next = queued(&origin);
+    assert_eq!(next.len(), 1);
+    assert_eq!(
+        next[0].loop_state.as_ref().unwrap().parent_run.as_ref(),
+        Some(&run.id)
+    );
+    assert_eq!(runs_of(&origin, &task).len(), 2);
+}
+
+#[tokio::test]
 async fn a_wait_for_a_person_keeps_the_task_locked_until_it_is_cleared() {
     let (_root, mut engine, task) = origin();
     let run = lent(&mut engine, &task);

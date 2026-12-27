@@ -156,6 +156,7 @@ fn trigger_name(trigger: RunTrigger) -> &'static str {
         RunTrigger::Rescheduled => "Rescheduled",
         RunTrigger::PulledForward => "Pulled forward",
         RunTrigger::FollowUp => "Follow-up check",
+        RunTrigger::Loop => "Loop",
     }
 }
 
@@ -1101,6 +1102,16 @@ impl Timeline {
             self.origin.as_ref(),
             ui::kv().item("Trigger", trigger_label(run, trigger)),
         );
+        let state = &run["loop_state"];
+        if let Some(iteration) = state["iteration"].as_u64() {
+            info = info.item(
+                "Loop run",
+                format!("{iteration} / {}", field(state, "limit")),
+            );
+            if let Some(parent) = state["parent_run"].as_str() {
+                info = info.item("Previous run", parent.to_owned());
+            }
+        }
         if let Some(reason) = self
             .origin
             .as_ref()
@@ -1870,6 +1881,12 @@ mod tests {
                 false,
                 false,
                 "Follow-up check",
+            ),
+            (
+                json!({"version": 1, "kind": "loop_queued", "reason": "after success"}),
+                false,
+                false,
+                "Loop",
             ),
             (json!({"reason": old_pull}), false, false, "Pulled forward"),
             (
