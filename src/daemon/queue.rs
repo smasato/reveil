@@ -295,8 +295,6 @@ impl Engine {
         let Some(task) = config.tasks.get(&run.task_id) else {
             return Ok(());
         };
-        // Recovery advances the cursor even when no occurrence fell due.
-        // Only search the recurrence if the cursor moved past this run.
         // Use the origin's clock, not a worker's (possibly delayed) finish time.
         let now = Utc::now();
         if !task.enabled
@@ -308,11 +306,7 @@ impl Engine {
                 .next_due
                 .get(&task.id)
                 .is_some_and(|due| due.is_some_and(|at| at <= now))
-            || (self
-                .store
-                .cursor(&task.id)?
-                .is_some_and(|at| at > run.created_at)
-                && schedule::next_after(task, run.created_at)?.is_some_and(|at| at <= now))
+            || self.store.occurrence_since(&task.id, run.created_at)?
             || self.store.blocking(&task.id, None)?.is_some()
             || self.store.loop_continued(&run.id)?
             || !self

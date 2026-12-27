@@ -258,30 +258,70 @@ async fn an_explicit_next_time_wins_before_and_after_the_report() {
     }
 }
 
+fn started_an_hour_ago(rule: &str) -> (tempfile::TempDir, Engine, Task, RunRecord) {
+    let (root, mut engine, mut task) = looping(LoopLimit::Unlimited);
+    let start = Utc::now() - TimeDelta::hours(1);
+    task.timezone = "UTC".into();
+    task.dtstart = start.format("%Y-%m-%dT%H:%M:%S").to_string();
+    task.rrule = rule.into();
+    Arc::make_mut(&mut engine.config)
+        .tasks
+        .insert(task.id.clone(), task.clone());
+    engine.store.set_cursor(&task.id, start).unwrap();
+    let mut run = engine.enqueue(&task, start, false).unwrap();
+    run.created_at = start;
+    engine.reserve_slot(&mut run, &task, None, start).unwrap();
+    let run = working_run(&mut engine, run);
+    (root, engine, task, run)
+}
+
+#[tokio::test]
+async fn a_skipped_manual_override_ends_the_running_loop_before_the_next_regular_tick() {
+    let (_root, mut engine, task, run) = started_an_hour_ago("FREQ=DAILY");
+    let due = run.created_at + TimeDelta::minutes(30);
+    engine.set_override(human_override(&task, due)).unwrap();
+    engine.last_tick = due - TimeDelta::seconds(1);
+    engine.tick_at(due).unwrap();
+    assert!(engine.overrides.is_empty());
+    assert!(
+        engine
+            .store
+            .history(Some(&task.id), 2)
+            .unwrap()
+            .iter()
+            .any(|r| r.rescheduled && r.status == RunStatus::Skipped)
+    );
+    let next = schedule::next_after(&task, due).unwrap();
+    assert!(next.is_some_and(|at| at > Utc::now()));
+    assert_eq!(
+        report(&mut engine, &run, SUCCESS).await.status,
+        RunStatus::Success
+    );
+    assert!(queued(&engine).is_empty());
+    assert_eq!(engine.next_due[&task.id], next);
+}
+
 #[tokio::test]
 async fn recovery_continues_a_success_unless_an_occurrence_was_missed() {
-    for (rule, missed) in [
-        ("FREQ=DAILY;COUNT=2", false),
-        ("FREQ=MINUTELY;INTERVAL=30;COUNT=2", true),
+    for (rule, rescheduled, missed) in [
+        ("FREQ=DAILY;COUNT=2", false, false),
+        ("FREQ=MINUTELY;INTERVAL=30;COUNT=2", false, true),
+        ("FREQ=DAILY;COUNT=2", true, true),
     ] {
-        let (root, mut engine, mut task) = looping(LoopLimit::Unlimited);
-        let start = Utc::now() - TimeDelta::hours(1);
-        task.timezone = "UTC".into();
-        task.dtstart = start.format("%Y-%m-%dT%H:%M:%S").to_string();
-        task.rrule = rule.into();
-        Arc::make_mut(&mut engine.config)
-            .tasks
-            .insert(task.id.clone(), task.clone());
-        engine.store.set_cursor(&task.id, start).unwrap();
-        let mut run = engine.enqueue(&task, start, false).unwrap();
-        run.created_at = start;
-        engine.reserve_slot(&mut run, &task, None, start).unwrap();
-        let mut run = working_run(&mut engine, run);
+        let (root, mut engine, task, mut run) = started_an_hour_ago(rule);
         run.target = Some(tern_tab(&engine, root.path(), &run, 1, &[]));
         engine
             .persist(&mut run, "agent running before restart")
             .unwrap();
         std::fs::write(&run.result_path, SUCCESS).unwrap();
+        if rescheduled {
+            engine
+                .set_override(human_override(
+                    &task,
+                    run.created_at + TimeDelta::minutes(30),
+                ))
+                .unwrap();
+        }
 
         let mut restarted = engine_for(engine.paths.clone(), (*engine.config).clone());
         restarted.recover().await.unwrap();
@@ -297,7 +337,7 @@ async fn recovery_continues_a_success_unless_an_occurrence_was_missed() {
                     .history(Some(&task.id), 10)
                     .unwrap()
                     .iter()
-                    .any(|r| r.status == RunStatus::Missed)
+                    .any(|r| r.status == RunStatus::Missed && r.rescheduled == rescheduled)
             );
         } else {
             let child = only_queued(&restarted);

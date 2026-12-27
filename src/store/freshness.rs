@@ -206,6 +206,17 @@ impl Store {
         decode_opt_time(first)
     }
 
+    /// A restart advances the cursor even when nothing fell due. Check the
+    /// recorded occurrence so consumed overrides count as well as regular ticks.
+    pub(crate) fn occurrence_since(&self, task_id: &str, after: DateTime<Utc>) -> Result<bool> {
+        let Some(through) = self.cursor(task_id)?.filter(|&at| at > after) else {
+            return Ok(false);
+        };
+        Ok(self
+            .last_due(task_id, through)?
+            .is_some_and(|(_, due)| due > after))
+    }
+
     fn last_due(
         &self,
         task_id: &str,
