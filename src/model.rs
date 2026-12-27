@@ -80,6 +80,26 @@ pub struct Settings {
     pub worker: Option<delegation::Link>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AdvisorReviewMode {
+    Turn,
+    AgentEnd,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AdvisorSyncBacklog {
+    Off,
+    #[serde(rename = "1")]
+    One,
+    #[serde(rename = "3")]
+    Three,
+    #[serde(rename = "5")]
+    Five,
+    Strict,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,
@@ -103,6 +123,15 @@ pub struct Task {
     /// user's omp settings.
     #[serde(default)]
     pub advisor_model: Option<String>,
+    /// Each unset advisor option inherits independently from omp.
+    #[serde(default)]
+    pub advisor_enabled: Option<bool>,
+    #[serde(default)]
+    pub advisor_review_mode: Option<AdvisorReviewMode>,
+    #[serde(default)]
+    pub advisor_review_interval: Option<u64>,
+    #[serde(default)]
+    pub advisor_sync_backlog: Option<AdvisorSyncBacklog>,
     /// Ordered omp retry selectors by role or model. Omission keeps omp's chains.
     #[serde(default)]
     pub fallback_chains: Option<BTreeMap<String, Vec<String>>>,
@@ -334,6 +363,13 @@ impl Override {
 }
 
 impl Task {
+    pub(crate) fn has_advisor_overrides(&self) -> bool {
+        self.advisor_enabled.is_some()
+            || self.advisor_review_mode.is_some()
+            || self.advisor_review_interval.is_some()
+            || self.advisor_sync_backlog.is_some()
+    }
+
     /// The fields that define the task's occurrences.
     pub fn schedule_fingerprint(&self) -> String {
         format!(

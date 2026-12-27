@@ -43,6 +43,10 @@ You can set these fields in either `[defaults]` or `[tasks.<key>]`. Specify dura
 | `model` | omp configuration | Main model. Use `provider/model` format for usage-based decisions |
 | `thinking` | omp configuration | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `auto` |
 | `advisor_model` | omp configuration | Advisor model. You can also set a reasoning level, as in `provider/model:high` |
+| `advisor_enabled` | omp configuration | `true` enables advisor reviews. `false` disables them and excludes the advisor from usage-based pull-forward decisions |
+| `advisor_review_mode` | omp configuration | `"turn"` counts each main-agent turn, including tool calls. `"agent-end"` counts only final responses |
+| `advisor_review_interval` | omp configuration | Review every Nth eligible update within the same omp session. Integer from `1` to `9007199254740991` |
+| `advisor_sync_backlog` | omp configuration | `"off"` never waits. `"1"`, `"3"` and `"5"` wait up to 30 seconds when pending reviews reach that count. `"strict"` waits for scheduled reviews without an omp time limit |
 | `fallback_chains` | omp configuration | Map of omp fallbacks by model or wildcard, for example `{ "openai-codex/*" = ["anthropic/claude-opus-5-5:high"] }` |
 | `resources` | `[]` | Array of resource names. A run uses one slot from each resource |
 | `probe` | `[]` | [Preflight checks](../scheduling/preflight.md) before acquiring a run slot and any `resources` |
@@ -58,6 +62,30 @@ You can set these fields in either `[defaults]` or `[tasks.<key>]`. Specify dura
 | `auto_clear_merged_pr` | `false` | [Unlock the task after its PR merges](../runs/recovery.md#automatically-release-the-lock-after-a-merge) |
 | `workers` | `[]` | Ordered machine IDs for [automatic placement](../delegation.md#where-a-run-executes). An empty list runs the task locally |
 | `reclaim_checks` | `[]` | Commands that [look for work a delegated run published](../delegation.md#check-for-published-work) before the origin starts it over |
+
+### Advisor reviews
+
+Set each option independently. Setting a model or a review interval does not enable the advisor. For example, review every fifth turn by default, wait for a final review on one task and skip reviews on another:
+
+```toml
+[defaults]
+advisor_enabled = true
+advisor_review_mode = "turn"
+advisor_review_interval = 5
+advisor_sync_backlog = "off"
+
+[tasks.release]
+advisor_review_mode = "agent-end"
+advisor_review_interval = 1
+advisor_sync_backlog = "strict"
+
+[tasks.report]
+advisor_enabled = false
+```
+
+These are excerpts. Keep each task's prompt and schedule. omp includes skipped updates in the next review. A new run starts a new session, so an interval of `5` does not mean every fifth scheduled run. Use `1` with `"agent-end"` to review each final response. The run's `timeout` still applies while waiting.
+
+If a user or project `WATCHDOG.yml` or `WATCHDOG.yaml` defines named advisors, each uses its own review mode and interval, not these two task settings. Named advisors inherit `advisor_sync_backlog` unless they set their own `syncBacklog`.
 
 ## `[usage]`
 

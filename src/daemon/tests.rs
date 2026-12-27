@@ -56,6 +56,10 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         model: None,
         thinking: None,
         advisor_model: None,
+        advisor_enabled: None,
+        advisor_review_mode: None,
+        advisor_review_interval: None,
+        advisor_sync_backlog: None,
         fallback_chains: None,
         rrule: "FREQ=DAILY".into(),
         dtstart: "2026-10-01T08:00:04".into(),
@@ -1182,6 +1186,10 @@ async fn a_key_cannot_reuse_legacy_or_different_task_inputs() {
         |t| t.model = Some("provider/model".into()),
         |t| t.thinking = Some("high".into()),
         |t| t.advisor_model = Some("provider/advisor".into()),
+        |t| t.advisor_enabled = Some(true),
+        |t| t.advisor_review_mode = Some(AdvisorReviewMode::AgentEnd),
+        |t| t.advisor_review_interval = Some(3),
+        |t| t.advisor_sync_backlog = Some(AdvisorSyncBacklog::Strict),
         |t| t.fallback_chains = Some(BTreeMap::from([("default".into(), vec!["p/m".into()])])),
         |t| t.probe.push("check".into()),
         |t| t.preflight.push("refresh".into()),
@@ -2437,6 +2445,15 @@ fn overlay_auto_switches_at_reserve_and_only_overrides_configured_chains() {
             format!("{base}{extensions}")
         );
     }
+    task.advisor_enabled = Some(false);
+    assert_eq!(
+        overlay_text(Some(&task), extension),
+        format!("{base}advisor:\n  enabled: false\n{extensions}")
+    );
+    task.advisor_enabled = Some(true);
+    task.advisor_review_mode = Some(AdvisorReviewMode::AgentEnd);
+    task.advisor_review_interval = Some(1);
+    task.advisor_sync_backlog = Some(AdvisorSyncBacklog::Three);
     task.advisor_model = Some("anthropic/claude-opus-5-5:high".into());
     task.fallback_chains = Some(BTreeMap::from([(
         "provider/*".into(),
@@ -2445,7 +2462,9 @@ fn overlay_auto_switches_at_reserve_and_only_overrides_configured_chains() {
     assert_eq!(
         overlay_text(Some(&task), extension),
         format!(
-            "{base}  fallbackChains: {{\"provider/*\":[\"other/first:high\",\"other/second\"]}}\nmodelRoles:\n  advisor: \"anthropic/claude-opus-5-5:high\"\n{extensions}"
+            "{base}  fallbackChains: {{\"provider/*\":[\"other/first:high\",\"other/second\"]}}\n\
+             modelRoles:\n  advisor: \"anthropic/claude-opus-5-5:high\"\n\
+             advisor:\n  enabled: true\n  reviewMode: \"agent-end\"\n  reviewInterval: 1\n  syncBacklog: \"3\"\n{extensions}"
         )
     );
 }

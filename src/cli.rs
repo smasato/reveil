@@ -205,9 +205,10 @@ enum ConfigSub {
     /// max_preflight_concurrent, tern_session, worker_id and worker_name;
     /// defaults accepts repo, base_remote, base_branch,
     /// timezone, timeout, max_start_delay, max_unchecked, model, thinking,
-    /// reschedule, reschedule_min, reschedule_max and follow_up.
-    /// Durations take humantime ("2h") or seconds ("7200"); an empty VALUE
-    /// removes model, thinking, max_start_delay or max_unchecked.
+    /// advisor_enabled, advisor_review_mode, advisor_review_interval,
+    /// advisor_sync_backlog, reschedule, reschedule_min, reschedule_max and follow_up.
+    /// Durations take humantime ("2h") or seconds ("7200"). An empty VALUE
+    /// clears model, thinking, max_start_delay, max_unchecked or an advisor override.
     Set(ConfigSet),
     /// Open the config file in $VISUAL or $EDITOR, then validate it.
     Edit,
@@ -258,8 +259,9 @@ enum TaskSub {
     Add(Box<TaskAdd>),
     /// Set fields on a task: description, prompt, enabled, repo,
     /// base_remote, base_branch, timezone, timeout, max_start_delay,
-    /// max_unchecked, model, thinking, reschedule, reschedule_min,
-    /// reschedule_max, follow_up, rrule or dtstart.
+    /// max_unchecked, model, thinking, advisor_enabled, advisor_review_mode,
+    /// advisor_review_interval, advisor_sync_backlog, reschedule,
+    /// reschedule_min, reschedule_max, follow_up, rrule or dtstart.
     ///
     /// Several FIELD VALUE pairs are validated together and saved at once,
     /// or not at all.
@@ -437,7 +439,8 @@ struct TaskSet {
     /// Field name on the task.
     #[usage(complete = completion::fields)]
     field: String,
-    /// New value; "" removes model, thinking, max_start_delay or max_unchecked.
+    /// New value. Use "" to clear model, thinking, max_start_delay,
+    /// max_unchecked or an advisor override.
     #[usage(complete = completion::values)]
     value: String,
     /// Further FIELD VALUE pairs to change in the same edit.
@@ -2500,7 +2503,11 @@ fn task_rows(
                 rescheduled: scheduled.is_some(),
                 model: task.model,
                 thinking: task.thinking,
-                advisor: task.advisor_model,
+                advisor: if task.advisor_enabled == Some(false) {
+                    Some("Off".into())
+                } else {
+                    task.advisor_model
+                },
                 repo: repo(&task.repo),
                 timeout: humantime::format_duration(std::time::Duration::from_secs(
                     task.timeout_secs,

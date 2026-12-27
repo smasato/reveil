@@ -882,6 +882,39 @@ async fn guarded_manual_runs_reject_changed_work_and_allow_a_fresh_review() {
     );
     assert_eq!(fixture.json(&["history"], 0), json!([]));
     let guard = preview()["guard"].to_string();
+    fixture.json(
+        &[
+            "task",
+            "set",
+            "review",
+            "advisor_enabled",
+            "true",
+            "advisor_review_mode",
+            "agent-end",
+            "advisor_review_interval",
+            "1",
+            "advisor_sync_backlog",
+            "strict",
+        ],
+        0,
+    );
+    let changed = preview();
+    assert_eq!(changed["advisor_enabled"], true);
+    assert_eq!(changed["advisor_review_mode"], "agent-end");
+    assert_eq!(changed["advisor_review_interval"], 1);
+    assert_eq!(changed["advisor_sync_backlog"], "strict");
+    let stale = fixture.json(&["run", "review", "--if-guard", &guard], 1);
+    assert_eq!(stale["error"]["code"], "state_changed");
+    let guard = changed["guard"].to_string();
+    fixture.json(&["task", "set", "review", "advisor_review_interval", ""], 0);
+    let stale = fixture.json(&["run", "review", "--if-guard", &guard], 1);
+    assert!(
+        stale["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("advisor_review_interval")
+    );
+    let guard = preview()["guard"].to_string();
     let queued = fixture.json(&["run", "review", "--if-guard", &guard], 0);
     assert_eq!(queued["status"], "queued");
     assert_eq!(queued["manual"], true);

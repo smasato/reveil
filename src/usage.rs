@@ -163,6 +163,9 @@ impl UsagePolicy {
     /// Providers of the task's model and of its advisor, when known.
     pub fn providers<'a>(&'a self, task: &'a Task) -> (Option<&'a str>, Option<&'a str>) {
         let main = task.model.as_deref().and_then(provider_of);
+        if task.advisor_enabled == Some(false) {
+            return (main, None);
+        }
         let advisor = match task.advisor_model.as_deref() {
             Some(model) => provider_of(model),
             None => self.advisor_provider.as_deref(),
@@ -642,8 +645,12 @@ mod tests {
             policy.providers(&task),
             (Some("anthropic"), Some("openai-codex"))
         );
+        task.advisor_enabled = Some(false);
+        assert_eq!(policy.providers(&task), (Some("anthropic"), None));
         task.advisor_model = Some("anthropic/claude-opus-5-5:high".into());
         task.model = None;
+        assert_eq!(policy.providers(&task), (None, None));
+        task.advisor_enabled = Some(true);
         assert_eq!(policy.providers(&task), (None, Some("anthropic")));
     }
 }

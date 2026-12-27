@@ -42,7 +42,7 @@ pull_within = "24h"
 pull_min_remaining = 30
 ```
 
-The values above are the defaults for `command`, `refresh`, `defer_margin`, and `pull_lookahead`. `refresh` must be at least one minute. `advisor_provider` is optional and is used for these checks only when `advisor_model` is unset. It does not change omp's model settings.
+The values above are the defaults for `command`, `refresh`, `defer_margin`, and `pull_lookahead`. `refresh` must be at least one minute. `advisor_provider` is optional and is used for these checks only when `advisor_model` is unset. It does not change omp's model settings. With `advisor_enabled = false`, reveil ignores both `advisor_provider` and `advisor_model` when deciding whether to pull a run forward.
 
 Specify at least one `<provider>/<scope.windowId>` under `windows`. All percentages are **percent remaining** (0 to 100), not percent used. reveil matches provider names against the part of `model` and `advisor_model` before the `/`. If the main `model` is unset, reveil does not infer a provider from omp's normal settings to decide whether to defer a run.
 

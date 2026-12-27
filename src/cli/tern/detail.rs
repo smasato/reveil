@@ -538,7 +538,17 @@ fn overview(
     let selected_occurrence = occurrence
         .map(|at| StatItem::new("Selected occurrence", local_time(at)).sub(relative(at, now)));
     let model = model_name(task["model"].as_str());
-    let advisor = model_name(task["advisor_model"].as_str());
+    let models = ui::kv()
+        .item("Model", model)
+        .item("Effort", effort_label(model, task["thinking"].as_str()));
+    let models = if task["advisor_enabled"] == false {
+        models.item("Advisor", "Off")
+    } else {
+        let advisor = model_name(task["advisor_model"].as_str());
+        models
+            .item("Advisor model", advisor)
+            .item("Advisor effort", effort_label(advisor, None))
+    };
     overview
         .child(ui::stats(selected_occurrence.into_iter().chain([
             next_stat(next, now),
@@ -552,13 +562,7 @@ fn overview(
                 .or(value["task_state_error"].as_str()),
             now,
         ))
-        .child(
-            ui::kv()
-                .item("Model", model)
-                .item("Effort", effort_label(model, task["thinking"].as_str()))
-                .item("Advisor model", advisor)
-                .item("Advisor effort", effort_label(advisor, None)),
-        )
+        .child(models)
 }
 
 fn schedule(task: &Value, next: &Value) -> ui::Kv<()> {
@@ -833,6 +837,13 @@ fn sourced_value(text: String, source: Option<&str>) -> Text {
     }
 }
 
+pub(super) const ADVISOR_OPTIONS: [(&str, &str); 4] = [
+    ("advisor_enabled", "Advisor enabled"),
+    ("advisor_review_mode", "Advisor review mode"),
+    ("advisor_review_interval", "Advisor review interval"),
+    ("advisor_sync_backlog", "Advisor sync backlog"),
+];
+
 fn settings(value: &Value) -> ui::Kv<()> {
     let task = &value["task"];
     let sources = &value["configuration_sources"];
@@ -911,6 +922,15 @@ fn settings(value: &Value) -> ui::Kv<()> {
             "Advisor effort",
             sourced_value(advisor_effort, advisor_effort_source),
         );
+    for (key, label) in ADVISOR_OPTIONS {
+        let text = match &task[key] {
+            Value::Null => OMP_DEFAULT.to_owned(),
+            Value::Bool(true) => "On".into(),
+            Value::Bool(false) => "Off".into(),
+            _ => field(task, key),
+        };
+        settings = settings.item(label, sourced(key, text));
+    }
 
     let reschedule = &task["reschedule"];
     let label = if reschedule.is_object() { "On" } else { "Off" };
@@ -1763,13 +1783,13 @@ mod tests {
         let config = dir.path().join("config.toml");
         std::fs::write(
             &config,
-            "[defaults]\nrepo = '/tmp'\nbase_branch = 'main'\ntimeout = '2h'\nmax_unchecked = '2d'\n",
+            "[defaults]\nrepo = '/tmp'\nbase_branch = 'main'\ntimeout = '2h'\nmax_unchecked = '2d'\nadvisor_review_interval = 5\n",
         )
         .unwrap();
         std::fs::create_dir(dir.path().join("tasks")).unwrap();
         std::fs::write(
             dir.path().join("tasks/reviews.toml"),
-            "[defaults]\ntimeout = '30m'\n[tasks.review]\nbase_branch = 'stable'\nprompt = 'Check reports'\nrrule = 'FREQ=DAILY'\ndtstart = '2030-04-07T09:00:00'\nmax_start_delay = '90s'\n",
+            "[defaults]\ntimeout = '30m'\n[tasks.review]\nbase_branch = 'stable'\nprompt = 'Check reports'\nrrule = 'FREQ=DAILY'\ndtstart = '2030-04-07T09:00:00'\nmax_start_delay = '90s'\nadvisor_enabled = false\n",
         ).unwrap();
         let paths = Paths::new(Some(config), Some(dir.path().to_owned())).unwrap();
         let value = load_dashboard(&paths, "review").await.unwrap();
@@ -1799,6 +1819,13 @@ mod tests {
             ("Max unchecked", "2d", "config.toml:5 (main defaults)"),
             ("Timezone", "Asia/Tokyo", "reveil built-in"),
             ("Model", "omp default", "omp settings"),
+            ("Advisor enabled", "Off", "tasks/reviews.toml:9 (task)"),
+            (
+                "Advisor review interval",
+                "5",
+                "config.toml:6 (main defaults)",
+            ),
+            ("Advisor review mode", "omp default", "omp settings"),
         ] {
             assert!(
                 text.lines().any(|line| line.contains(label)

@@ -259,7 +259,7 @@ impl Action {
                                 changes.push(Change::new(
                                     format!("{name} version"),
                                     first.map_or_else(|| "Unknown".into(), version),
-                                    version(last),
+                                    last.map_or_else(|| "Unknown".into(), version),
                                 ));
                             }
                         }

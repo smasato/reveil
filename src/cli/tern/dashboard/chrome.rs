@@ -949,6 +949,11 @@ fn preview_details(preview: &Value) -> ui::Col<()> {
                 field(preview, "max_concurrent")
             ),
         );
+    for (key, label) in detail::ADVISOR_OPTIONS {
+        if !preview[key].is_null() {
+            info = info.item(label, field(preview, key));
+        }
+    }
     if let Some(max_preflight) = preview["max_preflight_concurrent"]
         .as_u64()
         .filter(|&limit| limit > 0)

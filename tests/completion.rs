@@ -436,6 +436,10 @@ fn set_suggests_editable_fields_and_only_values_of_the_selected_field() {
         path,
         "reveil config set defaults ",
         &[
+            "advisor_enabled",
+            "advisor_review_interval",
+            "advisor_review_mode",
+            "advisor_sync_backlog",
             "base_branch",
             "base_remote",
             "follow_up",
@@ -455,6 +459,10 @@ fn set_suggests_editable_fields_and_only_values_of_the_selected_field() {
         path,
         "reveil task set nightly ",
         &[
+            "advisor_enabled",
+            "advisor_review_interval",
+            "advisor_review_mode",
+            "advisor_sync_backlog",
             "base_branch",
             "base_remote",
             "description",
@@ -481,6 +489,21 @@ fn set_suggests_editable_fields_and_only_values_of_the_selected_field() {
         &["base_branch", "base_remote"],
     );
     assert_choices(path, "reveil task set x enabled ", &["false", "true"]);
+    assert_choices(
+        path,
+        "reveil task set x advisor_enabled ",
+        &["false", "true"],
+    );
+    assert_choices(
+        path,
+        "reveil task set x advisor_enabled true advisor_review_mode ",
+        &["agent-end", "turn"],
+    );
+    assert_choices(
+        path,
+        "reveil config set defaults advisor_sync_backlog ",
+        &["1", "3", "5", "off", "strict"],
+    );
     assert_choices(path, "reveil task set x follow_up ", &["false", "true"]);
     assert_choices(path, "reveil config set defaults follow_up t", &["true"]);
     assert_choices(path, "reveil config set defaults reschedule t", &["true"]);

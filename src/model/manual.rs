@@ -81,6 +81,22 @@ impl Task {
             ),
             if self.follow_up { b"follow_up" } else { b"" },
         );
+        // Keep saved checks and follow-ups comparable for tasks inheriting omp settings.
+        let existing = if self.has_advisor_overrides() {
+            digest(
+                &(
+                    "advisor",
+                    existing,
+                    self.advisor_enabled,
+                    self.advisor_review_mode,
+                    self.advisor_review_interval,
+                    self.advisor_sync_backlog,
+                ),
+                &[],
+            )
+        } else {
+            existing
+        };
         let existing = match &self.fallback_chains {
             Some(chains) => digest(&("fallback_chains", existing, chains), &[]),
             None => existing,
@@ -109,6 +125,18 @@ impl Task {
         field!("model", &self.model);
         field!("thinking", &self.thinking);
         field!("advisor_model", &self.advisor_model);
+        if let Some(enabled) = self.advisor_enabled {
+            field!("advisor_enabled", &enabled);
+        }
+        if let Some(mode) = self.advisor_review_mode {
+            field!("advisor_review_mode", &mode);
+        }
+        if let Some(interval) = self.advisor_review_interval {
+            field!("advisor_review_interval", &interval);
+        }
+        if let Some(backlog) = self.advisor_sync_backlog {
+            field!("advisor_sync_backlog", &backlog);
+        }
         field!("fallback_chains", &self.fallback_chains);
         field!("probe", &self.probe);
         field!("preflight", &self.preflight);
@@ -133,15 +161,31 @@ impl ManualGuard {
     pub(crate) fn changes<'a>(
         &'a self,
         current: &'a Self,
-    ) -> impl Iterator<Item = (&'a str, Option<&'a str>, &'a str)> {
-        current.0.iter().filter_map(|(name, digest)| {
-            let before = self.0.get(name);
-            (before != Some(digest)).then_some((
-                name.as_str(),
-                before.map(String::as_str),
-                digest.as_str(),
-            ))
-        })
+    ) -> impl Iterator<Item = (&'a str, Option<&'a str>, Option<&'a str>)> {
+        // Unset advisor overrides have no entry, including in guards saved
+        // before these settings existed. Report removals by known names only.
+        let removed = [
+            "advisor_enabled",
+            "advisor_review_mode",
+            "advisor_review_interval",
+            "advisor_sync_backlog",
+        ]
+        .into_iter()
+        .filter(|name| !current.0.contains_key(*name) && self.0.contains_key(*name));
+        current
+            .0
+            .keys()
+            .map(String::as_str)
+            .chain(removed)
+            .filter_map(|name| {
+                let before = self.0.get(name);
+                let after = current.0.get(name);
+                (before != after).then_some((
+                    name,
+                    before.map(String::as_str),
+                    after.map(String::as_str),
+                ))
+            })
     }
 
     pub(crate) fn check(&self, current: &Self) -> Result<(), CommandError> {

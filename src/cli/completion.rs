@@ -442,6 +442,10 @@ pub(super) fn fields<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
                 "max_unchecked" => "Maximum time without a completed check",
                 "model" => "omp model",
                 "thinking" => "omp thinking level",
+                "advisor_enabled" => "Enable omp advisor reviews",
+                "advisor_review_mode" => "When the advisor reviews the main agent",
+                "advisor_review_interval" => "Review every Nth eligible update",
+                "advisor_sync_backlog" => "When to wait for pending advisor reviews",
                 "reschedule" => "Allow agent rescheduling",
                 "reschedule_min" => "Minimum reschedule delay",
                 "reschedule_max" => "Maximum reschedule delay",
@@ -477,7 +481,18 @@ pub(super) fn values<P>(partial: &P, ctx: &CompleteCtx<'_>) -> Candidates {
     }
     match input.field {
         "thinking" => thinking(partial, ctx),
-        "enabled" | "reschedule" | "follow_up" => vec![
+        "advisor_review_mode" => vec![
+            Candidate::described("turn", "Count every turn, including tool calls"),
+            Candidate::described("agent-end", "Count only final yields"),
+        ],
+        "advisor_sync_backlog" => vec![
+            Candidate::described("off", "Never wait for reviews"),
+            Candidate::described("1", "Wait up to 30s at 1 pending review"),
+            Candidate::described("3", "Wait up to 30s at 3 pending reviews"),
+            Candidate::described("5", "Wait up to 30s at 5 pending reviews"),
+            Candidate::described("strict", "Wait for scheduled reviews without a time limit"),
+        ],
+        "enabled" | "reschedule" | "follow_up" | "advisor_enabled" => vec![
             Candidate::described("true", "Enable"),
             Candidate::described("false", "Disable"),
         ],

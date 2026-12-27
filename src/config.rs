@@ -23,6 +23,10 @@
 //! # model / "thinking" optional; omission means omp native inheritance
 //! # advisor_model = "anthropic/claude-opus-5-5:high" sets omp's advisor role
 //! # for the run (file-only, like preflight)
+//! # advisor_enabled = true
+//! # advisor_review_mode = "turn"  # turn or agent-end
+//! # advisor_review_interval = 5   # every fifth eligible update
+//! # advisor_sync_backlog = "off"  # off, 1, 3, 5, or strict
 //! # fallback_chains = { "openai-codex/*" = ["anthropic/claude-opus-5-5:high"] }
 //! # reschedule = true lets the agent choose the next run, within
 //! # reschedule_min (default 15m) and reschedule_max (default 7d)
@@ -87,7 +91,10 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use crate::model::delegation::{Link, Placement, Policy};
-use crate::model::{Budget, CommandError, ErrorCode, ModelSettings, Reschedule, Settings, Task};
+use crate::model::{
+    AdvisorReviewMode, AdvisorSyncBacklog, Budget, CommandError, ErrorCode, ModelSettings,
+    Reschedule, Settings, Task,
+};
 use crate::usage::{Pull, UsagePolicy, WindowPolicy};
 use explain::{IncludedSnippet, PromptPartKind, Scope, Trace};
 
@@ -130,6 +137,10 @@ pub(crate) const COMMON_FIELDS: &[&str] = &[
     "max_unchecked",
     "model",
     "thinking",
+    "advisor_enabled",
+    "advisor_review_mode",
+    "advisor_review_interval",
+    "advisor_sync_backlog",
     "reschedule",
     "reschedule_min",
     "reschedule_max",
@@ -159,6 +170,10 @@ pub(crate) const TASK_FIELDS: &[&str] = &[
     "max_unchecked",
     "model",
     "thinking",
+    "advisor_enabled",
+    "advisor_review_mode",
+    "advisor_review_interval",
+    "advisor_sync_backlog",
     "reschedule",
     "reschedule_min",
     "reschedule_max",
@@ -266,6 +281,22 @@ enum RawDuration {
     Seconds(i64),
 }
 
+/// omp counts eligible updates using JavaScript safe integers.
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "i64")]
+struct ReviewInterval(u64);
+
+impl TryFrom<i64> for ReviewInterval {
+    type Error = &'static str;
+
+    fn try_from(value: i64) -> Result<Self, Self::Error> {
+        if !(1..=9_007_199_254_740_991).contains(&value) {
+            return Err("advisor_review_interval must be between 1 and 9007199254740991");
+        }
+        Ok(Self(value as u64))
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDefaults {
@@ -281,6 +312,10 @@ struct RawDefaults {
     model: Option<String>,
     thinking: Option<String>,
     advisor_model: Option<String>,
+    advisor_enabled: Option<bool>,
+    advisor_review_mode: Option<AdvisorReviewMode>,
+    advisor_review_interval: Option<ReviewInterval>,
+    advisor_sync_backlog: Option<AdvisorSyncBacklog>,
     fallback_chains: Option<BTreeMap<String, Vec<String>>>,
     probe: Option<Vec<String>>,
     preflight: Option<Vec<String>>,
@@ -329,6 +364,10 @@ struct RawTask {
     model: Option<String>,
     thinking: Option<String>,
     advisor_model: Option<String>,
+    advisor_enabled: Option<bool>,
+    advisor_review_mode: Option<AdvisorReviewMode>,
+    advisor_review_interval: Option<ReviewInterval>,
+    advisor_sync_backlog: Option<AdvisorSyncBacklog>,
     fallback_chains: Option<BTreeMap<String, Vec<String>>>,
     probe: Option<Vec<String>>,
     preflight: Option<Vec<String>>,
@@ -1316,6 +1355,10 @@ fn build_task(
         model,
         thinking,
         advisor_model,
+        advisor_enabled: pick!(advisor_enabled, Omp).copied(),
+        advisor_review_mode: pick!(advisor_review_mode, Omp).copied(),
+        advisor_review_interval: pick!(advisor_review_interval, Omp).map(|n| n.0),
+        advisor_sync_backlog: pick!(advisor_sync_backlog, Omp).copied(),
         fallback_chains,
         rrule,
         dtstart,
@@ -1536,10 +1579,7 @@ max_concurrent = 2
 max_preflight_concurrent = 2
 tern_session = "reveil"
 
-# Shared task defaults. Only these fields may live here:
-# repo / base_remote / base_branch / timezone / timeout / max_start_delay /
-# max_unchecked / model / thinking / reschedule / reschedule_min /
-# reschedule_max / follow_up
+# Shared task defaults. Each task can override these fields independently.
 [defaults]
 # repo = "~/src/example"
 # base_branch = "main"          # required per task, here or in the task
@@ -1550,6 +1590,10 @@ timeout = "2h"
 # max_unchecked = "48h"        # omit to disable overdue-check alerts
 # model = "claude-opus-4.1"     # omit to inherit normal omp settings
 # thinking = "medium"           # off|minimal|low|medium|high|xhigh|max|auto
+# advisor_enabled = true        # omit to inherit omp's advisor settings
+# advisor_review_mode = "turn"  # turn|agent-end
+# advisor_review_interval = 5   # review every fifth eligible update
+# advisor_sync_backlog = "off"  # "off"|"1"|"3"|"5"|"strict"
 
 # Per-task overrides under [tasks.<id>]. Task-local-only fields:
 # description / prompt / enabled / rrule / dtstart
@@ -1711,7 +1755,14 @@ fn scalar_item(scope_label: &str, field: &str, value: &str) -> Result<Option<tom
 
     let optional = matches!(
         field,
-        "model" | "thinking" | "max_start_delay" | "max_unchecked"
+        "model"
+            | "thinking"
+            | "max_start_delay"
+            | "max_unchecked"
+            | "advisor_enabled"
+            | "advisor_review_mode"
+            | "advisor_review_interval"
+            | "advisor_sync_backlog"
     );
     if value.is_empty() {
         return if optional {
@@ -1722,7 +1773,7 @@ fn scalar_item(scope_label: &str, field: &str, value: &str) -> Result<Option<tom
     }
 
     let item = match field {
-        "enabled" | "reschedule" | "follow_up" => {
+        "enabled" | "reschedule" | "follow_up" | "advisor_enabled" => {
             let b = match value {
                 "true" => true,
                 "false" => false,
@@ -1734,12 +1785,13 @@ fn scalar_item(scope_label: &str, field: &str, value: &str) -> Result<Option<tom
             };
             Item::Value(Value::from(b))
         }
-        "max_concurrent" => {
-            let n: i64 = value.trim().parse().map_err(|_| {
-                eyre!("{scope_label}.max_concurrent must be an integer, got '{value}'")
-            })?;
+        "max_concurrent" | "advisor_review_interval" => {
+            let n: i64 = value
+                .trim()
+                .parse()
+                .map_err(|_| eyre!("{scope_label}.{field} must be an integer, got '{value}'"))?;
             if n < 1 {
-                return Err(eyre!("{scope_label}.max_concurrent must be >= 1, got {n}"));
+                return Err(eyre!("{scope_label}.{field} must be >= 1, got {n}"));
             }
             Item::Value(Value::from(n))
         }
@@ -1791,7 +1843,7 @@ fn scalar_item(scope_label: &str, field: &str, value: &str) -> Result<Option<tom
             }
             Item::Value(Value::from(value))
         }
-        // tern_session, base_remote, base_branch, model, description, prompt
+        // String fields, including advisor enums checked on merged config load.
         _ => {
             check_nonempty(&format!("{scope_label}.{field}"), value)?;
             Item::Value(Value::from(value))
@@ -1889,10 +1941,9 @@ fn table_for_write<'a>(
 ///
 /// `scope` is `settings`, `defaults`, or `task` (`tasks` accepted). `task_id`
 /// must be `Some` exactly for the `task` scope. `value` is a typed scalar
-/// spelling (bool/integer/duration/IANA tz/etc.); an empty `value` removes
-/// `model`, `thinking`, `max_start_delay` or `max_unchecked`, falling back
-/// to any inherited value. Unknown fields and scopes are rejected before
-/// any write.
+/// spelling (bool/integer/duration/IANA tz/etc.). An empty `value` removes
+/// an optional model, advisor, or scheduling override to restore inheritance.
+/// Unknown fields and scopes are rejected before any write.
 pub fn set_value(
     path: &Path,
     scope: &str,
@@ -3292,6 +3343,85 @@ dtstart = "2025-01-01T09:00:00"
         );
         assert_eq!(config.sources["a"], path);
         assert_eq!(config.sources["b"], deps);
+    }
+
+    #[test]
+    fn advisor_overrides_inherit_per_field_and_clear_back_to_omp() {
+        let dir = dir();
+        let path = base_file(dir.path());
+        set_value(&path, "defaults", None, "advisor_enabled", "true").unwrap();
+        set_value(&path, "defaults", None, "advisor_review_interval", "5").unwrap();
+        task_file_at(
+            dir.path(),
+            "reviews.toml",
+            r#"
+[defaults]
+advisor_review_mode = "turn"
+advisor_review_interval = 3
+advisor_sync_backlog = "strict"
+
+[tasks.review]
+prompt = "Review"
+rrule = "FREQ=DAILY"
+dtstart = "2025-01-01T08:00:00"
+advisor_enabled = false
+advisor_sync_backlog = "off"
+"#,
+        );
+        let config = load(&path).unwrap();
+        let task = &config.tasks["review"];
+        assert_eq!(task.advisor_enabled, Some(false));
+        assert_eq!(task.advisor_review_mode, Some(AdvisorReviewMode::Turn));
+        assert_eq!(task.advisor_review_interval, Some(3));
+        assert_eq!(task.advisor_sync_backlog, Some(AdvisorSyncBacklog::Off));
+        assert_eq!(config.tasks["a"].advisor_review_interval, Some(5));
+        assert_eq!(config.tasks["a"].advisor_review_mode, None);
+
+        set_values(
+            &path,
+            "task",
+            Some("review"),
+            &[("advisor_enabled", ""), ("advisor_sync_backlog", "")],
+        )
+        .unwrap();
+        let config = load(&path).unwrap();
+        let task = &config.tasks["review"];
+        assert_eq!(task.advisor_enabled, Some(true));
+        assert_eq!(task.advisor_sync_backlog, Some(AdvisorSyncBacklog::Strict));
+        set_value(&path, "defaults", None, "advisor_enabled", "").unwrap();
+        assert_eq!(load(&path).unwrap().tasks["review"].advisor_enabled, None);
+    }
+
+    #[test]
+    fn invalid_advisor_values_reject_unused_defaults_but_isolate_bad_tasks() {
+        let dir = dir();
+        let path = base_file(dir.path());
+        let valid = std::fs::read_to_string(&path).unwrap();
+        for bad in [
+            "advisor_enabled = 'false'",
+            "advisor_review_mode = 'session'",
+            "advisor_review_interval = 0",
+            "advisor_review_interval = -1",
+            "advisor_review_interval = 1.5",
+            "advisor_review_interval = 9007199254740992",
+            "advisor_sync_backlog = '2'",
+        ] {
+            assert!(parse(&format!("[defaults]\n{bad}")).is_err(), "{bad}");
+            std::fs::write(&path, format!("{valid}\n{bad}")).unwrap();
+            let (config, errors) = load_for_scheduler(&path).unwrap();
+            assert!(!config.tasks.contains_key("a"), "{bad}");
+            assert!(errors.contains_key("a"), "{bad}");
+        }
+        for backlog in ["1", "3", "5"] {
+            let input = format!(
+                "{valid}\nadvisor_review_interval = 9007199254740991\nadvisor_sync_backlog = '{backlog}'"
+            );
+            let config = parse(&input).unwrap();
+            assert_eq!(
+                config.tasks["a"].advisor_review_interval,
+                Some(9_007_199_254_740_991)
+            );
+        }
     }
 
     #[test]

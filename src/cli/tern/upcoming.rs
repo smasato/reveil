@@ -683,7 +683,11 @@ impl Upcoming {
                     task: id.to_owned(),
                     at,
                     model: model_label(task.model.as_deref(), task.thinking.as_deref()),
-                    advisor: model_label(task.advisor_model.as_deref(), None),
+                    advisor: if task.advisor_enabled == Some(false) {
+                        "Off".into()
+                    } else {
+                        model_label(task.advisor_model.as_deref(), None)
+                    },
                     origin: replacement.map_or(Origin::Regular, |value| {
                         Origin::of(value.source_run.as_deref(), value.usage_deferred)
                     }),

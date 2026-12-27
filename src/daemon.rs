@@ -4860,10 +4860,9 @@ fn file_stamp(path: &Path) -> Result<Option<String>> {
 
 /// omp config overlay for one run: never auto-resume, never wait on `ask`,
 /// run the advisor on the standard service tier (a faster tier spends the
-/// advisor's usage limit several times faster), when the task sets one, the
-/// advisor role's model, and the extension that reports the conversation to
-/// reveil. Strings are written as JSON strings, which YAML reads as the same
-/// scalars.
+/// advisor's usage limit several times faster), apply the task's advisor
+/// overrides, and load the extension that reports the conversation to reveil.
+/// JSON strings keep YAML from interpreting enum values like "1" as numbers.
 fn overlay_text(task: Option<&Task>, extension: &Path) -> String {
     let mut text = String::from("autoResume: false\nask:\n  timeout: 0\ntier:\n  advisor: none\n");
     // An unattended Tern tab cannot answer omp's reserve confirmation.
@@ -4877,6 +4876,23 @@ fn overlay_text(task: Option<&Task>, extension: &Path) -> String {
         text.push_str("modelRoles:\n  advisor: ");
         text.push_str(&serde_json::Value::from(model).to_string());
         text.push('\n');
+    }
+    if let Some(task) = task.filter(|task| task.has_advisor_overrides()) {
+        use std::fmt::Write as _;
+
+        text.push_str("advisor:\n");
+        if let Some(enabled) = task.advisor_enabled {
+            writeln!(text, "  enabled: {enabled}").unwrap();
+        }
+        if let Some(mode) = task.advisor_review_mode {
+            writeln!(text, "  reviewMode: {}", json!(mode)).unwrap();
+        }
+        if let Some(interval) = task.advisor_review_interval {
+            writeln!(text, "  reviewInterval: {interval}").unwrap();
+        }
+        if let Some(backlog) = task.advisor_sync_backlog {
+            writeln!(text, "  syncBacklog: {}", json!(backlog)).unwrap();
+        }
     }
     text.push_str("extensions:\n  - ");
     text.push_str(&serde_json::Value::from(extension.to_string_lossy()).to_string());
