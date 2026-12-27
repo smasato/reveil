@@ -35,6 +35,10 @@ const SLUG_LIMIT: usize = 40;
 const MAX_CANDIDATES: u32 = 100;
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(600);
 const CLEANUP_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Lines of wt's output quoted when it cannot create a worktree. wt ends with
+/// the failed hook and a retry hint; the line above them is the hook's own
+/// error. Few lines, because suspension reasons keep only a summary's start.
+const SETUP_ERROR_LINES: usize = 3;
 /// Pause before the single retry of a failed base fetch.
 const FETCH_RETRY_DELAY: Duration = Duration::from_secs(10);
 
@@ -333,28 +337,31 @@ where
     let Some(branch) = branch else {
         bail!("no free work branch name after {MAX_CANDIDATES} candidates");
     };
-    let status = run(
+    let (command, sink) = logged_command(
         &tools.wt,
         &[
-            "switch".as_ref(),
-            "--create".as_ref(),
-            branch.as_ref(),
-            "--base".as_ref(),
-            revision.as_ref(),
-            "--no-cd".as_ref(),
-            "--format".as_ref(),
-            "json".as_ref(),
+            "switch",
+            "--create",
+            branch.as_str(),
+            "--base",
+            revision,
+            "--no-cd",
+            "--format",
+            "json",
         ],
         repo,
         files.log,
-        Some(files.wt_output),
-    )
-    .await?;
+    )?;
+    let start = sink.metadata()?.len();
+    let status = wait_logged(command, sink, &tools.wt, Some(files.wt_output)).await?;
     if !status.success() {
-        bail!(
-            "wt switch --create {branch} failed ({status}); unapproved hooks need `wt config approvals add`. See {}",
-            files.log.display()
-        );
+        let mut reason = format!("wt switch --create {branch} failed ({status})");
+        let tail = crate::preflight::output_tail(files.log, start, SETUP_ERROR_LINES)?;
+        if !tail.is_empty() {
+            reason.push_str(": ");
+            reason.push_str(&tail);
+        }
+        bail!("{reason}; see {}", files.log.display());
     }
     #[derive(Deserialize)]
     struct Switched {
@@ -1427,9 +1434,64 @@ esac
             .await
             .err()
             .unwrap();
-        assert!(format!("{error:#}").contains("wt switch"), "{error:#}");
-        let log = std::fs::read_to_string(root.path().join("review.log")).unwrap();
-        assert!(log.contains("Cannot prompt for approval"), "{log}");
+        assert_eq!(
+            format!("{error:#}"),
+            format!(
+                "wt switch --create omp/1-review failed (exit status: 1): Cannot prompt for approval in non-interactive environment; see {}",
+                root.path().join("review.log").display()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_wt_hook_is_reported_by_its_own_error() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let wt = root.path().join("wt-hook-fail");
+        std::fs::write(
+            &wt,
+            "#!/bin/sh\ncat >&2 <<'END'\nRunning pre-start project:install\n  mise run install\nsh: mise: command not found\n✗ pre-start project:install failed (exit code 127)\n↳ To retry setup, run wt hook pre-start\nEND\nexit 4\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&wt, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let taken = RefCell::new(HashSet::new());
+        let error = prepare_in(root.path(), &repo, &tools(wt), "review", 1, &taken)
+            .await
+            .err()
+            .unwrap();
+        let message = format!("{error:#}");
+        assert!(
+            message.starts_with(
+                "wt switch --create omp/1-review failed (exit status: 4): sh: mise: command not found / ✗ pre-start project:install failed (exit code 127) / "
+            ),
+            "{message}"
+        );
+        assert!(!message.contains("approvals"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn silent_wt_failure_still_names_its_status_and_log() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = repo_with_origin(root.path());
+        let taken = RefCell::new(HashSet::new());
+        let error = prepare_in(
+            root.path(),
+            &repo,
+            &tools("/usr/bin/false".into()),
+            "review",
+            1,
+            &taken,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(
+            format!("{error:#}"),
+            format!(
+                "wt switch --create omp/1-review failed (exit status: 1); see {}",
+                root.path().join("review.log").display()
+            )
+        );
     }
 
     fn link_prepared<'a>(repo: &'a Path, prepared: &'a Prepared) -> Cleanup<'a> {

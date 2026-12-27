@@ -264,7 +264,7 @@ impl<'a> Checks<'a> {
             let failure = match status {
                 Some(status) => match status.code() {
                     Some(NOTHING_TO_DO) => {
-                        let tail = output_tail(log, start)?;
+                        let tail = output_tail(log, start, usize::MAX)?;
                         return Ok(Some(Stop::NothingToDo(if tail.is_empty() {
                             format!("preflight `{command}` reported nothing to do")
                         } else {
@@ -281,7 +281,7 @@ impl<'a> Checks<'a> {
                 None => Some(format!("timed out after {}s", timeout.as_secs())),
             };
             if let Some(reason) = failure {
-                let tail = output_tail(log, start)?;
+                let tail = output_tail(log, start, usize::MAX)?;
                 let mut summary = format!("preflight `{command}` {reason}");
                 if !tail.is_empty() {
                     summary.push_str(": ");
@@ -599,20 +599,20 @@ pub(crate) async fn left_work(
 }
 
 /// Last characters of the output a command appended to `log` after `start`,
-/// on one line.
-fn output_tail(log: &Path, start: u64) -> Result<String> {
+/// from at most its last `max_lines` non-empty lines, on one line.
+pub(crate) fn output_tail(log: &Path, start: u64, max_lines: usize) -> Result<String> {
     let mut file = std::fs::File::open(log).wrap_err_with(|| format!("open {}", log.display()))?;
     file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     let text = String::from_utf8_lossy(&bytes);
-    let text = text
+    let lines = text
         .lines()
         .filter(|line| !line.starts_with('[') || !line.ends_with(']'))
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join(" / ");
+        .collect::<Vec<_>>();
+    let text = lines[lines.len().saturating_sub(max_lines)..].join(" / ");
     let count = text.chars().count();
     Ok(if count > OUTPUT_TAIL_CHARS {
         let tail: String = text.chars().skip(count - OUTPUT_TAIL_CHARS + 1).collect();
