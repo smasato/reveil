@@ -440,6 +440,7 @@ mod tests {
             interrupt_sent: false,
             manual: false,
             rescheduled: false,
+            polled: false,
             approval: None,
             preflight_key: None,
             worker_id: None,

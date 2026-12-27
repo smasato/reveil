@@ -6,7 +6,10 @@ mod estimate;
 mod forecast;
 mod scenario;
 
-use super::{EMPTY, Filters, calendar_time, layout, local_time, model_label, relative, time_cell};
+use super::{
+    EMPTY, Filters, calendar_time, format_duration, layout, local_time, model_label, relative,
+    tasks::Poll, time_cell,
+};
 use crate::cli::{plural, task_data};
 use crate::model::{CommandError, ErrorCode, Override, Task};
 use crate::store::timeline::LaunchHistory;
@@ -92,17 +95,25 @@ enum Mode {
     #[default]
     Schedule,
     Calendar,
+    Polls,
     Capacity,
     Waits,
 }
 
 impl Mode {
-    const ALL: [Self; 4] = [Self::Schedule, Self::Calendar, Self::Capacity, Self::Waits];
+    const ALL: [Self; 5] = [
+        Self::Schedule,
+        Self::Calendar,
+        Self::Polls,
+        Self::Capacity,
+        Self::Waits,
+    ];
 
     fn id(self) -> &'static str {
         match self {
             Self::Schedule => "schedule",
             Self::Calendar => "calendar",
+            Self::Polls => "polls",
             Self::Capacity => "capacity",
             Self::Waits => "waits",
         }
@@ -112,6 +123,7 @@ impl Mode {
         match self {
             Self::Schedule => "List",
             Self::Calendar => "Calendar",
+            Self::Polls => "Polls",
             Self::Capacity => "Capacity",
             Self::Waits => "Waits",
         }
@@ -380,12 +392,20 @@ impl Tally {
     }
 }
 
+struct PollPlan {
+    task: String,
+    interval: u64,
+    state: Option<Poll>,
+}
+
 #[derive(Default)]
 pub(super) struct Upcoming {
     pub rows: Vec<Occurrence>,
     pub errors: Vec<String>,
     mode: Mode,
     calendar: Option<Box<Calendar>>,
+    has_polls: bool,
+    polls: Vec<PollPlan>,
     range: Range,
     metric: Metric,
     /// Id of the time bucket the list is narrowed to; empty for all.
@@ -421,6 +441,9 @@ fn scan_task(
     after: DateTime<Utc>,
     mut visit: impl FnMut(DateTime<Utc>, bool) -> ControlFlow<()>,
 ) -> Result<()> {
+    if !task.has_schedule() {
+        return Ok(());
+    }
     let after = if let Some(change) = replacement.filter(|value| value.is_future_at(after)) {
         if visit(change.due_at, true).is_break() {
             return Ok(());
@@ -442,7 +465,7 @@ impl Upcoming {
         match self.mode {
             Mode::Schedule => !self.bucket.is_empty(),
             Mode::Capacity | Mode::Waits => !self.forecast_bucket.is_empty(),
-            Mode::Calendar => false,
+            Mode::Calendar | Mode::Polls => false,
         }
     }
 
@@ -450,7 +473,7 @@ impl Upcoming {
         match self.mode {
             Mode::Schedule => self.bucket.clear(),
             Mode::Capacity | Mode::Waits => self.forecast_bucket.clear(),
-            Mode::Calendar => (),
+            Mode::Calendar | Mode::Polls => (),
         }
     }
 
@@ -473,7 +496,7 @@ impl Upcoming {
             Mode::Schedule => json!({
                 "mode": mode, "range": range, "metric": self.metric.id(), "bucket": self.bucket,
             }),
-            Mode::Calendar => json!({ "mode": mode }),
+            Mode::Calendar | Mode::Polls => json!({ "mode": mode }),
             Mode::Capacity | Mode::Waits => json!({
                 "mode": mode, "range": range, "bucket": self.forecast_bucket,
             }),
@@ -493,7 +516,7 @@ impl Upcoming {
             Mode::Calendar if !self.calendar_available() => {
                 eyre::bail!("Calendar is unavailable in this Tern session");
             }
-            Mode::Calendar => (), // Calendar restores its own controls.
+            Mode::Calendar | Mode::Polls => (),
             Mode::Capacity | Mode::Waits => {
                 self.range = settings.range;
                 self.forecast_bucket = settings.bucket;
@@ -518,7 +541,45 @@ impl Upcoming {
     }
 
     pub(super) fn searchable(&self) -> bool {
-        matches!(self.mode, Mode::Schedule | Mode::Calendar)
+        matches!(self.mode, Mode::Schedule | Mode::Calendar | Mode::Polls)
+    }
+
+    pub(super) fn showing_polls(&self) -> bool {
+        self.mode == Mode::Polls
+    }
+
+    pub(super) fn update_polls(&mut self, config: &Config, status: &Value) {
+        self.polls.clear();
+        if !self.showing_polls() {
+            return;
+        }
+        self.polls.extend(
+            config
+                .tasks
+                .values()
+                .filter(|task| task.enabled)
+                .filter_map(|task| {
+                    Some(PollPlan {
+                        interval: task.poll_interval_secs?,
+                        task: task.id.clone(),
+                        state: Poll::load(status, &task.id),
+                    })
+                }),
+        );
+        self.polls.sort_by_key(|plan| {
+            let next = plan.state.as_ref().and_then(|state| state.next);
+            (next.is_none(), next)
+        });
+    }
+
+    fn visible_polls(&self, f: &Filters) -> impl Iterator<Item = &PollPlan> {
+        self.polls
+            .iter()
+            .filter(move |plan| f.matches([plan.task.as_str()]))
+    }
+
+    pub(super) fn poll_ids(&self, f: &Filters) -> impl Iterator<Item = &str> {
+        self.visible_polls(f).map(|plan| plan.task.as_str())
     }
 
     pub(super) fn enable_calendar(&mut self) {
@@ -555,6 +616,7 @@ impl Upcoming {
         Mode::ALL
             .into_iter()
             .filter(|mode| *mode != Mode::Calendar || self.calendar_available())
+            .filter(|mode| *mode != Mode::Polls || self.has_polls || self.showing_polls())
     }
 
     fn active_range(&self) -> Range {
@@ -586,6 +648,16 @@ impl Upcoming {
         overrides: &BTreeMap<String, Override>,
         now: DateTime<Utc>,
     ) {
+        self.has_polls = config
+            .tasks
+            .values()
+            .any(|task| task.poll_interval_secs.is_some());
+        if self.showing_polls() {
+            self.errors.clear();
+            self.forecast = None;
+            self.rows.clear();
+            return;
+        }
         let history = self
             .estimates
             .refresh(paths, config.tasks.keys().map(String::as_str), now);
@@ -710,7 +782,9 @@ impl Upcoming {
     /// Reconcile navigation after the dashboard changes the Schedule filters
     /// or reloads the occurrence list.
     pub(super) fn sync_filters(&mut self, f: &Filters) {
-        self.match_buckets(Some(f));
+        if !self.showing_polls() {
+            self.match_buckets(Some(f));
+        }
     }
 
     fn match_buckets(&mut self, f: Option<&Filters>) {
@@ -738,7 +812,11 @@ impl Upcoming {
         let chosen = self.buckets.position(&self.bucket);
         self.matching(f)
             .filter(move |row| chosen.is_none_or(|bucket| row.bucket == bucket))
-            .take(if self.searchable() { LISTED } else { 0 })
+            .take(if self.mode == Mode::Schedule {
+                LISTED
+            } else {
+                0
+            })
     }
 
     /// The totals of `rows` and of each time bucket.
@@ -1052,6 +1130,7 @@ impl Upcoming {
         }
         match (self.mode, &self.forecast) {
             (Mode::Schedule, _) => self.schedule_view(page, f, now),
+            (Mode::Polls, _) => self.poll_view(page, f, now),
             (Mode::Calendar, _) => self.calendar().unwrap().view(page, cols, now),
             (Mode::Capacity, Some(forecast)) => forecast.capacity(self, page, f),
             (Mode::Waits, Some(forecast)) => forecast.waits(self, page, f),
@@ -1061,6 +1140,56 @@ impl Upcoming {
                 "Use Refresh to try loading the forecast again.",
             )),
         }
+    }
+
+    fn poll_view(&self, page: ui::Col<()>, f: &Filters, now: DateTime<Utc>) -> ui::Col<()> {
+        let rows = self
+            .visible_polls(f)
+            .map(|plan| {
+                let row = TableRow::new(&plan.task)
+                    .menu("Open details")
+                    .cell("task", plan.task.as_str())
+                    .cell("interval", format_duration(plan.interval));
+                Poll::cells(row, plan.state.as_ref(), now, f.narrow)
+            })
+            .collect::<Vec<_>>();
+        let shown = rows.len();
+        let total = self.polls.len();
+        let page = f.toolbar(
+            page.child(
+                ui::text("Next checks only · No runs or costs forecast for polls")
+                    .tone(Tone::Muted),
+            ),
+            "Search polling tasks",
+            shown,
+            total,
+            None,
+            Vec::new(),
+        );
+        let table = ui::table()
+            .key("upcoming")
+            .selectable(true)
+            .selected(&f.selected)
+            .col(
+                Column::new("task", "Task")
+                    .priority(5.)
+                    .grow(1.)
+                    .truncate(ui::Truncate::End),
+            )
+            .col(Column::new("next_poll", "Next poll").priority(4.))
+            .col(Column::new("interval", "Poll interval").priority(2.))
+            .col(Column::new("last_poll", "Last poll").priority(1.))
+            .col(Column::new("poll_result", "Last poll result").priority(3.))
+            .rows(rows);
+        layout::results(
+            page,
+            f.table(table),
+            shown,
+            total,
+            "No enabled polling tasks",
+            "No matching polling tasks",
+            ui::Icon::Clock,
+        )
     }
 
     fn schedule_view(&self, page: ui::Col<()>, f: &Filters, now: DateTime<Utc>) -> ui::Col<()> {
@@ -1206,7 +1335,9 @@ impl Upcoming {
         if self.mode == mode || (mode == Mode::Calendar && !self.calendar_available()) {
             return Effect::None;
         }
-        if mode == Mode::Calendar || self.mode == Mode::Calendar {
+        if matches!(mode, Mode::Calendar | Mode::Polls)
+            || matches!(self.mode, Mode::Calendar | Mode::Polls)
+        {
             self.mode = mode;
             return Effect::Reload;
         }
@@ -1298,6 +1429,9 @@ impl Upcoming {
         if let Some(calendar) = self.calendar_mut() {
             return calendar.event(event);
         }
+        if self.showing_polls() {
+            return Effect::None;
+        }
         match event {
             Event::Select(select) => match select.id.rsplit('.').next() {
                 Some("range") => match Range::ALL
@@ -1354,6 +1488,9 @@ impl Upcoming {
         }
         if let Some(calendar) = self.calendar_mut() {
             return calendar.key(key);
+        }
+        if self.showing_polls() {
+            return Effect::None;
         }
         if key.is("t") {
             self.range = match self.active_range() {
@@ -1730,6 +1867,75 @@ mod tests {
         View::new()
             .main(schedule.view(ui::col(), f, now, 200))
             .plain(200)
+    }
+
+    #[test]
+    fn polls_are_not_occurrences_or_forecast_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let now = at("2026-12-01T00:00:00Z");
+        let config = crate::config::parse(
+            r#"
+            [defaults]
+            repo = "/tmp"
+            base_branch = "main"
+            timezone = "UTC"
+            [tasks.only]
+            enabled = true
+            prompt = "Work"
+            probe = ["check"]
+            poll_interval = "1m"
+            [tasks.both]
+            enabled = true
+            prompt = "Work"
+            probe = ["check"]
+            poll_interval = "5m"
+            dtstart = "2026-12-01T01:00:00"
+            rrule = "FREQ=DAILY;COUNT=1"
+        "#,
+        )
+        .unwrap();
+        let changes = BTreeMap::new();
+        let data = timeline(
+            &paths,
+            &config,
+            &changes,
+            now,
+            now + TimeDelta::days(1),
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(data["total"]["count"], 1);
+        assert_eq!(data["occurrences"][0]["task"], "both");
+        assert!(data["load"]["tasks"].get("only").is_none());
+        assert_eq!(data["errors"], json!([]));
+        let mut schedule = Upcoming::default();
+        schedule.reload(&paths, &config, &changes, now);
+        assert_eq!(
+            schedule.event(&select("schedule-modes", "polls")),
+            Effect::Reload
+        );
+        schedule.reload(&paths, &config, &changes, now);
+        schedule.update_polls(
+            &config,
+            &json!({"polling": {
+                "both": {"next_check_at":"2026-12-01T00:05:00Z"},
+                "only": {"next_check_at":"2026-12-01T00:01:00Z"}
+            }}),
+        );
+        let all = Filters::default();
+        assert_eq!(
+            schedule.poll_ids(&all).collect::<Vec<_>>(),
+            ["only", "both"]
+        );
+        assert_eq!(
+            schedule.poll_ids(&search("both")).collect::<Vec<_>>(),
+            ["both"]
+        );
+        assert!(schedule.visible(&all).next().is_none());
+        assert_eq!(schedule.key(&Key::named("t")), Effect::None);
+        assert!(plain(&schedule, &all, now).contains("Next poll"));
     }
 
     #[test]

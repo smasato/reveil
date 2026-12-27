@@ -42,6 +42,7 @@ mod lending;
 mod load;
 mod merged_pr;
 mod outbox;
+mod poll;
 mod queries;
 mod queue;
 mod report;
@@ -185,12 +186,22 @@ enum ScreenStopAudit {
     },
 }
 
+enum ScreenFor {
+    Queued(Option<FollowUp>),
+    Detect { interactive: bool },
+}
+
 enum ScreenOutcome {
     Passed(Box<Screened>),
     Stopped(preflight::Stop, Option<ScreenStopAudit>),
+    Inconclusive(String),
 }
 
 enum WorkerEvent {
+    PollFinished {
+        run_id: String,
+        outcome: Result<ScreenOutcome, String>,
+    },
     Candidates {
         run_id: String,
         scope: String,
@@ -412,6 +423,7 @@ pub async fn run(paths: Paths) -> Result<()> {
         workers: HashMap::new(),
         screen_workers: HashMap::new(),
         screenings: HashMap::new(),
+        polls: poll::Polls::default(),
         screened_revision_freshness: SCREENED_REVISION_FRESHNESS,
         worker_tx,
         observation_failed: false,
@@ -458,6 +470,10 @@ pub async fn run(paths: Paths) -> Result<()> {
                     let _ = reply.send(result.map_err(|error| CommandError::from_report(error, ErrorCode::DaemonRejected)));
                 }
                 Some(incoming) = requests_rx.recv() => {
+                    if let Command::Check { task_id } = incoming.command {
+                        engine.check_now(&task_id, incoming.reply);
+                        continue;
+                    }
                     if matches!(incoming.command, Command::TestNotification) {
                         if samples.is_empty() {
                             let tern = engine.tern();
@@ -477,6 +493,7 @@ pub async fn run(paths: Paths) -> Result<()> {
                     let wake = matches!(
                         event,
                         WorkerEvent::Screened { .. }
+                            | WorkerEvent::PollFinished { .. }
                             | WorkerEvent::ScreenStopped { .. }
                             | WorkerEvent::ScreenTimedOut { .. }
                             | WorkerEvent::ScreenFailed { .. }
@@ -522,6 +539,7 @@ pub async fn run(paths: Paths) -> Result<()> {
                     engine.refresh_budgets(Utc::now()).await?;
                     engine.pull_forward(Utc::now())?;
                     engine.dispatch().await?;
+                    engine.start_due_polls(Utc::now())?;
                 }
             }
         }
@@ -531,9 +549,11 @@ pub async fn run(paths: Paths) -> Result<()> {
     for worker in engine.workers.values() {
         worker.abort();
     }
-    for worker in engine.screen_workers.values() {
+    for (_, worker) in engine.screen_workers.drain() {
         worker.abort();
+        let _ = worker.await;
     }
+    engine.stop_polls();
     refuse_pending(&mut engine.query_rx).await;
     tokio::join!(
         stop_serving(server, stop_tx, requests_rx),
@@ -671,6 +691,7 @@ struct Engine {
     workers: HashMap<String, JoinHandle<()>>,
     screen_workers: HashMap<String, JoinHandle<()>>,
     screenings: HashMap<String, Screening>,
+    polls: poll::Polls,
     screened_revision_freshness: TimeDelta,
     worker_tx: mpsc::Sender<WorkerEvent>,
     /// A tracked session could not be observed, so even probing to start
@@ -759,6 +780,7 @@ impl Engine {
         }
         run.updated_at = Utc::now();
         self.store.save_event(run, reason, event)?;
+        self.observe_poll_task(run)?;
         if run.status != RunStatus::Queued {
             self.screenings.remove(&run.id);
             if let Some(worker) = self.screen_workers.remove(&run.id) {
@@ -842,6 +864,7 @@ impl Engine {
             }
             Err(error) => {
                 self.store.rollback_group()?;
+                self.polls.states = self.store.poll_states()?;
                 self.overrides = self
                     .store
                     .overrides()?
@@ -950,6 +973,9 @@ impl Engine {
                 .as_secs();
             if !task.enabled {
                 return Err("task is disabled".into());
+            }
+            if !task.has_schedule() {
+                return Err("a polling-only task has no schedule to change".into());
             }
             let bounds = task
                 .reschedule
@@ -1105,6 +1131,7 @@ impl Engine {
                 let previous_config = std::mem::replace(&mut self.config, Arc::new(next));
                 let was_invalid = self.config_error.take().is_some();
                 self.validate_overrides()?;
+                self.reconcile_polls(now)?;
                 self.store
                     .reconcile_context(&self.config.tasks, &self.task_config_errors)?;
                 let config = Arc::clone(&self.config);
@@ -1116,6 +1143,23 @@ impl Engine {
                             || old.dtstart != task.dtstart
                             || old.timezone != task.timezone
                     });
+                    if previous.is_some_and(Task::has_schedule)
+                        && !task.has_schedule()
+                        && let Some(run) = self.store.blocking(id, None)?
+                        && run.status == RunStatus::Queued
+                        && !run.manual
+                        && !run.polled
+                        && !self.is_queued_follow_up(&run)
+                    {
+                        self.finish_queued(
+                            run,
+                            RunStatus::Cancelled,
+                            now,
+                            "The task now polls for work without a schedule".into(),
+                            "queued occurrence cancelled after schedule removal",
+                            RunEvent::State,
+                        )?;
+                    }
                     if was_invalid || changed_schedule {
                         self.atomically(|engine| {
                             if task.enabled
@@ -1142,6 +1186,7 @@ impl Engine {
                         && config.tasks.get(id).is_none_or(|task| {
                             !task.enabled
                                 || previous.loop_limit != task.loop_limit
+                                || previous.poll_interval_secs != task.poll_interval_secs
                                 || previous.rrule != task.rrule
                                 || previous.dtstart != task.dtstart
                                 || previous.timezone != task.timezone
@@ -1176,6 +1221,7 @@ impl Engine {
             .collect();
         // The configuration may have changed while the daemon was stopped.
         self.validate_overrides()?;
+        self.reconcile_polls(Utc::now())?;
         self.store
             .reconcile_context(&self.config.tasks, &self.task_config_errors)?;
         self.restore_pulled(Utc::now())?;
@@ -1994,7 +2040,14 @@ impl Engine {
                 run.timeout_secs = task.timeout_secs;
                 run.summary = None;
                 let plan = ScreenPlan::for_task(task, config.settings.max_preflight_concurrent);
-                self.start_screening(run, task, plan, repo_guard, None, now)?;
+                self.start_screening(
+                    &mut run,
+                    task,
+                    plan,
+                    repo_guard,
+                    ScreenFor::Queued(None),
+                    now,
+                )?;
                 preflight_available -= 1;
                 continue;
             }
@@ -2034,7 +2087,14 @@ impl Engine {
                 let mut run = self.queue_check(task, &check)?;
                 run.repo = task.repo.clone();
                 run.timeout_secs = task.timeout_secs;
-                self.start_screening(run, task, plan, repo_guard, Some(check), now)?;
+                self.start_screening(
+                    &mut run,
+                    task,
+                    plan,
+                    repo_guard,
+                    ScreenFor::Queued(Some(check)),
+                    now,
+                )?;
                 preflight_available -= 1;
                 continue;
             }
@@ -2118,26 +2178,48 @@ impl Engine {
 
     fn start_screening(
         &mut self,
-        mut run: RunRecord,
+        run: &mut RunRecord,
         task: &Task,
         plan: ScreenPlan,
         repo_guard: OwnedMutexGuard<()>,
-        check: Option<FollowUp>,
+        purpose: ScreenFor,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        let deadline = self.screening_deadline(&run, task, check.as_ref(), now)?;
+        let detecting = matches!(purpose, ScreenFor::Detect { .. });
+        let (deadline, check, trigger) = match purpose {
+            ScreenFor::Detect { interactive } => {
+                // A poll has no queue start deadline. Leave time for the IPC reply.
+                let secs = if interactive {
+                    task.timeout_secs.min(110)
+                } else {
+                    task.timeout_secs
+                };
+                let limit = TimeDelta::try_seconds(secs.try_into()?)
+                    .and_then(|delta| now.checked_add_signed(delta))
+                    .ok_or_else(|| eyre!("poll deadline is outside supported dates"))?;
+                (limit, None, RunTrigger::Poll)
+            }
+            ScreenFor::Queued(check) => {
+                let deadline = self.screening_deadline(run, task, check.as_ref(), now)?;
+                let pulled = check.is_none()
+                    && !run.manual
+                    && !run.rescheduled
+                    && !run.polled
+                    && self.store.was_pulled(&run.id)?;
+                let trigger = RunTrigger::from_launch(run, pulled, check.is_some());
+                run.worker_id.clone_from(&self.config.settings.worker_id);
+                self.persist_event(
+                    run,
+                    "running preflight screening before reserving an execution slot",
+                    RunEvent::ProbeStarted,
+                )?;
+                (deadline, check, trigger)
+            }
+        };
+        let memory = self.store.task_memory(task)?;
         let directory = self.paths.run_dir(&run.id);
         private_dir(&directory)?;
-        let memory = self.store.task_memory(task)?;
-        let pulled =
-            check.is_none() && !run.manual && !run.rescheduled && self.store.was_pulled(&run.id)?;
-        // The checks run here; a passed run may still go to another worker.
-        run.worker_id.clone_from(&self.config.settings.worker_id);
-        self.persist_event(
-            &mut run,
-            "running preflight screening before reserving an execution slot",
-            RunEvent::ProbeStarted,
-        )?;
+        let task_id = task.id.clone();
         let check_expires = check.as_ref().map(|check| check.expires_at);
         let id = run.id.clone();
         self.screenings.insert(
@@ -2157,12 +2239,12 @@ impl Engine {
             tokio::spawn(async move {
                 let mut repo_guard = Some(repo_guard);
                 let timed = tokio::time::timeout(timeout, async {
-                    let task = &config.tasks[&run.task_id];
+                    let task = &config.tasks[&task_id];
                     let log = directory.join("setup.log");
                     let mut checks = preflight::Checks::prepare(
                         task,
                         &id,
-                        RunTrigger::from_launch(&run, pulled, check.is_some()),
+                        trigger,
                         check.as_ref(),
                         &directory,
                         memory.as_ref(),
@@ -2171,7 +2253,7 @@ impl Engine {
                         && let Some(stop) = checks
                             .run(
                                 &task.probe,
-                                &run.repo,
+                                &task.repo,
                                 &directory.join("probe.log"),
                                 preflight::COMMAND_TIMEOUT,
                             )
@@ -2184,7 +2266,7 @@ impl Engine {
                         && let Some(stop) = checks
                             .run(
                                 &task.preflight,
-                                &run.repo,
+                                &task.repo,
                                 &directory.join("preflight.log"),
                                 preflight::COMMAND_TIMEOUT,
                             )
@@ -2194,9 +2276,15 @@ impl Engine {
                     {
                         return Ok(ScreenOutcome::Stopped(stop, None));
                     }
+                    if detecting && checks.inconclusive() {
+                        return Ok(ScreenOutcome::Inconclusive(format!(
+                            "a check exited with status {}",
+                            preflight::INCONCLUSIVE
+                        )));
+                    }
                     let fetched = if plan.sources {
                         let base = worktree::Base {
-                            repo: &run.repo,
+                            repo: &task.repo,
                             remote: &task.base_remote,
                             branch: &task.base_branch,
                         };
@@ -2216,19 +2304,39 @@ impl Engine {
                         drop(repo_guard.take());
                         None
                     };
-                    if plan.compare
-                        && let Some((stop, audit)) = preview_compare(
-                            &sender,
-                            &id,
-                            task,
-                            &checks,
-                            fetched.as_ref().map(|f| f.sha.as_str()),
-                            &tools,
-                            &log,
-                        )
-                        .await?
-                    {
-                        return Ok(ScreenOutcome::Stopped(stop, audit));
+                    if plan.compare || detecting {
+                        let seen = checks.seen(fetched.is_some())?;
+                        if detecting {
+                            match &seen {
+                                preflight::Seen::Inconclusive(reason) => {
+                                    return Ok(ScreenOutcome::Inconclusive(reason.clone()));
+                                }
+                                preflight::Seen::Candidates { items, .. } if items.is_empty() => {
+                                    return Ok(ScreenOutcome::Stopped(
+                                        preflight::Stop::NothingToDo(
+                                            "No pending candidates".into(),
+                                        ),
+                                        None,
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                        if plan.compare
+                            && let Some((stop, audit)) = preview_compare(
+                                &sender,
+                                &id,
+                                task,
+                                detecting,
+                                seen,
+                                fetched.as_ref().map(|f| f.sha.as_str()),
+                                &tools,
+                                &log,
+                            )
+                            .await?
+                        {
+                            return Ok(ScreenOutcome::Stopped(stop, audit));
+                        }
                     }
                     let elapsed = (Utc::now() - now).max(TimeDelta::zero());
                     Ok::<_, eyre::Report>(ScreenOutcome::Passed(Box::new(Screened {
@@ -2243,30 +2351,46 @@ impl Engine {
                     })))
                 })
                 .await;
-                let event = match timed {
-                    Err(_) => WorkerEvent::ScreenTimedOut {
+                let event = if detecting {
+                    let outcome = match timed {
+                        Ok(result) => result.map_err(|err| format!("{err:#}")),
+                        Err(_) => Err(format!("poll exceeded its deadline of {deadline}")),
+                    };
+                    WorkerEvent::PollFinished {
                         run_id: id,
-                        started_at: now,
-                        summary: format!("preflight screening exceeded its deadline of {deadline}"),
-                    },
-                    Ok(Ok(ScreenOutcome::Passed(result))) => {
-                        WorkerEvent::Screened { run_id: id, result }
+                        outcome,
                     }
-                    Ok(Ok(ScreenOutcome::Stopped(stop, audit))) => WorkerEvent::ScreenStopped {
-                        run_id: id,
-                        stop,
-                        started_at: now,
-                        audit,
-                    },
-                    Ok(Err(error)) => WorkerEvent::ScreenFailed {
-                        run_id: id,
-                        started_at: now,
-                        scope: error
-                            .downcast_ref::<Scope>()
-                            .copied()
-                            .unwrap_or(Scope::Global),
-                        error: format!("{error:#}"),
-                    },
+                } else {
+                    match timed {
+                        Ok(Ok(ScreenOutcome::Inconclusive(_))) => {
+                            unreachable!("only polls stop on an inconclusive check")
+                        }
+                        Err(_) => WorkerEvent::ScreenTimedOut {
+                            run_id: id,
+                            started_at: now,
+                            summary: format!(
+                                "preflight screening exceeded its deadline of {deadline}"
+                            ),
+                        },
+                        Ok(Ok(ScreenOutcome::Passed(result))) => {
+                            WorkerEvent::Screened { run_id: id, result }
+                        }
+                        Ok(Ok(ScreenOutcome::Stopped(stop, audit))) => WorkerEvent::ScreenStopped {
+                            run_id: id,
+                            stop,
+                            started_at: now,
+                            audit,
+                        },
+                        Ok(Err(error)) => WorkerEvent::ScreenFailed {
+                            run_id: id,
+                            started_at: now,
+                            scope: error
+                                .downcast_ref::<Scope>()
+                                .copied()
+                                .unwrap_or(Scope::Global),
+                            error: format!("{error:#}"),
+                        },
+                    }
                 };
                 let _ = sender.send(event).await;
             }),
@@ -2330,6 +2454,9 @@ impl Engine {
         }
         if let Some(blocker) = self.store.blocking(&run.task_id, Some(&run.id))? {
             return Ok(Admission::Locked(blocker.id));
+        }
+        if run.polled && task.poll_interval_secs.is_none() {
+            return Ok(Admission::Suspended("Polling was disabled".into()));
         }
         if run.is_loop_continuation()
             && (self.overrides.contains_key(&task.id)
@@ -2398,7 +2525,7 @@ impl Engine {
                 .and_then(Screening::check_expires)
                 .is_some();
             if self.store.was_pulled(&run.id)?
-                || (task.usage_defer && (follow_up || run.is_loop_continuation()))
+                || (task.usage_defer && (follow_up || run.polled || run.is_loop_continuation()))
             {
                 return Ok(Some(Admission::Dropped(block)));
             }
@@ -2523,7 +2650,7 @@ impl Engine {
                         if let Some(stop) = checks
                             .run(
                                 &task.probe,
-                                &run.repo,
+                                &task.repo,
                                 &directory.join("probe.log"),
                                 preflight::COMMAND_TIMEOUT,
                             )
@@ -2540,7 +2667,7 @@ impl Engine {
                         if let Some(stop) = checks
                             .run(
                                 &task.preflight,
-                                &run.repo,
+                                &task.repo,
                                 &directory.join("preflight.log"),
                                 preflight::COMMAND_TIMEOUT,
                             )
@@ -2937,16 +3064,25 @@ impl Engine {
                 })();
                 let _ = ack.send(result.map_err(|error: eyre::Report| format!("{error:#}")));
             }
+            WorkerEvent::PollFinished { run_id, outcome } => {
+                self.finish_poll(&run_id, outcome, Utc::now())?;
+            }
             WorkerEvent::ScreenPreview {
                 run_id,
                 lookup,
                 ack,
             } => {
                 let result = (|| {
-                    let run = self.record(&run_id)?;
+                    let saved;
+                    let run = if let Some(poll) = self.polls.active.get(&run_id) {
+                        &poll.run
+                    } else {
+                        saved = self.record(&run_id)?;
+                        &saved
+                    };
                     if run.status != RunStatus::Queued
                         || run.released
-                        || !self.is_screening_running(&run)
+                        || !self.is_screening_running(run)
                     {
                         bail!("run no longer permits screening");
                     }
@@ -2956,7 +3092,7 @@ impl Engine {
                             fingerprint,
                             sources,
                         } => ScreenLookupResult::Baseline(self.store.baseline_for(
-                            &run,
+                            run,
                             key.as_deref(),
                             &fingerprint,
                             sources,
@@ -2964,7 +3100,7 @@ impl Engine {
                         ScreenLookup::Candidates { scope, items } => {
                             ScreenLookupResult::HasPendingCandidates(
                                 self.store.has_pending_candidates(
-                                    &run,
+                                    run,
                                     &scope,
                                     &items,
                                     Utc::now(),
@@ -3463,6 +3599,14 @@ impl Engine {
             })
             .collect();
         for (id, started_at, deadline) in expired_screens {
+            if self.polls.active.contains_key(&id) {
+                self.finish_poll(
+                    &id,
+                    Err(format!("poll exceeded its deadline of {deadline}")),
+                    now,
+                )?;
+                continue;
+            }
             let run = self.record(&id)?;
             if run.status == RunStatus::Queued && !run.released {
                 if let Some(start_dl) = self.start_deadline(&run).filter(|at| *at <= now) {
@@ -4555,6 +4699,7 @@ fn new_record(task: &Task, paths: &Paths, scheduled_at: DateTime<Utc>, manual: b
         interrupt_sent: false,
         manual,
         rescheduled: false,
+        polled: false,
         approval: None,
         preflight_key: None,
         worker_id: None,
@@ -4660,12 +4805,13 @@ async fn preview_compare(
     sender: &mpsc::Sender<WorkerEvent>,
     id: &str,
     task: &Task,
-    checks: &preflight::Checks<'_>,
+    detecting: bool,
+    seen: preflight::Seen,
     revision: Option<&str>,
     tools: &Tools,
     log: &Path,
 ) -> Result<Option<(preflight::Stop, Option<ScreenStopAudit>)>> {
-    let (key, fingerprint) = match checks.seen(revision.is_some())? {
+    let (key, fingerprint) = match seen {
         preflight::Seen::Nothing | preflight::Seen::Inconclusive(_) => return Ok(None),
         preflight::Seen::Candidates { items, fingerprint } => {
             let total = items.len();
@@ -4738,6 +4884,9 @@ async fn preview_compare(
             {
                 Ok(true) => {}
                 Ok(false) => return Ok(None),
+                Err(error) if detecting => {
+                    return Err(error.wrap_err("poll could not compare sources"));
+                }
                 Err(error) => {
                     tracing::warn!(run = id, %error, "unable to compare sources; running task");
                     return Ok(None);
@@ -4773,6 +4922,11 @@ async fn compare_inputs(
     let (key, fingerprint) = match checks.seen(revision.is_some())? {
         preflight::Seen::Nothing => return Ok(None),
         preflight::Seen::Inconclusive(reason) => {
+            if checks.is_poll() {
+                return Ok(Some(preflight::Stop::Failed(format!(
+                    "Poll inconclusive: {reason}"
+                ))));
+            }
             let (ack, response) = oneshot::channel();
             sender
                 .send(WorkerEvent::Inconclusive {
@@ -4840,6 +4994,11 @@ async fn compare_inputs(
             {
                 Ok(true) => {}
                 Ok(false) => return Ok(None),
+                Err(error) if checks.is_poll() => {
+                    return Ok(Some(preflight::Stop::Failed(format!(
+                        "Poll could not compare sources: {error:#}"
+                    ))));
+                }
                 Err(error) => {
                     tracing::warn!(run = id, %error, "unable to compare sources; running task");
                     return Ok(None);

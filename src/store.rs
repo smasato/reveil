@@ -19,6 +19,7 @@ pub mod history;
 pub(crate) mod insights;
 pub(crate) mod outbox;
 pub(crate) mod periodic;
+pub(crate) mod poll;
 pub(crate) mod pr_watch;
 mod requests;
 pub(crate) mod timeline;
@@ -46,6 +47,10 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// A submitted first prompt or a later segment proves omp started. Use the
 /// same criterion for history filters and scheduled launch estimates.
 const AGENT_STARTED: &str = "(prompt_submitted = 1 OR segment > 0)";
+
+/// Flags of potential schedule occurrences, before and after polling support.
+/// Queries also check the audit trail for extra runs such as loop iterations.
+const SCHEDULE_FLAGS: [&str; 2] = ["manual = 0", "manual = 0 AND polled = 0"];
 
 const LOCK_HELD: &str = "EXISTS (SELECT 1 FROM runs WHERE id = locks.run_id
                           AND (status IN ('starting', 'working') OR awaiting_stop = 1))";
@@ -101,8 +106,9 @@ CREATE TABLE IF NOT EXISTS runs (
     rescheduled INTEGER NOT NULL DEFAULT 0,
     approval TEXT,
     worker_id TEXT,
-    requested_worker TEXT,
-    loop_state TEXT
+     requested_worker TEXT,
+     loop_state TEXT,
+     polled INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_runs_task_created ON runs (task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_task_blocked ON runs (task_id, blocked, released);
@@ -171,6 +177,7 @@ const RUN_COLUMNS: &[&str] = &[
     "worker_id",
     "requested_worker",
     "loop_state",
+    "polled",
 ];
 
 /// Columns added to v8 databases after their creation, and how a reader of a
@@ -180,13 +187,14 @@ const ADDED_COLUMNS: &[(&str, &str)] = &[
     ("worker_id", "NULL AS worker_id"),
     ("requested_worker", "NULL AS requested_worker"),
     ("loop_state", "NULL AS loop_state"),
+    ("polled", "0 AS polled"),
 ];
 
 fn run_column(name: &'static str, missing: &[&'static str]) -> &'static str {
     if missing.contains(&name) {
         ADDED_COLUMNS
             .iter()
-            .find_map(|&(added, null)| (added == name).then_some(null))
+            .find_map(|&(added, fallback)| (added == name).then_some(fallback))
             .expect("only added columns may be missing")
     } else {
         name
@@ -247,6 +255,7 @@ fn apply_schema(conn: &Connection) -> Result<()> {
         .unchecked_transaction()
         .wrap_err("begin schema initialization")?;
     transaction.execute_batch(SCHEMA).wrap_err("apply schema")?;
+    poll::initialize(&transaction)?;
     transaction
         .pragma_update(None, "user_version", SCHEMA_VERSION)
         .wrap_err("record schema version")?;
@@ -361,6 +370,7 @@ fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         interrupt_sent: row.get("interrupt_sent")?,
         preflight_key: row.get("preflight_key")?,
         rescheduled: row.get("rescheduled")?,
+        polled: row.get("polled")?,
         worker_id: row.get("worker_id")?,
         requested_worker: row.get("requested_worker")?,
         loop_state: row
@@ -436,7 +446,15 @@ impl Store {
             .wrap_err("set synchronous")?;
         continuity::initialize(&conn)?;
         for column in missing {
-            conn.execute_batch(&format!("ALTER TABLE runs ADD COLUMN {column} TEXT"))?;
+            if column == "polled" {
+                // The flag and its side tables become visible to readers together.
+                let tx = conn.unchecked_transaction()?;
+                tx.execute_batch("ALTER TABLE runs ADD COLUMN polled INTEGER NOT NULL DEFAULT 0")?;
+                poll::initialize(&tx)?;
+                tx.commit()?;
+            } else {
+                conn.execute_batch(&format!("ALTER TABLE runs ADD COLUMN {column} TEXT"))?;
+            }
         }
         delegation::initialize(&conn)?;
         claims::initialize(&conn)?;
@@ -552,8 +570,8 @@ impl Store {
              worktree, cleanup, \
              result_path, target, native_session, deadline, summary, artifacts, released, \
              prompt_submitted, saw_activity, tab_closed, segment, report_stamp, awaiting_stop, manual, interrupt_sent, \
-             first_started_at, preflight_key, rescheduled, approval, worker_id, requested_worker, loop_state) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35) \
+             first_started_at, preflight_key, rescheduled, approval, worker_id, requested_worker, loop_state, polled) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36) \
              ON CONFLICT (id) DO UPDATE SET \
              task_id=excluded.task_id, scheduled_at=excluded.scheduled_at, \
              created_at=excluded.created_at, updated_at=excluded.updated_at, \
@@ -571,7 +589,7 @@ impl Store {
              first_started_at=excluded.first_started_at, preflight_key=excluded.preflight_key, \
              rescheduled=excluded.rescheduled, approval=excluded.approval, \
              worker_id=excluded.worker_id, requested_worker=excluded.requested_worker, \
-             loop_state=excluded.loop_state",
+             loop_state=excluded.loop_state, polled=excluded.polled",
             params![
                 run.id,
                 run.task_id,
@@ -608,6 +626,7 @@ impl Store {
                 run.worker_id,
                 run.requested_worker,
                 loop_state,
+                 run.polled,
             ],
         )
         .wrap_err("insert run row")?;
@@ -1121,6 +1140,7 @@ mod tests {
             interrupt_sent: false,
             manual: false,
             rescheduled: false,
+            polled: false,
             approval: None,
             preflight_key: Some("pino 10.4.0>10.4.1~".into()),
             worker_id: Some("studio".into()),
@@ -1589,6 +1609,8 @@ mod tests {
             .execute_batch(
                 "DROP TABLE follow_ups; DROP TABLE task_memory; \
                 ALTER TABLE runs DROP COLUMN approval; ALTER TABLE runs DROP COLUMN loop_state; \
+                 DROP TABLE poll_state; DROP TABLE poll_daily; DROP INDEX idx_runs_polled; \
+                 ALTER TABLE runs DROP COLUMN polled; \
                 DROP TABLE notification_outbox;",
             )
             .unwrap();
@@ -1597,10 +1619,17 @@ mod tests {
         assert_eq!(reader.events("legacy").unwrap()[0]["reason"], "preserved");
         assert!(reader.get("legacy").unwrap().unwrap().approval.is_none());
         assert!(reader.get("legacy").unwrap().unwrap().loop_state.is_none());
+        assert!(!reader.get("legacy").unwrap().unwrap().polled);
+        assert!(reader.poll_states().unwrap().is_empty());
+        assert!(reader.poll_stats(base().date_naive()).unwrap().is_empty());
+        let sample = reader
+            .launch_history(timeline::Sampled::Occurrences, ["nightly"], base(), 10)
+            .unwrap();
+        assert!(sample.is_empty());
         let page = reader
             .history_page(
                 &history::HistoryQuery {
-                    fields: Some(vec!["id".into(), "approval".into()]),
+                    fields: Some(vec!["id".into(), "approval".into(), "polled".into()]),
                     limit: 1,
                     ..Default::default()
                 },
@@ -1609,7 +1638,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             page["runs"],
-            serde_json::json!([{"id":"legacy","approval":null}])
+            serde_json::json!([{"id":"legacy","approval":null,"polled":false}])
         );
         assert!(!continuity::available(&reader.conn).unwrap());
         drop(reader);
@@ -1618,6 +1647,12 @@ mod tests {
         assert_eq!(writer.events("legacy").unwrap()[0]["reason"], "preserved");
         assert!(writer.get("legacy").unwrap().unwrap().approval.is_none());
         assert!(writer.get("legacy").unwrap().unwrap().loop_state.is_none());
+        assert!(!writer.get("legacy").unwrap().unwrap().polled);
+        writer.record_poll("nightly", base(), false).unwrap();
+        assert_eq!(
+            writer.poll_stats(base().date_naive()).unwrap()["nightly"].checks,
+            1
+        );
         assert_eq!(writer.outbox_status(Utc::now()).unwrap()["pending"], 0);
         assert!(writer.due_follow_ups(Utc::now()).unwrap().is_empty());
         writer.conn.execute_batch("DROP TABLE task_memory").unwrap();

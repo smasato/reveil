@@ -58,6 +58,7 @@
 //! enabled = false                 # task-local only; omitted means false
 //! rrule = "FREQ=DAILY"
 //! dtstart = "2025-01-01T08:00:04" # fixed local anchor, seconds preserved
+//! # poll_interval = "5m"         # task-local; can replace rrule and dtstart
 //! ```
 //!
 //! Task files (`tasks/*.toml` beside the main file, read in name order) group
@@ -183,7 +184,14 @@ pub(crate) const TASK_FIELDS: &[&str] = &[
     "loop_limit",
     "rrule",
     "dtstart",
+    "poll_interval",
 ];
+
+/// `task add` may seed a detector but a scalar edit must not replace a list.
+const ADD_TASK_COMMANDS: &[&str] = &["probe", "preflight"];
+
+/// Only `task set` uses empty strings to delete timing fields.
+const TIMING_FIELDS: [&str; 3] = ["rrule", "dtstart", "poll_interval"];
 
 // ---------------------------------------------------------------------------
 // Raw file shape (serde). Unknown fields are denied so typos fail loudly.
@@ -358,6 +366,7 @@ struct RawTask {
     enabled: Option<bool>,
     rrule: Option<String>,
     dtstart: Option<String>,
+    poll_interval: Option<RawDuration>,
     repo: Option<String>,
     base_remote: Option<String>,
     base_branch: Option<String>,
@@ -720,7 +729,7 @@ fn build_config(
                     raw_task,
                     &raw.defaults,
                     shared.map(|data| &data.defaults),
-                    limits,
+                    &settings,
                     trace.as_deref_mut(),
                 )?;
                 task.prompt = render_prompt(
@@ -1194,7 +1203,7 @@ fn build_task(
     raw: &RawTask,
     main_defaults: &RawDefaults,
     file_defaults: Option<&RawDefaults>,
-    limits: &BTreeMap<String, usize>,
+    settings: &Settings,
     mut trace: Option<&mut Trace<'_>>,
 ) -> Result<Task> {
     let fail = |msg: &str| eyre!("task '{id}': {msg}");
@@ -1293,7 +1302,7 @@ fn build_task(
     let worktree_preflight = checks("worktree_preflight", pick!(worktree_preflight))?;
     // Inherited lists were already checked with their `[defaults]`.
     if let Some(own) = &raw.resources {
-        check_resources(own, limits).map_err(|e| fail(&e.to_string()))?;
+        check_resources(own, &settings.resource_limits).map_err(|e| fail(&e.to_string()))?;
     }
     let resources = pick!(resources).cloned().unwrap_or_default();
     if let Some(own) = &raw.sources {
@@ -1309,7 +1318,7 @@ fn build_task(
     if let Some(own) = raw.budget {
         validate_budget(own).wrap_err_with(|| format!("task '{id}'"))?;
     }
-    let reschedule = if pick!(reschedule).copied().unwrap_or(false) {
+    let reschedule = if pick!(reschedule).copied().unwrap_or(false) && raw.rrule.is_some() {
         let min_secs =
             duration("reschedule_min", pick!(reschedule_min))?.unwrap_or(RESCHEDULE_MIN_SECS);
         let max_secs =
@@ -1335,15 +1344,24 @@ fn build_task(
         return Err(fail("prompt must not be empty"));
     }
     let enabled = pick!(local enabled).copied().unwrap_or(false);
-    let rrule = pick!(local rrule)
-        .cloned()
-        .ok_or_else(|| fail("rrule is required"))?;
-    let dtstart = pick!(local dtstart)
-        .cloned()
-        .ok_or_else(|| fail("dtstart is required"))?;
-
-    crate::schedule::validate_task_schedule(&timezone, &dtstart, &rrule)
-        .map_err(|e| fail(&e.to_string()))?;
+    let poll_interval_secs = if raw.poll_interval.is_some() {
+        duration("poll_interval", pick!(local poll_interval))?
+    } else {
+        None
+    };
+    let (rrule, dtstart) = if raw.rrule.is_some() || raw.dtstart.is_some() {
+        let rrule = pick!(local rrule).ok_or_else(|| fail("rrule is required with dtstart"))?;
+        let dtstart = pick!(local dtstart).ok_or_else(|| fail("dtstart is required with rrule"))?;
+        crate::schedule::validate_task_schedule(&timezone, dtstart, rrule)
+            .map_err(|e| fail(&e.to_string()))?;
+        (rrule.clone(), dtstart.clone())
+    } else if poll_interval_secs.is_some() {
+        (String::new(), String::new())
+    } else {
+        return Err(fail(
+            "a task requires rrule and dtstart, poll_interval, or both",
+        ));
+    };
 
     let task = Task {
         id: id.to_string(),
@@ -1367,6 +1385,7 @@ fn build_task(
         fallback_chains,
         rrule,
         dtstart,
+        poll_interval_secs,
         probe,
         preflight,
         worktree_preflight,
@@ -1383,6 +1402,21 @@ fn build_task(
         workers,
         reclaim_checks,
     };
+    if let Some(interval) = task.poll_interval_secs {
+        if interval < 60 {
+            return Err(fail("poll_interval must be at least 1m (60 seconds)"));
+        }
+        if settings.max_preflight_concurrent == 0 {
+            return Err(fail(
+                "poll_interval requires settings.max_preflight_concurrent > 0",
+            ));
+        }
+        if !task.has_detector() {
+            return Err(fail(
+                "poll_interval requires a non-empty probe or a non-empty preflight without resources",
+            ));
+        }
+    }
     if !task.workers.is_empty() {
         task.check_delegable()
             .map_err(|why| fail(&format!("workers: {why}")))?;
@@ -1764,6 +1798,9 @@ fn scalar_item(scope_label: &str, field: &str, value: &str) -> Result<Option<tom
         field,
         "model"
             | "thinking"
+            | "rrule"
+            | "dtstart"
+            | "poll_interval"
             | "max_start_delay"
             | "max_unchecked"
             | "loop_limit"
@@ -1824,7 +1861,8 @@ fn scalar_item(scope_label: &str, field: &str, value: &str) -> Result<Option<tom
             }
             Item::Value(Value::from(n))
         }
-        "timeout" | "max_start_delay" | "max_unchecked" | "reschedule_min" | "reschedule_max" => {
+        "timeout" | "max_start_delay" | "max_unchecked" | "reschedule_min" | "reschedule_max"
+        | "poll_interval" => {
             let (secs, spelling) =
                 parse_duration(field, value).map_err(|e| eyre!("{scope_label}.{e}"))?;
             Item::Value(match spelling {
@@ -1960,7 +1998,7 @@ fn table_for_write<'a>(
 /// `scope` is `settings`, `defaults`, or `task` (`tasks` accepted). `task_id`
 /// must be `Some` exactly for the `task` scope. `value` is a typed scalar
 /// spelling (bool/integer/duration/IANA tz/etc.). An empty `value` removes
-/// an optional model, advisor, or scheduling override to restore inheritance.
+/// an optional field. Schedule fields are validated together after the edit.
 /// Unknown fields and scopes are rejected before any write.
 pub fn set_value(
     path: &Path,
@@ -2014,14 +2052,14 @@ pub(crate) fn preview_set_values(
 
 /// Check a `set_values` request; returns the file it edits and the edit to
 /// make there.
-fn planned_set(
+fn planned_set<'a>(
     path: &Path,
-    scope: &str,
-    task_id: Option<&str>,
-    changes: &[(&str, &str)],
+    scope: &'a str,
+    task_id: Option<&'a str>,
+    changes: &[(&'a str, &str)],
 ) -> Result<(
     PathBuf,
-    impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>,
+    impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()> + use<'a>,
 )> {
     let allowed = match scope {
         "task" | "tasks" => {
@@ -2080,13 +2118,10 @@ fn planned_set(
             }
             _ => {
                 let id = task_id.expect("task scope checked above");
-                let tasks = doc
+                let task_table = doc
                     .get_mut("tasks")
-                    .and_then(|i| i.as_table_mut())
-                    .ok_or_else(|| eyre!("config is missing a [tasks] table"))?;
-                let task_table = tasks
-                    .get_mut(id)
-                    .and_then(|i| i.as_table_mut())
+                    .and_then(|tasks| tasks.get_mut(id))
+                    .and_then(toml_edit::Item::as_table_like_mut)
                     .ok_or_else(|| CommandError::task_not_found(id))?;
                 for (field, item) in items {
                     put_value(task_table, field, item);
@@ -2096,6 +2131,109 @@ fn planned_set(
         Ok(())
     };
     Ok((file, mutate))
+}
+
+/// Replace the three timing fields as a unit. The comparison reads the same
+/// document that will be edited, after taking its lock on the write path.
+fn planned_task_timing(
+    path: &Path,
+    id: &str,
+    expected: &Task,
+    rrule: Option<&str>,
+    dtstart: Option<&str>,
+    poll_interval: Option<&str>,
+) -> Result<(PathBuf, impl FnOnce(&Path) -> Result<(String, Task)>)> {
+    let changed = move || {
+        CommandError::new(
+            ErrorCode::StateChanged,
+            format!("Timing for task '{id}' changed. Reopen the editor and try again."),
+        )
+    };
+    let [rule, start, interval] = TIMING_FIELDS;
+    let changes = [(rule, rrule), (start, dtstart), (interval, poll_interval)];
+    for (field, value) in changes {
+        if value == Some("") {
+            return Err(eyre!("{field} requires a non-empty value"));
+        }
+    }
+    let changes = changes.map(|(field, value)| (field, value.unwrap_or_default()));
+    let (file, apply) = planned_set(path, "task", Some(id), &changes).map_err(|error| {
+        if matches!(
+            error.downcast_ref::<CommandError>().map(|e| e.code),
+            Some(ErrorCode::TaskNotFound)
+        ) {
+            changed().into()
+        } else {
+            error
+        }
+    })?;
+    let guarded = move |doc: &mut toml_edit::DocumentMut| {
+        let task = doc
+            .get("tasks")
+            .and_then(|tasks| tasks.get(id))
+            .ok_or_else(changed)?;
+        let matches = |field: &str, expected: &str| {
+            task.get(field).map(toml_edit::Item::as_str)
+                == (!expected.is_empty()).then_some(Some(expected))
+        };
+        // Both bare integer seconds and duration strings are valid in TOML.
+        let interval = task.get("poll_interval").map(|value| {
+            value
+                .as_integer()
+                .and_then(|n| u64::try_from(n).ok())
+                .or_else(|| {
+                    parse_duration("poll_interval", value.as_str()?)
+                        .ok()
+                        .map(|(secs, _)| secs)
+                })
+        });
+        if id != expected.id
+            || !matches("rrule", &expected.rrule)
+            || !matches("dtstart", &expected.dtstart)
+            || interval != expected.poll_interval_secs.map(Some)
+        {
+            return Err(changed().into());
+        }
+        apply(doc)
+    };
+    let review = move |target: &Path| -> Result<(String, Task)> {
+        let (_, out, mut config) = edited(path, target, guarded)?;
+        // These fields are displayed in the review, not changed by it. Check
+        // the effective timezone, including defaults from either file.
+        let task = config.tasks.remove(id).ok_or_else(changed)?;
+        if task.timezone != expected.timezone || task.enabled != expected.enabled {
+            return Err(changed().into());
+        }
+        Ok((out, task))
+    };
+    Ok((resolve(&file)?, review))
+}
+
+pub(crate) fn preview_task_timing(
+    path: &Path,
+    id: &str,
+    expected: &Task,
+    rrule: Option<&str>,
+    dtstart: Option<&str>,
+    poll_interval: Option<&str>,
+) -> Result<Task> {
+    let (target, review) = planned_task_timing(path, id, expected, rrule, dtstart, poll_interval)?;
+    review(&target).map(|(_, task)| task)
+}
+
+pub(crate) fn set_task_timing(
+    path: &Path,
+    id: &str,
+    expected: &Task,
+    rrule: Option<&str>,
+    dtstart: Option<&str>,
+    poll_interval: Option<&str>,
+) -> Result<()> {
+    let (target, review) = planned_task_timing(path, id, expected, rrule, dtstart, poll_interval)?;
+    with_edit_lock(&target, || {
+        let (out, _) = review(&target)?;
+        atomic_write(&target, out.as_bytes())
+    })
 }
 
 /// The file that defines task `id`: the main config at `path` or a task
@@ -2297,9 +2435,8 @@ fn named_task_file(path: &Path, name: &str) -> Result<PathBuf> {
 }
 
 /// Add a new `[tasks.<id>]` table to the main config, or to the task file
-/// `file` (created when missing). `fields` must include `prompt`, `rrule`
-/// and `dtstart`; any other listed task field (including `enabled`) may be
-/// supplied. The merged result is validated before writing.
+/// `file` (created when missing). Supply a prompt and a schedule, polling
+/// interval, or both. The merged result is validated before writing.
 pub fn add_task(
     path: &Path,
     id: &str,
@@ -2308,18 +2445,18 @@ pub fn add_task(
 ) -> Result<()> {
     check_task_id(id)?;
     for field in fields.keys() {
-        if !TASK_FIELDS.contains(&field.as_str()) {
+        if !TASK_FIELDS.contains(&field.as_str()) && !ADD_TASK_COMMANDS.contains(&field.as_str()) {
             return Err(eyre!(
-                "unknown task field '{field}'; allowed: {}",
-                TASK_FIELDS.join(", ")
+                "unknown task field '{field}'; allowed: {}, {}",
+                TASK_FIELDS.join(", "),
+                ADD_TASK_COMMANDS.join(", ")
             ));
         }
     }
-    for required in ["prompt", "rrule", "dtstart"] {
-        if !fields.contains_key(required) {
-            return Err(eyre!(
-                "add_task requires fields: prompt, rrule, dtstart (missing '{required}')"
-            ));
+
+    for field in TIMING_FIELDS {
+        if fields.get(field).is_some_and(String::is_empty) {
+            return Err(eyre!("{field} requires a non-empty value"));
         }
     }
 
@@ -2331,6 +2468,13 @@ pub fn add_task(
             && let Some(item) = scalar_item(&label, field, value)?
         {
             items.push((field, item));
+        }
+    }
+    for &field in ADD_TASK_COMMANDS {
+        if let Some(command) = fields.get(field) {
+            let mut commands = toml_edit::Array::new();
+            commands.push(command.as_str());
+            items.push((field, toml_edit::value(commands)));
         }
     }
     if let Some(existing) = find_task_file(path, id)? {
@@ -2453,6 +2597,100 @@ dtstart = "2025-01-01T08:00:04"
         assert_eq!(t.rrule, "FREQ=DAILY");
         assert_eq!(t.dtstart, "2025-01-01T08:00:04");
         assert_eq!(t.id, "a");
+    }
+
+    #[test]
+    fn polling_is_local_but_uses_inherited_detectors() {
+        let text = format!(
+            "{RESOURCE_LIMITS}{TASK_DEFAULTS}preflight=['check']\nreschedule=true\n\
+             [tasks.poll]\nprompt='p'\npoll_interval='1m'\n{}{}",
+            task_text(
+                "both",
+                "poll_interval=90\nprobe=['probe']\nresources=['browser']\n"
+            ),
+            task_text("scheduled", ""),
+        );
+        let config = parse(&text).unwrap();
+        let poll = &config.tasks["poll"];
+        assert!(!poll.has_schedule());
+        assert!(!poll.enabled);
+        assert!(poll.reschedule.is_none());
+        assert_eq!(poll.poll_interval_secs, Some(60));
+        let value = serde_json::to_value(poll).unwrap();
+        assert!(value.get("rrule").is_none() && value.get("dtstart").is_none());
+        let restored: Task = serde_json::from_value(value).unwrap();
+        assert!(!restored.has_schedule());
+        assert_eq!(restored.poll_interval_secs, Some(60));
+
+        let both = &config.tasks["both"];
+        assert!(both.has_schedule());
+        assert!(both.reschedule.is_some());
+        assert_eq!(both.poll_interval_secs, Some(90));
+        let scheduled = serde_json::to_value(&config.tasks["scheduled"]).unwrap();
+        assert!(scheduled.get("poll_interval_secs").is_none());
+        let restored: Task = serde_json::from_value(scheduled).unwrap();
+        assert!(restored.has_schedule());
+        assert_eq!(restored.poll_interval_secs, None);
+
+        assert!(parse(&format!("{TASK_DEFAULTS}poll_interval='5m'\n")).is_err());
+    }
+
+    #[test]
+    fn polling_does_not_bypass_schedule_or_detector_validation() {
+        let header = format!("{RESOURCE_LIMITS}{TASK_DEFAULTS}[tasks.a]\nprompt='p'\n");
+        for (extra, why) in [
+            ("probe=['x']", "poll_interval"),
+            (
+                "poll_interval='1m'\nprobe=['x']\nrrule='FREQ=DAILY'",
+                "dtstart",
+            ),
+            (
+                "poll_interval='1m'\nprobe=['x']\ndtstart='2025-01-01T00:00:00'",
+                "rrule",
+            ),
+            (
+                "poll_interval='1m'\nprobe=['x']\nrrule=''\ndtstart=''",
+                "dtstart",
+            ),
+            (
+                "poll_interval='1m'\nprobe=['x']\ntimezone='X/Y'",
+                "timezone",
+            ),
+            ("poll_interval='59s'\nprobe=['x']", "poll_interval"),
+            ("poll_interval=0\nprobe=['x']", "poll_interval"),
+            ("poll_interval='later'\nprobe=['x']", "poll_interval"),
+            (
+                "poll_interval='1m'\nprobe=[]\nworktree_preflight=['x']",
+                "probe",
+            ),
+            (
+                "poll_interval='1m'\npreflight=['x']\nresources=['db']",
+                "probe",
+            ),
+        ] {
+            let err = parse(&format!("{header}{extra}")).unwrap_err();
+            assert!(format!("{err:#}").contains(why), "{extra}: {err:#}");
+        }
+        for extra in [
+            "poll_interval=90\n",
+            "poll_interval=50\nprobe=['x']\n",
+            "poll_interval=90\npreflight=['x']\nresources=['db']\n",
+        ] {
+            let text = format!("{RESOURCE_LIMITS}{TASK_DEFAULTS}{}", task_text("a", extra));
+            assert!(parse(&text).is_err(), "{extra}");
+        }
+
+        let dir = dir();
+        let path = dir.path().join("config.toml");
+        let text = format!(
+            "[settings]\nmax_preflight_concurrent=0\n{TASK_DEFAULTS}probe=['x']\n{}{}",
+            task_text("scheduled", ""),
+            task_text("both", "poll_interval=90\n"),
+        );
+        std::fs::write(&path, text).unwrap();
+        let (config, errors) = load_for_scheduler(&path).unwrap();
+        assert!(errors["both"].contains("max_preflight_concurrent"));
+        assert!(config.tasks.contains_key("scheduled"));
     }
 
     #[test]
@@ -3104,6 +3342,109 @@ dtstart = '2025-01-01T08:00:00'
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("model"));
         assert_eq!(load(&path).unwrap().tasks["a"].model, None);
+    }
+
+    #[test]
+    fn timing_edits_validate_the_whole_change_and_remove_unused_fields() {
+        let dir = dir();
+        let path = base_file(dir.path());
+        let file = task_file_at(
+            dir.path(),
+            "team.toml",
+            &task_text("b", "probe=['check']\n"),
+        );
+        let original = std::fs::read_to_string(&file).unwrap();
+        let changes = [("poll_interval", "300"), ("rrule", ""), ("dtstart", "")];
+        assert!(set_values(&path, "task", Some("b"), &changes[..2]).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        set_values(&path, "task", Some("b"), &changes).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("rrule") && !text.contains("dtstart"));
+        assert!(text.contains("poll_interval = \"300s\""));
+        let trace = explain::load(&path, "b").unwrap();
+        assert!(trace.fields["poll_interval"].line.is_some());
+        assert!(!trace.fields.contains_key("rrule") && !trace.fields.contains_key("dtstart"));
+        assert!(set_value(&path, "task", Some("b"), "poll_interval", "").is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+
+        let scheduled = [
+            ("rrule", "FREQ=WEEKLY"),
+            ("dtstart", "2025-01-01T00:00:00"),
+            ("poll_interval", ""),
+        ];
+        set_values(&path, "task", Some("b"), &scheduled).unwrap();
+        assert!(
+            !std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("poll_interval")
+        );
+        assert!(load(&path).unwrap().tasks["b"].has_schedule());
+    }
+
+    #[test]
+    fn timing_review_rejects_changes_to_any_reviewed_field_but_keeps_unrelated_edits() {
+        let dir = dir();
+        let path = base_file(dir.path());
+        let file = task_file_at(
+            dir.path(),
+            "team.toml",
+            &task_text("b", "probe=['check']\npoll_interval=60\n"),
+        );
+        let task = &load(&path).unwrap().tasks["b"];
+        let original = std::fs::read_to_string(&file).unwrap();
+        let proposed = preview_task_timing(&path, "b", task, None, None, Some("5m")).unwrap();
+        assert!(!proposed.has_schedule());
+        assert_eq!(proposed.poll_interval_secs, Some(300));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        for (field, value) in [
+            ("rrule", "FREQ=WEEKLY"),
+            ("dtstart", "2025-02-01T00:00:00"),
+            ("enabled", "true"),
+            ("poll_interval", "2m"),
+        ] {
+            std::fs::write(&file, &original).unwrap();
+            set_value(&path, "task", Some("b"), field, value).unwrap();
+            let before = std::fs::read_to_string(&file).unwrap();
+            let error = set_task_timing(&path, "b", task, None, None, Some("5m")).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<CommandError>().map(|error| error.code),
+                Some(ErrorCode::StateChanged)
+            ));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        }
+        set_value(&path, "task", Some("b"), "poll_interval", "1m").unwrap();
+        set_value(&path, "defaults", None, "timezone", "UTC").unwrap();
+        let error = preview_task_timing(&path, "b", task, None, None, Some("5m")).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<CommandError>().map(|error| error.code),
+            Some(ErrorCode::StateChanged)
+        ));
+        set_value(&path, "defaults", None, "timezone", &task.timezone).unwrap();
+        set_value(&path, "task", Some("b"), "prompt", "revised").unwrap();
+        set_task_timing(&path, "b", task, None, None, Some("5m")).unwrap();
+        let saved = &load(&path).unwrap().tasks["b"];
+        assert_eq!(saved.prompt, "revised");
+        assert!(!saved.has_schedule());
+        assert_eq!(saved.poll_interval_secs, Some(300));
+    }
+
+    #[test]
+    fn add_polling_task_preserves_each_detector_as_one_shell_command() {
+        let dir = dir();
+        let path = base_file(dir.path());
+        let fields = BTreeMap::from([
+            ("prompt".into(), "p".into()),
+            ("poll_interval".into(), "3m".into()),
+            ("probe".into(), "test -f 'two words'".into()),
+            ("preflight".into(), "run --arg \"$value\"".into()),
+        ]);
+        add_task(&path, "new", &fields, None).unwrap();
+        let task = &load(&path).unwrap().tasks["new"];
+        assert_eq!(task.probe, ["test -f 'two words'"]);
+        assert_eq!(task.preflight, ["run --arg \"$value\""]);
+        assert_eq!(task.poll_interval_secs, Some(180));
+        assert!(!task.has_schedule());
+        assert!(set_value(&path, "task", Some("new"), "probe", "replacement").is_err());
     }
 
     #[test]

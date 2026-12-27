@@ -15,6 +15,14 @@
 | Locks | Held named locks, their holders, and when they were acquired | The run holding the lock |
 | Insights | Run count, share of runs that did not launch omp, outcome breakdown, cost, wait times, and recommendations for the selected period | History for the selected task |
 
+## Polling
+
+In **Tasks**, distinguish **Scheduled**, **Polling**, and **Both**. **Next poll** is a time to check for work, not a promise to start omp. **Last check** describes completed runs separately from the latest detector result.
+
+Open a task's **Schedule** section to edit the interval and recurrence together. Review any pending next-run override before removing the schedule. A polling-only task has no next run to postpone. **Check now** tests the detector without queuing work. **Run now** requests a manual run.
+
+Overview shows polling activity and errors. In Schedule, view polls separately from scheduled runs. They don't count toward projected launches or cost. Runs and History identify work queued by a poll. Insights counts automatic checks and detections separately from omp launches. See [Poll for work](scheduling/index.md#poll-for-work) for detector requirements.
+
 ## Insights and reasons for skips
 
 In Insights, you can switch between the past 7, 14, or 30 days. For `no_changes`, you can distinguish runs where omp determined no changes were needed from runs that finished without launching omp.

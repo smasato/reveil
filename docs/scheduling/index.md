@@ -1,6 +1,6 @@
 # Scheduling
 
-reveil calculates each task's next run time from its `rrule`, `dtstart`, and `timezone`. For ways to skip unnecessary runs and control load, see [Preflight and change detection](preflight.md), [Continuity and follow-up checks](continuity.md), [Concurrency and locks](concurrency.md), and [Cost budgets and usage adjustments](budgets-and-usage.md).
+A task can run on a schedule, poll for work, or do both. Scheduled times come from `rrule`, `dtstart`, and `timezone`. Polling uses a separate interval. For ways to control load, see [Preflight and change detection](preflight.md), [Continuity and follow-up checks](continuity.md), [Concurrency and locks](concurrency.md), and [Cost budgets and usage adjustments](budgets-and-usage.md).
 
 ## Recurrence rules and scheduled runs
 
@@ -19,9 +19,33 @@ Even while waiting for Tern to respond, the daemon evaluates run conditions at t
 
 reveil does not catch up on runs that came due while the daemon was stopped or the Mac was asleep. It records the missed period as `missed`. On restart, the daemon cancels queued runs that haven't started and reconciles existing runs with Tern's state before starting new work. A run that was [still starting](../daemon.md#restart-during-a-launch) starts over.
 
+## Poll for work
+
+Set `poll_interval` on an individual task to check for work without waiting for the next scheduled time. Omit both `rrule` and `dtstart` to rely on detection alone. This task checks for issues at most once every five minutes:
+
+```toml
+[tasks.triage]
+enabled = true
+repo = "~/src/project"
+base_branch = "main"
+prompt = "Triage one open issue."
+poll_interval = "5m"
+probe = ["$HOME/.config/reveil/bin/check-issues"]
+```
+
+Use a read-only detector that returns `0` when there is work and `10` when there is none. A command that always succeeds can start a paid session every interval. Use `reveil task check triage` to test the detector without queuing a run. It runs the commands, but does not start omp, move the next poll, or count toward automatic polling statistics.
+
+- The daemon checks enabled tasks on the origin using the shared preflight slots. Use `probe` or, if the task has no `resources`, `preflight`. A task with resources needs `probe`. Its `preflight` waits for the resources. `worktree_preflight` still runs in the new worktree.
+- Polling uses the usual [candidate, key and file comparisons](preflight.md). Unlike a scheduled run, a poll that cannot decide, including exit `11`, does not ask omp. A failed check backs off by doubling the interval per failure, up to one hour or the configured interval if longer.
+- An eligible new task can poll immediately. The next interval starts when a check or run finishes. A restart preserves the next check time and never replays a backlog. A queued or locked task cannot poll again. A due scheduled run takes precedence over a simultaneous detection.
+- Only a positive automatic detection creates a run. Its trigger is `poll`. It joins the ordinary queue and is subject to the same limits, [budgets and quota](budgets-and-usage.md) as other automatic runs. The queue start deadline counts from detection. Checks that have passed are not repeated at launch.
+- A next-run override does not pause polling. A poll does not consume that override or change the regular schedule. A polling-only task cannot set a next run, even with `reschedule = true`. Removing the schedule clears any pending override. Disable the task to stop both automatic triggers.
+
+Use `reveil --json status` to see `polling` by task. `last_result` is `work`, `empty`, `inconclusive`, or `error` after the first check. `last_checked_at` here refers to detection, not the last completed run in `freshness`.
+
 ## Repeat after success
 
-For a task that processes one item at a time, set `loop_limit` to the total number of runs allowed per regular occurrence. For example, this task can process up to three items each morning:
+For a task that processes one item at a time, set `loop_limit` to the total number of runs allowed per regular occurrence or positive poll. A later poll can start another loop. Use a budget to limit spending across loops. For example, this task can process up to three items each morning:
 
 ```toml
 [tasks.triage]

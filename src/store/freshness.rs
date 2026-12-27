@@ -1,7 +1,7 @@
 //! Freshness comes from run and audit history. Only the outbox stretch is state.
 
 use super::{
-    Store, decode_opt_time, decode_status, decode_time, encode_time, json_string,
+    SCHEDULE_FLAGS, Store, decode_opt_time, decode_status, decode_time, encode_time, json_string,
     outbox::{self, Notice},
 };
 use crate::model::RunStatus;
@@ -192,15 +192,15 @@ impl Attempt {
 
 impl Store {
     fn first_due(&self, task_id: &str, now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>> {
-        static QUERY: LazyLock<String> = LazyLock::new(|| {
-            format!(
-            "SELECT scheduled_at FROM runs WHERE task_id = ?1 AND manual = 0 AND scheduled_at <= ?2
-                AND {EXTRA} ORDER BY scheduled_at LIMIT 1"
-        )
+        static QUERY: LazyLock<[String; 2]> = LazyLock::new(|| {
+            SCHEDULE_FLAGS.map(|flags| format!(
+                 "SELECT scheduled_at FROM runs WHERE task_id = ?1 AND {flags} AND scheduled_at <= ?2
+                  AND {EXTRA} ORDER BY scheduled_at LIMIT 1"
+             ))
         });
         let first = self
             .conn
-            .prepare_cached(&QUERY)?
+            .prepare_cached(&QUERY[usize::from(self.has_polling())])?
             .query_row(params![task_id, encode_time(now)], |row| row.get(0))
             .optional()?;
         decode_opt_time(first)
@@ -222,14 +222,18 @@ impl Store {
         task_id: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<(Attempt, DateTime<Utc>)>> {
-        static QUERY: LazyLock<String> = LazyLock::new(|| {
-            format!(
-                "SELECT id, scheduled_at, status, summary FROM runs
-                WHERE task_id = ?1 AND manual = 0 AND scheduled_at <= ?2 AND {EXTRA}
-                ORDER BY scheduled_at DESC, rowid DESC LIMIT 1"
-            )
+        static QUERY: LazyLock<[String; 2]> = LazyLock::new(|| {
+            SCHEDULE_FLAGS.map(|flags| {
+                format!(
+                    "SELECT id, scheduled_at, status, summary FROM runs
+                 WHERE task_id = ?1 AND {flags} AND scheduled_at <= ?2 AND {EXTRA}
+                 ORDER BY scheduled_at DESC, rowid DESC LIMIT 1"
+                )
+            })
         });
-        let mut stmt = self.conn.prepare_cached(&QUERY)?;
+        let mut stmt = self
+            .conn
+            .prepare_cached(&QUERY[usize::from(self.has_polling())])?;
         let mut rows = stmt.query(params![task_id, encode_time(now)])?;
         let Some(row) = rows.next()? else {
             return Ok(None);
@@ -535,6 +539,7 @@ mod tests {
             interrupt_sent: false,
             manual: false,
             rescheduled: false,
+            polled: false,
             preflight_key: None,
             worker_id: None,
             requested_worker: None,

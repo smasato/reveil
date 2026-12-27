@@ -51,10 +51,17 @@ pub(super) fn select_fields(value: &mut Value, fields: &str) -> Result<()> {
 
 pub(super) fn tasks(paths: &Paths, cmd: ListCmd) -> Result<Value> {
     let (config, overrides) = task_data(paths)?;
-    let fields = cmd
-        .fields
-        .as_deref()
-        .unwrap_or("id,enabled,model,next_run,last_status,source");
+    let fields = cmd.fields.as_deref().unwrap_or_else(|| {
+        if config
+            .tasks
+            .values()
+            .any(|task| task.poll_interval_secs.is_some())
+        {
+            "id,enabled,model,next_run,has_schedule,poll_interval_secs,last_status,source"
+        } else {
+            "id,enabled,model,next_run,last_status,source"
+        }
+    });
     let wants = |field| fields.split(',').any(|name| name.trim() == field);
     let last = wants("last_status");
     let freshness = wants("freshness");
@@ -70,6 +77,10 @@ pub(super) fn tasks(paths: &Paths, cmd: ListCmd) -> Result<Value> {
     let now = Utc::now();
     let mut tasks = serde_json::Map::new();
     let next = wants("next_run");
+    let has_schedule = wants("has_schedule");
+    let poll_interval = wants("poll_interval_secs");
+    let rrule = wants("rrule");
+    let dtstart = wants("dtstart");
     let include_override = wants("next_run_override");
     let summary_only = fields.split(',').map(str::trim).all(|key| {
         matches!(
@@ -77,6 +88,10 @@ pub(super) fn tasks(paths: &Paths, cmd: ListCmd) -> Result<Value> {
             "id" | "enabled"
                 | "model"
                 | "next_run"
+                | "has_schedule"
+                | "poll_interval_secs"
+                | "rrule"
+                | "dtstart"
                 | "last_status"
                 | "freshness"
                 | "source"
@@ -92,6 +107,18 @@ pub(super) fn tasks(paths: &Paths, cmd: ListCmd) -> Result<Value> {
         } else {
             task_json(task, &config, paths)
         };
+        if has_schedule {
+            value["has_schedule"] = task.has_schedule().into();
+        }
+        if poll_interval {
+            value["poll_interval_secs"] = json!(task.poll_interval_secs);
+        }
+        if rrule {
+            value["rrule"] = json!(task.has_schedule().then_some(&task.rrule));
+        }
+        if dtstart {
+            value["dtstart"] = json!(task.has_schedule().then_some(&task.dtstart));
+        }
         let scheduled = overrides.get(id).filter(|value| value.is_future_at(now));
         if next || freshness {
             let due = task_next(task, scheduled, now).0;

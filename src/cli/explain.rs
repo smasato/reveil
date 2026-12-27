@@ -75,6 +75,9 @@ pub(super) fn show(paths: &Paths, task: &str, json: bool) -> Result<()> {
         let value = values.remove(key).expect("task serializes duration fields");
         values.insert(field.into(), value);
     }
+    if let Some(interval) = values.remove("poll_interval_secs") {
+        values.insert("poll_interval".into(), interval);
+    }
     // Explain the configuration keys, not the serialized Reschedule object.
     values.insert(
         "reschedule".into(),
@@ -153,7 +156,7 @@ fn print(report: &Report<'_>, prompt: &str) {
                 ("prompt", _) => "(below)".into(),
                 (
                     "timeout" | "max_start_delay" | "max_unchecked" | "reschedule_min"
-                    | "reschedule_max",
+                    | "reschedule_max" | "poll_interval",
                     Value::Number(secs),
                 ) => humantime::format_duration(Duration::from_secs(secs.as_u64().unwrap()))
                     .to_string(),

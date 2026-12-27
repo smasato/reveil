@@ -62,8 +62,7 @@ const TASK_ID_ENV: &str = "REVEIL_TASK_ID";
 const BRANCH_ENV: &str = "REVEIL_BRANCH";
 const STARTED_AT_ENV: &str = "REVEIL_STARTED_AT";
 
-/// Environment variable telling what queued the run: `regular`, `manual`,
-/// `rescheduled`, `pulled_forward` or `follow_up`.
+/// How the run started, or `poll` for a detector check before any run exists.
 const TRIGGER_ENV: &str = "REVEIL_TRIGGER";
 
 /// Environment variables with the key and the reference URL of the check a
@@ -156,6 +155,14 @@ pub(crate) struct Checks<'a> {
 }
 
 impl<'a> Checks<'a> {
+    pub(crate) fn is_poll(&self) -> bool {
+        self.trigger == RunTrigger::Poll
+    }
+
+    pub(crate) fn inconclusive(&self) -> bool {
+        self.inconclusive
+    }
+
     /// Save the lightweight check state so a later launch worker can continue
     /// from the same run directory without keeping the screening task alive.
     pub(crate) fn into_state(self) -> CheckState {
@@ -386,6 +393,7 @@ impl<'a> Checks<'a> {
 fn trigger_name(trigger: RunTrigger) -> &'static str {
     match trigger {
         RunTrigger::Regular => "regular",
+        RunTrigger::Poll => "poll",
         RunTrigger::Manual => "manual",
         RunTrigger::Rescheduled => "rescheduled",
         RunTrigger::PulledForward => "pulled_forward",

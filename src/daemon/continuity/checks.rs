@@ -116,12 +116,13 @@ impl<'a> Slot<'a> {
         match self {
             Self::Run(run) => &run.task_id,
             Self::Check(check) => &check.task_id,
+            Self::Poll(task) => task,
         }
     }
 
     fn check_source(self) -> Option<&'a str> {
         match self {
-            Self::Run(_) => None,
+            Self::Run(_) | Self::Poll(_) => None,
             Self::Check(check) => Some(&check.source_run),
         }
     }
@@ -140,6 +141,7 @@ impl<'a> Capacity<'a> {
     fn claims(&self, slot: Slot<'_>) -> bool {
         match slot {
             Slot::Run(_) => true,
+            Slot::Poll(_) => false,
             Slot::Check(check) => !ScreenPlan::for_task(
                 &self.config.tasks[&check.task_id],
                 self.config.settings.max_preflight_concurrent,

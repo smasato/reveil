@@ -663,6 +663,7 @@ mod tests {
         let events = [
             RunEvent::State,
             RunEvent::LoopQueued,
+            RunEvent::PollQueued,
             RunEvent::ManualQueued {
                 guard: &guard,
                 settings: Some(&settings),

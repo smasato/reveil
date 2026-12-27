@@ -439,7 +439,11 @@ impl Action {
                 }
                 Ok(Self::retry_cleanup(&row))
             }
-            Operation::Control { .. } | Operation::TestNotification => Ok(None),
+            // The three timing fields are one proposal. Never merge a stale
+            // mode switch with a different schedule or detector.
+            Operation::SaveTiming { .. }
+            | Operation::Control { .. }
+            | Operation::TestNotification => Ok(None),
         }
     }
 }

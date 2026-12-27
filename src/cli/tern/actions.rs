@@ -1,6 +1,7 @@
 //! The same list drives buttons, keyboard shortcuts and eligibility checks.
 mod models;
 mod review;
+pub(super) mod timing;
 
 use super::operations::{self, Recovery};
 use crate::{
@@ -118,6 +119,10 @@ enum Operation {
         task_id: String,
         edit: Box<models::TaskEdit>,
     },
+    SaveTiming {
+        edit: std::sync::Arc<timing::Edit>,
+        reviewed: bool,
+    },
     ClearMemory {
         task_id: String,
         expected: MemoryGuard,
@@ -139,6 +144,8 @@ fn task_kinds(task: &Value, rescheduled: bool) -> &'static [Kind] {
     use Kind::*;
     if task["enabled"] != true {
         &[Enable, Run]
+    } else if timing::Mode::of(task) == timing::Mode::Polling {
+        &[Run, Disable]
     } else if rescheduled {
         &[Run, Delay(30), Delay(60), Delay(1440), Restore, Disable]
     } else {
@@ -264,6 +271,13 @@ pub(super) fn task_buttons(
             .into();
     }
 
+    if others == [Kind::Disable] {
+        return row
+            .child(settings)
+            .child(button(Kind::Disable, ui::ButtonVariant::Danger, online))
+            .into();
+    }
+
     let mut items = Vec::with_capacity(others.len() + 2);
     items.push(ui::MenuEntry::header("Next run from now"));
     for &kind in others {
@@ -313,7 +327,7 @@ impl Action {
     /// Replacing `task`'s next run by one at `at`, allowed wherever a fixed
     /// delay is. The instant comes from a form, so no list can hold it.
     pub(super) fn at(task: &Value, at: DateTime<Utc>, online: bool) -> Option<Self> {
-        if !online || task["enabled"] != true {
+        if !online || task["enabled"] != true || timing::Mode::of(task) == timing::Mode::Polling {
             return None;
         }
         Self::task_control(task, Kind::At(at))
@@ -435,6 +449,10 @@ impl Action {
             } => "Set next run",
             Operation::Control { kind, .. } => kind.label(),
             Operation::SaveModels { .. } => "Save model & effort",
+            Operation::SaveTiming {
+                reviewed: false, ..
+            } => "Review timing",
+            Operation::SaveTiming { reviewed: true, .. } => "Save timing",
             Operation::ClearMemory { .. } => "Clear memory",
             Operation::CancelFollowUp { .. } => "Cancel follow-up",
             Operation::ResumeDispatch(recovery) => recovery.label(),
@@ -455,7 +473,7 @@ impl Action {
                 Kind::Interrupt => "Keep running",
                 Kind::Unblock => "Keep blocked",
             },
-            Operation::SaveModels { .. } => "Discard changes",
+            Operation::SaveModels { .. } | Operation::SaveTiming { .. } => "Discard changes",
             Operation::ClearMemory { .. } => "Keep memory",
             Operation::CancelFollowUp { .. } => "Keep follow-up",
             Operation::ResumeDispatch(_) => "Keep suspended",
@@ -470,6 +488,7 @@ impl Action {
             Operation::ClearMemory { task_id, .. } | Operation::SaveModels { task_id, .. } => {
                 Some(task_id)
             }
+            Operation::SaveTiming { edit, .. } => Some(edit.id()),
             Operation::CancelFollowUp { check, .. } => Some(&check.task_id),
             Operation::TestNotification | Operation::ResumeDispatch(_) => None,
         }
@@ -482,6 +501,7 @@ impl Action {
             | Operation::CancelFollowUp { .. }
             | Operation::RetryCleanup { .. } => true,
             Operation::SaveModels { ref edit, .. } => edit.changes_execution(),
+            Operation::SaveTiming { ref edit, reviewed } => reviewed && edit.changes_schedule(),
             Operation::ResumeDispatch(_) | Operation::TestNotification => false,
         }
     }
@@ -516,6 +536,7 @@ impl Action {
     pub(super) fn prompt(&self, task_detail: Option<&Value>) -> String {
         let (kind, id) = match &self.0 {
             Operation::Control { kind, id, .. } => (*kind, id),
+            Operation::SaveTiming { edit, reviewed } => return edit.prompt(*reviewed),
             Operation::SaveModels { task_id, edit } => {
                 return format!(
                     "Save settings for future runs of {task_id} in {}. The regular schedule stays unchanged. This does not start a run.",
@@ -555,11 +576,23 @@ impl Action {
         };
         match kind {
             Kind::Run => format!("Queue a manual run of {id} now?"),
-            Kind::Enable => format!("Enable the schedule for {id}?"),
+            Kind::Enable => match task_detail.map(|detail| timing::Mode::of(&detail["task"])) {
+                Some(timing::Mode::Polling) => format!("Enable polling for {id}?"),
+                Some(timing::Mode::Both) => format!("Enable the schedule and polling for {id}?"),
+                _ => format!("Enable the schedule for {id}?"),
+            },
             Kind::Disable => {
-                let mut text = format!(
-                    "Disable {id}? Queued scheduled runs, the next-run override and pending follow-ups will be cancelled. Task memory is kept."
-                );
+                let mut text = match task_detail.map(|detail| timing::Mode::of(&detail["task"])) {
+                    Some(timing::Mode::Polling) => format!(
+                        "Disable {id}? Polling will stop. Queued automatic runs and pending follow-ups will be cancelled. Task memory is kept."
+                    ),
+                    Some(timing::Mode::Both) => format!(
+                        "Disable {id}? Polling will stop. Queued automatic runs, the next-run override and pending follow-ups will be cancelled. Task memory is kept."
+                    ),
+                    _ => format!(
+                        "Disable {id}? Queued scheduled runs, the next-run override and pending follow-ups will be cancelled. Task memory is kept."
+                    ),
+                };
                 if let Some(detail) = task_detail {
                     if !detail["task_state_error"].is_null()
                         || !detail["follow_ups_error"].is_null()
@@ -598,6 +631,13 @@ impl Action {
                 expected,
                 review,
             } => (*kind, id, *expected, review.as_deref()),
+            Operation::SaveTiming { edit, reviewed } => {
+                eyre::ensure!(*reviewed, "Review the new timing before saving.");
+                edit.save(paths).await?;
+                let (tone, message) =
+                    after_save(paths, format!("Saved timing for {}", edit.id())).await;
+                return Ok(Done(tone, message));
+            }
             Operation::SaveModels { task_id, edit } => {
                 edit.save(paths, task_id).await?;
                 let (tone, message) =
@@ -974,6 +1014,27 @@ mod tests {
         assert_eq!(run.props()["disabled"], OFFLINE);
         let online = task_buttons(&task, false, true, false);
         assert!(!online.child_nodes()[1].props().contains_key("disabled"));
+    }
+
+    #[test]
+    fn poll_only_rejects_even_stale_reschedule_commands_without_hiding_manual_controls() {
+        let mut task = json!({"id": "queue", "enabled": true, "poll_interval_secs": 60});
+        assert!(schedule_commands(&task, true).next().is_none());
+        for key in ["Delay-30m", "Delay-1h", "Delay-1d", "Restore-schedule"] {
+            assert!(Action::from_event(key, Some(&task), None, true, true).is_none());
+        }
+        assert!(Action::at(&task, Utc::now(), true).is_none());
+        assert!(Action::delay(&task, 30, true).is_none());
+        assert!(Action::restore(&task, true, true).is_none());
+        let row = task_buttons(&task, true, true, false);
+        assert!(row.child_nodes().iter().all(|node| node.kind() == "button"));
+        for key in ["Run-now", "Disable"] {
+            assert!(Action::from_event(key, Some(&task), None, false, true).is_some());
+        }
+        task["rrule"] = json!("FREQ=DAILY");
+        task["dtstart"] = json!("2026-01-01T09:00:00");
+        assert!(Action::delay(&task, 30, true).is_some());
+        assert!(Action::restore(&task, true, true).is_some());
     }
 
     #[test]

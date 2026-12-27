@@ -178,8 +178,14 @@ pub struct Task {
     /// Ordered omp retry selectors by role or model. Omission keeps omp's chains.
     #[serde(default)]
     pub fallback_chains: Option<BTreeMap<String, Vec<String>>>,
+    /// Both schedule fields are empty for a polling-only task.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub rrule: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub dtstart: String,
+    /// Delay between checks for work, independent of regular occurrences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_interval_secs: Option<u64>,
     /// Lightweight repository checks that need a slot but no named resources.
     #[serde(default)]
     pub probe: Vec<String>,
@@ -392,7 +398,7 @@ impl Override {
         if !task.enabled {
             return Some("task disabled");
         }
-        if self.schedule != task.schedule_fingerprint() {
+        if !task.has_schedule() || self.schedule != task.schedule_fingerprint() {
             return Some("task schedule changed");
         }
         if self.source_run.is_some() {
@@ -409,6 +415,10 @@ impl Override {
 }
 
 impl Task {
+    pub fn has_schedule(&self) -> bool {
+        !self.rrule.is_empty() && !self.dtstart.is_empty()
+    }
+
     pub(crate) fn has_advisor_overrides(&self) -> bool {
         self.advisor_enabled.is_some()
             || self.advisor_review_mode.is_some()
@@ -501,6 +511,7 @@ pub(crate) enum RunTrigger {
     Regular,
     Manual,
     Rescheduled,
+    Poll,
     PulledForward,
     FollowUp,
     Loop,
@@ -516,16 +527,18 @@ impl RunTrigger {
         } else if run.is_loop_continuation() {
             Self::Loop
         } else {
-            Self::from_run_flags(run.manual, run.rescheduled)
+            Self::from_run_flags(run.manual, run.rescheduled, run.polled)
         }
     }
 
-    /// Ordinary origins are saved on the run, not in a dedicated queue event.
-    pub(crate) fn from_run_flags(manual: bool, rescheduled: bool) -> Self {
+    /// Origins that can be read without the run's audit history.
+    pub(crate) fn from_run_flags(manual: bool, rescheduled: bool, polled: bool) -> Self {
         if manual {
             Self::Manual
         } else if rescheduled {
             Self::Rescheduled
+        } else if polled {
+            Self::Poll
         } else {
             Self::Regular
         }
@@ -576,6 +589,9 @@ pub struct RunRecord {
     /// Started by an override instead of the regular schedule.
     #[serde(default)]
     pub rescheduled: bool,
+    /// Queued by an automatic poll, not by a later iteration of its loop.
+    #[serde(default)]
+    pub polled: bool,
     /// A nonempty check key, or an empty marker for an inconclusive check.
     /// `None` means the run did not contribute a key. The `inputs` event
     /// identifies the task definition, local inputs and checked Git revision.
@@ -772,6 +788,10 @@ pub enum Command {
     },
     CleanupRetry {
         run_id: String,
+    },
+    /// Check for work without scheduling or launching a run.
+    Check {
+        task_id: String,
     },
     Run {
         task_id: String,

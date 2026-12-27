@@ -211,10 +211,12 @@ pub(super) fn tasks<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
     let Some(paths) = input.paths() else {
         return Vec::new();
     };
+    let command = command(ctx);
     let mut tasks = config::load_for_scheduler(&paths.config)
+        .ok()
+        .filter(|(config, _)| command != "check" || config.settings.max_preflight_concurrent > 0)
         .map(|(config, _)| config.tasks)
         .unwrap_or_default();
-    let command = command(ctx);
     if command == "reschedule" && input.clear {
         let now = chrono::Utc::now();
         return Store::open_readonly(&paths.database)
@@ -249,7 +251,9 @@ pub(super) fn tasks<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
                 id.starts_with(ctx.prefix)
                     && match command {
                         "enable" => !task.enabled,
-                        "disable" | "reschedule" => task.enabled,
+                        "disable" => task.enabled,
+                        "reschedule" => task.enabled && task.has_schedule(),
+                        "check" => task.has_detector(),
                         _ => true,
                     }
             })
@@ -432,7 +436,7 @@ pub(super) fn fields<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
                 "worker_name" => "Machine display name",
                 "description" => "Task description",
                 "prompt" => "Instructions for the agent",
-                "enabled" => "Enable scheduled runs",
+                "enabled" => "Enable scheduled runs and polling",
                 "repo" => "Repository directory",
                 "base_remote" => "Remote to fetch",
                 "base_branch" => "Starting branch",
@@ -453,6 +457,7 @@ pub(super) fn fields<P>(_: &P, ctx: &CompleteCtx<'_>) -> Candidates {
                 "loop_limit" => "Total runs per loop, including the first, or unlimited",
                 "rrule" => "Recurrence rule",
                 "dtstart" => "First occurrence in local time",
+                "poll_interval" => "Check for work every duration (at least 60s)",
                 _ => return Candidate::new(field),
             };
             Candidate::described(field, help)

@@ -57,6 +57,7 @@ fn event_reasons() -> impl Iterator<Item = (&'static str, &'static str)> {
             ("usage_pulled_forward", "Pulled forward for usage"),
             ("follow_up_queued", "Follow-up queued"),
             ("loop_queued", "Loop run queued"),
+            ("poll_queued", "Polling run queued"),
             ("agent_result", "Agent result"),
         ])
 }
@@ -370,6 +371,7 @@ struct Read {
     repo: String,
     worker: String,
     action: ActionFilter,
+    trigger: String,
     subset: Option<Arc<Subset>>,
 }
 
@@ -493,6 +495,7 @@ impl Read {
         let needs_run_data = self.statuses.needs_run_data();
         let post_filter = self.subset.is_some()
             || self.action != ActionFilter::All
+            || !self.trigger.is_empty()
             || !self.repo.is_empty()
             || !self.worker.is_empty()
             || needs_run_data
@@ -517,6 +520,7 @@ impl Read {
                             .matches_run(run, run["status"].as_str().and_then(run_status)))
                     && self.criteria.agent.matches(run)
                     && self.action.matches(run)
+                    && lists::matches_trigger(run, &self.trigger)
                     && self
                         .subset
                         .as_ref()
@@ -561,6 +565,7 @@ impl Dashboard {
             repo: filters.repo.clone(),
             worker: filters.worker.clone(),
             action: filters.action,
+            trigger: filters.trigger.clone(),
             subset: self.history_ui.subset().cloned(),
         }
     }
@@ -929,6 +934,7 @@ impl Dashboard {
                     repo: String::new(),
                     worker: String::new(),
                     action: ActionFilter::All,
+                    trigger: String::new(),
                     subset: subset.map(Arc::new),
                 },
                 mode: ReadMode::Insight,
@@ -1069,6 +1075,8 @@ impl Dashboard {
                 };
                 criteria.agent = agent;
             }
+            ("clear-trigger", None) => read.trigger.clear(),
+            ("trigger", Some(Value::String(trigger))) => read.trigger.clone_from(trigger),
             ("clear-action", None) => read.action = ActionFilter::All,
             ("action", Some(value)) => {
                 let Some(selected) = value.as_str().and_then(ActionFilter::from_key) else {
@@ -1104,6 +1112,7 @@ impl Dashboard {
         filters.repo.clone_from(&read.repo);
         filters.worker.clone_from(&read.worker);
         filters.action = read.action;
+        filters.trigger.clone_from(&read.trigger);
         if !snapshot {
             let limit = self.history_start().1;
             let listing = self.history_ui.listing_mut();
@@ -1206,6 +1215,39 @@ mod tests {
         let handled = app.history_event(paths, &event)?;
         app.finish_read(paths).await;
         Ok(handled)
+    }
+
+    #[tokio::test]
+    async fn polling_filter_reaches_beyond_the_first_history_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let mut store = Store::open(&paths.database).unwrap();
+        let mut polled = launched("polled", "job", at(1), 60);
+        polled.polled = true;
+        store.save(&polled, "done").unwrap();
+        for i in 0..PAGE_SIZE {
+            store
+                .save(&launched(&format!("regular-{i}"), "job", at(2), 60), "done")
+                .unwrap();
+        }
+        let mut app = Dashboard {
+            tab: Tab::History,
+            ..Default::default()
+        };
+        reload_history(&mut app, &paths).await;
+        assert!(!ids(&app).contains(&"polled"));
+        assert!(
+            history_event(&mut app, &paths, change("trigger", json!("Polling")))
+                .await
+                .unwrap()
+        );
+        assert_eq!(ids(&app), ["polled"]);
+        assert!(
+            history_event(&mut app, &paths, click("clear-trigger"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(ids(&app).len(), PAGE_SIZE);
     }
 
     #[tokio::test]

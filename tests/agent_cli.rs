@@ -107,6 +107,139 @@ dtstart = "2026-01-01T00:00:00"
     }
 }
 
+#[test]
+fn task_timing_can_switch_modes_without_inventing_a_scheduled_run() {
+    let f = Fixture::new();
+    f.json(
+        &[
+            "task",
+            "add",
+            "inbox",
+            "--prompt",
+            "Review requests",
+            "--poll-interval",
+            "5m",
+            "--preflight",
+            "exit 10",
+        ],
+        0,
+    );
+    let show = || f.json(&["task", "show", "inbox"], 0);
+    let disabled = show();
+    assert_eq!(disabled["task"]["enabled"], false);
+    assert_eq!(disabled["task"]["preflight"], json!(["exit 10"]));
+    assert_eq!(disabled["polling"]["interval_secs"], 300);
+    assert_eq!(disabled["polling"]["checking"], false);
+    assert!(disabled["task"].get("rrule").is_none());
+    assert!(disabled["task"].get("dtstart").is_none());
+    let explanation = f.json(&["task", "show", "inbox", "--explain"], 0);
+    assert_eq!(explanation["fields"]["poll_interval"]["value"], 300);
+    assert_eq!(
+        explanation["fields"]["poll_interval"]["source"]["scope"],
+        "task"
+    );
+    assert!(explanation["fields"].get("rrule").is_none());
+
+    f.json(&["task", "enable", "inbox"], 0);
+    let list = f.json(
+        &[
+            "task",
+            "list",
+            "--fields",
+            "has_schedule,rrule,dtstart,poll_interval_secs,next_run",
+        ],
+        0,
+    );
+    assert_eq!(
+        list["inbox"],
+        json!({
+            "has_schedule": false, "rrule": null, "dtstart": null,
+            "poll_interval_secs": 300, "next_run": null
+        })
+    );
+    assert_eq!(list["review"]["has_schedule"], true);
+    assert!(list["review"]["poll_interval_secs"].is_null());
+
+    let recurrence = ["rrule", "FREQ=DAILY", "dtstart", "2026-01-01T00:00:00"];
+    let set = |pairs: &[&str], exit| f.json(&[&["task", "set", "inbox"], pairs].concat(), exit);
+    set(&recurrence, 0);
+    let both = f.json(&["task", "list", "--summary"], 0);
+    assert_eq!(both["inbox"]["has_schedule"], true);
+    assert_eq!(both["inbox"]["poll_interval_secs"], 300);
+    assert!(both["inbox"]["next_run"].is_string());
+    set(&["rrule", ""], 1);
+    assert_eq!(show()["task"]["rrule"], "FREQ=DAILY");
+    set(&["rrule", "", "dtstart", "", "poll_interval", "2m"], 0);
+    let polled = show();
+    assert!(polled["next_run"]["at"].is_null());
+    assert_eq!(polled["next_run"]["label"], "on poll");
+    assert_eq!(polled["polling"]["interval_secs"], 120);
+    set(&[&recurrence[..], &["poll_interval", ""]].concat(), 0);
+    let scheduled = show();
+    assert!(scheduled["polling"].is_null());
+    assert!(scheduled["next_run"]["at"].is_string());
+    assert!(!f.paths.database.exists());
+}
+
+#[tokio::test]
+async fn task_check_uses_the_daemon_without_queuing_work_or_moving_the_poll() {
+    let f = Fixture::new();
+    let original = std::fs::read_to_string(&f.paths.config).unwrap();
+    std::fs::write(
+        &f.paths.config,
+        format!("{original}\npreflight = ['exit 10']\n"),
+    )
+    .unwrap();
+    f.json(
+        &[
+            "task",
+            "add",
+            "inbox",
+            "--prompt",
+            "Review",
+            "--probe",
+            "exit 0",
+            "--poll-interval",
+            "5m",
+        ],
+        0,
+    );
+    let check = ["task", "check", "inbox"];
+    assert_eq!(f.json(&check, 1)["error"]["code"], "daemon_unavailable");
+    let _daemon = f.start().await;
+    let before = f.json(&["status"], 0);
+    let result = f.json(&check, 0);
+    assert_eq!(result["result"], "work", "{result}");
+    assert!(result["summary"].is_string());
+    assert_eq!(f.json(&["task", "check", "review"], 0)["result"], "empty");
+    let shown = f.json(&["task", "show", "inbox"], 0);
+    assert_eq!(shown["polling"], before["polling"]["inbox"]);
+    assert_eq!(shown["polling"]["interval_secs"], 300);
+    assert_eq!(f.json(&["history"], 0), json!([]));
+}
+
+#[test]
+fn poll_trigger_survives_offline_history_projection_and_human_output() {
+    let f = Fixture::new();
+    let mut run = Fixture::run("detected", "success", true);
+    run.manual = false;
+    run.polled = true;
+    Store::open(&f.paths.database)
+        .unwrap()
+        .save(&run, "work detected")
+        .unwrap();
+    assert_eq!(
+        f.json(&["history", "--fields", "id,polled,manual"], 0),
+        json!([{"id":"detected", "polled":true, "manual":false}])
+    );
+    for args in [&["history"][..], &["show", "detected"]] {
+        let output = f.cli().args(args).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.split_whitespace().any(|word| word == "poll"), "{text}");
+    }
+}
+
 #[tokio::test]
 async fn human_run_lists_distinguish_checks_from_requested_machines_and_show_capacity() {
     let f = Fixture::new();

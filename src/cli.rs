@@ -87,8 +87,8 @@ pub fn output_failed() -> bool {
 
 /// Schedule recurring omp agent runs in Tern tabs.
 ///
-/// reveil's daemon dispatches configured tasks on their RRULE schedule into
-/// Tern tabs. This CLI edits the config, inspects runs and talks to a
+/// reveil's daemon dispatches tasks on a schedule, when polling finds work,
+/// or both. This CLI edits the config, inspects runs and talks to a
 /// daemon that is already running; it never starts the daemon implicitly.
 #[derive(Debug, usage_rs::Cli)]
 #[usage(bin = "reveil", version, arg_required_else_help, completion)]
@@ -112,7 +112,7 @@ enum Commands {
     Ui,
     /// Inspect and edit the TOML config.
     Config(ConfigCmd),
-    /// Manage scheduled tasks.
+    /// Manage scheduled and polling tasks.
     Task(TaskCmd),
     /// Start a task now. A single run is allowed even if the task is disabled.
     ///
@@ -250,27 +250,36 @@ struct TaskCmd {
 
 #[derive(Debug, Subcommands)]
 enum TaskSub {
-    /// List configured tasks with their next scheduled run.
+    /// List configured tasks with their next scheduled run and polling interval.
     List(ListCmd),
     /// Inspect effective settings, prompt, memory, held pull request, follow-ups and recent
     /// runs for a task.
     Show(TaskShow),
+    /// Check for work once, without starting a run or changing automatic polling.
+    ///
+    /// Uses the running daemon's probe, or preflight when no resources are
+    /// required. Works even on disabled tasks and tasks without a poll interval.
+    Check(TaskRef),
     /// Add a disabled task; enable it separately with `task enable`.
+    ///
+    /// Specify --rrule and --dtstart together, --poll-interval, or both.
+    /// Polling requires a probe or, without named resources, a preflight check.
     Add(Box<TaskAdd>),
     /// Set fields on a task: description, prompt, enabled, repo,
     /// base_remote, base_branch, timezone, timeout, max_start_delay,
     /// max_unchecked, model, thinking, advisor_enabled, advisor_review_mode,
     /// advisor_review_interval, advisor_sync_backlog, reschedule,
-    /// reschedule_min, reschedule_max, follow_up, loop_limit, rrule or dtstart.
+    /// reschedule_min, reschedule_max, follow_up, loop_limit, rrule, dtstart
+    /// or poll_interval.
     ///
     /// Several FIELD VALUE pairs are validated together and saved at once,
     /// or not at all.
     Set(TaskSet),
     /// Remove a task from the config; its history is kept.
     Remove(TaskRemove),
-    /// Enable a task's schedule.
+    /// Enable a task's schedule and polling.
     Enable(TaskRef),
-    /// Disable a task's schedule without deleting it.
+    /// Disable a task's schedule and polling without deleting it.
     Disable(TaskRef),
     /// Inspect or clear the context saved for the task's future runs.
     Memory(TaskMemoryCmd),
@@ -281,9 +290,9 @@ enum TaskSub {
     /// Replace a task's next run once, or clear that replacement.
     ///
     /// reveil skips the regular occurrences until the given time, starts
-    /// the task once, then returns to the regular schedule. It works on any
-    /// enabled task without reschedule bounds; a schedule change, disabling
-    /// or removing the task discards it. Needs the running daemon.
+    /// the task once, then returns to the regular schedule. Polling is unaffected.
+    /// Requires an enabled task with a schedule and a running daemon. A schedule
+    /// change, disabling or removing the task discards the replacement.
     Reschedule(TaskReschedule),
 }
 
@@ -394,10 +403,19 @@ struct TaskAdd {
     prompt: String,
     /// RFC 5545 recurrence body, e.g. "FREQ=DAILY;INTERVAL=1".
     #[usage(long)]
-    rrule: String,
+    rrule: Option<String>,
     /// Fixed first occurrence, timezone-local: "2025-10-01T08:00:04".
     #[usage(long)]
-    dtstart: String,
+    dtstart: Option<String>,
+    /// Check for work at this interval, e.g. "5m" (at least 60 seconds).
+    #[usage(long, value_name = "DURATION")]
+    poll_interval: Option<String>,
+    /// Shell command to check for work before acquiring named resources.
+    #[usage(long, value_name = "COMMAND")]
+    probe: Option<String>,
+    /// Shell command to check before a run; also used for polling without named resources.
+    #[usage(long, value_name = "COMMAND")]
+    preflight: Option<String>,
     /// Human-readable purpose shown in listings.
     #[usage(long)]
     description: Option<String>,
@@ -440,7 +458,8 @@ struct TaskSet {
     #[usage(complete = completion::fields)]
     field: String,
     /// New value. Use "" to clear model, thinking, max_start_delay,
-    /// max_unchecked, loop_limit or an advisor override.
+    /// max_unchecked, loop_limit, an advisor override, poll_interval, or
+    /// both rrule and dtstart in the same edit.
     #[usage(complete = completion::values)]
     value: String,
     /// Further FIELD VALUE pairs to change in the same edit.
@@ -800,10 +819,11 @@ struct ListCmd {
     /// Search, filter and sort in Tern.
     #[usage(short = 'i', long)]
     interactive: bool,
-    /// Omit prompts; include next run and last status.
+    /// Omit prompts; include next scheduled run, polling interval and last status.
     #[usage(long)]
     summary: bool,
-    /// Comma-separated task fields, including next_run, last_status and freshness.
+    /// Comma-separated task fields, including next_run, has_schedule,
+    /// poll_interval_secs, last_status and freshness.
     #[usage(long)]
     fields: Option<String>,
 }
@@ -831,7 +851,7 @@ struct HistoryCmd {
     /// Comma-separated run statuses.
     #[usage(long)]
     status: Option<String>,
-    /// Filter by event kind, e.g. preflight_unchanged or start_deadline_exceeded.
+    /// Filter by event kind, e.g. poll_queued, preflight_unchanged or start_deadline_exceeded.
     #[usage(long)]
     reason: Option<String>,
     /// Only runs that started the agent.
@@ -849,7 +869,7 @@ struct HistoryCmd {
     /// Continue a previous page.
     #[usage(long)]
     cursor: Option<String>,
-    /// Comma-separated run fields to return.
+    /// Comma-separated run fields to return, e.g. id,task_id,manual,polled.
     #[usage(long)]
     fields: Option<String>,
 }
@@ -1850,6 +1870,7 @@ async fn task_command(command: TaskCmd, paths: &Paths, json: bool) -> Result<()>
             tern::dashboard::open(paths, tern::dashboard::Start::Tasks).await
         }
         Some(TaskSub::List(_)) => task_list(paths, json),
+        Some(TaskSub::Check(TaskRef { task })) => report(json, check_task(paths, &task).await?),
         Some(TaskSub::Show(cmd)) if cmd.explain => explain::show(paths, &cmd.task, json),
         Some(TaskSub::Show(cmd)) => {
             let value = tern::detail::load(paths, &cmd.task).await?;
@@ -1858,7 +1879,19 @@ async fn task_command(command: TaskCmd, paths: &Paths, json: bool) -> Result<()>
             }
             emit(json, &value, || {
                 print_value(&value["task"]);
-                outln!("next run: {}", field(&value["next_run"], "label"));
+                let next = field(&value["next_run"], "label");
+                if value["task"]["poll_interval_secs"].is_number()
+                    && value["task"]["rrule"].is_string()
+                {
+                    outln!("next scheduled run: {next}");
+                } else {
+                    outln!("next run: {next}");
+                }
+                if let Some(error) = value["polling_error"].as_str() {
+                    outln!("Polling unavailable: {error}");
+                } else if value["polling"].is_object() {
+                    print_polling(&value["polling"]);
+                }
                 if let Some(error) = value["freshness_error"].as_str() {
                     outln!("Freshness unavailable: {error}");
                 } else {
@@ -1898,12 +1931,13 @@ async fn task_command(command: TaskCmd, paths: &Paths, json: bool) -> Result<()>
         Some(TaskSub::Add(add)) => {
             require_config(paths)?;
             let id = add.id;
-            let mut fields = BTreeMap::from([
-                ("prompt".to_string(), add.prompt),
-                ("rrule".to_string(), add.rrule),
-                ("dtstart".to_string(), add.dtstart),
-            ]);
+            let mut fields = BTreeMap::from([("prompt".to_string(), add.prompt)]);
             for (key, value) in [
+                ("rrule", add.rrule),
+                ("dtstart", add.dtstart),
+                ("poll_interval", add.poll_interval),
+                ("probe", add.probe),
+                ("preflight", add.preflight),
                 ("description", add.description),
                 ("repo", add.repo.map(|p| p.to_string_lossy().into_owned())),
                 ("base_branch", add.base_branch),
@@ -1998,6 +2032,87 @@ async fn task_command(command: TaskCmd, paths: &Paths, json: bool) -> Result<()>
         Some(TaskSub::FollowUp(follow_up)) => task_follow_up_command(follow_up, paths, json).await,
         Some(TaskSub::Hold(hold)) => task_hold_command(hold, paths, json),
         Some(TaskSub::Reschedule(reschedule)) => task_reschedule(reschedule, paths, json).await,
+    }
+}
+
+pub(super) async fn check_task(paths: &Paths, id: &str) -> Result<Value> {
+    ipc::call(
+        paths,
+        Rpc::Check {
+            task_id: id.to_owned(),
+        },
+    )
+    .await
+}
+
+pub(super) async fn task_polling(paths: &Paths, task: &Task) -> Result<Value> {
+    if task.poll_interval_secs.is_none() {
+        return Ok(Value::Null);
+    }
+    if let Some(mut status) = ipc::call_opt(paths, Rpc::Status).await? {
+        return status["polling"]
+            .get_mut(&task.id)
+            .filter(|state| state.is_object())
+            .map(Value::take)
+            .ok_or_else(|| eyre!("daemon has no polling state for task {}", task.id));
+    }
+    offline_task_polling(task, task_store(paths)?.as_ref())
+}
+
+pub(super) fn offline_task_polling(task: &Task, store: Option<&Store>) -> Result<Value> {
+    let Some(interval) = task.poll_interval_secs else {
+        return Ok(Value::Null);
+    };
+    let state = store
+        .filter(|_| task.enabled)
+        .map(Store::poll_states)
+        .transpose()?
+        .and_then(|mut states| states.remove(&task.id))
+        .filter(|state| state.fingerprint == task.poll_fingerprint());
+    let waiting = if task.enabled {
+        "Daemon offline"
+    } else {
+        "Disabled"
+    };
+    Ok(crate::store::poll::polling_json(
+        interval,
+        state.as_ref(),
+        false,
+        Some(waiting),
+    ))
+}
+
+fn print_polling(state: &Value) {
+    if let Some(secs) = state["interval_secs"].as_u64() {
+        outln!(
+            "polling: every {}",
+            humantime::format_duration(std::time::Duration::from_secs(secs))
+        );
+    }
+    if state["checking"] == true {
+        outln!("checking for work");
+    } else if let Some(waiting) = state["waiting"].as_str() {
+        outln!("polling status: {waiting}");
+    }
+    if let Some(at) = state["next_check_at"].as_str() {
+        outln!("next poll: {}", local_time(at));
+    }
+    if let Some(at) = state["last_checked_at"].as_str() {
+        outln!(
+            "last poll: {} ({})",
+            local_time(at),
+            field(state, "last_result")
+        );
+    }
+    if let Some(error) = state["last_error"].as_str() {
+        if state["last_result"] == "inconclusive" {
+            outln!("last poll detail: {error}");
+        } else {
+            outln!(
+                "last poll error ({} consecutive): {error}",
+                field(state, "consecutive_errors")
+            );
+        }
     }
 }
 
@@ -2365,6 +2480,8 @@ struct TaskRow {
     id: String,
     description: String,
     enabled: bool,
+    has_schedule: bool,
+    poll_interval_secs: Option<u64>,
     timeout_secs: u64,
     max_unchecked_secs: Option<u64>,
     next: Option<chrono::DateTime<chrono::Utc>>,
@@ -2456,6 +2573,7 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
     if let Some(session) = tern::connect()? {
         return tern::render(session, tern::tasks::tasks_view(&rows, &freshness, now));
     }
+    let polling = rows.iter().any(|row| row.poll_interval_secs.is_some());
     let rows = rows
         .into_iter()
         .map(|row| {
@@ -2467,32 +2585,41 @@ fn task_list(paths: &Paths, json: bool) -> Result<()> {
             let checked = freshness
                 .get(&row.id)
                 .map_or_else(|| "-".to_owned(), |data| tern::freshness::label(data, now));
-            vec![
+            let mut cells = vec![
                 row.id,
                 row.enabled.to_string(),
-                row.label,
+                if row.has_schedule {
+                    row.label
+                } else {
+                    "-".into()
+                },
+            ];
+            if polling {
+                cells.push(row.poll_interval_secs.map_or_else(
+                    || "-".into(),
+                    |secs| {
+                        humantime::format_duration(std::time::Duration::from_secs(secs)).to_string()
+                    },
+                ));
+            }
+            cells.extend([
                 checked,
                 source,
                 row.repo,
                 row.timeout,
                 truncate(&row.description, 48),
-            ]
+            ]);
+            cells
         })
         .collect::<Vec<_>>();
-    print_table(
-        &[
-            "ID",
-            "ENABLED",
-            "NEXT RUN",
-            "LAST CHECK",
-            "FILE",
-            "REPO",
-            "TIMEOUT",
-            "DESCRIPTION",
-        ],
-        &rows,
-        "",
-    );
+    let mut columns = vec!["ID", "ENABLED"];
+    if polling {
+        columns.extend(["NEXT SCHEDULED RUN", "POLL INTERVAL", "LAST RUN CHECK"]);
+    } else {
+        columns.extend(["NEXT RUN", "LAST CHECK"]);
+    }
+    columns.extend(["FILE", "REPO", "TIMEOUT", "DESCRIPTION"]);
+    print_table(&columns, &rows, "");
     Ok(())
 }
 
@@ -2510,6 +2637,8 @@ fn task_rows(
                 .filter(|value| value.is_future_at(now));
             let (next, label) = task_next(&task, scheduled, now);
             TaskRow {
+                has_schedule: task.has_schedule(),
+                poll_interval_secs: task.poll_interval_secs,
                 id: task.id,
                 description: task.description,
                 enabled: task.enabled,
@@ -2551,6 +2680,8 @@ fn task_next(
     };
     if !task.enabled {
         (None, "disabled".to_string())
+    } else if !task.has_schedule() {
+        (None, "on poll".to_string())
     } else if let Some(value) = scheduled {
         let reason = value
             .reason
@@ -2890,14 +3021,19 @@ fn print_run_array(items: &[Value]) {
     }
     if items.iter().all(looks_like_run) {
         let show_start_deadline = items.iter().any(|run| !run["start_deadline"].is_null());
-        let mut columns = vec!["ID", "TASK", "STATUS", "MACHINE", "BRANCH", "SCHEDULED"];
+        let show_trigger = items.iter().any(|run| run["polled"] == true);
+        let mut columns = vec!["ID", "TASK", "STATUS"];
+        if show_trigger {
+            columns.push("TRIGGER");
+        }
+        columns.extend(["MACHINE", "BRANCH", "SCHEDULED"]);
         if show_start_deadline {
             columns.push("START DEADLINE");
         }
         columns.extend(["STARTED", "DEADLINE", "RELEASED"]);
         let rows = items
             .iter()
-            .map(|run| run_row(run, show_start_deadline))
+            .map(|run| run_row(run, show_start_deadline, show_trigger))
             .collect::<Vec<_>>();
         print_table(&columns, &rows, "");
     } else {
@@ -2907,11 +3043,28 @@ fn print_run_array(items: &[Value]) {
     }
 }
 
-fn run_row(run: &Value, show_start_deadline: bool) -> Vec<String> {
+fn run_row(run: &Value, show_start_deadline: bool, show_trigger: bool) -> Vec<String> {
     let mut row = ["id", "task_id", "status"]
         .iter()
         .map(|key| truncate(&field(run, key), 30))
         .collect::<Vec<_>>();
+    if show_trigger {
+        let trigger = if run["polled"] == true {
+            "poll"
+        } else if run["manual"] == true {
+            "manual"
+        } else if run["rescheduled"] == true {
+            "rescheduled"
+        } else if run["loop_state"]["iteration"]
+            .as_u64()
+            .is_some_and(|n| n > 1)
+        {
+            "loop"
+        } else {
+            "-"
+        };
+        row.push(trigger.into());
+    }
     row.push(worker::run_machine_text(run).unwrap_or_else(|| "-".into()));
     // Branch names are copied into git/gh commands, so they are never cut.
     let branch = field(run, "branch");
@@ -2948,6 +3101,9 @@ fn print_show(map: &serde_json::Map<String, Value>) {
 
 /// Readable projection of a full RunRecord object.
 fn print_run_detail(run: &Value) {
+    if run["polled"] == true {
+        outln!("trigger: poll");
+    }
     for key in [
         "id",
         "task_id",
@@ -3019,6 +3175,12 @@ fn print_object(map: &serde_json::Map<String, Value>) {
                     }
                 }
             }
+            Value::Object(tasks) if key == "polling" && map.contains_key("runs") => {
+                for (id, state) in tasks {
+                    outln!("task {id}:");
+                    print_polling(state);
+                }
+            }
             Value::Object(_) if key == "guard" && map.contains_key("would_enqueue") => {}
             Value::Object(_) => outln!("{key}: {}", compact(value)),
             _ => {}
@@ -3084,6 +3246,47 @@ mod tests {
     use crate::model::{FOLLOW_UP_LIFETIME, FollowUp, Memory, RunRecord, TaskHold, TaskMemory};
     use chrono::{DateTime, TimeDelta, Utc};
     use std::ffi::OsString;
+
+    #[test]
+    fn offline_polling_reports_only_the_current_detector() {
+        use crate::store::poll::PollState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(
+            Some(dir.path().join("config.toml")),
+            Some(dir.path().to_owned()),
+        )
+        .unwrap();
+        std::fs::write(
+            &paths.config,
+            "[tasks.inbox]\nrepo='/tmp'\nbase_branch='main'\nprompt='Review'\n\
+             enabled=true\nprobe=['exit 1']\npoll_interval='5m'\n",
+        )
+        .unwrap();
+        let mut task = task_config(&paths).unwrap().tasks.remove("inbox").unwrap();
+        let store = Store::open(&paths.database).unwrap();
+        let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let state = PollState {
+            fingerprint: task.poll_fingerprint(),
+            last_checked_at: Some(at),
+            next_check_at: Some(at + TimeDelta::minutes(10)),
+            last_result: Some("error".into()),
+            last_error: Some("network unavailable".into()),
+            consecutive_errors: 1,
+        };
+        store.save_poll_state(&task.id, &state).unwrap();
+        let saved = offline_task_polling(&task, Some(&store)).unwrap();
+        assert_eq!(saved["last_error"], "network unavailable");
+        assert_eq!(saved["consecutive_errors"], 1);
+        assert_eq!(saved["next_check_at"], json!(state.next_check_at));
+        assert_eq!(saved["checking"], false);
+
+        task.probe[0] = "exit 10".into();
+        let changed = offline_task_polling(&task, Some(&store)).unwrap();
+        assert_eq!(changed["consecutive_errors"], 0);
+        assert!(changed["last_error"].is_null());
+        assert!(changed["next_check_at"].is_null());
+    }
 
     #[tokio::test]
     async fn task_detail_and_cancel_completion_read_current_task_state() {

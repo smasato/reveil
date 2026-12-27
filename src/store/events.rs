@@ -15,6 +15,7 @@ use serde_json::Value;
 pub(crate) enum RunEvent<'a> {
     State,
     LoopQueued,
+    PollQueued,
     ManualQueued {
         guard: &'a ManualGuard,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -138,6 +139,7 @@ pub(super) enum PrWait {
 pub(super) const PULLED_KIND: &str = "usage_pulled_forward";
 pub(super) const FOLLOW_UP_KIND: &str = "follow_up_queued";
 pub(super) const LOOP_KIND: &str = "loop_queued";
+pub(super) const POLL_KIND: &str = "poll_queued";
 
 impl RunEvent<'_> {
     pub(super) fn trigger_from_kind(kind: Option<&str>) -> Option<RunTrigger> {
@@ -145,6 +147,7 @@ impl RunEvent<'_> {
             Some(PULLED_KIND) => Some(RunTrigger::PulledForward),
             Some(FOLLOW_UP_KIND) => Some(RunTrigger::FollowUp),
             Some(LOOP_KIND) => Some(RunTrigger::Loop),
+            Some(POLL_KIND) => Some(RunTrigger::Poll),
             _ => None,
         }
     }
@@ -166,7 +169,7 @@ impl RunEvent<'_> {
 
 /// Every `kind` an event carries: the [`RunEvent`] variants, and `note` for
 /// what [`Store::note`] appends.
-pub(super) const KINDS: [&str; 31] = [
+pub(super) const KINDS: [&str; 32] = [
     "state",
     "manual_queued",
     "missed_interval",
@@ -174,6 +177,7 @@ pub(super) const KINDS: [&str; 31] = [
     PULLED_KIND,
     FOLLOW_UP_KIND,
     LOOP_KIND,
+    POLL_KIND,
     "probe_started",
     "probe_passed",
     "launch",
@@ -453,6 +457,7 @@ mod tests {
             RunEvent::HumanWait,
             RunEvent::State,
             RunEvent::LoopQueued,
+            RunEvent::PollQueued,
             RunEvent::UsagePulledForward {
                 window: "provider/5h",
                 remaining: 1.0,
@@ -484,6 +489,7 @@ mod tests {
             match event {
                 RunEvent::State
                 | RunEvent::LoopQueued
+                | RunEvent::PollQueued
                 | RunEvent::ManualQueued { .. }
                 | RunEvent::MissedInterval { .. }
                 | RunEvent::StartDeadlineExceeded

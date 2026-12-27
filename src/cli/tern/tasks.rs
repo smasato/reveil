@@ -1,9 +1,9 @@
 use super::{
     EMPTY, Filters, calendar_time,
     facets::Repositories,
-    freshness, layout, local_time, model_label, model_name, relative,
+    format_duration, freshness, layout, local_time, model_label, model_name, relative,
     resources::{self, Constraints},
-    run_tone, status_label, time_cell,
+    run_tone, status_label, time_cell, timestamp,
 };
 use crate::{
     cli::TaskRow,
@@ -23,6 +23,14 @@ use tern_sdk::{
 };
 
 impl TaskRow {
+    fn mode(&self) -> &'static str {
+        match (self.has_schedule, self.poll_interval_secs) {
+            (_, None) => "Scheduled",
+            (true, Some(_)) => "Both",
+            (false, Some(_)) => "Polling",
+        }
+    }
+
     fn status(&self) -> (&'static str, Tone) {
         if self.enabled {
             ("Enabled", Tone::Success)
@@ -55,7 +63,18 @@ impl TaskRow {
         }
     }
 
+    fn timing_cells(&self, row: TableRow) -> TableRow {
+        let row = row.cell("mode", self.mode());
+        match self.poll_interval_secs {
+            Some(interval) => row.cell("interval", format_duration(interval)),
+            None => row.cell("interval", EMPTY),
+        }
+    }
+
     fn next_cell(&self, now: DateTime<Utc>, compact: bool) -> TextCell {
+        if !self.has_schedule {
+            return TextCell::new(EMPTY);
+        }
         let Some(at) = self.next else {
             return TextCell::new(if self.enabled {
                 self.label.as_str()
@@ -84,7 +103,84 @@ impl TaskRow {
     }
 }
 
-fn table(interactive: bool) -> ui::Table<()> {
+/// The latest automatic detector result and the next attempt are independent:
+/// a task can be checking again while its previous attempt still shows an error.
+pub(super) struct Poll {
+    pub next: Option<DateTime<Utc>>,
+    last: Option<DateTime<Utc>>,
+    result: &'static str,
+    errors: u64,
+    error: Option<String>,
+    checking: bool,
+    waiting: Option<String>,
+}
+
+impl Poll {
+    pub(super) fn load(status: &Value, task: &str) -> Option<Self> {
+        let data = &status["polling"][task];
+        data.is_object().then(|| Self {
+            next: timestamp(&data["next_check_at"]),
+            last: timestamp(&data["last_checked_at"]),
+            result: match data["last_result"].as_str() {
+                Some("work") => "Work found",
+                Some("empty") => "No work",
+                Some("inconclusive") => "Inconclusive",
+                Some("error") => "Error",
+                _ => EMPTY,
+            },
+            errors: data["consecutive_errors"].as_u64().unwrap_or_default(),
+            error: data["last_error"].as_str().map(str::to_owned),
+            checking: data["checking"] == true,
+            waiting: data["waiting"].as_str().map(str::to_owned),
+        })
+    }
+
+    fn matches(&self, filter: &str) -> bool {
+        match filter {
+            "Checking" => self.checking,
+            "Waiting" => self.waiting.is_some(),
+            "Not yet checked" => self.last.is_none(),
+            result => result == self.result,
+        }
+    }
+
+    pub(super) fn cells(
+        row: TableRow,
+        poll: Option<&Self>,
+        now: DateTime<Utc>,
+        compact: bool,
+    ) -> TableRow {
+        let Some(poll) = poll else {
+            return row
+                .cell("next_poll", EMPTY)
+                .cell("last_poll", EMPTY)
+                .cell("poll_result", EMPTY);
+        };
+        let next = if poll.checking {
+            TextCell::new("Checking").icon(Icon::Clock)
+        } else if let Some(reason) = &poll.waiting {
+            TextCell::new("Waiting").title(reason)
+        } else if compact && let Some(next) = poll.next {
+            TextCell::new(relative(next, now)).title(local_time(next))
+        } else {
+            freshness::time(poll.next, now, false)
+        };
+        let mut result = match poll.result {
+            "Error" => TextCell::new(format!("Error × {}", poll.errors)).dot(Tone::Error),
+            "Work found" => TextCell::new(poll.result).dot(Tone::Success),
+            "Inconclusive" => TextCell::new(poll.result).dot(Tone::Warning),
+            _ => TextCell::new(poll.result),
+        };
+        if let Some(message) = &poll.error {
+            result = result.title(message);
+        }
+        row.cell("next_poll", next)
+            .cell("last_poll", freshness::time(poll.last, now, compact))
+            .cell("poll_result", result)
+    }
+}
+
+fn table(interactive: bool, polling: bool) -> ui::Table<()> {
     let columns = [
         ("task", "Task", 11.),
         (
@@ -94,9 +190,14 @@ fn table(interactive: bool) -> ui::Table<()> {
             } else {
                 "Status"
             },
-            10.,
+            if polling { 8.625 } else { 10. },
         ),
+        ("mode", "Mode", 10.5),
         ("next", layout::NEXT_RUN, if interactive { 9. } else { 8. }),
+        ("next_poll", "Next poll", 9.25),
+        ("poll_result", "Last poll result", 8.75),
+        ("last_poll", "Last poll", 7.75),
+        ("interval", "Poll interval", 7.5),
         ("checked", "Last check", if interactive { 8.5 } else { 9. }),
         ("constraint", "Current constraints", 8.),
         ("last", "Last run", 6.),
@@ -117,8 +218,11 @@ fn table(interactive: bool) -> ui::Table<()> {
     ui::table().key("tasks").selectable(interactive).cols(
         columns
             .into_iter()
-            .filter(|(id, _, _)| {
-                interactive || !matches!(*id, "constraint" | "last" | "model" | "advisor")
+            .filter(|(id, _, _)| match *id {
+                "mode" | "interval" => polling,
+                "next_poll" | "last_poll" | "poll_result" => interactive && polling,
+                "constraint" | "last" | "model" | "advisor" => interactive,
+                _ => true,
             })
             .map(|(id, name, priority)| {
                 let col = Column::new(id, name)
@@ -199,11 +303,25 @@ pub(crate) fn tasks_view(
     freshness: &HashMap<String, Freshness>,
     now: DateTime<Utc>,
 ) -> View {
-    let table = table(false).empty("No matching tasks").rows(
+    let polling = rows.iter().any(|r| r.poll_interval_secs.is_some());
+    let table = table(false, polling).empty("No matching tasks").rows(
         rows.iter()
             .map(|row| {
+                let cells = row.table_row(None);
+                let cells = if polling {
+                    row.timing_cells(cells)
+                } else {
+                    cells
+                };
                 freshness_cells(
-                    row.table_row(None).cell("next", row.label.as_str()),
+                    cells.cell(
+                        "next",
+                        if row.has_schedule {
+                            row.label.as_str()
+                        } else {
+                            EMPTY
+                        },
+                    ),
                     freshness.get(&row.id),
                     now,
                     false,
@@ -235,12 +353,25 @@ pub(super) struct Tasks {
     live_status: bool,
     constraint_filter: String,
     constraints: HashMap<String, Constraints>,
+    polls: HashMap<String, Poll>,
 }
 
 impl Tasks {
     pub(super) fn update_status(&mut self, status: &Value) {
         self.live_status = status.is_object();
         self.constraints.clear();
+        self.polls.clear();
+        for row in &self.rows {
+            if row.poll_interval_secs.is_some()
+                && let Some(mut poll) = Poll::load(status, &row.id)
+            {
+                if !row.enabled {
+                    poll.waiting = None;
+                    poll.next = None;
+                }
+                self.polls.insert(row.id.clone(), poll);
+            }
+        }
         for (task, constraint) in resources::task_constraints(status, Utc::now()) {
             if let Some(current) = self.constraints.get_mut(task) {
                 current.insert(constraint);
@@ -287,6 +418,12 @@ impl Tasks {
                 let constraints = self.constraints(&r.id);
                 (f.repo.is_empty() || f.repo == r.repo)
                     && (!self.live_status || constraints.matches(&self.constraint_filter))
+                    && (f.mode.is_empty() || f.mode == r.mode())
+                    && (f.polling.is_empty()
+                        || self
+                            .polls
+                            .get(&r.id)
+                            .is_some_and(|poll| poll.matches(&f.polling)))
                     && match f.status.as_str() {
                         "Enabled" => r.enabled,
                         "Disabled" => !r.enabled,
@@ -302,6 +439,8 @@ impl Tasks {
                             r.thinking.as_deref(),
                             Some(model_name(r.advisor.as_deref())),
                             Some(r.status().0),
+                            Some(r.mode()),
+                            self.polls.get(&r.id).map(|poll| poll.result),
                             r.rescheduled.then_some("Rescheduled"),
                         ]
                         .into_iter()
@@ -327,6 +466,7 @@ impl Tasks {
             };
             let last_at = |row: &TaskRow| self.last_runs.get(&row.id).map(last_run_time);
             let fresh = |row: &TaskRow| self.freshness.get(&row.id);
+            let poll = |row: &TaskRow| self.polls.get(&row.id);
             rows.sort_by(|a, b| {
                 direction(match column {
                     "task" => a.id.cmp(&b.id),
@@ -340,6 +480,15 @@ impl Tasks {
                     "repo" => a.repo.cmp(&b.repo),
                     "timeout" => a.timeout_secs.cmp(&b.timeout_secs),
                     "status" => a.status().0.cmp(b.status().0),
+                    "mode" => a.mode().cmp(b.mode()),
+                    "next_poll" => {
+                        return by_date(poll(a).and_then(|p| p.next), poll(b).and_then(|p| p.next));
+                    }
+                    "last_poll" => {
+                        return by_date(poll(a).and_then(|p| p.last), poll(b).and_then(|p| p.last));
+                    }
+                    "poll_result" => poll(a).map(|p| p.result).cmp(&poll(b).map(|p| p.result)),
+                    "interval" => a.poll_interval_secs.cmp(&b.poll_interval_secs),
                     "constraint" => {
                         let first = |row: &TaskRow| {
                             self.constraints(&row.id).iter().next().map(|c| c.label())
@@ -469,7 +618,7 @@ impl Tasks {
         now: DateTime<Utc>,
         cols: u32,
     ) -> ui::Col<()> {
-        // Leave room for Last run before Tern hides lower-priority columns.
+        let polling = self.rows.iter().any(|r| r.poll_interval_secs.is_some());
         let compact = (1..100).contains(&cols);
         let rows = self.visible(f);
         let shown = rows.len();
@@ -497,6 +646,53 @@ impl Tasks {
                     ]),
             )
             .child(repos.selector("repo", &f.repo));
+        if polling || !f.mode.is_empty() || !f.polling.is_empty() {
+            selectors = selectors
+                .child(
+                    ui::select()
+                        .key("mode")
+                        .label("Mode")
+                        .size(ui::Size::Sm)
+                        .value(&f.mode)
+                        .options(["", "Scheduled", "Polling", "Both"].map(|mode| {
+                            SelectOption::new(mode, if mode.is_empty() { "All" } else { mode })
+                        })),
+                )
+                .child(
+                    ui::select()
+                        .key("polling")
+                        .label("Polling")
+                        .size(ui::Size::Sm)
+                        .value(&f.polling)
+                        .options(
+                            [
+                                "",
+                                "Checking",
+                                "Waiting",
+                                "Not yet checked",
+                                "No work",
+                                "Work found",
+                                "Inconclusive",
+                                "Error",
+                            ]
+                            .map(|state| {
+                                SelectOption::new(
+                                    state,
+                                    if state.is_empty() { "All" } else { state },
+                                )
+                            }),
+                        ),
+                );
+            if !f.mode.is_empty() {
+                chips.push(layout::chip("clear-mode", &format!("Mode: {}", f.mode)));
+            }
+            if !f.polling.is_empty() {
+                chips.push(layout::chip(
+                    "clear-polling",
+                    &format!("Polling: {}", f.polling),
+                ));
+            }
+        }
         if self.live_status {
             selectors = selectors.child(
                 ui::select()
@@ -527,11 +723,20 @@ impl Tasks {
         } else {
             Sort::asc(self.sort_column())
         };
-        let table = table(true).sort(sort).selected(&f.selected).rows(
+        let table = table(true, polling).sort(sort).selected(&f.selected).rows(
             rows.into_iter()
                 .map(|row| {
+                    let mut cells = row.table_row(Some(&repos));
+                    if polling {
+                        cells = Poll::cells(
+                            row.timing_cells(cells),
+                            self.polls.get(&row.id),
+                            now,
+                            compact,
+                        );
+                    }
                     freshness_cells(
-                        row.table_row(Some(&repos))
+                        cells
                             .menu("Open details")
                             .menu("Run now…")
                             .cell("constraint", self.constraints(&row.id).cell())
@@ -581,6 +786,8 @@ mod tests {
             enabled: true,
             timeout_secs: 60,
             max_unchecked_secs: None,
+            has_schedule: true,
+            poll_interval_secs: None,
             next: None,
             label: "never".into(),
             rescheduled: false,
@@ -641,7 +848,7 @@ mod tests {
 
     #[test]
     fn the_interactive_table_keeps_next_run_at_least_as_long_as_constraints() {
-        let view = View::new().main(table(true));
+        let view = View::new().main(table(true, true));
         let json = view.regions()[0].unwrap().to_json();
         let columns = json["p"]["cols"].as_array().unwrap();
         let priority = |id: &str| {
@@ -650,6 +857,65 @@ mod tests {
                 .unwrap()
         };
         assert!(priority("next") >= priority("constraint"));
+        assert!(priority("next_poll") > priority("constraint"));
+        assert!(priority("poll_result") > priority("model"));
+    }
+
+    #[test]
+    fn polling_is_separate_from_runs_and_last_check() {
+        let mut only = row("only");
+        only.poll_interval_secs = Some(60);
+        only.has_schedule = false;
+        let mut both = row("both");
+        both.poll_interval_secs = Some(120);
+        let mut tasks = Tasks {
+            rows: vec![row("scheduled"), only, both],
+            column: "next_poll".into(),
+            ..Default::default()
+        };
+        tasks.update_status(&serde_json::json!({"polling": {
+            "only": {"next_check_at":"2026-12-01T11:01:00Z", "last_result":"error", "consecutive_errors":3, "last_checked_at":"2026-12-01T10:58:00Z"},
+            "both": {"next_check_at":"2026-12-01T11:02:00Z", "checking":true, "last_result":"work", "last_checked_at":"2026-12-01T11:00:00Z"}
+        }}));
+        let mut f = Filters::default();
+        for (descending, expected) in [
+            (false, ["only", "both", "scheduled"]),
+            (true, ["both", "only", "scheduled"]),
+        ] {
+            tasks.descending = descending;
+            assert_eq!(
+                tasks
+                    .visible(&f)
+                    .into_iter()
+                    .map(|r| r.id.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+        f.mode = "Polling".into();
+        f.polling = "Checking".into();
+        assert!(tasks.visible(&f).is_empty());
+        f.polling = "Error".into();
+        assert_eq!(tasks.visible(&f)[0].id, "only");
+        let now = "2026-12-01T11:00:00Z".parse().unwrap();
+        let text = View::new()
+            .main(tasks.view(ui::col(), &f, now, 400))
+            .plain(400);
+        assert!(
+            text.contains("Error × 3")
+                && text.contains("Last poll result")
+                && text.contains("Last check"),
+            "{text}"
+        );
+        f.mode = "Both".into();
+        f.polling = "Checking".into();
+        let text = View::new()
+            .main(tasks.view(ui::col(), &f, now, 400))
+            .plain(400);
+        assert!(
+            text.contains("Checking") && text.contains("Work found"),
+            "{text}"
+        );
     }
 
     #[test]

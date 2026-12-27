@@ -83,6 +83,17 @@ reveil task add weekly-check --file checks \
 
 Edit the TOML directly for `[usage]`, `resource_limits`, `resources`, `advisor_model`, `fallback_chains`, each preflight stage, `sources`, `inputs`, `budget`, `usage_defer`, `pull`, and `auto_clear_merged_pr`.
 
+For a task with a suitable detector, choose one of these edits to change [how it starts](scheduling/index.md#poll-for-work). Clearing a schedule also clears its one-time override.
+
+```sh
+# Keep the existing schedule and also check every five minutes.
+reveil task set readme-check poll_interval 5m
+# Switch to polling only.
+reveil task set readme-check poll_interval 5m rrule "" dtstart ""
+# Switch to a daily schedule without polling.
+reveil task set readme-check poll_interval "" rrule FREQ=DAILY dtstart 2026-01-01T09:00:00
+```
+
 ## Reloading and error handling
 
 The daemon reloads the configuration when files change, including when they are added or removed. A typo, wrong value type, or invalid schedule inside `[tasks.TASK]` stops only that task. The `task_config_errors` field in `status` shows the task name and reason. Fix the configuration and the task resumes on reload. While the task has a configuration error, reveil does not treat it as deleted or discard its saved task memory or follow-ups.

@@ -4,6 +4,7 @@ use super::*;
 pub(super) enum Source {
     Scheduled,
     Rescheduled,
+    Poll,
     Manual {
         guard: ManualGuard,
         settings: Option<ModelSettings>,
@@ -267,6 +268,10 @@ impl Engine {
                     },
                 )
             }
+            Source::Poll => {
+                run.polled = true;
+                ("poll work requeued", RunEvent::PollQueued)
+            }
             Source::Rescheduled => {
                 run.rescheduled = true;
                 ("rescheduled run queued", RunEvent::State)
@@ -373,6 +378,10 @@ impl Engine {
                 settings: self.store.manual_settings(&run.id)?,
                 worker: run.requested_worker.clone(),
             },
+            _ if run.polled && task.poll_interval_secs.is_some() => Source::Poll,
+            _ if run.polled => return Ok(()),
+            _ if run.is_loop_continuation() => Source::Scheduled,
+            _ if !task.has_schedule() => return Ok(()),
             _ if run.rescheduled => Source::Rescheduled,
             _ => Source::Scheduled,
         };

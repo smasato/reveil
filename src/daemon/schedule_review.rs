@@ -38,6 +38,12 @@ enum Change {
 }
 
 fn require_enabled(task: &Task) -> Result<()> {
+    if !task.has_schedule() {
+        bail!(
+            "task {} only polls for work and has no schedule to change",
+            task.id
+        );
+    }
     if !task.enabled {
         bail!(
             "task {} is disabled; enable it before rescheduling",
@@ -79,8 +85,8 @@ impl Engine {
         due_at: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Result<Review<'_>> {
+        require_enabled(task)?;
         if let Some(due_at) = due_at {
-            require_enabled(task)?;
             require_future(due_at, now, ErrorCode::InvalidArguments)?;
         }
         let saved = self.overrides.get(&task.id);
@@ -156,9 +162,9 @@ impl Engine {
             .tasks
             .get(id)
             .ok_or_else(|| CommandError::task_not_found(id))?;
+        require_enabled(task)?;
         let now = Utc::now();
         let change = if let Some(due_at) = due_at {
-            require_enabled(task)?;
             require_future(due_at, now, ErrorCode::DaemonRejected)?;
             Change::Replace { due_at, reason }
         } else {

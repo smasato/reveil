@@ -43,6 +43,7 @@ If they differ, report both values and their locations. Do not modify any files.
 """
 ```
 
+- [Poll for work](docs/scheduling/index.md#poll-for-work). Set `poll_interval` to check for work between scheduled runs or instead of a fixed schedule.
 - [Run only when files change](docs/scheduling/preflight.md#run-only-when-matching-files-change). With `sources` set, reveil skips starting omp if neither the files nor the task definition have changed since the last check.
 - [Work in a dedicated worktree](docs/runs/index.md#worktree-and-branch). In this example, reveil fetches `origin/main` and starts from the fetched commit. Your local uncommitted changes stay out of the run.
 - [Review results in Tern](docs/dashboard.md). reveil opens a tab for each run and saves the result and conversation. If omp needs approval or a reply, reveil leaves the tab open and sends a macOS notification.

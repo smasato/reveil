@@ -175,6 +175,41 @@ async fn a_report_is_committed_once_with_its_context() {
 }
 
 #[tokio::test]
+async fn a_poll_runs_only_on_the_origin_and_hands_the_detected_work_to_the_worker() {
+    let (_root, mut origin, mut task) = origin();
+    task.rrule.clear();
+    task.dtstart.clear();
+    task.poll_interval_secs = Some(60);
+    task.probe = vec!["echo $REVEIL_TRIGGER >> detections".into()];
+    Arc::make_mut(&mut origin.config)
+        .tasks
+        .insert(task.id.clone(), task.clone());
+    origin.reconcile_polls(Utc::now()).unwrap();
+    sync(&mut origin, 1, vec![]);
+    let (tx, mut rx) = mpsc::channel(8);
+    origin.worker_tx = tx;
+    origin.start_due_polls(Utc::now()).unwrap();
+    polling::drain(&mut origin, &mut rx).await;
+    let mut reply = sync(&mut origin, 1, vec![]);
+    let offer = reply.assignment.as_mut().unwrap();
+    assert!(offer.run.polled);
+    assert!(offer.task.poll_interval_secs.is_none() && offer.task.probe.is_empty());
+    let id = offer.run.id.clone();
+    let (_checkout, mut worker, local) = worker();
+    offer.task.repo = local.repo;
+    worker
+        .synced(Utc::now(), Ok(Box::new(reply)))
+        .await
+        .unwrap();
+    assert!(worker.record(&id).unwrap().polled);
+    assert_eq!(
+        std::fs::read_to_string(task.repo.join("detections")).unwrap(),
+        "poll\n"
+    );
+    assert!(worker.polls.states.is_empty());
+}
+
+#[tokio::test]
 async fn a_delegated_loop_queues_once_on_the_origin_even_if_the_reply_was_lost() {
     let (_root, mut origin, mut task) = origin();
     task.loop_limit = LoopLimit::Unlimited;

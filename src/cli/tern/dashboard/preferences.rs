@@ -38,6 +38,7 @@ fn tab_key(tab: Tab) -> &'static str {
 fn saved_screen(key: &str) -> Option<(Tab, &'static str)> {
     match key {
         "schedule" => Some((Tab::Schedule, "Schedule · List")),
+        "polls" => Some((Tab::Schedule, "Schedule · Polls")),
         "calendar" => Some((Tab::Schedule, "Schedule · Calendar")),
         "capacity" => Some((Tab::Schedule, "Schedule · Capacity")),
         "waits" => Some((Tab::Schedule, "Schedule · Waits")),
@@ -51,6 +52,9 @@ fn saved_screen(key: &str) -> Option<(Tab, &'static str)> {
 struct SavedView {
     search: String,
     status: String,
+    mode: String,
+    polling: String,
+    trigger: String,
     statuses: StatusFilter,
     repo: String,
     worker: String,
@@ -214,6 +218,9 @@ impl Dashboard {
         let mut view = SavedView {
             search: f.text().to_owned(),
             status: f.status.clone(),
+            mode: f.mode.clone(),
+            polling: f.polling.clone(),
+            trigger: f.trigger.clone(),
             statuses: f.statuses.clone(),
             action: f.action.key().to_owned(),
             repo: f.repo.clone(),
@@ -277,6 +284,9 @@ impl Dashboard {
         let f = self.filter_mut();
         f.set_text(&view.search);
         f.status = view.status;
+        f.mode = view.mode;
+        f.polling = view.polling;
+        f.trigger = view.trigger;
         f.statuses = view.statuses;
         f.repo = view.repo;
         f.worker = view.worker;

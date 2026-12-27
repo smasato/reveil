@@ -183,6 +183,155 @@ rrule = "FREQ=DAILY"
     assert_eq!(saved.tasks["qa.bot"].thinking.as_deref(), Some("medium"));
 }
 
+fn timing_mode(mode: &str) -> Input<()> {
+    Input::Event(Event::Select(tern_sdk::wire::Select {
+        id: "layer.confirm-sheet.mode".into(),
+        item: mode.into(),
+        ..Default::default()
+    }))
+}
+
+#[tokio::test]
+async fn timing_review_validates_keeps_drafts_and_never_writes_a_stale_schedule() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = dashboard_paths(&dir);
+    let original = r#"[tasks.queue]
+repo = "/tmp"
+base_branch = "main"
+prompt = "Process the next item"
+probe = ["check"]
+rrule = "FREQ=DAILY"
+dtstart = "2026-01-01T00:00:00"
+"#;
+    std::fs::write(&paths.config, original).unwrap();
+    let mut app = Dashboard::default();
+    app.show_task(&paths, "queue", None);
+    app.finish_read(&paths).await;
+    app.handle(&paths, click_control("Change-mode"))
+        .await
+        .unwrap();
+    app.handle(&paths, timing_mode("Polling")).await.unwrap();
+    assert_eq!(app.focus(), Some("layer.confirm-sheet.poll-interval"));
+    app.handle(&paths, paste("59s")).await.unwrap();
+    app.handle(&paths, confirm()).await.unwrap();
+    app.finish_read(&paths).await;
+    assert!(app.mutation.is_none());
+    assert!(app.view(200).plain(200).contains("poll_interval"));
+    assert_eq!(std::fs::read_to_string(&paths.config).unwrap(), original);
+
+    app.handle(
+        &paths,
+        Input::Key(Key {
+            ctrl: true,
+            ..Key::named("u")
+        }),
+    )
+    .await
+    .unwrap();
+    app.handle(&paths, paste("5m")).await.unwrap();
+    app.handle(&paths, confirm()).await.unwrap();
+    app.finish_read(&paths).await;
+    assert!(app.view(200).plain(200).contains("next-run override"));
+    assert_eq!(std::fs::read_to_string(&paths.config).unwrap(), original);
+    app.handle(&paths, confirm()).await.unwrap();
+    app.finish_write(&paths).await;
+    app.finish_read(&paths).await;
+    let current = || {
+        crate::config::load(&paths.config)
+            .unwrap()
+            .tasks
+            .remove("queue")
+            .unwrap()
+    };
+    let saved = current();
+    assert!(!saved.has_schedule());
+    assert_eq!(saved.poll_interval_secs, Some(300));
+
+    app.handle(&paths, click_control("Edit-interval"))
+        .await
+        .unwrap();
+    app.handle(&paths, timing_mode("Both")).await.unwrap();
+    assert_eq!(app.focus(), Some("layer.confirm-sheet.rrule"));
+    app.handle(&paths, paste("FREQ=WEEKLY")).await.unwrap();
+    app.handle(&paths, Input::Key(Key::named("tab")))
+        .await
+        .unwrap();
+    assert_eq!(app.focus(), Some("layer.confirm-sheet.dtstart"));
+    app.handle(&paths, paste("2027-02-01T11:12:13"))
+        .await
+        .unwrap();
+    app.handle(&paths, confirm()).await.unwrap();
+    app.finish_read(&paths).await;
+    app.handle(&paths, click("layer.confirm-sheet.foot.confirm"))
+        .await
+        .unwrap();
+    app.finish_write(&paths).await;
+    app.finish_read(&paths).await;
+    let saved = current();
+    assert_eq!(saved.rrule, "FREQ=WEEKLY");
+    assert_eq!(saved.dtstart, "2027-02-01T11:12:13");
+    assert_eq!(saved.poll_interval_secs, Some(300));
+
+    app.handle(&paths, click_control("Edit-schedule"))
+        .await
+        .unwrap();
+    app.handle(&paths, timing_mode("Scheduled")).await.unwrap();
+    app.handle(&paths, confirm()).await.unwrap();
+    app.finish_read(&paths).await;
+    crate::config::set_value(&paths.config, "task", Some("queue"), "poll_interval", "10m").unwrap();
+    app.handle(&paths, confirm()).await.unwrap();
+    app.finish_write(&paths).await;
+    assert!(app.visible_conflict().is_some());
+    assert_eq!(current().poll_interval_secs, Some(600));
+}
+
+#[tokio::test]
+async fn check_now_only_requests_detection_even_for_work_on_a_disabled_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = dashboard_paths(&dir);
+    let listener = UnixListener::bind(&paths.socket).unwrap();
+    let mut app = Dashboard {
+        task: Some(TaskDetail {
+            value: json!({"task":{"id":"queue","enabled":false,"preflight":["check"],"resources":["db"]}}),
+            next_run: Default::default(),
+            occurrence: None,
+            selected: String::new(),
+        }),
+        status: json!({"runs":[]}),
+        ..Default::default()
+    };
+    app.handle(&paths, click_control("Check-now"))
+        .await
+        .unwrap();
+    assert!(
+        app.mutation.is_none(),
+        "resource-bound preflight is not a detector"
+    );
+    app.task.as_mut().unwrap().value["task"]["resources"] = json!([]);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        app.handle(&paths, click_control("Check-now"))
+            .await
+            .unwrap();
+        reply(
+            &listener,
+            json!({"method":"check","task_id":"queue"}),
+            json!({"result":{"result":"work","summary":"two open requests"}}),
+        )
+        .await;
+        app.finish_write(&paths).await;
+    })
+    .await
+    .unwrap();
+    let message = &app.notice.as_ref().unwrap().1;
+    assert!(
+        message.contains("work")
+            && message.contains("two open requests")
+            && message.contains("No run started")
+    );
+    assert!(app.queued_run.is_none() && app.pending.is_none());
+    assert!(app.reads.label().is_none());
+}
+
 #[tokio::test]
 async fn one_run_edits_keep_the_latest_untouched_effort_and_never_write_config() {
     let dir = tempfile::tempdir().unwrap();

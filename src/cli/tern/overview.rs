@@ -288,6 +288,46 @@ fn schedule_tasks(status: &Value, now: DateTime<Utc>) -> BTreeMap<&str, Constrai
     tasks
 }
 
+fn polling_summary(status: &Value, now: DateTime<Utc>) -> Option<ui::Stats<()>> {
+    let polls = status["polling"]
+        .as_object()
+        .filter(|map| !map.is_empty())?;
+    let mut checking = 0;
+    let mut errors = 0;
+    let mut next = None;
+    for (id, poll) in polls {
+        errors += usize::from(poll["last_result"] == "error");
+        if poll["checking"] == true {
+            checking += 1;
+        } else if poll["waiting"].is_null()
+            && let Some(at) = timestamp(&poll["next_check_at"])
+            && next.is_none_or(|(time, _)| at < time)
+        {
+            next = Some((at, id));
+        }
+    }
+    let next = match next {
+        Some((at, task)) => StatItem::new("Next poll", super::relative(at, now))
+            .sub(task.as_str())
+            .title(super::local_time_tz(at)),
+        None => StatItem::new("Next poll", EMPTY),
+    };
+    Some(
+        ui::stats([
+            StatItem::new("Polling tasks", polls.len().to_string())
+                .title("All configured polling tasks"),
+            StatItem::new("Checking", checking.to_string()),
+            StatItem::new("Poll errors", errors.to_string()).tone(if errors > 0 {
+                Tone::Error
+            } else {
+                Tone::Neutral
+            }),
+            next,
+        ])
+        .key("overview-polling"),
+    )
+}
+
 impl Overview {
     pub fn load(paths: &Paths, status: &Value, now: DateTime<Utc>) -> Self {
         // A broken task file must not hide runs that still need a reply.
@@ -784,7 +824,8 @@ impl Overview {
             )
         });
         page = f.toolbar(
-            page.child(layout::summary(summary.chain(enabled))),
+            page.child(layout::summary(summary.chain(enabled)))
+                .children(online.then(|| polling_summary(status, now)).flatten()),
             "Search runs, tasks, machines and constraints",
             shown,
             total,
@@ -919,6 +960,24 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tern_sdk::{Key, View};
+
+    #[test]
+    fn next_poll_omits_attempts_in_progress_or_blocked() {
+        let now = "2026-12-13T12:00:00Z".parse().unwrap();
+        let status = json!({"polling":{
+            "busy": {"checking":true,"next_check_at":"2026-12-13T11:00:00Z"},
+            "paused": {"waiting":"Task locked","next_check_at":"2026-12-13T11:30:00Z"},
+            "later": {"next_check_at":"2026-12-13T12:03:00Z"},
+            "retry": {"next_check_at":"2026-12-13T12:02:00Z","last_result":"error"}
+        }});
+        let text = View::new()
+            .main(polling_summary(&status, now).unwrap())
+            .plain(200);
+        for label in ["Polling tasks: 4", "Checking: 1", "Poll errors: 1", "retry"] {
+            assert!(text.contains(label), "{text}");
+        }
+        assert!(polling_summary(&json!({}), now).is_none());
+    }
 
     #[test]
     fn section_headers_count_the_rows_shown() {

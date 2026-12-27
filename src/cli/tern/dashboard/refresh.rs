@@ -268,7 +268,9 @@ impl Page {
             }),
             Self::Analytics => LoadedPage::Analytics,
             Self::Report => LoadedPage::Report,
-            Self::Task(id) => LoadedPage::Task(detail::load_dashboard(paths, &id).await?),
+            Self::Task(id) => LoadedPage::Task(
+                detail::load_dashboard(paths, &id, matches!(status, Status::Online(..))).await?,
+            ),
             Self::Run(read) => LoadedPage::Run(Box::new(read.load(paths).await?)),
         })
     }
@@ -398,6 +400,22 @@ impl Dashboard {
         }
     }
 
+    pub(super) fn preview_timing(
+        &mut self,
+        paths: &Paths,
+        edit: std::sync::Arc<super::actions::timing::Edit>,
+    ) {
+        self.notice = None;
+        self.reads
+            .start(paths, Kind::Preview, move |paths| async move {
+                let preview = match Action::reviewed_timing(edit, &paths) {
+                    Ok(action) => Preview::Ready(action),
+                    Err(error) => Preview::Blocked(format!("Cannot save timing: {error:#}"), None),
+                };
+                Ok(Update::Preview(preview))
+            });
+    }
+
     pub(super) fn begin_action(&mut self, paths: &Paths, action: Action) {
         self.prepare_action(paths, action, None);
     }
@@ -449,13 +467,15 @@ impl Dashboard {
     }
 
     pub(super) fn request_open(&mut self, paths: &Paths, open: Open, selected: Option<String>) {
+        let online = self.online();
         self.reads
             .start(paths, Kind::Open, move |paths| async move {
                 let adjacent = matches!(open, Open::Adjacent(_));
                 let opened = match open {
-                    Open::Task(id, occurrence) => {
-                        Opened::Task(detail::load_dashboard(&paths, &id).await?, occurrence)
-                    }
+                    Open::Task(id, occurrence) => Opened::Task(
+                        detail::load_dashboard(&paths, &id, online).await?,
+                        occurrence,
+                    ),
                     Open::Run(id) | Open::Adjacent(id) => {
                         let mut timeline = Box::<run_detail::Timeline>::default();
                         let value = timeline.open(&paths, &id).await?;
@@ -592,7 +612,8 @@ impl Dashboard {
                 self.tasks = tasks;
             }
             LoadedPage::Schedule(config, overrides) => {
-                self.upcoming.reload(paths, &config, &overrides, Utc::now())
+                self.upcoming.reload(paths, &config, &overrides, Utc::now());
+                self.upcoming.update_polls(&config, &self.status);
             }
             LoadedPage::Runs => return Ok(self.online()),
             LoadedPage::History(Some(update)) => {

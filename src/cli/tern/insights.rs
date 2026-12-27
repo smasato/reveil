@@ -13,22 +13,22 @@ mod ledger;
 mod metrics;
 
 use super::{EMPTY, Filters, format_duration, format_usd as money, layout};
-use crate::cli::plural;
+use crate::cli::{plural, task_store};
 use crate::costs::{Role, Spend};
 use crate::model::{CommandError, ErrorCode, RunStatus};
 use crate::paths::Paths;
 use crate::store::{
-    Store,
     insights::{OutcomeReason, RunFacts, WaitKind},
+    poll::PollStats,
 };
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use eyre::Result;
 use ledger::{Ledger, Reading, Want};
 use metrics::{Fate, NoChangeSpend, Report, Tally, fate_of};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use tern_sdk::View;
 use tern_sdk::ui::{
     self, Column, SelectOption, Sort, StatItem, TableRow, TextAlign, TextCell, Tone,
@@ -84,6 +84,7 @@ pub(super) struct Insights {
     /// When `runs` was read.
     read_at: Option<DateTime<Utc>>,
     report: Report,
+    polls: BTreeMap<u32, PollReport>,
     usage: Option<Ledger>,
 }
 
@@ -96,6 +97,7 @@ impl Default for Insights {
             runs: Vec::new(),
             read_at: None,
             report: Report::default(),
+            polls: BTreeMap::new(),
             usage: None,
         }
     }
@@ -684,15 +686,104 @@ fn spending(now: &Tally, earlier: Option<&Tally>) -> ui::Stats<()> {
     ])
 }
 
-/// The runs recorded from `since` on, or `None` before the first run, when
-/// there is no database to read.
-fn recorded(paths: &Paths, since: DateTime<Utc>) -> Result<Option<Vec<RunFacts>>> {
-    if !paths.database.try_exists()? {
-        return Ok(None);
+// Polling totals are daily, not an exact rolling window like run history.
+fn poll_start(now: DateTime<Utc>, days: u32) -> NaiveDate {
+    now.date_naive() - TimeDelta::days(i64::from(days) - 1)
+}
+
+struct PollReport {
+    total: PollStats,
+    tasks: BTreeMap<String, PollStats>,
+}
+
+impl PollReport {
+    fn new(tasks: BTreeMap<String, PollStats>) -> Self {
+        let mut total = PollStats::default();
+        for stats in tasks.values() {
+            total.checks += stats.checks;
+            total.work += stats.work;
+            total.launches += stats.launches;
+        }
+        Self { total, tasks }
     }
-    Store::open_readonly(&paths.database)?
-        .run_facts(since)
-        .map(Some)
+
+    fn rate(stats: &PollStats) -> Option<f64> {
+        (stats.checks > 0).then(|| stats.work as f64 / stats.checks as f64)
+    }
+
+    fn card(&self, f: &Filters, days: u32) -> ui::Card<()> {
+        let rate = |stats: &PollStats| Self::rate(stats).map_or_else(|| EMPTY.to_owned(), percent);
+        let rows = self
+            .tasks
+            .iter()
+            .filter(|(id, _)| f.matches([id.as_str()]))
+            .map(|(id, stats)| {
+                TableRow::new(id)
+                    .cell("task", id.as_str())
+                    .cell("checks", stats.checks.to_string())
+                    .cell("work", stats.work.to_string())
+                    .cell("rate", rate(stats))
+                    .cell("launches", stats.launches.to_string())
+            })
+            .collect::<Vec<_>>();
+        let total = self.total;
+        let summary = ui::stats([
+            StatItem::new("Poll checks", total.checks.to_string()),
+            StatItem::new("Work detection rate", rate(&total))
+                .sub(format!("{} of {} checks", total.work, total.checks)),
+            StatItem::new("omp starts", total.launches.to_string())
+                .title("Polling runs that started omp, excluding loop continuations"),
+        ]);
+        let table = ui::table()
+            .key("poll-tasks")
+            .col(Column::new("task", "Task").priority(5.).grow(1.))
+            .col(
+                Column::new("checks", "Checks")
+                    .priority(4.)
+                    .align(TextAlign::End),
+            )
+            .col(
+                Column::new("work", "Work found")
+                    .priority(1.)
+                    .align(TextAlign::End),
+            )
+            .col(
+                Column::new("rate", "Detection rate")
+                    .priority(3.)
+                    .align(TextAlign::End),
+            )
+            .col(
+                Column::new("launches", "omp starts")
+                    .priority(2.)
+                    .align(TextAlign::End),
+            )
+            .empty("No matching polling tasks")
+            .rows(rows);
+        layout::card("Polling", ui::Icon::Chart)
+            .key("insights-polling")
+            .meta(format!("All tasks · Last {days} UTC days including today"))
+            .collapsible(true)
+            .child(summary)
+            .child(f.table(table))
+    }
+
+    fn json(&self, since: NaiveDate, group: Option<Group>) -> Value {
+        let figures = |s: &PollStats| {
+            json!({
+                "checks": s.checks, "work": s.work, "work_rate": Self::rate(s), "launches": s.launches
+            })
+        };
+        let mut value = figures(&self.total);
+        value["since_utc"] = json!(since);
+        if group != Some(Group::Model) {
+            value["tasks"] = self
+                .tasks
+                .iter()
+                .map(|(task, stats)| (task.clone(), figures(stats)))
+                .collect();
+        }
+        value
+    }
 }
 
 /// Older runs can contribute wait time without spending in the report window.
@@ -713,14 +804,25 @@ impl Insights {
     /// a later refresh shows what was read meanwhile.
     pub fn refresh(&mut self, paths: &Paths, now: DateTime<Utc>) -> Result<()> {
         let [_, since] = metrics::starts(PERIODS[2], now);
-        let asked = match recorded(paths, since)? {
-            Some(runs) => {
+        let asked = match task_store(paths)? {
+            Some(store) => {
+                let runs = store.run_facts(since)?;
+                let mut polls = BTreeMap::new();
+                for days in PERIODS.into_iter().rev() {
+                    let stats = store.poll_stats(poll_start(now, days))?;
+                    if stats.is_empty() {
+                        break;
+                    }
+                    polls.insert(days, PollReport::new(stats));
+                }
+                self.polls = polls;
                 self.runs = runs;
                 self.ask(paths, since)
             }
             // Nothing ran yet: there is nothing to read, and nothing is written.
             None => {
                 self.runs.clear();
+                self.polls.clear();
                 Ok(())
             }
         };
@@ -887,6 +989,11 @@ impl Insights {
             total,
             controls,
             Vec::new(),
+        );
+        let page = page.children(
+            self.polls
+                .get(&self.days)
+                .map(|polls| polls.card(f, self.days)),
         );
         let mut page = if rows.is_empty() {
             let empty = if total == 0 {
@@ -1257,15 +1364,48 @@ fn report_at(
     };
     let [start, before] = metrics::starts(days, now);
     let needed = if compare { before } else { start };
-    let runs = recorded(paths, needed)?.unwrap_or_default();
+    let store = task_store(paths)?;
+    let runs = store
+        .as_ref()
+        .map(|s| s.run_facts(needed))
+        .transpose()?
+        .unwrap_or_default();
+    let poll_since = poll_start(now, days);
+    let polls = |since: NaiveDate, until: Option<NaiveDate>| -> Result<Option<Value>> {
+        let Some(store) = &store else {
+            return Ok(None);
+        };
+        let stats = if until.is_some() {
+            store.poll_stats_until(since, until)?
+        } else {
+            store.poll_stats(since)?
+        };
+        Ok((!stats.is_empty()).then(|| PollReport::new(stats).json(since, group)))
+    };
+    let current_polls = polls(poll_since, None)?;
+    let earlier_polls = if compare {
+        polls(
+            poll_since - TimeDelta::days(i64::from(days)),
+            Some(poll_since),
+        )?
+    } else {
+        None
+    };
+    drop(store);
     let [_, shown] = metrics::starts(PERIODS[2], now);
     let sessions = ledger::read_now(&paths.state_dir.join(CACHE), &wants(&runs, needed), shown);
     let report = Report::new(&runs, |transcript| sessions.reading(transcript), days, now);
     let mut json = Map::new();
     json.insert("days".into(), days.into());
     json.extend(period_json(&report, 0, group, [start, now]));
+    if let Some(polls) = current_polls {
+        json.insert("polling".into(), polls);
+    }
     if compare {
-        let previous = period_json(&report, 1, group, [before, start]);
+        let mut previous = period_json(&report, 1, group, [before, start]);
+        if let Some(polls) = earlier_polls {
+            previous.insert("polling".into(), polls);
+        }
         json.insert("previous".into(), previous.into());
     }
     Ok(json.into())
@@ -1407,7 +1547,7 @@ mod tests {
     use super::*;
     use crate::costs::fixtures::{reply, side_request};
     use crate::model::{FollowUp, NativeSession, RunRecord};
-    use crate::store::RunEvent;
+    use crate::store::{RunEvent, Store};
     use std::path::{Path, PathBuf};
     use std::time::Duration;
     use tern_sdk::Key;
@@ -1461,6 +1601,7 @@ mod tests {
             interrupt_sent: false,
             manual: false,
             rescheduled: false,
+            polled: false,
             preflight_key: None,
             worker_id: None,
             requested_worker: None,
@@ -1528,6 +1669,43 @@ mod tests {
             .unwrap_or_else(|| panic!("no row of {task} in:\n{text}"))
             .split_whitespace()
             .collect()
+    }
+
+    #[test]
+    fn checks_without_runs_are_counted_by_utc_day_and_not_as_executions() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = state(dir.path(), &[]);
+        let db = Store::open(&paths.database).unwrap();
+        db.record_poll("idle", at(), false).unwrap();
+        db.record_poll("idle", at() - TimeDelta::days(6), false)
+            .unwrap();
+        db.record_poll("job", at(), true).unwrap();
+        db.record_poll("job", at() - TimeDelta::days(7), true)
+            .unwrap();
+        let mut insights = Insights::default();
+        insights.refresh(&paths, at()).unwrap();
+        let text = shown(&insights, &Filters::default());
+        for figure in [
+            "Poll checks: 3",
+            "Work detection rate: 33%",
+            "omp starts: 0",
+            "idle",
+        ] {
+            assert!(text.contains(figure), "{text}");
+        }
+        assert_eq!(insights.report.periods[0].occurrences, 0);
+        insights.change("period", "14");
+        let text = shown(&insights, &Filters::default());
+        assert!(
+            text.contains("Poll checks: 4") && text.contains("Work detection rate: 50%"),
+            "{text}"
+        );
+        let report = reported(&paths, 7, None, true);
+        assert_eq!(report["runs"], 0);
+        assert_eq!(report["polling"]["checks"], 3);
+        assert_eq!(report["polling"]["tasks"]["idle"]["work_rate"], 0.0);
+        assert_eq!(report["previous"]["polling"]["checks"], 1);
+        assert_eq!(report["previous"]["polling"]["work_rate"], 1.0);
     }
 
     #[test]

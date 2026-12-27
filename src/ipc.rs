@@ -144,6 +144,7 @@ fn method(command: &Command) -> &'static str {
         Command::CleanupList => "cleanup list",
         Command::CleanupInspect { .. } => "cleanup inspect",
         Command::CleanupRetry { .. } => "cleanup retry",
+        Command::Check { .. } => "task check",
         Command::Run { .. }
         | Command::RunIfCurrent { .. }
         | Command::RunWithSettings { .. }

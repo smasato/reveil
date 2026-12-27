@@ -370,6 +370,33 @@ fn task_choices_follow_the_action_without_excluding_disabled_manual_runs() {
 }
 
 #[test]
+fn check_offers_detectors_even_when_disabled_but_reschedule_requires_a_schedule() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    write_sample_config(path);
+    std::fs::write(
+        path.join("tasks/inbox.toml"),
+        r#"[tasks.inbox]
+enabled = true
+prompt = "Check the inbox"
+probe = ["exit 0"]
+poll_interval = "2m"
+
+[tasks.triage]
+enabled = false
+prompt = "Triage"
+preflight = ["exit 10"]
+rrule = "FREQ=DAILY"
+dtstart = "2026-01-01T00:00:00"
+"#,
+    )
+    .unwrap();
+    assert_choices(path, "reveil task check ", &["inbox", "triage"]);
+    assert_choices(path, "reveil task reschedule ", &["bare", "nightly"]);
+    assert_choices(path, "reveil task add new --poll", &["--poll-interval"]);
+}
+
+#[test]
 fn clear_only_offers_current_overrides_from_the_selected_store_and_config() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();
@@ -474,6 +501,7 @@ fn set_suggests_editable_fields_and_only_values_of_the_selected_field() {
             "max_start_delay",
             "max_unchecked",
             "model",
+            "poll_interval",
             "prompt",
             "repo",
             "reschedule",

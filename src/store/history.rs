@@ -201,7 +201,9 @@ fn column_json(row: &rusqlite::Row<'_>, index: usize, column: &str) -> Result<Va
         "timeout_secs" => json!(row.get::<_, i64>(index)? as u64),
         "segment" => json!(row.get::<_, i64>(index)? as u32),
         "released" | "prompt_submitted" | "saw_activity" | "tab_closed" | "awaiting_stop"
-        | "manual" | "interrupt_sent" | "rescheduled" => json!(row.get::<_, bool>(index)?),
+        | "manual" | "interrupt_sent" | "rescheduled" | "polled" => {
+            json!(row.get::<_, bool>(index)?)
+        }
         "target" => stored_json::<TernTarget>(row, index, column)?,
         "native_session" => stored_json::<NativeSession>(row, index, column)?,
         "approval" => stored_json::<crate::model::Approval>(row, index, column)?,
@@ -603,6 +605,7 @@ mod tests {
         full.interrupt_sent = true;
         full.manual = true;
         full.rescheduled = true;
+        full.polled = true;
         full.preflight_key = Some("key".into());
         store.save(&full, "finished").unwrap();
 

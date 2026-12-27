@@ -8,6 +8,7 @@ mod delegation;
 mod dispatch;
 mod loops;
 mod outbox;
+mod polling;
 mod pr_watch;
 mod preflight;
 mod scheduling;
@@ -64,6 +65,7 @@ fn fixture() -> (tempfile::TempDir, Engine, Task) {
         fallback_chains: None,
         rrule: "FREQ=DAILY".into(),
         dtstart: "2026-10-01T08:00:04".into(),
+        poll_interval_secs: None,
         preflight: Vec::new(),
         probe: Vec::new(),
         worktree_preflight: Vec::new(),
@@ -127,6 +129,7 @@ fn engine_for(paths: Paths, config: Config) -> Engine {
         workers: HashMap::new(),
         screen_workers: HashMap::new(),
         screenings: HashMap::new(),
+        polls: poll::Polls::default(),
         screened_revision_freshness: SCREENED_REVISION_FRESHNESS,
         worker_tx,
         observation_failed: false,

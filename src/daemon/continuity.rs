@@ -72,6 +72,7 @@ impl Engine {
                     Err("the run was pulled forward for usage; the task keeps its schedule")
                 }
                 RunTrigger::FollowUp => Err("a follow-up cannot replace the regular schedule"),
+                RunTrigger::Poll => Err("a poll cannot replace the regular schedule"),
                 _ => task,
             };
             self.apply_next_run(run, scheduled_task, next)?;

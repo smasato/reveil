@@ -2,7 +2,7 @@
 
 use super::{
     EMPTY, OMP_DEFAULT,
-    actions::{Action, OFFLINE},
+    actions::{Action, OFFLINE, timing::Mode},
     checks, field, format_duration, freshness, items, layout, local_time, model_name, relative,
     run_table, run_tone, status_label, timestamp,
     upcoming::Origin,
@@ -27,6 +27,7 @@ use tern_sdk::{Event, Node, View};
 const HISTORY_LIMIT: usize = 10;
 
 pub(super) const CLEAR_MEMORY: &str = "Clear-memory";
+pub(super) const CHECK_NOW: &str = "Check-now";
 const SECTION: &str = "detail-section";
 const CANCEL_FOLLOW_UP: &str = "cancel-follow-up-";
 const DELAY_PRESETS: [(&str, &str, i64); 3] = [
@@ -39,22 +40,36 @@ const RESTORE_PRESET: &str = "Preset-restore";
 /// The task detail remains useful even when saved state or runs cannot be read.
 pub(crate) async fn load(paths: &Paths, id: &str) -> Result<Value> {
     let config = task_config(paths)?;
-    Ok(with_history(paths, id, snapshot_from_config(paths, id, &config)?).await)
+    let task = configured_task(&config, id)?;
+    let mut value = snapshot(
+        paths,
+        task,
+        task_json(task, &config, paths),
+        Snapshot::Plain,
+    )?;
+    if task.poll_interval_secs.is_some() {
+        match crate::cli::task_polling(paths, task).await {
+            Ok(polling) => value["polling"] = polling,
+            Err(error) => value["polling_error"] = format!("{error:#}").into(),
+        }
+    }
+    Ok(with_history(paths, id, value).await)
 }
 
 pub(super) fn task_snapshot(paths: &Paths, id: &str) -> Result<Value> {
     let (config, _) = super::dashboard_config(paths)?;
-    snapshot_from_config(paths, id, &config)
-}
-
-fn snapshot_from_config(paths: &Paths, id: &str, config: &crate::config::Config) -> Result<Value> {
-    let task = configured_task(config, id)?;
-    snapshot(paths, task, task_json(task, config, paths), false)
+    let task = configured_task(&config, id)?;
+    snapshot(
+        paths,
+        task,
+        task_json(task, &config, paths),
+        Snapshot::Plain,
+    )
 }
 
 /// Explain the same config resolution used by the daemon, without adding
 /// UI-only provenance or cancellation tokens to `task show --json`.
-pub(super) async fn load_dashboard(paths: &Paths, id: &str) -> Result<Value> {
+pub(super) async fn load_dashboard(paths: &Paths, id: &str, online: bool) -> Result<Value> {
     let explanation = explain::load_for_scheduler(&paths.config, id)
         .wrap_err_with(|| format!("cannot explain task {id} from {}", paths.config.display()))
         .map_err(config_error)?;
@@ -78,7 +93,7 @@ pub(super) async fn load_dashboard(paths: &Paths, id: &str) -> Result<Value> {
         })
         .collect::<serde_json::Map<String, Value>>();
     task_value["source"] = task_file.into();
-    let mut value = snapshot(paths, task, task_value, true)?;
+    let mut value = snapshot(paths, task, task_value, Snapshot::Dashboard { online })?;
     value["configuration_sources"] = Value::Object(sources);
     Ok(with_history(paths, id, value).await)
 }
@@ -91,7 +106,12 @@ async fn with_history(paths: &Paths, id: &str, mut value: Value) -> Value {
     value
 }
 
-fn snapshot(paths: &Paths, task: &Task, task_value: Value, guarded: bool) -> Result<Value> {
+enum Snapshot {
+    Plain,
+    Dashboard { online: bool },
+}
+
+fn snapshot(paths: &Paths, task: &Task, task_value: Value, kind: Snapshot) -> Result<Value> {
     let store = task_store(paths);
     let overrides = saved_overrides(&store);
     let now = Utc::now();
@@ -116,6 +136,16 @@ fn snapshot(paths: &Paths, task: &Task, task_value: Value, guarded: bool) -> Res
         "freshness": null,
     });
     if let Ok(store) = &store {
+        // Dashboard refresh already reads daemon status. Keep saved results
+        // for offline use without issuing a second status request.
+        if matches!(kind, Snapshot::Dashboard { online: false })
+            && task.poll_interval_secs.is_some()
+        {
+            match crate::cli::offline_task_polling(task, store.as_ref()) {
+                Ok(polling) => value["polling"] = polling,
+                Err(error) => value["polling_error"] = format!("{error:#}").into(),
+            }
+        }
         match crate::store::freshness::snapshot(
             store.as_ref(),
             &task.id,
@@ -138,7 +168,7 @@ fn snapshot(paths: &Paths, task: &Task, task_value: Value, guarded: bool) -> Res
                 Ok(hold) => value["hold"] = serde_json::to_value(hold)?,
                 Err(error) => value["hold_error"] = format!("{error:#}").into(),
             }
-            let follow_ups = if guarded {
+            let follow_ups = if matches!(kind, Snapshot::Dashboard { .. }) {
                 store
                     .follow_up_reservations(task)
                     .and_then(|checks| Ok(serde_json::to_value(checks)?))
@@ -377,7 +407,7 @@ impl NextRun {
                 }
             }
             _ if self.section != Section::Schedule => Step::Ignored,
-            Event::Change(change) => {
+            Event::Change(change) if Mode::of(&value["task"]) != Mode::Polling => {
                 let Some(text) = change.value.as_str() else {
                     return Step::Ignored;
                 };
@@ -399,7 +429,11 @@ impl NextRun {
                 self.error = None;
                 Step::Edited
             }
-            Event::Action(click) if click.act == "click" && click.id.ends_with(".Set-next-run") => {
+            Event::Action(click)
+                if click.act == "click"
+                    && click.id.ends_with(".Set-next-run")
+                    && Mode::of(&value["task"]) != Mode::Polling =>
+            {
                 self.error = None;
                 match self.due(&value["next_run"], now, &Local) {
                     Ok(at) => {
@@ -458,6 +492,7 @@ fn next_stat(next: &Value, now: DateTime<Utc>) -> StatItem {
                 StatItem::new(layout::NEXT_RUN, "Invalid schedule").tone(Tone::Error)
             }
             Some("never") => StatItem::new(layout::NEXT_RUN, "No scheduled run"),
+            Some("on poll") => StatItem::new(layout::NEXT_RUN, "When polling finds work"),
             _ => StatItem::new(layout::NEXT_RUN, field(next, "label")),
         };
     };
@@ -565,8 +600,103 @@ fn overview(
         .child(models)
 }
 
+pub(super) fn detector(task: &Value) -> Option<&'static str> {
+    if !items(&task["probe"]).is_empty() {
+        Some("probe")
+    } else if items(&task["resources"]).is_empty() && !items(&task["preflight"]).is_empty() {
+        Some("preflight")
+    } else {
+        None
+    }
+}
+
+fn polling(value: &Value, connection: Option<Connection<'_>>, interval: u64) -> ui::Kv<()> {
+    let id = value["task"]["id"].as_str().unwrap_or_default();
+    let saved = &value["polling"];
+    let (poll, unavailable) = match connection {
+        Some(Connection::Online(Some(status))) => {
+            let live = &status["polling"][id];
+            if live["interval_secs"] == interval {
+                (live, None)
+            } else {
+                (saved, Some("No matching daemon status"))
+            }
+        }
+        Some(Connection::Online(None)) => (saved, Some("No fresh daemon status")),
+        Some(Connection::Offline) => (saved, Some("Daemon offline")),
+        None => (saved, None),
+    };
+    let when = |key: &str| timestamp(&poll[key]).map_or_else(|| EMPTY.to_owned(), local_time);
+    let mut info = ui::kv()
+        .item(
+            "Poll interval",
+            humantime::format_duration(std::time::Duration::from_secs(interval)).to_string(),
+        )
+        .item("Next poll (local)", when("next_check_at"))
+        .item("Last poll (local)", when("last_checked_at"))
+        .item("Last poll result", field(poll, "last_result"))
+        .item("Consecutive errors", field(poll, "consecutive_errors"));
+    if let Some(error) = poll["last_error"].as_str() {
+        let label = if poll["last_result"] == "inconclusive" {
+            "Last detail"
+        } else {
+            "Last error"
+        };
+        info = info.item(label, error);
+    }
+    if let Some(reason) = unavailable {
+        info = info.item("Polling status", reason);
+    } else if poll["checking"] == true {
+        info = info.item("Polling status", "Checking now");
+    }
+    if let Some(wait) = poll["waiting"].as_str()
+        && (unavailable.is_none() || wait == "Disabled")
+    {
+        info = info.item("Waiting", wait);
+    }
+    if (connection.is_none() || unavailable.is_some())
+        && let Some(error) = state_error(value, "polling_error")
+    {
+        info = info.item("Polling unavailable", error);
+    }
+    info
+}
+
+fn timing_controls(task: &Value, online: bool) -> ui::Row<()> {
+    let mut row = layout::toolbar().key("timing").children(
+        Mode::of(task)
+            .commands()
+            .map(|(key, label)| ui::button(label).key(key).on_click(())),
+    );
+    if detector(task).is_some() {
+        let check = ui::button("Check now")
+            .key(CHECK_NOW)
+            .title("Run the detector once without starting omp or changing automatic checks");
+        row = row.child(if online {
+            check.on_click(())
+        } else {
+            check.disabled(OFFLINE)
+        });
+    }
+    row
+}
+
 fn schedule(task: &Value, next: &Value) -> ui::Kv<()> {
-    let mut schedule = ui::kv();
+    let mode = Mode::of(task);
+    let mut schedule = ui::kv().item("Mode", mode.label());
+    if let Some(detector) = detector(task) {
+        schedule = schedule.item("Detector", detector);
+    }
+    if mode == Mode::Polling {
+        return schedule.item(
+            "Agent follow-ups",
+            if task["follow_up"] == true {
+                "On"
+            } else {
+                "Off"
+            },
+        );
+    }
     if let Some(at) = timestamp(&next["at"]) {
         schedule = schedule.item("Next run (local)", local_time(at));
         if let Some(at) = task_time(task, at) {
@@ -857,7 +987,19 @@ fn settings(value: &Value) -> ui::Kv<()> {
         ("dtstart", "Start"),
         ("timezone", "Timezone"),
     ] {
+        if matches!(key, "rrule" | "dtstart") && Mode::of(task) == Mode::Polling {
+            continue;
+        }
         settings = settings.item(label, sourced(key, field(task, key)));
+    }
+    if let Some(interval) = task["poll_interval_secs"].as_u64() {
+        settings = settings.item(
+            "Poll interval",
+            sourced(
+                "poll_interval",
+                humantime::format_duration(std::time::Duration::from_secs(interval)).to_string(),
+            ),
+        );
     }
     if let Some(workers) = task["workers"].as_array().filter(|list| !list.is_empty()) {
         let names: Vec<_> = workers.iter().filter_map(Value::as_str).collect();
@@ -1087,7 +1229,11 @@ fn render(
             let label: Text = match section {
                 Section::Runs if !runs.is_empty() => format!("{label} ({})", runs.len()).into(),
                 Section::Schedule if follow_ups > 0 => format!("{label} ({follow_ups})").into(),
-                Section::Schedule if next["rescheduled"] == true => "Schedule · Rescheduled".into(),
+                Section::Schedule
+                    if next["rescheduled"] == true && Mode::of(task) != Mode::Polling =>
+                {
+                    "Schedule · Rescheduled".into()
+                }
                 Section::Context if ctx_count > 0 => format!("{label} ({ctx_count})").into(),
                 _ => label.into(),
             };
@@ -1114,23 +1260,25 @@ fn render(
         page = page.child(recent_runs(runs, history_error, selected, interactive));
     }
     if shown(Section::Schedule) {
-        page = page
-            .child(
-                detail_card("Schedule", Icon::Clock, interactive)
-                    .key("schedule")
-                    .child(schedule(task, next))
-                    .children(
-                        interactive
-                            .then(|| source_run_button(&next["override"]))
-                            .flatten(),
-                    )
-                    .children(online.map(|online| schedule_presets(task, next, online)))
-                    .children(
-                        controls.map(|(form, connection)| {
-                            form.form(task, next, connection.online(), now)
-                        }),
-                    ),
+        let mut card = detail_card("Schedule", Icon::Clock, interactive)
+            .key("schedule")
+            .child(schedule(task, next))
+            .children(
+                task["poll_interval_secs"]
+                    .as_u64()
+                    .map(|interval| polling(value, connection, interval)),
             )
+            .children(online.map(|online| timing_controls(task, online)));
+        if let Some((form, connection)) = controls
+            && Mode::of(task) != Mode::Polling
+        {
+            card = card
+                .children(source_run_button(&next["override"]))
+                .child(schedule_presets(task, next, connection.online()))
+                .child(form.form(task, next, connection.online(), now));
+        }
+        page = page
+            .child(card)
             .child(follow_ups_card(value, connection, now));
     }
     if shown(Section::Overview) || shown(Section::Context) {
@@ -1494,6 +1642,82 @@ mod tests {
     }
 
     #[test]
+    fn polling_shows_live_status_without_exposing_a_stale_override_or_reschedule_form() {
+        let value = json!({
+            "task": {"id":"queue", "enabled":true, "poll_interval_secs":90, "probe":["check"]},
+            "next_run": {"rescheduled":true, "override":{"source_run":"old-run"}},
+            "polling": {"last_result":"empty", "consecutive_errors":0},
+        });
+        let status = json!({"polling":{"queue":{
+            "interval_secs":90, "last_result":"error", "last_error":"network unavailable",
+            "consecutive_errors":2, "last_checked_at":"2030-04-06T08:00:00Z",
+            "next_check_at":"2030-04-06T08:06:00Z", "waiting":"Error backoff",
+        }}});
+        let mut form = NextRun {
+            section: Section::Schedule,
+            ..Default::default()
+        };
+        let text = page(
+            ui::col(),
+            &value,
+            None,
+            None,
+            &form,
+            Connection::Online(Some(&status)),
+            None,
+        )
+        .plain(240);
+        for expected in [
+            "Polling",
+            "1m 30s",
+            "probe",
+            "Check now",
+            "Change mode",
+            "Edit interval",
+            "network unavailable",
+            "Error backoff",
+            &local_time(at("2030-04-06T08:00:00Z")),
+            &local_time(at("2030-04-06T08:06:00Z")),
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        for hidden in [
+            "Edit schedule",
+            "In 30m",
+            "Restore schedule",
+            "Rescheduled",
+            "Set next run",
+            "Next run at",
+            "old-run",
+        ] {
+            assert!(!text.contains(hidden), "{hidden}: {text}");
+        }
+        for event in [
+            submit(),
+            change("next-hour", json!("12")),
+            click("main.schedule.Preset-delay-30"),
+            click("main.schedule.Preset-restore"),
+        ] {
+            assert!(matches!(
+                form.event(&event, &value, true, Utc::now()),
+                Step::Ignored
+            ));
+        }
+        let offline = page(
+            ui::col(),
+            &value,
+            None,
+            None,
+            &form,
+            Connection::Offline,
+            None,
+        )
+        .plain(240);
+        assert!(offline.contains("Daemon offline") && offline.contains("empty"));
+        assert!(!offline.contains("Error backoff"));
+    }
+
+    #[test]
     fn schedule_presets_are_visible_above_the_picker_and_ask_for_confirmation() {
         let now = at("2030-04-06T00:00:00Z");
         let mut value = json!({
@@ -1798,7 +2022,7 @@ mod tests {
             "[defaults]\ntimeout = '30m'\n[tasks.review]\nbase_branch = 'stable'\nprompt = 'Check reports'\nrrule = 'FREQ=DAILY'\ndtstart = '2030-04-07T09:00:00'\nmax_start_delay = '90s'\nadvisor_enabled = false\n",
         ).unwrap();
         let paths = Paths::new(Some(config), Some(dir.path().to_owned())).unwrap();
-        let value = load_dashboard(&paths, "review").await.unwrap();
+        let value = load_dashboard(&paths, "review", false).await.unwrap();
         let form = NextRun {
             section: Section::Configuration,
             ..NextRun::default()

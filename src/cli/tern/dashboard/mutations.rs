@@ -79,6 +79,11 @@ impl Dashboard {
         } else if clicked == "layer.confirm-sheet.foot.confirm"
             || matches!(input, Input::Key(k) if k.is("ctrl+enter"))
         {
+            if let Some((edit, false)) = action.timing() {
+                let edit = std::sync::Arc::clone(edit);
+                self.preview_timing(paths, edit);
+                return true;
+            }
             if action.model_issue().is_some() {
                 return true;
             }
@@ -89,10 +94,11 @@ impl Dashboard {
                 Some(id) => format!("{} · {id}", action.label()),
                 None => action.label().into(),
             };
-            let schedule_task = action
-                .schedule()
-                .and_then(|_| action.target())
-                .map(str::to_owned);
+            let schedule_task = if action.schedule().is_some() || action.timing().is_some() {
+                action.target().map(str::to_owned)
+            } else {
+                None
+            };
             let paths = paths.clone();
             let (_, reply) = self
                 .reads
@@ -103,6 +109,9 @@ impl Dashboard {
                 refresh: true,
                 schedule_task,
             });
+        } else if action.timing().is_some() {
+            action.timing_input(input);
+            self.notice = None;
         } else if action.accepts_reason() {
             match input {
                 Input::Event(Event::Edit(e)) if e.id == REASON => {
@@ -120,6 +129,48 @@ impl Dashboard {
             self.error = Some(format!("{error:#}"));
         }
         true
+    }
+
+    pub(super) fn check_now(&mut self, paths: &Paths) {
+        if !self.online() || self.mutation.is_some() || self.conflict.is_some() {
+            return;
+        }
+        let Some(task) = self.task.as_ref().map(|detail| &detail.value["task"]) else {
+            return;
+        };
+        let Some(id) = task["id"]
+            .as_str()
+            .filter(|_| super::detail::detector(task).is_some())
+        else {
+            return;
+        };
+        let label = format!("Check now · {id}");
+        let id = id.to_owned();
+        let paths = paths.clone();
+        self.reads.cancel();
+        self.clear_feedback();
+        let (_, reply) = self.reads.spawn(async move {
+            let result = crate::cli::check_task(&paths, &id).await?;
+            let outcome = super::field(&result, "result");
+            let tone = match outcome.as_str() {
+                "empty" | "work" => Tone::Success,
+                "inconclusive" => Tone::Warning,
+                _ => Tone::Error,
+            };
+            Ok(Outcome::Done(
+                tone,
+                format!(
+                    "Check now · {id}: {outcome} · {}. No run started.",
+                    super::field(&result, "summary")
+                ),
+            ))
+        });
+        self.mutation = Some(Mutation {
+            label,
+            reply,
+            refresh: false,
+            schedule_task: None,
+        });
     }
 
     pub(super) fn open_tab(&mut self, paths: &Paths) {

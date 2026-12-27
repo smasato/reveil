@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use eyre::Result;
 use rusqlite::{Connection, params};
 
-use super::events::{FOLLOW_UP_KIND, KIND, LOOP_KIND, PULLED_KIND, RunEvent};
+use super::events::{FOLLOW_UP_KIND, KIND, LOOP_KIND, POLL_KIND, PULLED_KIND, RunEvent};
 use super::{Store, decode_json, decode_status, decode_time, encode_status, encode_time};
 use crate::model::{ModelSettings, RunRecord, RunStatus, RunTrigger};
 
@@ -98,7 +98,7 @@ static AUDIT: LazyLock<String> = LazyLock::new(|| {
         FROM events WHERE run_id = ?1 ORDER BY id LIMIT 1\
      ), source_event AS MATERIALIZED (\
         SELECT {KIND} AS kind, reason FROM events WHERE run_id = ?1 \
-            AND {KIND} IN ('{PULLED_KIND}', '{FOLLOW_UP_KIND}', '{LOOP_KIND}') ORDER BY id LIMIT 1\
+             AND {KIND} IN ('{PULLED_KIND}', '{FOLLOW_UP_KIND}', '{LOOP_KIND}', '{POLL_KIND}') ORDER BY id LIMIT 1\
      ) SELECT (SELECT kind FROM source_event), \
               COALESCE((SELECT reason FROM source_event), (SELECT reason FROM origin WHERE status = 'queued')), \
               (SELECT reason FROM events WHERE run_id = ?1 \
@@ -162,7 +162,7 @@ fn member(store: &Store, run: RunRecord, now: DateTime<Utc>) -> Result<Member> {
     };
     Ok(Member {
         trigger: RunEvent::trigger_from_kind(audit.trigger.as_deref())
-            .unwrap_or_else(|| RunTrigger::from_run_flags(run.manual, run.rescheduled)),
+            .unwrap_or_else(|| RunTrigger::from_run_flags(run.manual, run.rescheduled, run.polled)),
         trigger_reason: audit.trigger_reason,
         outcome_reason: audit.outcome_reason,
         settings,

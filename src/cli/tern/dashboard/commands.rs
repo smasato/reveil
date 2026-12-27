@@ -1,5 +1,6 @@
 //! Commands shared by the keyboard, visible controls and Quick open. Eligibility
 //! is checked again on dispatch; picking a command never confirms a mutation.
+use super::actions::timing::{CHANGE_MODE, EDIT_INTERVAL, EDIT_SCHEDULE, Mode};
 use super::{
     Action, Dashboard, Dialog, Paths, TABS, Tab, Tone, actions, detail, items, operations,
     run_detail,
@@ -86,11 +87,23 @@ impl Dashboard {
                     choices.push(("Run-now", "Run now"));
                 }
                 choices.push((actions::EDIT_MODELS, "Model & effort"));
-                choices.push(if enabled {
-                    ("Disable", "Disable schedule")
-                } else {
-                    ("Enable", "Enable schedule")
+                let polls = self
+                    .task
+                    .as_ref()
+                    .is_some_and(|task| Mode::of(&task.value["task"]) != Mode::Scheduled);
+                choices.push(match (enabled, polls) {
+                    (true, true) => ("Disable", "Disable task"),
+                    (false, true) => ("Enable", "Enable task"),
+                    (true, false) => ("Disable", "Disable schedule"),
+                    (false, false) => ("Enable", "Enable schedule"),
                 });
+                if let Some(task) = &self.task {
+                    let config = &task.value["task"];
+                    choices.extend(Mode::of(config).commands());
+                    if online && detail::detector(config).is_some() {
+                        choices.push((detail::CHECK_NOW, "Check now"));
+                    }
+                }
                 if let Some(task) = &self.task
                     && online
                 {
@@ -280,6 +293,15 @@ impl Dashboard {
                 }
             }
             actions::EDIT_MODELS => self.begin_model_edit(paths),
+            detail::CHECK_NOW => self.check_now(paths),
+            CHANGE_MODE | EDIT_INTERVAL | EDIT_SCHEDULE => {
+                if let Some(task) = &self.task {
+                    let task = &task.value["task"];
+                    if Mode::of(task).commands().any(|(command, _)| command == key) {
+                        self.begin_action(paths, Action::edit_timing(task, key)?);
+                    }
+                }
+            }
             "Enable" | "Disable" => self.toggle_schedule(paths, key)?,
             detail::CLEAR_MEMORY => {
                 if let Some(task) = &self.task

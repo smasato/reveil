@@ -2,6 +2,8 @@
 
 Before starting omp, you can use shell commands and file diffs to check whether a run can start and whether there is work to do.
 
+To run these checks independently of the schedule, [poll for work](index.md#poll-for-work). The exit-code table below describes ordinary runs. In a poll, exit `11` means wait for another check instead of starting omp. Poll detectors receive `REVEIL_TRIGGER=poll`, including when testing them with `reveil task check TASK`. A manual check uses a free preflight slot and has a total deadline of 110 seconds or the task timeout, whichever is shorter.
+
 ## Check stages and dedicated slots
 
 | Setting | Where and when it runs | Limit per command | Log in the run directory |
@@ -48,7 +50,7 @@ The following environment variables are available at every check stage. A variab
 | Environment variable | Contents |
 | --- | --- |
 | `REVEIL_RUN_ID` / `REVEIL_TASK_ID` | The current run ID and task key |
-| `REVEIL_TRIGGER` | One of `regular`, `manual`, `rescheduled`, `pulled_forward`, `follow_up`, or `loop` (a repeat after `success`) |
+| `REVEIL_TRIGGER` | One of `regular`, `manual`, `rescheduled`, `poll` (including `task check`), `pulled_forward`, `follow_up`, or `loop` (a repeat after `success`) |
 | `REVEIL_FOLLOW_UP_KEY` / `REVEIL_FOLLOW_UP_REF` | The follow-up key and, if specified, its reference |
 | `REVEIL_MEMORY_PATH` | If the task has memory, the path to a JSON file with the contents of `task memory show` at startup. reveil does not pass memory written [before the task's execution settings changed](continuity.md#leave-a-decision-for-the-next-run) |
 | `REVEIL_PREFLIGHT_KEY` | The path where the check writes a key for comparison |

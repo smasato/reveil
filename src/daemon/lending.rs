@@ -822,6 +822,9 @@ impl Engine {
         .seen(false)?;
         Ok(match seen {
             preflight::Seen::Nothing => None,
+            preflight::Seen::Inconclusive(reason) if run.polled => Some(preflight::Stop::Failed(
+                format!("Poll inconclusive: {reason}"),
+            )),
             preflight::Seen::Inconclusive(reason) => {
                 self.record_inconclusive(&run.id, &reason)?;
                 None
@@ -888,6 +891,7 @@ impl Engine {
             task: Task {
                 repo: portable(&task.repo),
                 enabled: false,
+                poll_interval_secs: None,
                 probe: Vec::new(),
                 preflight: Vec::new(),
                 inputs: Vec::new(),

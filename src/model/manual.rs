@@ -60,6 +60,16 @@ impl ModelSettings {
 pub struct ManualGuard(BTreeMap<String, String>);
 
 impl Task {
+    pub(crate) fn has_detector(&self) -> bool {
+        !self.probe.is_empty() || (self.resources.is_empty() && !self.preflight.is_empty())
+    }
+
+    /// Unlike saved task memory, a pending poll also depends on its timing,
+    /// eligibility, resource requirements and destination.
+    pub(crate) fn poll_fingerprint(&self) -> String {
+        digest(self, b"poll-v1")
+    }
+
     /// This tuple and suffix are the v1 continuity key. Capacity and schedule
     /// changes must not invalidate saved memory or pending follow-ups.
     pub(crate) fn execution_fingerprint(&self) -> String {

@@ -96,20 +96,21 @@ fn resources_of<'a>(
 pub(super) enum Slot<'a> {
     Run(&'a RunRecord),
     Check(&'a FollowUp),
+    Poll(&'a str),
 }
 
 impl<'a> Slot<'a> {
     fn record(self) -> Option<&'a RunRecord> {
         match self {
             Self::Run(run) => Some(run),
-            Self::Check(_) => None,
+            Self::Check(_) | Self::Poll(_) => None,
         }
     }
 
     pub(super) fn run(self) -> Option<&'a str> {
         match self {
             Self::Run(run) => Some(&run.id),
-            Self::Check(_) => None,
+            Self::Check(_) | Self::Poll(_) => None,
         }
     }
 }
@@ -145,6 +146,13 @@ impl<'a> Capacity<'a> {
             .iter()
             .filter(|run| engine.is_screening_running(run))
             .map(Slot::Run)
+            .chain(
+                engine
+                    .polls
+                    .active
+                    .values()
+                    .map(|p| Slot::Poll(&p.run.task_id)),
+            )
             .collect();
         Self {
             resources: engine.resource_use(config, slots.iter().filter_map(|slot| slot.record())),
@@ -504,6 +512,7 @@ impl Engine {
             "last_observed_at": self.last_observed_at,
             "usage": self.usage_status(),
             "budgets": self.budgets.status(config, now),
+            "polling": self.polling_status(now)?,
             "follow_ups": self.check_status(now, Some(capacity))?,
             "freshness": self.task_freshness(now)?,
             "outbox": self.store.outbox_status(now)?,

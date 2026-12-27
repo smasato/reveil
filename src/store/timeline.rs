@@ -8,7 +8,7 @@ use eyre::{Context, Result};
 use rusqlite::{Statement, params};
 
 use super::events::{FOLLOW_UP_KIND, KIND, LOOP_KIND, PULLED_KIND};
-use super::{AGENT_STARTED, Store, decode_json, decode_time, encode_time};
+use super::{AGENT_STARTED, SCHEDULE_FLAGS, Store, decode_json, decode_time, encode_time};
 use crate::model::{FollowUp, NativeSession, RunRecord, RunStatus};
 
 mod calendar;
@@ -84,7 +84,8 @@ pub(crate) struct PendingCheck {
 /// the run's ID, whether omp started, whether usage pulled it forward, the
 /// bounds and the number of its current segment, whether it ended with a
 /// result, and its conversation.
-fn sample_sql(sampled: Sampled) -> String {
+fn sample_sql(sampled: Sampled, has_polling: bool) -> String {
+    let flags = SCHEDULE_FLAGS[usize::from(has_polling)];
     let check = match sampled {
         Sampled::Occurrences => "NOT EXISTS",
         Sampled::FollowUps => "EXISTS",
@@ -95,7 +96,7 @@ fn sample_sql(sampled: Sampled) -> String {
           AND {KIND} = '{PULLED_KIND}'), \
          started_at, finished_at, segment, \
          status IN ('success', 'no_changes', 'failed', 'timed_out'), native_session, first_started_at \
-         FROM runs WHERE task_id = ?1 AND manual = 0 AND created_at >= ?2 \
+         FROM runs WHERE task_id = ?1 AND {flags} AND created_at >= ?2 \
          AND status NOT IN ('queued', 'starting', 'working', 'missed') \
          AND NOT EXISTS (SELECT 1 FROM events WHERE run_id = runs.id \
           AND {KIND} = '{LOOP_KIND}') \
@@ -376,8 +377,8 @@ impl Store {
     }
 
     /// For each of `task_ids` with history, how its latest `limit` settled
-    /// runs of `sampled` since `since` turned out. Manual runs say nothing
-    /// about the schedule, and a missed record stands for an interval the
+    /// runs of `sampled` since `since` turned out. Manual and polled runs say
+    /// nothing about the schedule. A missed record stands for an interval the
     /// scheduler did not observe rather than for one occurrence. A run is
     /// timed over every segment in which it held a slot, and not while it
     /// waited for a person.
@@ -390,7 +391,7 @@ impl Store {
     ) -> Result<HashMap<String, LaunchHistory>> {
         let mut runs = self
             .conn
-            .prepare(&sample_sql(sampled))
+            .prepare(&sample_sql(sampled, self.has_polling()))
             .wrap_err("prepare launch history query")?;
         let mut segments = self
             .conn
@@ -421,7 +422,7 @@ impl Store {
     ) -> Result<Vec<Option<PathBuf>>> {
         let mut runs = self
             .conn
-            .prepare_cached(&sample_sql(sampled))
+            .prepare_cached(&sample_sql(sampled, self.has_polling()))
             .wrap_err("prepare launch transcripts query")?;
         let mut rows = runs.query(params![task_id, encode_time(since), limit as i64])?;
         let mut transcripts = Vec::new();
@@ -519,6 +520,7 @@ pub(crate) mod testing {
             interrupt_sent: false,
             manual: false,
             rescheduled: false,
+            polled: false,
             approval: None,
             preflight_key: None,
             worker_id: None,
@@ -583,6 +585,9 @@ mod tests {
         let mut manual = launched("manual", "job", minute(3), 9000);
         manual.manual = true;
         store.save(&manual, "manual").unwrap();
+        let mut polled = launched("poll", "job", minute(8), 60);
+        polled.polled = true;
+        store.save(&polled, "work found").unwrap();
         let gap = run("gap", "job", minute(4), RunStatus::Missed);
         store.save(&gap, "missed").unwrap();
         // Still running: neither its launch nor its length is known yet.

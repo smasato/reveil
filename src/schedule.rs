@@ -206,8 +206,8 @@ impl<'a> BoundedRecurrence<'a> {
     }
 }
 
-/// First occurrence strictly after `after`, or `None` when the rule is
-/// exhausted (COUNT/UNTIL reached) before that point.
+/// First occurrence strictly after `after`, or `None` when the task has no
+/// schedule or the rule is exhausted (COUNT/UNTIL reached) before that point.
 ///
 /// Errors when the bounded prefix cannot establish an answer.
 pub fn next_after(task: &Task, after: DateTime<Utc>) -> Result<Option<DateTime<Utc>>> {
@@ -221,6 +221,9 @@ pub(crate) fn scan_after<T>(
     after: DateTime<Utc>,
     mut visit: impl FnMut(DateTime<Utc>) -> ControlFlow<T>,
 ) -> Result<Option<T>> {
+    if !task.has_schedule() {
+        return Ok(None);
+    }
     let set = recurrence_set(task)?.limit();
     if set.get_rrule()[0]
         .get_until()
@@ -419,6 +422,7 @@ mod tests {
             fallback_chains: None,
             rrule: rrule.into(),
             dtstart: dtstart.into(),
+            poll_interval_secs: None,
             preflight: Vec::new(),
             probe: Vec::new(),
             worktree_preflight: Vec::new(),
@@ -435,6 +439,28 @@ mod tests {
             workers: Vec::new(),
             reclaim_checks: Vec::new(),
         }
+    }
+
+    #[test]
+    fn polling_never_creates_calendar_occurrences_or_honors_overrides() {
+        let mut t = task("UTC", "", "");
+        t.poll_interval_secs = Some(60);
+        t.probe.push("check".into());
+        let start = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
+        let end = start + chrono::TimeDelta::days(1);
+        assert_eq!(next_after(&t, start).unwrap(), None);
+        assert!(due_between(&t, start, end).unwrap().is_empty());
+
+        let saved = crate::model::Override {
+            task_id: t.id.clone(),
+            due_at: end,
+            source_run: None,
+            usage_deferred: false,
+            reason: None,
+            created_at: start,
+            schedule: t.schedule_fingerprint(),
+        };
+        assert!(saved.invalid_for(Some(&t)).is_some());
     }
 
     #[test]

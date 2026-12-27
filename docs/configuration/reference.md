@@ -22,9 +22,10 @@ Set these fields only in `[tasks.<key>]`. Task keys must be unique across all fi
 | Key | Default | Description |
 | --- | --- | --- |
 | `prompt` | Required | Non-empty instructions. Multiline TOML strings are supported |
-| `rrule` | Required | A single recurrence rule without the `RRULE:` prefix |
-| `dtstart` | Required | Reference date and time in `timezone`, in `YYYY-MM-DDTHH:MM:SS` format |
-| `enabled` | `false` | Whether to enable scheduled runs |
+| `rrule` | Required unless polling | A single recurrence rule without the `RRULE:` prefix. Set together with `dtstart` |
+| `dtstart` | Required unless polling | Reference date and time in `timezone`, in `YYYY-MM-DDTHH:MM:SS` format |
+| `poll_interval` | Off | [Check for work](../scheduling/index.md#poll-for-work) after this interval, at least `"1m"`. Requires `probe` or a `preflight` without `resources`, and `max_preflight_concurrent` above zero |
+| `enabled` | `false` | Enable scheduled runs and automatic polling |
 | `description` | Empty string | Description shown in lists and completion suggestions |
 
 ## Fields shared by `[defaults]` and `[tasks.<key>]`

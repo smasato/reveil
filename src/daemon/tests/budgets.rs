@@ -25,6 +25,43 @@ async fn read_charges(engine: &mut Engine, task: &Task, now: DateTime<Utc>) {
 }
 
 #[tokio::test]
+async fn a_poll_does_not_probe_or_launch_after_reaching_the_daily_budget() {
+    let (_root, mut engine, mut task) = fixture();
+    task.poll_interval_secs = Some(60);
+    task.probe = vec!["exit 0".into()];
+    task.budget = Some(Budget {
+        daily_usd: Some(1.),
+        weekly_usd: None,
+    });
+    Arc::make_mut(&mut engine.config)
+        .tasks
+        .insert(task.id.clone(), task.clone());
+    engine.budgets = budget::Tracker::new(&engine.config);
+    let now = Utc::now();
+    let run = active_run(&mut engine, &task);
+    std::fs::write(
+        &run.native_session.as_ref().unwrap().value,
+        request(now, 1.),
+    )
+    .unwrap();
+    finish(
+        &mut engine,
+        &run,
+        RunStatus::Success,
+        "spent today's budget",
+    );
+    read_charges(&mut engine, &task, now).await;
+    engine.reconcile_polls(now).unwrap();
+    engine.start_due_polls(now).unwrap();
+    assert!(engine.screen_workers.is_empty());
+    assert_eq!(
+        engine.polling_status(now).unwrap()[&task.id]["waiting"],
+        "Waiting for task budget"
+    );
+    assert!(queued(&engine).is_empty());
+}
+
+#[tokio::test]
 async fn a_loop_cannot_spend_past_the_budget_reached_by_its_parent() {
     let (_root, mut engine, mut task) = fixture();
     task.loop_limit = LoopLimit::Unlimited;

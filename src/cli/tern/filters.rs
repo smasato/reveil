@@ -6,6 +6,9 @@ use tern_sdk::{Key, ui, wire::Edit};
 pub(super) struct Filters {
     pub selected: String,
     pub status: String,
+    pub mode: String,
+    pub polling: String,
+    pub trigger: String,
     pub statuses: StatusFilter,
     pub action: ActionFilter,
     pub repo: String,

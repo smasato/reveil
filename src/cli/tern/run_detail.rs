@@ -87,6 +87,7 @@ const EVENT_DETAILS: &[(&str, &str)] = &[
     ("id", "Run ID"),
     ("task_id", "Task"),
     ("manual", "Manual run"),
+    ("polled", "Polling"),
     ("rescheduled", "Rescheduled"),
     ("report_stamp", "Report fingerprint"),
     ("preflight_key", "Preflight key"),
@@ -145,7 +146,11 @@ fn facts<'a>(
 
 fn trigger_label(run: &Value, trigger: Option<RunTrigger>) -> &'static str {
     trigger_name(trigger.unwrap_or_else(|| {
-        RunTrigger::from_run_flags(run["manual"] == true, run["rescheduled"] == true)
+        RunTrigger::from_run_flags(
+            run["manual"] == true,
+            run["rescheduled"] == true,
+            run["polled"] == true,
+        )
     }))
 }
 
@@ -153,6 +158,7 @@ fn trigger_name(trigger: RunTrigger) -> &'static str {
     match trigger {
         RunTrigger::Regular => "Regular schedule",
         RunTrigger::Manual => "Manual",
+        RunTrigger::Poll => "Polling",
         RunTrigger::Rescheduled => "Rescheduled",
         RunTrigger::PulledForward => "Pulled forward",
         RunTrigger::FollowUp => "Follow-up check",
@@ -1864,6 +1870,17 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn a_polling_trigger_survives_a_missing_queue_event() {
+        let text =
+            view(&json!({"run": {"polled": true, "status": "working"}, "events": []})).plain(180);
+        assert!(
+            text.lines()
+                .any(|line| line.contains("Trigger") && line.contains("Polling")),
+            "{text}"
+        );
     }
 
     #[test]

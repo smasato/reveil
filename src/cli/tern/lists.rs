@@ -96,13 +96,38 @@ fn pr_cell(run: &Value) -> Cell {
     }
 }
 
+// List snapshots lack queue events. Only details can distinguish a regular
+// occurrence from a follow-up or a run pulled forward for usage.
+fn trigger(run: &Value) -> &'static str {
+    if run["loop_state"]["iteration"]
+        .as_u64()
+        .is_some_and(|i| i > 1)
+    {
+        "Loop"
+    } else if run["polled"] == true {
+        "Polling"
+    } else if run["manual"] == true {
+        "Manual"
+    } else if run["rescheduled"] == true {
+        "Rescheduled"
+    } else {
+        "Automatic"
+    }
+}
+
+pub(super) fn matches_trigger(run: &Value, filter: &str) -> bool {
+    filter.is_empty() || filter == trigger(run)
+}
+
 fn matches_run_scope(run: &Value, f: &Filters, status: &str) -> bool {
     (f.repo.is_empty() || f.repo == text(run, "repo"))
         && workers::matches(run, &f.worker)
         && f.action.matches(run)
+        && matches_trigger(run, &f.trigger)
         && (f.matches(
             ["task_id", "id", "branch", "repo", "summary", "status"].map(|k| text(run, k)),
         ) || (status.contains('_') && f.matches([status_label(status).as_str()]))
+            || f.matches([trigger(run)])
             || f.matches(workers::names(run))
             || f.matches(
                 std::iter::once(attention::label(run)).chain(run["pr_check"]["reason"].as_str()),
@@ -190,6 +215,7 @@ fn build_run_table<'a>(
                         TextCell::new(status_label(status)).dot(run_tone(status))
                     }),
                 )
+                .cell("trigger", trigger(run))
                 .cell("action", action_cell(run))
                 .cell("pr", pr_cell(run))
                 .cell("summary", summary_cell(run))
@@ -231,6 +257,7 @@ fn build_run_table<'a>(
                     .grow(1.)
                     .truncate(ui::Truncate::End),
             )
+            .col(Column::new("trigger", "Trigger").priority(5.7))
             .col(
                 Column::new("started", if active { "Started" } else { "Time" })
                     .priority(if active { 5. } else { 6. }),
@@ -372,8 +399,26 @@ fn filtered_runs(
                 .value(f.action.key())
                 .options(action_options(active.then_some(runs), f.action)),
         )
+        .child(
+            ui::select()
+                .key("trigger")
+                .label("Trigger")
+                .size(ui::Size::Sm)
+                .value(&f.trigger)
+                .options(
+                    ["", "Polling", "Manual", "Rescheduled", "Loop", "Automatic"].map(|key| {
+                        SelectOption::new(key, if key.is_empty() { "All" } else { key })
+                    }),
+                ),
+        )
         .children(history);
     chips.extend(f.statuses.chips(scope));
+    if !f.trigger.is_empty() {
+        chips.push(layout::chip(
+            "clear-trigger",
+            &format!("Trigger: {}", f.trigger),
+        ));
+    }
     if !f.repo.is_empty() {
         chips.push(repos.chip("clear-repo", &f.repo));
     }
@@ -815,6 +860,28 @@ mod tests {
             .map(str::trim)
             .filter(|cell| !cell.is_empty())
             .collect()
+    }
+
+    #[test]
+    fn only_the_first_loop_iteration_has_a_polling_trigger() {
+        let records = json!([
+            {"id":"first", "polled":true, "loop_state":{"iteration":1}},
+            {"id":"next", "polled":false, "loop_state":{"iteration":2}},
+            {"id":"old"}
+        ]);
+        let mut filters = Filters::default();
+        filters.trigger = "Polling".into();
+        assert_eq!(ids(&records, &filters), ["first"]);
+        filters.trigger = "Loop".into();
+        assert_eq!(ids(&records, &filters), ["next"]);
+        let text = View::new()
+            .main(run_table(items(&records).iter(), "none", true, Utc::now()))
+            .plain(300);
+        assert!(
+            text.lines()
+                .any(|line| line.contains("Polling") && line.contains("first")),
+            "{text}"
+        );
     }
 
     #[test]

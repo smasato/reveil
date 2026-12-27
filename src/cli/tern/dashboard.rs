@@ -83,6 +83,7 @@ struct Dashboard {
     insight_filter: Filters,
     tasks: Tasks,
     upcoming: Upcoming,
+    poll_filters: Filters,
     offline: bool,
     status: Value,
     status_error: Option<String>,
@@ -149,6 +150,8 @@ impl Dashboard {
     fn filter(&self) -> &Filters {
         if self.insight_task.is_some() {
             &self.insight_filter
+        } else if self.tab == Tab::Schedule && self.upcoming.showing_polls() {
+            &self.poll_filters
         } else if self.tab == Tab::Schedule
             && let Some(calendar) = self.upcoming.calendar()
         {
@@ -161,6 +164,8 @@ impl Dashboard {
     fn filter_mut(&mut self) -> &mut Filters {
         if self.insight_task.is_some() {
             &mut self.insight_filter
+        } else if self.tab == Tab::Schedule && self.upcoming.showing_polls() {
+            &mut self.poll_filters
         } else if self.tab == Tab::Schedule
             && let Some(calendar) = self.upcoming.calendar_mut()
         {
@@ -174,6 +179,9 @@ impl Dashboard {
         let filter = self.filter();
         !filter.text().is_empty()
             || !filter.status.is_empty()
+            || !filter.mode.is_empty()
+            || !filter.polling.is_empty()
+            || !filter.trigger.is_empty()
             || filter.statuses.is_active()
             || !filter.repo.is_empty()
             || !filter.worker.is_empty()
@@ -212,11 +220,15 @@ impl Dashboard {
         let loaded = self.exit_loaded();
         let filter = self.filter_mut();
         let mut reload_history = filter.statuses.is_active()
+            || !filter.trigger.is_empty()
             || !filter.repo.is_empty()
             || !filter.worker.is_empty()
             || filter.action != ActionFilter::All;
         filter.clear();
         filter.status.clear();
+        filter.mode.clear();
+        filter.polling.clear();
+        filter.trigger.clear();
         filter.statuses = Default::default();
         filter.repo.clear();
         filter.worker.clear();
@@ -300,6 +312,9 @@ impl Dashboard {
                     step,
                 )
                 .into(),
+                Tab::Schedule if self.upcoming.showing_polls() => {
+                    selection(self.upcoming.poll_ids(f), &f.selected, step).into()
+                }
                 Tab::Schedule => selection(
                     self.upcoming.visible(f).map(|r| r.id.as_str()),
                     &f.selected,
@@ -389,6 +404,13 @@ impl Dashboard {
             Tab::Schedule => {
                 if let Some(calendar) = self.upcoming.calendar() {
                     return calendar.task_row(id);
+                }
+                if self.upcoming.showing_polls() {
+                    return self
+                        .upcoming
+                        .poll_ids(f)
+                        .any(|task| task == id)
+                        .then_some((id, None));
                 }
                 self.upcoming
                     .visible(f)
@@ -481,6 +503,11 @@ impl Dashboard {
         } else if let Some(action) = &self.pending {
             action
                 .model_focus()
+                .or_else(|| {
+                    action
+                        .timing()
+                        .and_then(|(edit, reviewed)| (!reviewed).then(|| edit.focus()))
+                })
                 .or_else(|| action.accepts_reason().then_some(mutations::REASON))
         } else if self.picker.is_some() {
             None
@@ -784,6 +811,9 @@ impl Dashboard {
         if self.browsing() && control.starts_with("clear-") {
             match control {
                 "clear-status" => self.filter_mut().status.clear(),
+                "clear-mode" => self.filter_mut().mode.clear(),
+                "clear-polling" => self.filter_mut().polling.clear(),
+                "clear-trigger" => self.filter_mut().trigger.clear(),
                 "clear-repo" => self.filter_mut().repo.clear(),
                 "clear-worker" => self.filter_mut().worker.clear(),
                 "clear-action" => self.filter_mut().action = ActionFilter::All,
@@ -921,6 +951,12 @@ impl Dashboard {
                     if self.tab == Tab::Insights && self.insight_task.is_none() {
                         self.insights
                             .change(e.id.rsplit('.').next().unwrap_or_default(), value);
+                    } else if self.tab == Tab::Tasks && e.id.ends_with(".mode") {
+                        value.clone_into(&mut self.filter_mut().mode);
+                    } else if self.tab == Tab::Tasks && e.id.ends_with(".polling") {
+                        value.clone_into(&mut self.filter_mut().polling);
+                    } else if self.tab == Tab::Runs && e.id.ends_with(".trigger") {
+                        value.clone_into(&mut self.filter_mut().trigger);
                     } else if self.tab == Tab::Tasks && e.id.ends_with(".constraint") {
                         self.tasks.set_constraint_filter(value);
                     } else if self.tab == Tab::Runs && e.id.ends_with(".action") {

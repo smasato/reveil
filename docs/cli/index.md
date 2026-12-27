@@ -36,7 +36,8 @@ See [Scripting and conditional operations](automation.md) for conditional operat
 | --- | --- |
 | `reveil config edit` | Open the configuration file in `$VISUAL`, or `$EDITOR` if `$VISUAL` is unset. |
 | `reveil task show TASK --explain` | See where configuration values come from and in what order reveil assembles the prompt. |
-| `reveil task enable TASK` / `reveil task disable TASK` | Enable or disable scheduled runs. |
+| `reveil task enable TASK` / `reveil task disable TASK` | Enable or disable scheduled runs and polling. |
+| `reveil task check TASK` | Test the [work detector](../scheduling/index.md#poll-for-work) now without starting omp or adding a run to history. |
 | `reveil task reschedule TASK --after 2h` | [Reschedule only the next run](../scheduling/index.md#reschedule-the-next-run). |
 | `reveil task memory show TASK` | Read the [notes for the next run](../scheduling/continuity.md). |
 | `reveil task memory clear TASK` | Delete task memory without deleting run history. Use both `--if-source` and `--if-revision` to [delete only the revision you inspected](../scheduling/continuity.md#leave-a-decision-for-the-next-run). |
@@ -54,7 +55,7 @@ See [Scripting and conditional operations](automation.md) for conditional operat
 | `reveil cleanup inspect RUN_ID` | See why reveil kept a worktree and whether cleanup can be retried. |
 | `reveil cleanup retry RUN_ID` | Ask the daemon to recheck whether cleanup is safe and try again. |
 
-The CLI does not start the daemon automatically. When the daemon is stopped, you can still view and edit the configuration, read saved history, and use `schedule`, `simulate`, `insights`, `report`, `task memory show`, `task hold show`, and `task follow-up list`. The daemon is required for run operations, `run --dry-run`, `status`, rescheduling the next run, clearing task memory, cancelling follow-ups, and operating named locks and claims. Because `history` and `show` now retrieve data differently, [update the installed daemon](../daemon.md#update-the-installed-service) when you update the CLI.
+The CLI does not start the daemon automatically. When the daemon is stopped, you can still view and edit the configuration, read saved history, and use `schedule`, `simulate`, `insights`, `report`, `task memory show`, `task hold show`, and `task follow-up list`. The daemon is required for run operations, `run --dry-run`, `task check`, `status`, rescheduling the next run, clearing task memory, cancelling follow-ups, and operating named locks and claims. [Update the installed daemon](../daemon.md#update-the-installed-service) when you update the CLI.
 
 ## Text and JSON output
 
@@ -66,18 +67,19 @@ Use `--json` in scripts. This gives you full run IDs even when a table omits the
 | --- | --- |
 | `reveil --json config show` | `settings` and `tasks` indexed by task key. Each task's `source` identifies where it was defined. |
 | `reveil --json task list` | Configuration by task key. Tasks with a rescheduled next run include `next_run_override`. |
-| `reveil --json task show TASK` | `task.prompt`, `next_run.at`, `next_run.override`, [`freshness`](../scheduling/index.md#when-a-task-was-last-checked), `memory`, `hold`, `follow_ups`, and `history`. If fetching history fails, the output includes `history_error`. |
+| `reveil --json task show TASK` | `task.prompt`, `next_run.at`, `next_run.override`, [`polling`](../scheduling/index.md#poll-for-work), [`freshness`](../scheduling/index.md#when-a-task-was-last-checked), `memory`, `hold`, `follow_ups`, and `history`. If fetching history fails, the output includes `history_error`. |
+| `reveil --json task check TASK` | `result` (`work`, `empty`, `inconclusive`, or `error`) and a short `summary`. This runs the detector without starting omp. |
 | `reveil --json task memory show TASK` | Task memory and its `source_run`, `revision`, and `updated_at`. If the memory predates a [change to what the task does](../scheduling/continuity.md#leave-a-decision-for-the-next-run), the output includes `task_changed: true`. If no memory has been saved, the result is `null`. |
 | `reveil --json task follow-up list TASK` | An array with `key`, `reservation` (the reservation ID), `due_at`, `expires_at`, `attempt`, `reason`, `ref`, `source_run`, and other fields. An empty list is `[]`. |
 | `reveil --json task show TASK --explain` | `task` is the task key. The output includes `fields.<setting-name>.value` and `source`, plus ordered `prompt_parts`. Durations are in seconds. |
 | `reveil --json doctor` | Each entry in `checks` has `name`, `status`, and `message`, with `path` and `hint` where applicable. |
 | `reveil --json run TASK --dry-run` | `would_enqueue`, run destination and model, slot usage, and the [`guard` for checking the configuration](automation.md#preview-runs-and-apply-conditions). |
-| `reveil --json status` | `worker_id`, `worker_name`, `runs`, `occupied_slots`, `max_concurrent`, `occupied_preflight_slots`, `max_preflight_concurrent`, `resources`, `overrides`, [`follow_ups`](../scheduling/continuity.md#schedule-a-follow-up), [`freshness`](../scheduling/index.md#when-a-task-was-last-checked), `usage`, `budgets`, [`outbox`](../notifications.md), `config_error`, `task_config_errors`, `dispatch_suspensions`, `dispatch_suspended`, `backend_uncertain`, `observing_since`, and `last_observed_at`. |
+| `reveil --json status` | `worker_id`, `worker_name`, `runs`, `occupied_slots`, `max_concurrent`, `occupied_preflight_slots`, `max_preflight_concurrent`, `resources`, `overrides`, [`polling`](../scheduling/index.md#poll-for-work), [`follow_ups`](../scheduling/continuity.md#schedule-a-follow-up), [`freshness`](../scheduling/index.md#when-a-task-was-last-checked), `usage`, `budgets`, [`outbox`](../notifications.md), `config_error`, `task_config_errors`, `dispatch_suspensions`, `dispatch_suspended`, `backend_uncertain`, `observing_since`, and `last_observed_at`. |
 | `reveil --json status --worker` | [Machine](../fleet.md) identity, run slots, counts, and whether any problems are present. With `--watch`, the command writes one line of JSON at startup and every 5 seconds thereafter. With `--tasks`, it also includes the names and running times of the tasks that are running. |
 | `reveil --json fleet status` | `summary` contains totals for machines that responded, and `workers` contains machine status in configuration order. Machines that could not be queried return `online: false` and `problem`. |
 | `reveil --json fleet doctor` | Each machine's `checks` lists the diagnostic `name`, `result`, and `detail`. |
 | `reveil --json fleet schedule --next 12h` | `workers` contains a forecast for each machine. Each machine's `hours` shows slot usage, wait times, and counts of runs that could not be estimated, by hour. |
-| `reveil --json show RUN_ID` | `run.status`, `run.summary`, `run.approval`, `run.pr_check`, `run.artifacts`, `run.cleanup`, `run.rescheduled`, and `events`. |
+| `reveil --json show RUN_ID` | `run.status`, `run.summary`, `run.approval`, `run.pr_check`, `run.artifacts`, `run.cleanup`, `run.rescheduled`, `run.polled`, and `events`. |
 | `reveil --json claim list` | `claims`, each with `key`, `run_id`, `task_id`, `note`, `claimed_at`, and `abandoned`. |
 | `reveil --json cleanup list` | `id`, `task_id`, `worktree`, `branch`, `age_seconds`, `reason`, `pull_requests`, `retryable`, and other fields for each leftover worktree. If there are none, the result is `[]`. |
 

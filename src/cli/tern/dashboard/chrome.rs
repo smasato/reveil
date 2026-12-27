@@ -355,6 +355,12 @@ impl Dashboard {
             row = row
                 .child(hint("ctrl+enter", action.label()))
                 .child(hint("esc", action.dismiss_label()));
+            if let Some((_, false)) = action.timing() {
+                return row
+                    .child(hint("↑↓", "Mode"))
+                    .child(hint("tab", "Field"))
+                    .child(hint("ctrl+u", "Clear"));
+            }
             if action.editing_model() {
                 if self.online() && action.can_use_once() {
                     row = row.child(hint("ctrl+o", "Use for one run"));
@@ -441,7 +447,7 @@ impl Dashboard {
                         }
                         row = row.child(hint("+ -", "Zoom")).child(hint("0", "100%"));
                     }
-                } else {
+                } else if !self.upcoming.showing_polls() {
                     row = row.child(hint("t", "Range"));
                     if self.upcoming.bucketed() {
                         row = row.child(hint("←→", "Time bucket"));
@@ -744,6 +750,9 @@ impl Dashboard {
         if let Some(preview) = action.manual_preview() {
             sheet = sheet.size("lg").child(preview_details(preview));
         }
+        if let Some((edit, reviewed)) = action.timing() {
+            sheet = edit.controls(sheet, reviewed);
+        }
         sheet = action.model_controls(sheet, self.online());
         if action.model_subview() {
             return sheet;
@@ -751,7 +760,14 @@ impl Dashboard {
         if self.reads.checking() {
             return sheet.foot(
                 layout::toolbar()
-                    .child(ui::text("Checking this run…").grow(1.))
+                    .child(
+                        ui::text(if action.timing().is_some() {
+                            "Validating timing…"
+                        } else {
+                            "Checking this run…"
+                        })
+                        .grow(1.),
+                    )
                     .child(button("Keep editing", "cancel").keys(["esc"])),
             );
         }
