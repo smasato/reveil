@@ -788,8 +788,9 @@ impl Overview {
             let mut stat = StatItem::new(group.label(), value);
             match group {
                 Group::Attention => {
-                    stat = stat.sub(scope);
-                    if online && count > 0 {
+                    if !online {
+                        stat = stat.sub(scope);
+                    } else if count > 0 {
                         stat = stat.tone(Tone::Warning);
                     }
                 }
@@ -814,8 +815,7 @@ impl Overview {
                 StatItem::new(
                     "Enabled tasks",
                     format!("{} / {}", self.enabled, self.total),
-                )
-                .sub("All configured tasks"),
+                ),
                 if self.enabled > 0 {
                     "summary-overview-enabled"
                 } else {
@@ -913,42 +913,34 @@ impl Overview {
         if self.config_error.is_none() && !focused && (!searching || !plans.is_empty()) {
             let card = layout::card("Upcoming", Icon::Clock)
                 .key("overview-upcoming")
-                .meta(if plans.is_empty() {
-                    "Local time".to_owned()
-                } else {
-                    format!(
-                        "{} / {} shown · Local time",
-                        plans.len(),
-                        self.schedule.len()
-                    )
-                })
                 .end(layout::card_link("View in Schedule", "all-schedule"));
             page = page.child(if plans.is_empty() {
                 card.child(layout::empty("No upcoming runs", Icon::Clock, ""))
             } else {
-                card.child(
-                    f.table(
-                        ui::table()
-                            .key("overview-upcoming-rows")
-                            .selectable(true)
-                            .selected(&f.selected)
-                            .col(Column::new("task", "Task").grow(1.).priority(3.))
-                            .col(Column::new("at", "Scheduled").priority(2.))
-                            .col(Column::new("model", "Model · effort").priority(1.))
-                            .rows(
-                                plans
-                                    .into_iter()
-                                    .map(|r| {
-                                        TableRow::new(&r.id)
-                                            .menu("Open details")
-                                            .cell("task", r.task.as_str())
-                                            .cell("at", time_cell(r.at, now))
-                                            .cell("model", r.model.as_str())
-                                    })
-                                    .collect::<Vec<_>>(),
-                            ),
-                    ),
-                )
+                card.meta(format!("{} / {} shown", plans.len(), self.schedule.len()))
+                    .child(
+                        f.table(
+                            ui::table()
+                                .key("overview-upcoming-rows")
+                                .selectable(true)
+                                .selected(&f.selected)
+                                .col(Column::new("task", "Task").grow(1.).priority(3.))
+                                .col(Column::new("at", "Scheduled").priority(2.))
+                                .col(Column::new("model", "Model · effort").priority(1.))
+                                .rows(
+                                    plans
+                                        .into_iter()
+                                        .map(|r| {
+                                            TableRow::new(&r.id)
+                                                .menu("Open details")
+                                                .cell("task", r.task.as_str())
+                                                .cell("at", time_cell(r.at, now))
+                                                .cell("model", r.model.as_str())
+                                        })
+                                        .collect::<Vec<_>>(),
+                                ),
+                        ),
+                    )
             });
         }
         page.child(self.outcomes())
@@ -1022,7 +1014,7 @@ rrule = "FREQ=DAILY;COUNT=1"
             ("overview-active", "1 / 2 shown"),
             ("overview-merging", "1 / 1 shown"),
             ("overview-schedule-constraints", "1 / 1 shown"),
-            ("overview-upcoming", "1 / 1 shown · Local time"),
+            ("overview-upcoming", "1 / 1 shown"),
         ] {
             let card = page
                 .child_nodes()
