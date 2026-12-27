@@ -288,7 +288,7 @@ fn schedule_tasks(status: &Value, now: DateTime<Utc>) -> BTreeMap<&str, Constrai
     tasks
 }
 
-fn polling_summary(status: &Value, now: DateTime<Utc>) -> Option<ui::Stats<()>> {
+fn polling_summary(status: &Value, now: DateTime<Utc>) -> Option<ui::Row<()>> {
     let polls = status["polling"]
         .as_object()
         .filter(|map| !map.is_empty())?;
@@ -312,20 +312,18 @@ fn polling_summary(status: &Value, now: DateTime<Utc>) -> Option<ui::Stats<()>> 
             .title(super::local_time_tz(at)),
         None => StatItem::new("Next poll", EMPTY),
     };
-    Some(
-        ui::stats([
-            StatItem::new("Polling tasks", polls.len().to_string())
-                .title("All configured polling tasks"),
-            StatItem::new("Checking", checking.to_string()),
-            StatItem::new("Poll errors", errors.to_string()).tone(if errors > 0 {
-                Tone::Error
-            } else {
-                Tone::Neutral
-            }),
-            next,
-        ])
-        .key("overview-polling"),
-    )
+    let items = [
+        StatItem::new("Polling tasks", polls.len().to_string())
+            .title("All configured polling tasks"),
+        StatItem::new("Checking", checking.to_string()),
+        StatItem::new("Poll errors", errors.to_string()).tone(if errors > 0 {
+            Tone::Error
+        } else {
+            Tone::Neutral
+        }),
+        next,
+    ];
+    Some(layout::summary(items.map(|item| (item, ""))).key("overview-polling"))
 }
 
 impl Overview {
@@ -823,9 +821,12 @@ impl Overview {
                 },
             )
         });
+        let metrics = ui::col()
+            .role("overview-metrics")
+            .child(layout::summary(summary.chain(enabled)))
+            .children(online.then(|| polling_summary(status, now)).flatten());
         page = f.toolbar(
-            page.child(layout::summary(summary.chain(enabled)))
-                .children(online.then(|| polling_summary(status, now)).flatten()),
+            page.child(metrics),
             "Search runs, tasks, machines and constraints",
             shown,
             total,
