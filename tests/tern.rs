@@ -76,6 +76,10 @@ impl World {
         self.root.path().join("omp.yml")
     }
 
+    fn extension(&self) -> PathBuf {
+        self.root.path().join("reveil-launch.ts")
+    }
+
     fn read(&self, name: &str) -> String {
         std::fs::read_to_string(self.state().join(name)).unwrap_or_default()
     }
@@ -177,7 +181,14 @@ impl World {
         let target = self.tern.create_tab(run).unwrap();
         let agent = self
             .tern
-            .start_agent(&target, &task(), &self.work(), &self.overlay(), settings)
+            .start_agent(
+                &target,
+                &task(),
+                &self.work(),
+                &self.overlay(),
+                &self.extension(),
+                settings,
+            )
             .await
             .unwrap();
         (target, agent.native_session.unwrap())
@@ -338,11 +349,9 @@ async fn a_run_goes_from_a_new_tab_to_a_closed_one() {
         ("omp", "path")
     );
     assert!(Path::new(&native.value).starts_with(world.root.path().join("runs/run-1/sessions")));
-    assert!(
-        world
-            .read("omp-starts.log")
-            .contains("--model provider/model:high")
-    );
+    let starts = world.read("omp-starts.log");
+    assert!(starts.contains("--model provider/model:high"));
+    assert!(starts.contains(&format!("--extension {}", world.extension().display())));
     assert_eq!(world.status(&target, Some(&native)).await, "idle");
 
     world
@@ -453,12 +462,22 @@ async fn a_tern_restart_leaves_the_run_exited_until_reveil_resumes_it() {
     assert!(world.state().join("closed").join(&old_pane).exists());
     let agent = world
         .tern
-        .resume_agent(&resumed, &record, &world.work(), &world.overlay())
+        .resume_agent(
+            &resumed,
+            &record,
+            &world.work(),
+            &world.overlay(),
+            &world.extension(),
+        )
         .await
         .unwrap();
     assert_eq!(agent.native_session.as_ref(), Some(&native));
     let starts = world.read("omp-starts.log");
     let resumed_args = starts.lines().nth(1).unwrap();
+    assert!(
+        resumed_args.contains(&format!("--extension {}", world.extension().display())),
+        "{resumed_args}"
+    );
     assert!(
         resumed_args.ends_with(&format!("--resume {}", native.value)),
         "{starts}"
@@ -482,7 +501,13 @@ async fn a_live_agent_is_resumed_in_place() {
     assert_eq!(resumed, target);
     let agent = world
         .tern
-        .resume_agent(&resumed, &record, &world.work(), &world.overlay())
+        .resume_agent(
+            &resumed,
+            &record,
+            &world.work(),
+            &world.overlay(),
+            &world.extension(),
+        )
         .await
         .unwrap();
     assert_eq!(agent.native_session, Some(native));
@@ -573,7 +598,14 @@ async fn unused_permit_is_withdrawn_when_a_new_tab_times_out() {
     let target = world.tern.create_tab(&run("late")).unwrap();
     let error = world
         .tern
-        .start_agent(&target, &task(), &world.work(), &world.overlay(), None)
+        .start_agent(
+            &target,
+            &task(),
+            &world.work(),
+            &world.overlay(),
+            &world.extension(),
+            None,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -596,8 +628,9 @@ async fn unused_permit_is_withdrawn_when_the_worker_is_aborted() {
     let launch = target.clone();
     let work = world.work();
     let overlay = world.overlay();
+    let extension = world.extension();
     let worker = tokio::spawn(async move {
-        tern.start_agent(&launch, &task(), &work, &overlay, None)
+        tern.start_agent(&launch, &task(), &work, &overlay, &extension, None)
             .await
     });
     // Only the inspection after `new` is part of the readiness wait.
@@ -638,7 +671,13 @@ async fn unused_permit_is_withdrawn_only_for_the_new_resume_tab() {
     std::fs::write(world.state().join("defer-start"), "").unwrap();
     let error = world
         .tern
-        .resume_agent(&resumed, &record, &world.work(), &world.overlay())
+        .resume_agent(
+            &resumed,
+            &record,
+            &world.work(),
+            &world.overlay(),
+            &world.extension(),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -665,7 +704,14 @@ async fn omp_without_the_extension_never_receives_the_prompt() {
     let target = world.tern.create_tab(&run("run-1")).unwrap();
     let error = world
         .tern
-        .start_agent(&target, &task(), &world.work(), &world.overlay(), None)
+        .start_agent(
+            &target,
+            &task(),
+            &world.work(),
+            &world.overlay(),
+            &world.extension(),
+            None,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -832,7 +878,14 @@ async fn an_unreachable_tern_is_an_error_not_a_lost_run() {
     assert!(
         world
             .tern
-            .start_agent(&late, &task(), &world.work(), &world.overlay(), None)
+            .start_agent(
+                &late,
+                &task(),
+                &world.work(),
+                &world.overlay(),
+                &world.extension(),
+                None,
+            )
             .await
             .is_err()
     );

@@ -376,6 +376,93 @@ fn only_an_addressed_resume_bypasses_the_editor_and_only_once() {
     );
     assert_eq!(output["messages"], json!(["continue\nnext line"]));
     assert!(output["notes"].as_array().unwrap().is_empty());
+    assert_eq!(output["managedTimers"], json!(1));
+    assert_eq!(output["clearedTimers"], json!(1));
+}
+
+#[test]
+fn the_extension_uses_structured_approval_inputs_and_expanded_builtin_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let request = |id: &str, tool: &str, input: Value, prompt_full: &str| {
+        json!({"event": "tool_approval_requested", "snapshot": true, "payload": {
+            "type": "tool_approval_requested", "sessionId": "session-id",
+            "approvalId": id, "toolCallId": "call-1", "toolName": tool,
+            "approvalMode": "always-ask-cached", "answerable": true,
+            "safetyChecks": false, "input": input,
+            "prompt": {"full": prompt_full, "compact": prompt_full}
+        }})
+    };
+    let resolve = |id: &str, tool: &str| {
+        json!({"event": "tool_approval_resolved", "payload": {
+            "type": "tool_approval_resolved", "sessionId": "session-id",
+            "approvalId": id, "toolCallId": "call-1", "toolName": tool,
+            "approved": false, "by": "local"
+        }})
+    };
+    let long_body = format!("line 1\n{}", "x".repeat(2500));
+    let output = deliver(
+        dir.path(),
+        "launch-1",
+        json!([
+            {"event": "session_start", "session_file": "/s/a.jsonl"},
+            {"event": "agent_start"},
+            request(
+                "a1",
+                "github",
+                json!({"op": "pr_create", "repo": "private-org/private-repo", "body": long_body}),
+                "Allow tool: github\nArguments:\n{not valid json\n",
+            ),
+            resolve("a1", "github"),
+            request(
+                "a2",
+                "bash",
+                json!({"command": "git push origin private-branch"}),
+                "Allow tool: bash\nCustom header\n",
+            ),
+            resolve("a2", "bash"),
+            request(
+                "a3",
+                "bash",
+                json!({"command": "git push origin private-branch && printenv"}),
+                "Allow tool: bash\nCommand: git push origin private-branch",
+            ),
+            resolve("a3", "bash"),
+            request(
+                "a4",
+                "task",
+                json!({"context": "private-secret"}),
+                "Allow tool: task\n",
+            ),
+            resolve("a4", "task"),
+            {"event": "session_shutdown"},
+        ]),
+    );
+    let raw_states = output["snapshots"].as_array().unwrap();
+    for state in raw_states {
+        let raw = state.as_str().unwrap();
+        for private in ["private-org", "private-branch", "private-secret"] {
+            assert!(!raw.contains(private), "leaked private input: {private}");
+        }
+    }
+    let snapshot = |index: usize| -> launch::State {
+        serde_json::from_str(raw_states[index].as_str().unwrap()).unwrap()
+    };
+
+    let gh = snapshot(0).approval().unwrap();
+    assert_eq!(gh.tool.as_deref(), Some("github"));
+    assert_eq!(gh.target.as_deref(), Some("GitHub PR create"));
+
+    let bash_single = snapshot(1).approval().unwrap();
+    assert_eq!(bash_single.tool.as_deref(), Some("bash"));
+    assert_eq!(bash_single.target.as_deref(), Some("Git push"));
+
+    let bash_compound = snapshot(2).approval().unwrap();
+    assert_eq!(bash_compound.tool.as_deref(), Some("bash"));
+    assert!(bash_compound.target.is_none());
+
+    let task = snapshot(3).approval().unwrap();
+    assert_eq!(task.tool.as_deref(), Some("task"));
+    assert!(task.target.is_none());
 }
 
 #[test]

@@ -28,13 +28,25 @@ const approvalTools: Readonly<Record<string, true>> = {
 	ast_edit: true,
 	ast_grep: true,
 	bash: true,
+	browser: true,
+	computer: true,
+	debug: true,
 	edit: true,
 	eval: true,
+	find: true,
 	github: true,
 	gitlab: true,
 	glob: true,
 	grep: true,
+	learn: true,
+	lsp: true,
+	manage_skill: true,
+	memory_edit: true,
 	read: true,
+	retain: true,
+	security_scan: true,
+	task: true,
+	web_search: true,
 	write: true,
 };
 const bashTargets: ReadonlyArray<readonly [string, string]> = [
@@ -53,38 +65,60 @@ const githubTargets: Readonly<Record<string, string>> = {
 	pr_update: "GitHub PR update",
 };
 
-// omp 19.6 provides a rendered prompt, not structured targets. Recognize only
-// the known single-command and JSON prompt forms, and return fixed labels.
-function approvalTarget(tool: string | undefined, { prompt, reason }: ToolApprovalRequestedEvent): string | undefined {
+function matchBashTarget(command: string): string | undefined {
+	// No shell syntax, quoted arguments, multi-line or truncated previews.
+	if (command.length > 2048 || /[^A-Za-z0-9 ._/-]/u.test(command)) return;
+	return bashTargets.find(
+		([operation]) =>
+			command.startsWith(operation) &&
+			(command.length === operation.length || command[operation.length] === " "),
+	)?.[1];
+}
+
+function matchGithubTarget(args: unknown): string | undefined {
+	if (
+		args !== null &&
+		typeof args === "object" &&
+		"op" in args &&
+		typeof args.op === "string" &&
+		Object.hasOwn(githubTargets, args.op)
+	) {
+		return githubTargets[args.op];
+	}
+}
+
+function approvalTarget(tool: string | undefined, event: ToolApprovalRequestedEvent): string | undefined {
 	if (tool !== "bash" && tool !== "github") return;
-	const full: unknown = prompt?.full;
+	// omp 19.9+ provides structured tool inputs; prefer them over rendered prompts.
+	if ("input" in event && event.input !== undefined) {
+		const input: unknown = event.input;
+		if (tool === "bash") {
+			if (input !== null && typeof input === "object" && "command" in input && typeof input.command === "string") {
+				return matchBashTarget(input.command);
+			}
+			return;
+		}
+		return matchGithubTarget(input);
+	}
+	// Fallback for omp 19.6-19.8, which provides only a rendered prompt.
+	const full: unknown = event.prompt?.full;
 	if (typeof full !== "string" || full.length > 2048) return;
 	let header = `Allow tool: ${tool}\n`;
-	if (reason) {
-		if (reason.length > 256 || /[\r\n]/u.test(reason)) return;
-		header += `Reason: ${reason}\n`;
+	if (event.reason) {
+		if (event.reason.length > 256 || /[\r\n]/u.test(event.reason)) return;
+		header += `Reason: ${event.reason}\n`;
 	}
 	if (!full.startsWith(header)) return;
 	const detail = full.slice(header.length);
 	if (tool === "bash") {
 		const prefix = "Command: ";
 		if (!detail.startsWith(prefix)) return;
-		const command = detail.slice(prefix.length);
-		// No shell syntax, quoted arguments, multi-line or truncated previews.
-		if (/[^A-Za-z0-9 ._/-]/u.test(command)) return;
-		return bashTargets.find(
-			([operation]) => command.startsWith(operation) &&
-				(command.length === operation.length || command[operation.length] === " "),
-		)?.[1];
+		return matchBashTarget(detail.slice(prefix.length));
 	}
 	const prefix = "Arguments:\n";
 	if (!detail.startsWith(prefix)) return;
 	try {
-		const args: unknown = JSON.parse(detail.slice(prefix.length));
-		if (args !== null && typeof args === "object" && "op" in args &&
-			typeof args.op === "string" && Object.hasOwn(githubTargets, args.op)) {
-			return githubTargets[args.op];
-		}
+		return matchGithubTarget(JSON.parse(detail.slice(prefix.length)));
 	} catch {
 		// omp can render arguments that aren't valid JSON (e.g. multi-line strings).
 	}
@@ -195,13 +229,27 @@ export default function reveilLaunch(pi: ExtensionAPI) {
 	// for this instance's one-use file, never replay an earlier request.
 	// Poll instead of watching the directory: on macOS a watcher sometimes
 	// starts without ever reporting a change, and the prompt would be lost.
-	let inbox: NodeJS.Timeout | undefined;
+	let inbox: { stop: () => void } | undefined;
 	let inboxWarned = false;
+	function notifyError(ctx: ExtensionContext, message: string) {
+		try {
+			ctx.ui.notify(message, "error");
+		} catch {}
+	}
+	function startInbox(ctx: ExtensionContext, tick: () => void): { stop: () => void } {
+		if (typeof ctx.setInterval === "function" && typeof ctx.clearTimer === "function") {
+			const handle = ctx.setInterval(tick, 200);
+			return { stop: () => ctx.clearTimer(handle) };
+		}
+		const handle = setInterval(tick, 200);
+		handle.unref();
+		return { stop: () => clearInterval(handle) };
+	}
 	pi.on("session_start", (_event, ctx) => {
 		if (!reports(ctx)) return;
 		if (ctx.hasUI) {
-			clearInterval(inbox);
-			inbox = setInterval(() => {
+			inbox?.stop();
+			inbox = startInbox(ctx, () => {
 				if (!state.resume_key) return;
 				const prefix = `resume-${state.resume_key}-`;
 				try {
@@ -217,18 +265,17 @@ export default function reveilLaunch(pi: ExtensionAPI) {
 					if (Date.now() >= expires || state.phase !== "idle" || !ctx.isIdle()) return;
 					if (state.moved.length || approvals.size) return;
 					state.resume_key = randomUUID();
-					void pi.sendUserMessage(prompt).catch(error => {
-						ctx.ui.notify(`reveil: cannot submit the prompt: ${error}`, "error");
+					void pi.sendUserMessage(prompt).catch((error) => {
+						notifyError(ctx, `reveil: cannot submit the prompt: ${error}`);
 					});
 				} catch (error) {
 					if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
 					// Say it once, but keep looking: the failure may pass.
 					if (inboxWarned) return;
 					inboxWarned = true;
-					ctx.ui.notify(`reveil: cannot take the prompt request: ${error}`, "error");
+					notifyError(ctx, `reveil: cannot take the prompt request: ${error}`);
 				}
-			}, 200);
-			inbox.unref();
+			});
 			state.resume_key = randomUUID();
 		}
 		publish("session_start", ctx);
@@ -273,7 +320,8 @@ export default function reveilLaunch(pi: ExtensionAPI) {
 		}),
 	);
 	pi.on("session_shutdown", (_event, ctx) => {
-		clearInterval(inbox);
+		inbox?.stop();
+		inbox = undefined;
 		report("session_shutdown", ctx, () => {
 			state.resume_key = null;
 			approvals.clear();

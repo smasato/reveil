@@ -439,10 +439,20 @@ struct TaskAdd {
     /// omp model override; omit to inherit normal omp settings.
     #[usage(long)]
     model: Option<String>,
-    /// omp thinking level: off, minimal, low, medium, high, xhigh, max, auto.
+    /// omp thinking level: off, minimal, low, medium, high, xhigh, max, persistent, auto.
     #[usage(
         long,
-        choices("off", "minimal", "low", "medium", "high", "xhigh", "max", "auto")
+        choices(
+            "off",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "persistent",
+            "auto"
+        )
     )]
     thinking: Option<String>,
     /// Task file to add the task to, e.g. "deps" for tasks/deps.toml next to
@@ -542,7 +552,7 @@ struct RunCmd {
     /// omp model for this run only; "" uses omp's own setting. Omit to keep the task's model.
     #[usage(long)]
     model: Option<String>,
-    /// omp thinking level for this run only: off, minimal, low, medium, high, xhigh, max, auto;
+    /// omp thinking level for this run only: off, minimal, low, medium, high, xhigh, max, persistent, auto;
     /// "" uses omp's own setting. Omit to keep the task's level.
     #[usage(long, complete = completion::thinking)]
     thinking: Option<String>,

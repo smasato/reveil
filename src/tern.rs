@@ -326,6 +326,7 @@ impl Tern {
         task: &Task,
         cwd: &Path,
         overlay_path: &Path,
+        extension_path: &Path,
         settings: Option<&ModelSettings>,
     ) -> Result<AgentObservation> {
         let mut args = vec![
@@ -336,6 +337,8 @@ impl Tern {
             )?,
             "--config".to_string(),
             text(overlay_path)?,
+            "--extension".to_string(),
+            text(extension_path)?,
             "--session-dir".to_string(),
             text(&sessions_dir(target)?)?,
         ];
@@ -361,6 +364,7 @@ impl Tern {
         run: &RunRecord,
         cwd: &Path,
         overlay_path: &Path,
+        extension_path: &Path,
     ) -> Result<AgentObservation> {
         let expected = saved_session(run)?;
         if target.launch_dir.exists() {
@@ -378,6 +382,8 @@ impl Tern {
             )?,
             "--config".to_string(),
             text(overlay_path)?,
+            "--extension".to_string(),
+            text(extension_path)?,
             "--session-dir".to_string(),
             text(sessions)?,
             "--resume".to_string(),

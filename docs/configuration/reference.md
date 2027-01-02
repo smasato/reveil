@@ -42,7 +42,7 @@ You can set these fields in either `[defaults]` or `[tasks.<key>]`. Specify dura
 | `timeout` | `"2h"` | [Time limit](../runs/index.md#timeout) for early checks, setup, and execution, excluding queue waits |
 | `max_unchecked` | None | How long to wait after the [last successful task check](../scheduling/index.md#when-a-task-was-last-checked) before notifying |
 | `model` | omp configuration | Main model. Use `provider/model` format for usage-based decisions |
-| `thinking` | omp configuration | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `auto` |
+| `thinking` | omp configuration | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `persistent`, or `auto` |
 | `advisor_model` | omp configuration | Advisor model. You can also set a reasoning level, as in `provider/model:high` |
 | `advisor_enabled` | omp configuration | `true` enables advisor reviews. `false` disables them and excludes the advisor from usage-based pull-forward decisions |
 | `advisor_review_mode` | omp configuration | `"turn"` counts each main-agent turn, including tool calls. `"agent-end"` counts only final responses |

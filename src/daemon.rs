@@ -2558,7 +2558,7 @@ impl Engine {
         Ok(None)
     }
 
-    fn prepare_files(&self, run: &RunRecord, task: Option<&Task>) -> Result<PathBuf> {
+    fn prepare_files(&self, run: &RunRecord, task: Option<&Task>) -> Result<LaunchFiles> {
         let directory = self.paths.run_dir(&run.id);
         private_dir(&directory)?;
         if let Some(parent) = run.result_path.parent() {
@@ -2572,10 +2572,10 @@ impl Engine {
             .mode(0o600)
             .open(&overlay)?;
         let extension = crate::launch::write_extension(&directory)?;
-        let text = overlay_text(task, &extension);
+        let text = overlay_text(task);
         std::io::Write::write_all(&mut file, text.as_bytes())?;
         file.sync_all()?;
-        Ok(overlay)
+        Ok(LaunchFiles { overlay, extension })
     }
 
     async fn launch(
@@ -2618,7 +2618,7 @@ impl Engine {
                 )
             }
         };
-        let overlay = self.prepare_files(&run, Some(task))?;
+        let files = self.prepare_files(&run, Some(task))?;
         let tern = self.tern()?;
         let tools = self.tools.clone();
         let sender = self.worker_tx.clone();
@@ -2815,7 +2815,14 @@ impl Engine {
                     });
                     persist_target(&sender, &id, target.clone(), Some(requested)).await?;
                     let observation = tern
-                        .start_agent(&target, task, &prepared.path, &overlay, settings.as_ref())
+                        .start_agent(
+                            &target,
+                            task,
+                            &prepared.path,
+                            &files.overlay,
+                            &files.extension,
+                            settings.as_ref(),
+                        )
                         .await?;
                     run.native_session = observation.native_session.clone();
                     persist_ready(&sender, &id, observation).await?;
@@ -2935,7 +2942,7 @@ impl Engine {
         run.saw_activity = false;
         begin_segment(&mut run, Utc::now())?;
         self.persist(&mut run, "manual resume reserves a new execution budget")?;
-        let overlay = self.prepare_files(&run, self.config.tasks.get(&run.task_id))?;
+        let files = self.prepare_files(&run, self.config.tasks.get(&run.task_id))?;
         let instructions = self.paths.run_dir(&run.id).join("initial-prompt.txt");
         let sender = self.worker_tx.clone();
         let worker_run = run.clone();
@@ -2947,7 +2954,13 @@ impl Engine {
                     let target = tern.resume_target(&worker_run).await?;
                     persist_target(&sender, &id, target.clone(), None).await?;
                     let observation = tern
-                        .resume_agent(&target, &worker_run, &worktree, &overlay)
+                        .resume_agent(
+                            &target,
+                            &worker_run,
+                            &worktree,
+                            &files.overlay,
+                            &files.extension,
+                        )
                         .await?;
                     persist_ready(&sender, &id, observation).await?;
                     persist_fence(&sender, &id).await?;
@@ -5102,12 +5115,18 @@ fn file_stamp(path: &Path) -> Result<Option<String>> {
     }
 }
 
+struct LaunchFiles {
+    overlay: PathBuf,
+    extension: PathBuf,
+}
+
 /// omp config overlay for one run: never auto-resume, never wait on `ask`,
 /// run the advisor on the standard service tier (a faster tier spends the
-/// advisor's usage limit several times faster), apply the task's advisor
-/// overrides, and load the extension that reports the conversation to reveil.
+/// advisor's usage limit several times faster), and apply the task's advisor
+/// overrides. The launch extension is passed via CLI `--extension` rather than
+/// `extensions:` here so it does not replace user-configured `extensions` lists.
 /// JSON strings keep YAML from interpreting enum values like "1" as numbers.
-fn overlay_text(task: Option<&Task>, extension: &Path) -> String {
+fn overlay_text(task: Option<&Task>) -> String {
     let mut text = String::from("autoResume: false\nask:\n  timeout: 0\ntier:\n  advisor: none\n");
     // An unattended Tern tab cannot answer omp's reserve confirmation.
     text.push_str("retry:\n  usageReservePolicy: auto\n");
@@ -5138,9 +5157,6 @@ fn overlay_text(task: Option<&Task>, extension: &Path) -> String {
             writeln!(text, "  syncBacklog: {}", json!(backlog)).unwrap();
         }
     }
-    text.push_str("extensions:\n  - ");
-    text.push_str(&serde_json::Value::from(extension.to_string_lossy()).to_string());
-    text.push('\n');
     text
 }
 

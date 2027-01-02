@@ -13,8 +13,8 @@
 //!
 //! Windows are named `<provider>/<window>`, such as `anthropic/5h`: the
 //! provider of the usage report and the `scope.windowId` of the limit.
-//! Model-specific limits (an id with more than two `:`-separated parts) and
-//! limits without a reset time are ignored.
+//! Model-specific, product-specific, and non-shared sub-limits, as well as
+//! limits without a reset time, are ignored.
 
 use chrono::{DateTime, TimeDelta, Utc};
 use eyre::{Result, bail, eyre};
@@ -323,6 +323,9 @@ struct RawLimit {
 struct RawScope {
     #[serde(rename = "windowId")]
     window_id: Option<String>,
+    #[serde(rename = "modelId")]
+    model_id: Option<String>,
+    shared: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -337,6 +340,48 @@ struct RawAmount {
     remaining_fraction: Option<f64>,
 }
 
+/// Whether `limit` represents a provider-wide window rather than a
+/// model-specific, pool-specific, product-specific, or non-shared sub-limit.
+fn is_provider_window(report: &RawProvider, limit: &RawLimit, window: &str) -> bool {
+    let Some(scope) = limit.scope.as_ref() else {
+        return false;
+    };
+    if scope.model_id.is_some() || scope.shared == Some(false) {
+        return false;
+    }
+    // When the same account reports an explicitly shared limit for this window,
+    // ignore unshared sibling limits for that window (e.g. tier-only buckets).
+    if scope.shared != Some(true)
+        && report.limits.iter().any(|other| {
+            other
+                .scope
+                .as_ref()
+                .is_some_and(|s| s.shared == Some(true) && s.window_id.as_deref() == Some(window))
+        })
+    {
+        return false;
+    }
+    let mut parts = limit.id.split(':');
+    let (Some(first), second, third, fourth) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if fourth.is_some() {
+        return false;
+    }
+    let (Some(mid), Some(tail)) = (second, third) else {
+        return true;
+    };
+    // Accept 3-part provider-wide ids only when the third segment names the
+    // window itself (e.g. `xai-oauth:credits:1w`, `zai:tokens:5h`,
+    // `synthetic:usd:7d`) or for `<provider>:quota:<period>` (e.g.
+    // `devin:quota:daily`). This keeps model/pool/threshold qualifiers like
+    // `anthropic:7d:fable`, `cursor:usd:individual-auto`, and
+    // `umans:requests:soft` out of provider-wide windows.
+    (tail == window && mid != window) || (first == report.provider && mid == "quota")
+}
+
 /// Parse an `omp usage --json` report read at `fetched_at`. Each report is
 /// one account of its provider.
 pub fn parse(text: &str, fetched_at: DateTime<Utc>) -> Result<Snapshot> {
@@ -347,9 +392,11 @@ pub fn parse(text: &str, fetched_at: DateTime<Utc>) -> Result<Snapshot> {
         let windows = report
             .limits
             .iter()
-            .filter(|limit| limit.id.split(':').count() <= 2)
             .filter_map(|limit| {
                 let window = limit.scope.as_ref()?.window_id.as_deref()?;
+                if !is_provider_window(&report, limit, window) {
+                    return None;
+                }
                 let resets_at = DateTime::from_timestamp_millis(limit.window.as_ref()?.resets_at?)?;
                 let fraction = limit.amount.as_ref()?.remaining_fraction?;
                 Some(Window {
@@ -506,6 +553,74 @@ mod tests {
         assert_eq!(snapshot.providers["openai-codex"].len(), 2);
         assert!((snapshot.providers["anthropic"][0].windows[0].remaining - 12.0).abs() < 1e-9);
         assert!(parse("not json", Utc::now()).is_err());
+    }
+
+    #[test]
+    fn parse_accepts_three_part_provider_windows_while_excluding_model_and_product_limits() {
+        let reset = millis("2026-11-27T00:00:00Z");
+        let payload = serde_json::json!({
+            "reports": [
+                {"provider": "devin", "limits": [
+                    {"id": "devin:credits:prompt", "scope": {"tier": "Free", "windowId": "monthly"},
+                     "window": {"resetsAt": null}, "amount": {"remainingFraction": 1.0}},
+                    {"id": "devin:quota:daily", "scope": {"tier": "Free", "windowId": "1d"},
+                     "window": {"resetsAt": reset}, "amount": {"remainingFraction": 0.8}},
+                    {"id": "devin:quota:weekly", "scope": {"tier": "Free", "windowId": "7d"},
+                     "window": {"resetsAt": reset}, "amount": {"remainingFraction": 0.5}}
+                ]},
+                {"provider": "xai-oauth", "limits": [
+                    {"id": "xai-oauth:credits:1w", "scope": {"shared": true, "windowId": "1w"},
+                     "window": {"resetsAt": reset}, "amount": {"remainingFraction": 0.7}},
+                    {"id": "xai-oauth:product:grokbot:1w", "scope": {"shared": true, "windowId": "1w"},
+                     "window": {"resetsAt": reset}, "amount": {"remainingFraction": 0.0}},
+                    {"id": "xai-oauth:product:api:1w", "scope": {"shared": true, "windowId": "1w"},
+                     "window": {"resetsAt": reset}, "amount": {"remainingFraction": 0.0}}
+                ]},
+                {"provider": "openai-codex", "limits": [
+                    {"id": "openai-codex:primary", "scope": {"shared": true, "windowId": "5h"},
+                     "window": {"resetsAt": reset}, "amount": {"remainingFraction": 0.9}},
+                    {"id": "openai-codex:spark:primary", "scope": {"shared": true, "modelId": "gpt-spark", "windowId": "5h"},
+                     "window": {"resetsAt": reset}, "amount": {"remainingFraction": 0.0}}
+                ]},
+                {"provider": "zai", "limits": [
+                    {"id": "zai:tokens:5h", "scope": {"shared": true, "windowId": "5h"},
+                     "window": {"resetsAt": reset}, "amount": {"remainingFraction": 0.6}},
+                    {"id": "zai:features:zread:5h", "scope": {"shared": false, "tier": "zread", "windowId": "5h"},
+                     "window": {"resetsAt": reset}, "amount": {"remainingFraction": 0.0}}
+                ]},
+                {"provider": "cursor", "limits": [
+                    {"id": "cursor:usd:individual-auto", "scope": {"provider": "cursor", "windowId": "weekly"},
+                     "window": {"resetsAt": reset}, "amount": {"remainingFraction": 0.0}},
+                    {"id": "cursor:usd:individual-api", "scope": {"provider": "cursor", "windowId": "weekly"},
+                     "window": {"resetsAt": reset}, "amount": {"remainingFraction": 0.9}},
+                    {"id": "cursor:usd:individual-ondemand", "scope": {"provider": "cursor", "windowId": "monthly"},
+                     "window": {"resetsAt": reset}, "amount": {"remainingFraction": 0.5}}
+                ]},
+                {"provider": "umans", "limits": [
+                    {"id": "umans:requests", "scope": {"shared": true, "windowId": "5h"},
+                     "window": {"resetsAt": reset}, "amount": {"remainingFraction": 0.8}},
+                    {"id": "umans:requests:soft", "scope": {"shared": true, "windowId": "5h"},
+                     "window": {"resetsAt": reset}, "amount": {"remainingFraction": 0.2}},
+                    {"id": "umans:requests:hard", "scope": {"shared": true, "windowId": "5h"},
+                     "window": {"resetsAt": reset}, "amount": {"remainingFraction": 0.0}}
+                ]}
+            ]
+        })
+        .to_string();
+        let snapshot = parse(&payload, at("2026-11-26T10:00:00Z")).unwrap();
+        let keys = |provider: &str| -> Vec<(&str, f64)> {
+            snapshot.providers[provider][0]
+                .windows
+                .iter()
+                .map(|w| (w.key.as_str(), w.remaining))
+                .collect()
+        };
+        assert_eq!(keys("devin"), [("devin/1d", 80.0), ("devin/7d", 50.0)]);
+        assert_eq!(keys("xai-oauth"), [("xai-oauth/1w", 70.0)]);
+        assert_eq!(keys("openai-codex"), [("openai-codex/5h", 90.0)]);
+        assert_eq!(keys("zai"), [("zai/5h", 60.0)]);
+        assert_eq!(keys("cursor"), []);
+        assert_eq!(keys("umans"), [("umans/5h", 80.0)]);
     }
 
     #[test]

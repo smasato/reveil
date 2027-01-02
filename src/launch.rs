@@ -151,7 +151,28 @@ where
 {
     // Keep these display allowlists in sync with launch/extension.ts.
     const TOOLS: &[&str] = &[
-        "ast_edit", "ast_grep", "bash", "edit", "eval", "github", "gitlab", "glob", "grep", "read",
+        "ast_edit",
+        "ast_grep",
+        "bash",
+        "browser",
+        "computer",
+        "debug",
+        "edit",
+        "eval",
+        "find",
+        "github",
+        "gitlab",
+        "glob",
+        "grep",
+        "learn",
+        "lsp",
+        "manage_skill",
+        "memory_edit",
+        "read",
+        "retain",
+        "security_scan",
+        "task",
+        "web_search",
         "write",
     ];
     const BASH_TARGETS: &[&str] = &[
@@ -416,7 +437,7 @@ pub fn state(dir: &Path, launch_id: &str) -> Result<Option<State>> {
 }
 
 /// Write the extension into `dir` and return its path, for omp's
-/// `extensions:` setting.
+/// `--extension` flag.
 pub fn write_extension(dir: &Path) -> Result<PathBuf> {
     let path = dir.join("reveil-launch.ts");
     let mut file = OpenOptions::new()

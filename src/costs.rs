@@ -9,10 +9,12 @@
 //! cost is unpriced, not free.
 //!
 //! The directory named like a transcript without its `.jsonl` holds the
-//! transcripts of the session's advisor (`__advisor.jsonl`) and of its
+//! transcripts of the session's advisors (`__advisor.jsonl` and
+//! `__advisor.<slug>.jsonl`, including under subagent directories) and of its
 //! subagents, in the same format.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -20,8 +22,21 @@ use std::time::UNIX_EPOCH;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-/// The advisor's transcript among those beside a session's own.
+/// The default advisor's transcript among those beside a session's own.
 const ADVISOR: &str = "__advisor.jsonl";
+
+/// Whether `name` is an omp advisor transcript (`__advisor.jsonl` or
+/// `__advisor.<slug>.jsonl`), matching omp's own stats parser.
+fn is_advisor_transcript(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    name == ADVISOR
+        || name
+            .strip_prefix("__advisor.")
+            .and_then(|rest| rest.strip_suffix(".jsonl"))
+            .is_some_and(|slug| !slug.is_empty())
+}
 
 /// The key of every entry that records a request.
 const USAGE: &[u8] = br#""usage""#;
@@ -326,7 +341,7 @@ pub(crate) fn visit(
             0 => (transcript.to_path_buf(), Role::Main),
             _ if Path::new(&file.name)
                 .file_name()
-                .is_some_and(|name| name == ADVISOR) =>
+                .is_some_and(is_advisor_transcript) =>
             {
                 (beside.join(&file.name), Role::Advisor)
             }
@@ -499,8 +514,25 @@ mod tests {
         std::fs::create_dir(&beside).unwrap();
         std::fs::write(beside.join(ADVISOR), reply("openai/advisor", 100, 2.0)).unwrap();
         std::fs::write(
+            beside.join("__advisor.architecture.jsonl"),
+            reply("openai/advisor", 100, 0.5),
+        )
+        .unwrap();
+        let sub_dir = beside.join("Worker");
+        std::fs::create_dir(&sub_dir).unwrap();
+        std::fs::write(
+            sub_dir.join("__advisor.reviewer.jsonl"),
+            reply("openai/advisor", 100, 0.25),
+        )
+        .unwrap();
+        std::fs::write(
             beside.join("Worker.jsonl"),
             reply("anthropic/small", 100, 1.0) + &side_request("anthropic/small", 0.5),
+        )
+        .unwrap();
+        std::fs::write(
+            beside.join("__advisor..jsonl"),
+            reply("anthropic/small", 100, 0.125),
         )
         .unwrap();
         // omp's record of edits is no transcript, whatever its entries hold.
@@ -515,8 +547,8 @@ mod tests {
             spent(&transcript).unwrap(),
             [
                 line(Role::Main, "anthropic/main", 0.75, 2, 0),
-                line(Role::Advisor, "openai/advisor", 2.0, 1, 0),
-                line(Role::Subagent, "anthropic/small", 1.5, 2, 0),
+                line(Role::Advisor, "openai/advisor", 2.75, 3, 0),
+                line(Role::Subagent, "anthropic/small", 1.625, 3, 0),
                 line(Role::Utility, "anthropic/small", 0.125, 1, 0),
             ]
         );

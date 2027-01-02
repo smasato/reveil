@@ -167,7 +167,15 @@ const RESCHEDULE_MAX_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// omp `--thinking` accepts exactly these values.
 pub(crate) const THINKING_VALUES: &[&str] = &[
-    "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto",
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+    "auto",
 ];
 
 /// Editable task fields, in the order used when writing a new task.
@@ -1744,7 +1752,7 @@ timeout = "2h"
 # loop_limit = 1               # total runs per occurrence, or "unlimited"; only success repeats
 #   a task with a higher limit may add loop_interval = "10m" and loop_windows
 # model = "claude-opus-4.1"     # omit to inherit normal omp settings
-# thinking = "medium"           # off|minimal|low|medium|high|xhigh|max|auto
+# thinking = "medium"           # off|minimal|low|medium|high|xhigh|max|persistent|auto
 # advisor_enabled = true        # omit to inherit omp's advisor settings
 # advisor_review_mode = "turn"  # turn|agent-end
 # advisor_review_interval = 5   # review every fifth eligible update
@@ -3686,11 +3694,11 @@ dtstart = '2025-01-01T08:00:00'
         }
 
         let mut values = original.local.clone();
-        values.thinking = Some("high".into());
+        values.thinking = Some("persistent".into());
         save_task_model_settings(&path, "a", &original, &values).unwrap();
         let loaded = load(&path).unwrap();
         assert_eq!(loaded.tasks["a"].model.as_deref(), Some("legacy model"));
-        assert_eq!(loaded.tasks["a"].thinking.as_deref(), Some("high"));
+        assert_eq!(loaded.tasks["a"].thinking.as_deref(), Some("persistent"));
     }
 
     #[test]

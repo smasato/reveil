@@ -579,7 +579,15 @@ fn set_suggests_editable_fields_and_only_values_of_the_selected_field() {
             path,
             &format!("reveil {command} "),
             &[
-                "auto", "high", "low", "max", "medium", "minimal", "off", "xhigh",
+                "auto",
+                "high",
+                "low",
+                "max",
+                "medium",
+                "minimal",
+                "off",
+                "persistent",
+                "xhigh",
             ],
         );
     }

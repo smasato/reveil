@@ -21,6 +21,8 @@ const factory = (await import(extension)).default;
 const instances = new Map<number, Instance>();
 const notes: string[] = [];
 const messages: string[] = [];
+let managedTimers = 0;
+let clearedTimers = 0;
 const received = Promise.withResolvers<void>();
 
 async function load(id: number): Promise<Instance> {
@@ -52,6 +54,16 @@ for (const step of JSON.parse(script)) {
 		sessionManager: {
 			getSessionFile: () => instance.sessionFile,
 			getSessionId: () => "session-id",
+		},
+		setInterval: (fn: () => void, ms: number) => {
+			managedTimers += 1;
+			const handle = setInterval(fn, ms);
+			handle.unref();
+			return handle;
+		},
+		clearTimer: (handle: NodeJS.Timeout) => {
+			clearedTimers += 1;
+			clearInterval(handle);
 		},
 	};
 	if (step.event === "resume") {
@@ -85,4 +97,4 @@ for (const step of JSON.parse(script)) {
 		snapshots.push(await Bun.file(join(dir, "state.json")).text());
 	}
 }
-console.log(JSON.stringify({ results, notes, messages, snapshots }));
+console.log(JSON.stringify({ results, notes, messages, snapshots, managedTimers, clearedTimers }));

@@ -2503,19 +2503,16 @@ fn an_override_is_not_used_up_without_the_run_it_starts() {
 #[test]
 fn overlay_auto_switches_at_reserve_and_only_overrides_configured_chains() {
     let (_root, _engine, mut task) = fixture();
-    let extension = Path::new("/state/runs/r 1/reveil-launch.ts");
     let base = "autoResume: false\nask:\n  timeout: 0\ntier:\n  advisor: none\nretry:\n  usageReservePolicy: auto\n";
-    let extensions = "extensions:\n  - \"/state/runs/r 1/reveil-launch.ts\"\n";
     for source in [None, Some(&task)] {
-        assert_eq!(
-            overlay_text(source, extension),
-            format!("{base}{extensions}")
-        );
+        let rendered = overlay_text(source);
+        assert_eq!(rendered, base);
+        assert!(!rendered.contains("extensions:"));
     }
     task.advisor_enabled = Some(false);
     assert_eq!(
-        overlay_text(Some(&task), extension),
-        format!("{base}advisor:\n  enabled: false\n{extensions}")
+        overlay_text(Some(&task)),
+        format!("{base}advisor:\n  enabled: false\n")
     );
     task.advisor_enabled = Some(true);
     task.advisor_review_mode = Some(AdvisorReviewMode::AgentEnd);
@@ -2527,11 +2524,11 @@ fn overlay_auto_switches_at_reserve_and_only_overrides_configured_chains() {
         vec!["other/first:high".into(), "other/second".into()],
     )]));
     assert_eq!(
-        overlay_text(Some(&task), extension),
+        overlay_text(Some(&task)),
         format!(
             "{base}  fallbackChains: {{\"provider/*\":[\"other/first:high\",\"other/second\"]}}\n\
              modelRoles:\n  advisor: \"anthropic/claude-opus-5-5:high\"\n\
-             advisor:\n  enabled: true\n  reviewMode: \"agent-end\"\n  reviewInterval: 1\n  syncBacklog: \"3\"\n{extensions}"
+             advisor:\n  enabled: true\n  reviewMode: \"agent-end\"\n  reviewInterval: 1\n  syncBacklog: \"3\"\n"
         )
     );
 }
